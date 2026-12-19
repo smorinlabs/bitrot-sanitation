@@ -15,7 +15,9 @@
 
 use serde_json::Value;
 
-use super::event::{EventKind, FileChange, HookEvent, IgnoreReason, Ignored, Parsed, ToolUse};
+use super::event::{
+    EventKind, FileChange, HookEvent, IgnoreReason, Ignored, Parsed, PreToolTarget, ToolUse,
+};
 use super::json::{self, path_at, required, str_at};
 use crate::error::BrotError;
 use crate::model::Harness;
@@ -37,17 +39,22 @@ pub const EVENTS: &[&str] = &[
 /// # Errors
 /// `BROT201` for invalid JSON or a missing required field.
 pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
-    parse_shaped(Harness::ClaudeCode, event, payload, tool)
+    parse_shaped_with_pre(Harness::ClaudeCode, event, payload, pre_tool_claude, tool)
 }
 
 /// How one harness maps a successful-or-failed tool payload.
 pub(super) type ToolMap = fn(&Value, bool) -> Result<Result<ToolUse, IgnoreReason>, BrotError>;
 
+/// How one harness maps a pre-tool payload into either shell `PreToolUse` or
+/// structured `PreToolTargets`.
+pub(super) type PreToolMap = fn(&Value) -> Result<EventKind, IgnoreReason>;
+
 /// The Claude-shaped payload both Claude Code and Codex send.
-pub(super) fn parse_shaped(
+pub(super) fn parse_shaped_with_pre(
     harness: Harness,
     event: &str,
     payload: &[u8],
+    pre_map: PreToolMap,
     tool_map: ToolMap,
 ) -> Result<Parsed, BrotError> {
     if !EVENTS.contains(&event) {
@@ -80,8 +87,8 @@ pub(super) fn parse_shaped(
             child: json::required_id(&v, "/agent_id")?,
         },
         "post-compact" => EventKind::Compacted,
-        "pre-tool" => match pre_tool(&v) {
-            Ok((command, cwd)) => EventKind::PreToolUse { command, cwd },
+        "pre-tool" => match pre_map(&v) {
+            Ok(kind) => kind,
             Err(reason) => return Ok(Ignored::parsed(reason)),
         },
         _ => match tool_map(&v, event == "post-tool-use-failure")? {
@@ -103,13 +110,31 @@ pub(super) fn parse_shaped(
     }))
 }
 
-fn pre_tool(v: &Value) -> Result<(String, Option<std::path::PathBuf>), IgnoreReason> {
+fn pre_tool_claude(v: &Value) -> Result<EventKind, IgnoreReason> {
     let name = json::tool_name(v, "/tool_name")?;
-    if name != "Bash" {
-        return Err(IgnoreReason::UntrackedTool(name));
+    match name.as_str() {
+        "Bash" => {
+            let command = json::command(v, "/tool_input/command")?;
+            Ok(EventKind::PreToolUse {
+                command,
+                cwd: path_at(v, "/cwd"),
+            })
+        }
+        "ExitWorktree" => {
+            if str_at(v, "/tool_input/action") != Some("remove") {
+                return Err(IgnoreReason::UntrackedTool(name));
+            }
+            let cwd = path_at(v, "/cwd");
+            let path = path_at(v, "/tool_input/worktreePath")
+                .or_else(|| path_at(v, "/tool_input/path"))
+                .or_else(|| cwd.clone())
+                .ok_or(IgnoreReason::UntrackedTool(name))?;
+            Ok(EventKind::PreToolTargets {
+                targets: vec![PreToolTarget::HarnessWorktreeRemove { path, cwd }],
+            })
+        }
+        _ => Err(IgnoreReason::UntrackedTool(name)),
     }
-    let command = json::command(v, "/tool_input/command")?;
-    Ok((command, path_at(v, "/cwd")))
 }
 
 fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotError> {
@@ -140,6 +165,17 @@ fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotEr
                     _ => FileChange::Unknown,
                 },
             })
+        }
+        "EnterWorktree" if !failed && responded => {
+            if let Some(path) = path_at(v, "/tool_response/worktreePath") {
+                Ok(ToolUse::WorktreeCreated {
+                    path,
+                    branch: str_at(v, "/tool_response/worktreeBranch").map(str::to_owned),
+                    cwd: path_at(v, "/cwd"),
+                })
+            } else {
+                Err(IgnoreReason::UntrackedTool(name))
+            }
         }
         _ => Err(IgnoreReason::UntrackedTool(name)),
     })

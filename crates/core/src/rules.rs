@@ -476,14 +476,48 @@ pub const RULES: &[RuleSpec] = &[
         since: "0.4.0",
     },
     RuleSpec {
+        code: "C108",
+        id: "capture.harness-worktree",
+        config_key: "harness-worktree",
+        family: RuleFamily::Capture,
+        summary: "Register the linked worktree and branch created by Claude Code's built-in `EnterWorktree` tool.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "Claude Code `EnterWorktree` PostToolUse with `tool_response.worktreePath`",
+            ],
+            resolution: "Reads structured `worktreePath` (worktree) and optional `worktreeBranch` (branch) directly from `tool_response`.",
+            exclusions: &["Failed `EnterWorktree` calls or missing `worktreePath`"],
+            verification: "Confirms the linked worktree root and branch ref exist on disk via `filter_candidates`.",
+        },
+        examples_match: &[
+            "EnterWorktree -> { worktreePath: \"/repo/.claude/worktrees/fix\", worktreeBranch: \"worktree-fix\" }",
+        ],
+        examples_ignore: &["EnterWorktree (failed / missing worktreePath)"],
+        object_types: &["worktree", "branch"],
+        default_state: RuleDefault::Capture(CaptureRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix {
+            claude_code: HarnessSupportStatus::Supported,
+            codex: HarnessSupportStatus::Unsupported("EnterWorktree is specific to Claude Code"),
+            muse: HarnessSupportStatus::Unsupported("EnterWorktree is specific to Claude Code"),
+            opencode: HarnessSupportStatus::Unsupported("EnterWorktree is specific to Claude Code"),
+            antigravity: HarnessSupportStatus::Unsupported(
+                "EnterWorktree is specific to Claude Code",
+            ),
+        },
+        since: "0.11.0",
+    },
+    RuleSpec {
         code: "C201",
         id: "capture.gh-pr-create",
         config_key: "gh-pr-create",
         family: RuleFamily::Capture,
         summary: "Register a pull request URL printed by `gh pr create`.",
         criteria: MatchingCriteria {
-            patterns: &["gh pr create [flags] (as the last command on the line)"],
-            resolution: "Reads stdout for exactly one canonical PR URL on the last non-empty line (ignoring trailing `hint:` lines when `parse.pr-trailing-hint` is on).",
+            patterns: &[
+                "gh pr create [flags] (as the last command or piped into read-only filters like `tail`/`head`/`grep`)",
+            ],
+            resolution: "Reads stdout for exactly one canonical PR URL on the last non-empty line (ignoring multiline `hint:` blocks and `gh` upgrade notices when `parse.pr-trailing-hint` is on).",
             exclusions: &[
                 "`-w` / `--web`, `--dry-run`, or redirected stdout (`>`, `>>`, `>&2`)",
                 "Non-final commands (e.g. `gh pr create && echo done`)",
@@ -493,7 +527,7 @@ pub const RULES: &[RuleSpec] = &[
         },
         examples_match: &[
             "gh pr create --base main --head feat/auth --title \"fix: auth\" --body-file body.md",
-            "git push -u origin feat/auth && gh pr create --fill",
+            "gh pr create --fill 2>&1 | tail -n 1",
         ],
         examples_ignore: &[
             "gh pr create --web",
@@ -512,26 +546,100 @@ pub const RULES: &[RuleSpec] = &[
         since: "0.4.0",
     },
     RuleSpec {
+        code: "C202",
+        id: "capture.gh-api-pr-create",
+        config_key: "gh-api-pr-create",
+        family: RuleFamily::Capture,
+        summary: "Register a pull request created via REST `gh api repos/<owner>/<repo>/pulls`.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "gh api [-X POST|--method POST] repos/<owner>/<repo>/pulls [-f/-F ...]",
+                "gh api repos/<owner>/<repo>/pulls -f head=... -f base=... [| jq -r .html_url]",
+            ],
+            resolution: "Matches POST calls (explicit `-X POST` or implicit via `-f`/`-F`/`--field`/`--raw-field`/`--input`) against `repos/<o>/<r>/pulls` and extracts `html_url` from JSON stdout or plain-text `--jq`/pipe output.",
+            exclusions: &[
+                "GET/PATCH/PUT/DELETE `gh api` calls or non-`/pulls` endpoints",
+                "Redirected stdout or output containing `already exists`",
+            ],
+            verification: "Canonicalizes PR URL locally with zero network calls.",
+        },
+        examples_match: &[
+            "gh api repos/acme/web-app/pulls -f title=feat -f head=feat/x -f base=main",
+            "gh api -X POST repos/acme/web-app/pulls -f head=feat/x -f base=main --jq .html_url",
+        ],
+        examples_ignore: &[
+            "gh api repos/acme/web-app/pulls",
+            "gh api -X PATCH repos/acme/web-app/pulls/12 -f state=closed",
+        ],
+        object_types: &["pr"],
+        default_state: RuleDefault::Capture(CaptureRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix {
+            antigravity: HarnessSupportStatus::Unsupported(
+                "Antigravity PostToolUse payload does not include command stdout",
+            ),
+            ..HarnessMatrix::ALL
+        },
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "C203",
+        id: "capture.mcp-pr-create",
+        config_key: "mcp-pr-create",
+        family: RuleFamily::Capture,
+        summary: "Register a pull request created via Codex `mcp__codex_apps__github_create_pull_request`.",
+        criteria: MatchingCriteria {
+            patterns: &["Codex `PostToolUse` for `mcp__codex_apps__github_create_pull_request`"],
+            resolution: "Extracts canonical `html_url` (or `owner`/`repo` + `number`) from the MCP tool response JSON or text payload.",
+            exclusions: &["Failed MCP calls or responses without a valid PR URL / number"],
+            verification: "Canonicalizes PR URL locally with zero network calls.",
+        },
+        examples_match: &[
+            "mcp__codex_apps__github_create_pull_request -> { html_url: \"https://github.com/acme/web-app/pull/42\" }",
+        ],
+        examples_ignore: &["mcp__codex_apps__github_fetch_workflow_job_logs"],
+        object_types: &["pr"],
+        default_state: RuleDefault::Capture(CaptureRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix {
+            codex: HarnessSupportStatus::Supported,
+            claude_code: HarnessSupportStatus::Unsupported(
+                "Codex GitHub MCP tool is specific to Codex",
+            ),
+            muse: HarnessSupportStatus::Unsupported("Codex GitHub MCP tool is specific to Codex"),
+            opencode: HarnessSupportStatus::Unsupported(
+                "Codex GitHub MCP tool is specific to Codex",
+            ),
+            antigravity: HarnessSupportStatus::Unsupported(
+                "Codex GitHub MCP tool is specific to Codex",
+            ),
+        },
+        since: "0.11.0",
+    },
+    RuleSpec {
         code: "C301",
         id: "capture.file-write",
         config_key: "file-write",
         family: RuleFamily::Capture,
-        summary: "Register a new file created outside any git repo via a harness write tool.",
+        summary: "Register a new file created outside any git repo via a harness write or patch tool.",
         criteria: MatchingCriteria {
             patterns: &[
                 "Claude Code `Write` with `tool_response.type == \"create\"`",
                 "Antigravity `write_file` / `write_to_file` without `Overwrite: true` or `Append: true`",
+                "Codex `apply_patch` adding files (`*** Add File: <path>` or `A <path>`)",
+                "OpenCode `write` when plugin pre-stat reports `existedBefore: false`",
             ],
             resolution: "Resolves absolute path (or joins relative path to absolute session `cwd`) and canonicalizes via `realpath`.",
             exclusions: &[
-                "Updates/overwrites/appends or tools without a create/update signal",
+                "Updates/overwrites/appends or tools without a create-vs-update signal",
                 "Files inside any git work tree (any ancestor holding `.git`)",
-                "Session scratchpads (`/tmp/claude-*`), harness dirs (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.local/share/muse`, `~/.local/share/opencode`, `~/.cache`, `~/Library/Caches`), and `recognize.file-exclude-prefixes`",
+                "Session scratchpads (`/tmp/claude-*`, `$TMPDIR/opencode`), harness dirs (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.local/share/muse`, `~/.local/share/opencode`, `~/.cache`, `~/Library/Caches`), and `recognize.file-exclude-prefixes`",
             ],
             verification: "Requires known HOME, verifies path passes FR-OBJ-9a exclusions and lies outside every git work tree.",
         },
         examples_match: &[
             "Write /tmp/audit-notes.md (create)",
+            "apply_patch *** Add File: /tmp/pr-body.md",
             "write_file /Users/dev/notes/report.md (Overwrite=false)",
         ],
         examples_ignore: &[
@@ -543,14 +651,8 @@ pub const RULES: &[RuleSpec] = &[
         default_state: RuleDefault::Capture(CaptureRuleAction::On),
         project_policy: ProjectPolicy::UserOrSystemOnly,
         harnesses: HarnessMatrix {
-            codex: HarnessSupportStatus::Unsupported(
-                "Codex apply_patch is multi-file and ignored by hook adapter",
-            ),
             muse: HarnessSupportStatus::Unsupported(
                 "Muse write_file payload lacks a create-vs-update flag",
-            ),
-            opencode: HarnessSupportStatus::Unsupported(
-                "OpenCode write payload lacks a structured create-vs-update flag",
             ),
             ..HarnessMatrix::ALL
         },
@@ -592,10 +694,13 @@ pub const RULES: &[RuleSpec] = &[
         id: "capture.git-clone",
         config_key: "git-clone",
         family: RuleFamily::Capture,
-        summary: "Opt-in: register a cloned repository directory created outside any git repo via `git clone`.",
+        summary: "Opt-in: register a cloned repository directory created outside any git repo via `git clone` or `gh repo clone`.",
         criteria: MatchingCriteria {
-            patterns: &["git clone [allow-listed flags] <url> [<directory>]"],
-            resolution: "Uses explicit `<directory>` argument (or derives leaf name from `<url>` without `.git`) resolved against effective cwd.",
+            patterns: &[
+                "git clone [allow-listed flags] <url> [<directory>]",
+                "gh repo clone <owner>/<repo> [<directory>] [-- <git-flags>]",
+            ],
+            resolution: "Uses explicit `<directory>` argument (or derives leaf name from `<url>`/`<repo>` without `.git`) resolved against effective cwd.",
             exclusions: &[
                 "Clones created inside an existing git work tree or excluded prefix",
                 "`--bare` or `--mirror` without a target dir, or unresolvable expansions",
@@ -604,7 +709,7 @@ pub const RULES: &[RuleSpec] = &[
         },
         examples_match: &[
             "git clone https://github.com/acme/web-app.git /tmp/web-app-review",
-            "cd /tmp && git clone --depth 1 https://github.com/acme/cli-kit.git",
+            "gh repo clone acme/cli-kit /tmp/cli-kit-review -- --depth 1",
         ],
         examples_ignore: &[
             "git clone https://github.com/acme/web-app.git /repo/vendor/sub",
@@ -745,19 +850,22 @@ pub const RULES: &[RuleSpec] = &[
         id: "guard.find-delete",
         config_key: "find-delete",
         family: RuleFamily::Guard,
-        summary: "Intercept `find <path> ... -delete` targeting a tracked path or directory.",
+        summary: "Intercept `find <path> ... -delete` or `-exec rm` targeting a tracked path or directory.",
         criteria: MatchingCriteria {
-            patterns: &["find [options] <starting-path>... [expressions] -delete"],
-            resolution: "Extracts static starting paths before the first expression (`-name`, `!`, `(`) when `-delete` is present anywhere in the expression.",
+            patterns: &[
+                "find [options] <starting-path>... [expressions] -delete",
+                "find [options] <starting-path>... [expressions] (-exec|-execdir) (rm|rmdir|unlink) ...",
+            ],
+            resolution: "Extracts static starting paths before the first expression (`-name`, `!`, `(`) when `-delete` or `-exec`/`-execdir` `rm`/`rmdir`/`unlink` is present.",
             exclusions: &[
-                "Read-only `find` without `-delete`",
+                "Read-only `find` without `-delete` or destructive `-exec`",
                 "Dynamic variable roots or untracked directories",
             ],
             verification: "Matches each starting path recursively against outstanding tracked `file`, `directory`, and `worktree` objects (and `[deny]`).",
         },
         examples_match: &[
             "find /tmp/tracked-dir -type f -delete",
-            "find /tmp/tracked-file -delete",
+            "find /tmp/tracked-dir -name '*.tmp' -exec rm -rf {} +",
         ],
         examples_ignore: &[
             "find /tmp/tracked-dir -name '*.rs'",
@@ -767,6 +875,69 @@ pub const RULES: &[RuleSpec] = &[
         default_state: RuleDefault::GuardInherit,
         project_policy: ProjectPolicy::TightenOnly,
         harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "G305",
+        id: "guard.script-delete",
+        config_key: "script-delete",
+        family: RuleFamily::Guard,
+        summary: "Intercept inline Python/Node scripts deleting tracked or denied literal paths (`shutil.rmtree`, `Path.unlink`, `fs.rmSync`).",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "python[3] -c '...' / heredoc calling `shutil.rmtree`, `os.remove`, `os.unlink`, `os.rmdir`, `Path(...).unlink()`, or `Path(...).rmdir()`",
+                "node -e '...' / heredoc calling `fs.rmSync`, `fs.unlinkSync`, or `fs.rmdirSync`",
+            ],
+            resolution: "Extracts literal string path arguments (including simple same-snippet `p = '/path'` / `Path('/path')` bindings) and resolves against cwd.",
+            exclusions: &[
+                "Dynamic/computed paths or strings that are not direct deletion calls (e.g. `rg` or tuple literals)",
+                "Untracked paths outside `[deny]`",
+            ],
+            verification: "Matches resolved paths against outstanding tracked `file`, `directory`, and `worktree` objects (and `[deny]`).",
+        },
+        examples_match: &[
+            "python3 -c 'from pathlib import Path; Path(\"/tmp/tracked.txt\").unlink()'",
+            "node -e 'require(\"fs\").rmSync(\"/tmp/tracked-dir\", { recursive: true })'",
+        ],
+        examples_ignore: &[
+            "python3 -c 'print(\"os.remove\")'",
+            "python3 -c 'import shutil; shutil.rmtree(\"/tmp/untracked\")'",
+        ],
+        object_types: &["file", "directory", "worktree"],
+        default_state: RuleDefault::GuardInherit,
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "G306",
+        id: "guard.patch-delete",
+        config_key: "patch-delete",
+        family: RuleFamily::Guard,
+        summary: "Intercept Codex `apply_patch` `*** Delete File:` operations targeting a tracked or denied path.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "Codex `PreToolUse` for `apply_patch` containing `*** Delete File: <path>`",
+            ],
+            resolution: "Extracts every `*** Delete File:` header from the patch text and resolves relative paths against session `cwd`.",
+            exclusions: &[
+                "Patch additions/updates without `*** Delete File:`",
+                "Untracked paths outside `[deny]`",
+            ],
+            verification: "Matches resolved paths against outstanding tracked `file`, `directory`, and `worktree` objects (and `[deny]`).",
+        },
+        examples_match: &["apply_patch *** Delete File: /tmp/tracked-notes.md"],
+        examples_ignore: &["apply_patch *** Update File: /repo/src/lib.rs"],
+        object_types: &["file", "directory", "worktree"],
+        default_state: RuleDefault::GuardInherit,
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix {
+            codex: HarnessSupportStatus::Supported,
+            claude_code: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
+            muse: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
+            opencode: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
+            antigravity: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
+        },
         since: "0.11.0",
     },
     RuleSpec {
@@ -969,6 +1140,123 @@ pub const RULES: &[RuleSpec] = &[
         since: "0.11.0",
     },
     RuleSpec {
+        code: "G105",
+        id: "guard.git-update-ref-delete",
+        config_key: "git-update-ref-delete",
+        family: RuleFamily::Guard,
+        summary: "Intercept raw `git update-ref -d refs/heads/<branch>` targeting a tracked local branch.",
+        criteria: MatchingCriteria {
+            patterns: &["git [-C <dir>] update-ref -d refs/heads/<branch> [<oldvalue>]"],
+            resolution: "Resolves `common_dir` from cwd / `git -C` and looks up `branch:<common_dir>#refs/heads/<branch>`.",
+            exclusions: &[
+                "Non-`refs/heads/` refs (such as tags or `refs/brot/backup/`)",
+                "Non-delete `git update-ref` updates or untracked branches",
+            ],
+            verification: "Matches canonical local branch locator against outstanding `branch` objects in SQLite.",
+        },
+        examples_match: &["git update-ref -d refs/heads/feat/old"],
+        examples_ignore: &[
+            "git update-ref -d refs/tags/v0.1.0",
+            "git update-ref refs/heads/feat/x HEAD",
+        ],
+        object_types: &["branch"],
+        default_state: RuleDefault::GuardInherit,
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "G106",
+        id: "guard.harness-worktree-remove",
+        config_key: "harness-worktree-remove",
+        family: RuleFamily::Guard,
+        summary: "Intercept Claude Code's built-in `ExitWorktree` (`action: \"remove\"`) targeting a tracked worktree.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "Claude Code `PreToolUse` for `ExitWorktree` with `tool_input.action == \"remove\"`",
+            ],
+            resolution: "Resolves target worktree from `tool_input.worktreePath` or session `cwd` (`git rev-parse --show-toplevel`).",
+            exclusions: &[
+                "`ExitWorktree` with `action: \"keep\"`",
+                "Untracked worktrees",
+            ],
+            verification: "Matches canonicalized worktree root against outstanding tracked `worktree` objects in SQLite.",
+        },
+        examples_match: &["ExitWorktree { action: \"remove\" } inside tracked worktree"],
+        examples_ignore: &["ExitWorktree { action: \"keep\" }"],
+        object_types: &["worktree"],
+        default_state: RuleDefault::GuardInherit,
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix {
+            claude_code: HarnessSupportStatus::Supported,
+            codex: HarnessSupportStatus::Unsupported("ExitWorktree is specific to Claude Code"),
+            muse: HarnessSupportStatus::Unsupported("ExitWorktree is specific to Claude Code"),
+            opencode: HarnessSupportStatus::Unsupported("ExitWorktree is specific to Claude Code"),
+            antigravity: HarnessSupportStatus::Unsupported(
+                "ExitWorktree is specific to Claude Code",
+            ),
+        },
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "G204",
+        id: "guard.gh-api-pr-close",
+        config_key: "gh-api-pr-close",
+        family: RuleFamily::Guard,
+        summary: "Intercept REST `gh api -X PATCH repos/<o>/<r>/pulls/<n> -f state=closed` targeting a tracked PR.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "gh api (-X|--method) PATCH repos/<owner>/<repo>/pulls/<number> (-f|-F|--field|--raw-field) state=closed",
+            ],
+            resolution: "Constructs canonical PR URL `https://github.com/<owner>/<repo>/pull/<number>` locally with zero network calls.",
+            exclusions: &["Non-PATCH calls, PATCH calls without `state=closed`, or untracked PRs"],
+            verification: "Matches canonical PR locator against outstanding `pr` objects in SQLite.",
+        },
+        examples_match: &["gh api -X PATCH repos/acme/cli-kit/pulls/42 -f state=closed"],
+        examples_ignore: &["gh api -X PATCH repos/acme/cli-kit/pulls/42 -f title=new-title"],
+        object_types: &["pr"],
+        default_state: RuleDefault::GuardInherit,
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "G205",
+        id: "guard.mcp-pr-close",
+        config_key: "mcp-pr-close",
+        family: RuleFamily::Guard,
+        summary: "Intercept Codex `mcp__codex_apps__github_update_pull_request` closing a tracked PR (`state: \"closed\"`).",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "Codex `PreToolUse` for `mcp__codex_apps__github_update_pull_request` with `state == \"closed\"`",
+            ],
+            resolution: "Constructs canonical PR URL from `tool_input.owner`/`repo`/`pull_number` (or `url`) locally.",
+            exclusions: &["Updates without `state: \"closed\"` or untracked PRs"],
+            verification: "Matches canonical PR locator against outstanding `pr` objects in SQLite.",
+        },
+        examples_match: &[
+            "mcp__codex_apps__github_update_pull_request { owner: \"acme\", repo: \"web-app\", pull_number: 42, state: \"closed\" }",
+        ],
+        examples_ignore: &["mcp__codex_apps__github_update_pull_request { state: \"open\" }"],
+        object_types: &["pr"],
+        default_state: RuleDefault::GuardInherit,
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix {
+            codex: HarnessSupportStatus::Supported,
+            claude_code: HarnessSupportStatus::Unsupported(
+                "Codex GitHub MCP tool is specific to Codex",
+            ),
+            muse: HarnessSupportStatus::Unsupported("Codex GitHub MCP tool is specific to Codex"),
+            opencode: HarnessSupportStatus::Unsupported(
+                "Codex GitHub MCP tool is specific to Codex",
+            ),
+            antigravity: HarnessSupportStatus::Unsupported(
+                "Codex GitHub MCP tool is specific to Codex",
+            ),
+        },
+        since: "0.11.0",
+    },
+    RuleSpec {
         code: "G304",
         id: "guard.deny-list",
         config_key: "deny-list",
@@ -1047,18 +1335,22 @@ pub const RULES: &[RuleSpec] = &[
         id: "parse.pr-trailing-hint",
         config_key: "pr-trailing-hint",
         family: RuleFamily::Parse,
-        summary: "Allow trailing `hint:` lines after the PR URL in `gh pr create` stdout.",
+        summary: "Allow multiline `hint:` blocks, `gh` upgrade notices, and read-only filter pipes (`| tail`/`| head`/`| grep`) on `gh pr create` / `gh api`.",
         criteria: MatchingCriteria {
-            patterns: &["<canonical-pr-url>\\nhint: <advisory text>"],
-            resolution: "Strips trailing lines beginning with `hint:` (case-insensitive) before checking that the last non-empty line is the sole canonical PR URL.",
+            patterns: &[
+                "<canonical-pr-url>\\nhint: <advisory block...>",
+                "gh pr create ... 2>&1 | (tail|head|grep|jq) ...",
+            ],
+            resolution: "Strips multiline indented `hint:` blocks and `gh` upgrade notices from stdout, and allows read-only output filter pipes after PR-creating commands.",
             exclusions: &[
-                "Arbitrary trailing non-hint text (e.g. `done` from another command)",
+                "Arbitrary non-hint trailing text (e.g. `done` from another command)",
                 "Multiple distinct PR URLs or `already exists` output",
             ],
-            verification: "Still requires `gh pr create` to be the last command on the line with unredirected stdout.",
+            verification: "Still requires unredirected final stdout and exactly one canonical PR URL.",
         },
         examples_match: &[
-            "https://github.com/acme/api-service/pull/3\\nhint: run gh pr checks --watch",
+            "https://github.com/acme/api-service/pull/3\\nhint: if you need to wait...\\n    gh event listen ...",
+            "gh pr create --fill 2>&1 | tail -n 1",
         ],
         examples_ignore: &["https://github.com/acme/api-service/pull/3\\ndone"],
         object_types: &["pr"],
@@ -1072,19 +1364,102 @@ pub const RULES: &[RuleSpec] = &[
         id: "parse.multiline-errexit-cd",
         config_key: "multiline-errexit-cd",
         family: RuleFamily::Parse,
-        summary: "Carry `cd <dir>` across newlines when `set -e` / `set -euo pipefail` is active.",
+        summary: "Carry `cd <dir>` across newlines when `set -e`, `set -euo pipefail`, or `set -o errexit` is active.",
         criteria: MatchingCriteria {
-            patterns: &["set -e[u][o pipefail]\\ncd <dir>\\ngit ..."],
-            resolution: "Tracks `errexit` enabled by `set -e` (cleared by `set +e`); when active, a failed `cd` aborts the script, so subsequent lines safely inherit the resolved `cwd`.",
+            patterns: &["set (-e[u][o pipefail]|-o errexit)\\ncd <dir>\\ngit ..."],
+            resolution: "Tracks `errexit` enabled by `set -e` / `set -o errexit` (cleared by `set +e` / `set +o errexit`); when active, a failed `cd` aborts the script, so subsequent lines safely inherit the resolved `cwd`.",
             exclusions: &[
-                "Scripts without `set -e` (where `cd` failure allows later lines to run in the previous dir)",
+                "Scripts without `set -e` (unless `parse.seq-cd` is also enabled)",
                 "`cd` inside `||` lists or pipelines",
             ],
             verification: "Downstream candidates still undergo full `filter_candidates` disk/git checks.",
         },
-        examples_match: &["set -euo pipefail\\ncd /repo\\ngit checkout -b feat/check"],
-        examples_ignore: &["cd /repo\\ngit checkout -b feat/check (without set -e)"],
+        examples_match: &[
+            "set -euo pipefail\\ncd /repo\\ngit checkout -b feat/check",
+            "set -o errexit\\ncd /repo\\ngit checkout -b feat/check",
+        ],
+        examples_ignore: &["cd /repo || true\\ngit checkout -b feat/check"],
         object_types: &["worktree", "branch", "pr"],
+        default_state: RuleDefault::Parse(true),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "P105",
+        id: "parse.static-var-assign",
+        config_key: "static-var-assign",
+        family: RuleFamily::Parse,
+        summary: "Propagate same-command literal `NAME=value` assignments (and static literal `for` loops in guards) into `$NAME` / `${NAME}`.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "P=/repo; W=/wt; git -C \"$P\" worktree add \"$W\"",
+                "for n in 118 119; do gh pr close $n -R acme/app; done",
+            ],
+            resolution: "Tracks up to 32 literal scalar assignments per command (invalidated on dynamic reassignment) and expands simple `$NAME`/`${NAME}` outside single quotes.",
+            exclusions: &[
+                "Unknown environment variables (`$CARGO_TARGET_DIR`), command substitutions (`$(...)`), globs, or `${VAR:-default}`",
+            ],
+            verification: "Downstream capture/guard rules still verify targets against disk/SQLite.",
+        },
+        examples_match: &[
+            "B=/repo; W=/tmp/wt; git -C \"$B\" worktree remove \"$W\"",
+            "branch=feat/old; git branch -d -- \"$branch\"",
+        ],
+        examples_ignore: &[
+            "rm -rf \"$CARGO_TARGET_DIR\"",
+            "WT=$(mktemp -d); git worktree add \"$WT\"",
+        ],
+        object_types: &["worktree", "branch", "pr", "file", "directory"],
+        default_state: RuleDefault::Parse(true),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "P106",
+        id: "parse.seq-cd",
+        config_key: "seq-cd",
+        family: RuleFamily::Parse,
+        summary: "Carry `cd <dir>` across `;` and newlines during capture without requiring `set -e`.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "cd <dir>; git worktree add ../wt -b feat/x",
+                "cd <dir>\\ngit switch -c feat/x",
+            ],
+            resolution: "Persists resolved `cwd` across sequential `;`/newline lists outside `||` and background `&`, matching pre-tool delete parsing.",
+            exclusions: &["`cd` inside `||` lists, background `&`, or pipelines"],
+            verification: "Downstream `filter_candidates` confirms every candidate exists on disk in the resolved repo.",
+        },
+        examples_match: &["cd /repo; git worktree add ../wt -b feat/x"],
+        examples_ignore: &["cd /repo || true; git switch -c feat/x"],
+        object_types: &["worktree", "branch", "pr", "file", "directory"],
+        default_state: RuleDefault::Parse(true),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "P107",
+        id: "parse.cmd-wrappers",
+        config_key: "cmd-wrappers",
+        family: RuleFamily::Parse,
+        summary: "Strip transparent wrappers (`env`, `command`, `nohup`, `nice`, `time`, `sudo`, `timeout`) and recover after sibling subshells during capture.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "env [VAR=val] git worktree add ...",
+                "( [ -d app ] || gh repo clone acme/app ) && cd app && git worktree add ...",
+            ],
+            resolution: "Strips wrapper commands (honoring `env -C` and `GIT_DIR` overrides) and lets capture continue past sibling `( ... )` subshells.",
+            exclusions: &["`command -v`/`-V` queries or `env -S`"],
+            verification: "Downstream candidates still undergo full `filter_candidates` disk/git checks.",
+        },
+        examples_match: &[
+            "env XDG_CACHE_HOME=/tmp/c gh pr create --fill",
+            "( true ) && git checkout -b feat/after-subshell",
+        ],
+        examples_ignore: &["command -v git", "env GIT_DIR=/other git branch x"],
+        object_types: &["worktree", "branch", "pr", "file", "directory"],
         default_state: RuleDefault::Parse(true),
         project_policy: ProjectPolicy::UserOrSystemOnly,
         harnesses: HarnessMatrix::ALL,
@@ -1206,7 +1581,7 @@ mod tests {
                 ),
             }
         }
-        assert_eq!(RULES.len(), 26);
+        assert_eq!(RULES.len(), 38);
     }
 
     #[test]

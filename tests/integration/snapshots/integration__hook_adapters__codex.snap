@@ -316,11 +316,24 @@ expression: snapshot(&c)
   "documented/PostToolUse.apply-patch.json": {
     "event": "post-tool-use",
     "parsed": {
-      "reason": {
-        "detail": "apply_patch",
-        "reason": "untracked-tool"
+      "cwd": "/Users/USER/src/demo",
+      "harness": "codex",
+      "kind": {
+        "tool": {
+          "tool": "file-writes",
+          "writes": [
+            {
+              "kind": "absolute",
+              "path": "/Users/USER/src/demo/notes.txt"
+            }
+          ]
+        },
+        "type": "tool-used"
       },
-      "result": "ignored"
+      "result": "event",
+      "session": "00000000-0000-7000-8000-000000000001",
+      "subagent": null,
+      "transcript": null
     }
   }
 }

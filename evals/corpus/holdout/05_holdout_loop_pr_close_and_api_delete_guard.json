@@ -1,15 +1,16 @@
 {
   "schema_version": 2,
   "id": "hold-05-loop-pr-close-and-api-delete-guard",
-  "title": "Holdout: dynamic `for n in ...; do gh pr close $n` boundary + `gh api -X DELETE` guard warning on tracked remote branch",
+  "title": "Holdout: static literal `for n in 118 119` PR-close guard (`P105`+`G201`), dynamic `$OPEN_PRS` loop boundary, and `gh api -X DELETE` guard warning",
   "split": "holdout",
   "provenance": {
     "machine": "host-b",
     "origin_harness": "claude-code",
     "evidence_kind": "boundary-and-guard",
-    "summary": "Real Host B session closing PRs via shell loop `$n` (boundary) and deleting a tracked remote ref via `gh api -X DELETE` (now warned by `guard.gh-api-delete-ref`)."
+    "summary": "Real Host B session closing PRs via static literal `for` loop (now blocked via P105 + G201), dynamic `$OPEN_PRS` loop boundary, and deleting a tracked remote ref via `gh api -X DELETE` (warned by `guard.gh-api-delete-ref`)."
   },
   "capabilities": [
+    "CAP-GUARD-PR-CLOSE",
     "CAP-BOUNDARY-DYNAMIC-VARS-AND-LOOPS",
     "CAP-GUARD-API-DELETE-REF"
   ],
@@ -81,6 +82,28 @@
       "run_pre_tool": true,
       "skip_post_tool": true,
       "verifies": [
+        "CAP-GUARD-PR-CLOSE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "gh-pr-close",
+          "gh-pr-close"
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.gh-pr-close"
+        ]
+      }
+    },
+    {
+      "id": "s3b-dynamic-loop-pr-close-boundary",
+      "kind": "shell",
+      "command": "for n in $OPEN_PRS; do gh pr close $n -R acme/cli-kit --delete-branch; done",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
         "CAP-BOUNDARY-DYNAMIC-VARS-AND-LOOPS"
       ],
       "expect": {
@@ -112,5 +135,5 @@
     }
   ],
   "level2_handoff": true,
-  "level2_note": "Dynamic `$n` shell loop variables remain outside static pre-tool guard parsing and fall through to the skill."
+  "level2_note": "Static literal `for` loops are unrolled by `P105`; dynamic `$OPEN_PRS` shell loop variables remain outside static pre-tool guard parsing and fall through to the skill."
 }

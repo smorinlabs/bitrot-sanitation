@@ -8,6 +8,9 @@
 //! the word unresolvable, the command opaque, or the whole line `None`;
 //! each of those registers nothing.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 /// An operator between two commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Op {
@@ -23,6 +26,25 @@ pub(crate) enum Op {
     Background,
 }
 
+/// One segment of a word whose only unresolvable elements are simple
+/// `$NAME` / `${NAME}` parameter expansions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WordPart {
+    /// Literal text after quote/escape unwrapping.
+    Literal(String),
+    /// Simple shell variable name (`$NAME` or `${NAME}`).
+    Var(String),
+}
+
+/// Maximum heredoc body bytes captured per command for inline script guards.
+const MAX_HEREDOC_BODY_BYTES: usize = 16 * 1024;
+
+/// Maximum local static variable assignments tracked in one command script.
+pub(crate) const MAX_STATIC_VARS: usize = 32;
+
+/// Maximum byte length of a single tracked static variable value.
+pub(crate) const MAX_STATIC_VAR_BYTES: usize = 512;
+
 /// One shell word.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Word {
@@ -36,9 +58,79 @@ pub(crate) struct Word {
     pub(crate) tilde: bool,
     /// It is a `NAME=value` word with an unquoted name: the name.
     pub(crate) assigns: Option<String>,
+    /// For `NAME=value`, whether the value begins with an unquoted `~` (`~` or `~/`).
+    pub(crate) assign_tilde: bool,
     /// Some part of it was quoted or escaped, so it is never a shell
     /// keyword.
     pub(crate) quoted: bool,
+    /// When `unresolvable` is caused strictly by simple `$NAME`/`${NAME}`
+    /// expansions, the parsed literal/variable pieces for `P105` expansion.
+    pub(crate) var_parts: Option<Vec<WordPart>>,
+}
+
+impl Word {
+    /// Resolve this word statically, optionally substituting same-command
+    /// literal `$VAR` / `${VAR}` assignments when `enable_vars` is true.
+    pub(crate) fn resolve_with(
+        &self,
+        vars: &BTreeMap<String, String>,
+        home: Option<&Path>,
+        enable_vars: bool,
+    ) -> Option<String> {
+        if !self.unresolvable {
+            if self.tilde {
+                let home = home?.to_str()?;
+                return Some(format!("{home}{}", &self.text[1..]));
+            }
+            return Some(self.text.clone());
+        }
+        if !enable_vars {
+            return None;
+        }
+        let parts = self.var_parts.as_ref()?;
+        let mut out = String::new();
+        for part in parts {
+            match part {
+                WordPart::Literal(s) => out.push_str(s),
+                WordPart::Var(name) => {
+                    let val = vars.get(name)?;
+                    out.push_str(val);
+                }
+            }
+            if out.len() > MAX_STATIC_VAR_BYTES * 2 {
+                return None;
+            }
+        }
+        if self.tilde {
+            let home = home?.to_str()?;
+            return Some(format!("{home}{}", &out[1..]));
+        }
+        Some(out)
+    }
+
+    /// Extract the right-hand value of a `NAME=value` assignment word when
+    /// resolvable, expanding an unquoted leading `~`/`~/` in the value.
+    pub(crate) fn resolve_assignment_value(
+        &self,
+        vars: &BTreeMap<String, String>,
+        home: Option<&Path>,
+        enable_vars: bool,
+    ) -> Option<String> {
+        let name = self.assigns.as_deref()?;
+        let full = self.resolve_with(vars, home, enable_vars)?;
+        let prefix = format!("{name}=");
+        let rhs = full.strip_prefix(&prefix)?;
+        let expanded = if self.assign_tilde && (rhs == "~" || rhs.starts_with("~/")) {
+            let home = home?.to_str()?;
+            format!("{home}{}", &rhs[1..])
+        } else {
+            rhs.to_owned()
+        };
+        if expanded.len() > MAX_STATIC_VAR_BYTES {
+            return None;
+        }
+        Some(expanded)
+    }
 }
 
 /// One simple command, without its redirections.
@@ -55,6 +147,8 @@ pub(crate) struct SimpleCommand {
     pub(crate) stdout_redirected: bool,
     /// Target words of file-writing redirections (`>`, `>>`, `>|`, `&>`, `&>>`).
     pub(crate) write_redirects: Vec<Word>,
+    /// Captured heredoc bodies attached to this command (capped to `MAX_HEREDOC_BODY_BYTES`).
+    pub(crate) heredoc_bodies: Vec<String>,
 }
 
 /// A whole command line: each simple command with the operator after it.
@@ -146,17 +240,25 @@ impl Scanner {
         let w = std::mem::take(&mut self.word);
         let is_write_redir = std::mem::take(&mut self.write_redirect_target);
         if std::mem::take(&mut self.redirect_target) {
-            if is_write_redir
-                && let Ok(mut v) = shell_words::split(&w.raw)
-                && v.len() == 1
-                && let Some(text) = v.pop()
-            {
+            if is_write_redir {
+                let text = match shell_words::split(&w.raw) {
+                    Ok(mut v) if v.len() == 1 => v.pop().unwrap_or_default(),
+                    _ if w.unresolvable => w.raw.clone(),
+                    _ => return Some(()),
+                };
+                let var_parts = if w.unresolvable {
+                    parse_var_parts(&w.raw)
+                } else {
+                    None
+                };
                 self.cmd.write_redirects.push(Word {
                     text,
                     unresolvable: w.unresolvable,
                     tilde: w.tilde,
                     assigns: None,
+                    assign_tilde: false,
                     quoted: w.quoted,
+                    var_parts,
                 });
             }
             return Some(());
@@ -166,18 +268,26 @@ impl Scanner {
             _ if w.unresolvable => w.raw.clone(),
             _ => return None,
         };
-        let assigns = w
-            .raw
-            .split_once('=')
-            .map(|(n, _)| n)
-            .filter(|n| is_name(n))
-            .map(str::to_owned);
+        let (assigns, assign_tilde) = match w.raw.split_once('=') {
+            Some((n, rhs)) if is_name(n) => {
+                let rhs_tilde = rhs == "~" || rhs.starts_with("~/");
+                (Some(n.to_owned()), rhs_tilde)
+            }
+            _ => (None, false),
+        };
+        let var_parts = if w.unresolvable {
+            parse_var_parts(&w.raw)
+        } else {
+            None
+        };
         self.cmd.words.push(Word {
             text,
             unresolvable: w.unresolvable,
             tilde: w.tilde,
             assigns,
+            assign_tilde,
             quoted: w.quoted,
+            var_parts,
         });
         Some(())
     }
@@ -361,14 +471,23 @@ impl Scanner {
         }
         let pending = std::mem::take(&mut self.heredocs);
         for h in pending {
-            self.i = self.skip_heredoc_body(self.i, &h)?;
+            let (next_i, body) = self.read_heredoc_body(self.i, &h)?;
+            self.i = next_i;
+            if let Some((cmd, _)) = self.script.commands.last_mut()
+                && !body.is_empty()
+                && body.len() <= MAX_HEREDOC_BODY_BYTES
+            {
+                cmd.heredoc_bodies.push(body);
+            }
         }
         Some(())
     }
 
-    /// Skip the lines of a heredoc body starting at `i`, through the line
-    /// that is `delim`; the index after it.
-    fn skip_heredoc_body(&self, mut i: usize, h: &Heredoc) -> Option<usize> {
+    /// Read the lines of a heredoc body starting at `i`, through the line
+    /// that is `delim`; returns `(next_index, body_text)`.
+    fn read_heredoc_body(&self, mut i: usize, h: &Heredoc) -> Option<(usize, String)> {
+        let mut body = String::new();
+        let mut truncated = false;
         loop {
             if i >= self.s.len() {
                 return None;
@@ -382,16 +501,32 @@ impl Scanner {
                 // scanner does not follow (R7).
                 return None;
             }
-            let line = if h.strip {
+            let stripped = if h.strip {
                 line.trim_start_matches('\t')
             } else {
                 line.as_str()
             };
             i = (end + 1).min(self.s.len());
-            if line == h.delim {
-                return Some(i);
+            if stripped == h.delim {
+                return Some((i, if truncated { String::new() } else { body }));
+            }
+            if !truncated {
+                if body.len() + stripped.len() < MAX_HEREDOC_BODY_BYTES {
+                    if !body.is_empty() {
+                        body.push('\n');
+                    }
+                    body.push_str(stripped);
+                } else {
+                    truncated = true;
+                }
             }
         }
+    }
+
+    /// Skip the lines of a heredoc body starting at `i`, through the line
+    /// that is `delim`; the index after it.
+    fn skip_heredoc_body(&self, i: usize, h: &Heredoc) -> Option<usize> {
+        self.read_heredoc_body(i, h).map(|(next, _)| next)
     }
 
     /// The next word is a redirection target.
@@ -661,5 +796,158 @@ impl Scanner {
             }
         }
         None
+    }
+}
+
+/// Parse an unresolvable raw shell word into literal and simple `$NAME`/`${NAME}`
+/// parts. Returns `None` if the word contains any non-trivial expansion
+/// (`$(...)`, backticks, globs, braces, `${NAME:-...}`, positional params, `~user`).
+fn parse_var_parts(raw: &str) -> Option<Vec<WordPart>> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut parts: Vec<WordPart> = Vec::new();
+    let mut buf = String::new();
+    let mut i = 0usize;
+    let mut saw_var = false;
+
+    let flush = |parts: &mut Vec<WordPart>, buf: &mut String| {
+        if !buf.is_empty() {
+            parts.push(WordPart::Literal(std::mem::take(buf)));
+        }
+    };
+
+    while let Some(&c) = chars.get(i) {
+        match c {
+            '\\' => {
+                let &next = chars.get(i + 1)?;
+                buf.push(next);
+                i += 2;
+            }
+            '\'' => {
+                i += 1;
+                let mut closed = false;
+                while let Some(&ch) = chars.get(i) {
+                    i += 1;
+                    if ch == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    buf.push(ch);
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                i += 1;
+                let mut closed = false;
+                while let Some(&ch) = chars.get(i) {
+                    match ch {
+                        '"' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        '\\' => {
+                            let &next = chars.get(i + 1)?;
+                            if matches!(next, '"' | '\\' | '$' | '`') {
+                                buf.push(next);
+                            } else {
+                                buf.push('\\');
+                                buf.push(next);
+                            }
+                            i += 2;
+                        }
+                        '`' => return None,
+                        '$' => {
+                            let Some((name, next_i)) = scan_simple_var(&chars, i)? else {
+                                buf.push('$');
+                                i += 1;
+                                continue;
+                            };
+                            flush(&mut parts, &mut buf);
+                            parts.push(WordPart::Var(name));
+                            saw_var = true;
+                            i = next_i;
+                        }
+                        _ => {
+                            buf.push(ch);
+                            i += 1;
+                        }
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '$' => {
+                let Some((name, next_i)) = scan_simple_var(&chars, i)? else {
+                    buf.push('$');
+                    i += 1;
+                    continue;
+                };
+                flush(&mut parts, &mut buf);
+                parts.push(WordPart::Var(name));
+                saw_var = true;
+                i = next_i;
+            }
+            '~' if i == 0 => {
+                // `~` or `~/` is handled by `Word::tilde`; `~user` is unresolvable.
+                if matches!(chars.get(1), None | Some('/')) {
+                    buf.push('~');
+                    i += 1;
+                } else {
+                    return None;
+                }
+            }
+            '`' | '*' | '?' | '[' | '{' | '}' | '(' | ')' | '<' | '>' => return None,
+            _ => {
+                buf.push(c);
+                i += 1;
+            }
+        }
+    }
+    flush(&mut parts, &mut buf);
+    saw_var.then_some(parts)
+}
+
+/// Scan `$NAME` or `${NAME}` starting at `chars[i] == '$'`.
+/// - `Ok(Some((name, next_i)))` for a simple variable reference.
+/// - `Ok(None)` for a literal `$` (for example `"$"` or `"$/"`).
+/// - `None` (outer `Option`) for any complex expansion (`$(...)`, `${A:-b}`, `$1`, etc.).
+fn scan_simple_var(chars: &[char], i: usize) -> Option<Option<(String, usize)>> {
+    match chars.get(i + 1) {
+        Some('{') => {
+            let start = i + 2;
+            let mut k = start;
+            while let Some(&c) = chars.get(k) {
+                if c == '}' {
+                    let name: String = chars[start..k].iter().collect();
+                    return if is_name(&name) {
+                        Some(Some((name, k + 1)))
+                    } else {
+                        None
+                    };
+                }
+                if !(c.is_ascii_alphanumeric() || c == '_') {
+                    return None;
+                }
+                k += 1;
+            }
+            None
+        }
+        Some('(' | '"' | '\'') | Some('0'..='9' | '@' | '*' | '#' | '?' | '$' | '!' | '-') => None,
+        Some(c) if c.is_ascii_alphabetic() || *c == '_' => {
+            let start = i + 1;
+            let mut k = start;
+            while chars
+                .get(k)
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+            {
+                k += 1;
+            }
+            let name: String = chars[start..k].iter().collect();
+            Some(Some((name, k)))
+        }
+        _ => Some(None),
     }
 }

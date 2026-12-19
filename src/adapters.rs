@@ -865,11 +865,24 @@ pub struct HarnessRecords {
     /// OpenCode's database: `OPENCODE_DB`, else
     /// `$XDG_DATA_HOME/opencode/opencode.db`.
     pub opencode_db: Option<PathBuf>,
+    /// Muse's session index database: `$XDG_DATA_HOME/muse/session-index.db`.
+    pub muse_session_index_db: Option<PathBuf>,
 }
 
 impl HarnessRecordsPort for HarnessRecords {
     fn forked_from(&self, harness: Harness, id: &str) -> io::Result<Option<String>> {
-        let (Harness::OpenCode, Some(given)) = (harness, &self.opencode_db) else {
+        let (given, query) = match harness {
+            Harness::OpenCode => (
+                self.opencode_db.as_deref(),
+                "SELECT fork_session_id FROM session_v2 WHERE id = ?1",
+            ),
+            Harness::Muse => (
+                self.muse_session_index_db.as_deref(),
+                "SELECT msp_fork_source_session_id FROM sessions WHERE id = ?1",
+            ),
+            _ => return Ok(None),
+        };
+        let Some(given) = given else {
             return Ok(None);
         };
         // SQLite keeps the side files beside the resolved file, so a
@@ -890,11 +903,7 @@ impl HarnessRecordsPort for HarnessRecords {
         conn.busy_timeout(Duration::from_millis(100))
             .map_err(io::Error::other)?;
         let parent: Option<Option<String>> = conn
-            .query_row(
-                "SELECT fork_session_id FROM session_v2 WHERE id = ?1",
-                [id],
-                |r| r.get(0),
-            )
+            .query_row(query, [id], |r| r.get(0))
             .map(Some)
             .or_else(|e| match e {
                 rusqlite::Error::QueryReturnedNoRows => Ok(None),

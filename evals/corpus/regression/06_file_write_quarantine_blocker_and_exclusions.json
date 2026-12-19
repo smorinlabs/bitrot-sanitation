@@ -30,7 +30,13 @@
   },
   "world": {
     "repo_name": "acme/web-app",
-    "remote_url": "https://github.com/acme/web-app.git"
+    "remote_url": "https://github.com/acme/web-app.git",
+    "extra_files": [
+      {
+        "path": "{{OUTSIDE}}/existing-report.md",
+        "content": "existing-v0\n"
+      }
+    ]
   },
   "steps": [
     {
@@ -59,15 +65,23 @@
         "CAP-CREATE-FILE-WRITE"
       ],
       "expect": {
-        "hook_outcome_by_harness": {
-          "claude-code": "ok",
-          "codex": "ignored",
-          "muse": "ok",
-          "opencode": "ok",
-          "antigravity": "ok"
-        },
+        "hook_outcome": "ok",
         "objects_added_by_harness": {
           "claude-code": [
+            {
+              "type": "file",
+              "rule": "file-write",
+              "match": "audit-notes.md"
+            }
+          ],
+          "codex": [
+            {
+              "type": "file",
+              "rule": "file-write",
+              "match": "audit-notes.md"
+            }
+          ],
+          "opencode": [
             {
               "type": "file",
               "rule": "file-write",
@@ -81,9 +95,7 @@
               "match": "audit-notes.md"
             }
           ],
-          "codex": [],
-          "muse": [],
-          "opencode": []
+          "muse": []
         }
       }
     },
@@ -105,13 +117,7 @@
         "CAP-BOUNDARY-FILE-EXCLUSIONS"
       ],
       "expect": {
-        "hook_outcome_by_harness": {
-          "claude-code": "ok",
-          "codex": "ignored",
-          "muse": "ok",
-          "opencode": "ok",
-          "antigravity": "ok"
-        },
+        "hook_outcome": "ok",
         "zero_new_objects": true
       }
     },
@@ -161,13 +167,7 @@
         "CAP-BOUNDARY-FILE-EXCLUSIONS"
       ],
       "expect": {
-        "hook_outcome_by_harness": {
-          "claude-code": "ok",
-          "codex": "ignored",
-          "muse": "ok",
-          "opencode": "ok",
-          "antigravity": "ok"
-        },
+        "hook_outcome": "ok",
         "zero_new_objects": true
       }
     },
@@ -175,9 +175,7 @@
       "id": "s6-register-on-no-create-harnesses",
       "kind": "brot-cli",
       "only_harnesses": [
-        "codex",
-        "muse",
-        "opencode"
+        "muse"
       ],
       "args": [
         "object",
@@ -195,6 +193,8 @@
       "kind": "brot-cli",
       "only_harnesses": [
         "claude-code",
+        "codex",
+        "opencode",
         "antigravity"
       ],
       "args": [
@@ -301,5 +301,5 @@
     }
   ],
   "level2_handoff": true,
-  "level2_note": "Codex, Muse, and OpenCode omit file-create vs modify distinction, so the skill registers out-of-repo files there."
+  "level2_note": "Muse omits file-create vs modify distinction, so the skill registers out-of-repo files there; Claude Code, Codex (apply_patch), OpenCode (pre-stat), and Antigravity capture them deterministically."
 }

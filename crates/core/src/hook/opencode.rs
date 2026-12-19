@@ -40,6 +40,7 @@ pub const EVENTS: &[&str] = &[
     "session-forked",
     "execution-ended",
     "session-deleted",
+    "location-shutdown",
     "pre-tool",
     "tool-after",
     "post-compact",
@@ -102,6 +103,15 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
             },
             EventKind::SessionEnd {
                 reason: "deleted".to_owned(),
+            },
+        ),
+        "location-shutdown" => (
+            match json::opt_id(&v, "/sessionID")? {
+                Some(id) => id,
+                None => json::required_id(&v, "/data/sessionID")?,
+            },
+            EventKind::SessionEnd {
+                reason: "shutdown".to_owned(),
             },
         ),
         "execution-ended" => {
@@ -196,13 +206,19 @@ fn tool(
                     None => directory.cloned(),
                 },
                 failed: !completed || exit != Some(0),
-                output: str_at(v, "/result/output/output").map(str::to_owned),
+                output: str_at(v, "/result/output/output")
+                    .or_else(|| str_at(v, "/result/content/0/text"))
+                    .map(str::to_owned),
             })
         }
         "write" if !completed => Err(IgnoreReason::FailedFileWrite),
         "write" => Ok(ToolUse::FileWrite {
             path: json::write_path(required(v, "/input/path")?, directory.map(PathBuf::as_path)),
-            change: FileChange::Unknown,
+            change: match v.get("existedBefore").and_then(Value::as_bool) {
+                Some(false) => FileChange::Created,
+                Some(true) => FileChange::Modified,
+                None => FileChange::Unknown,
+            },
         }),
         _ => Err(IgnoreReason::UntrackedTool(name)),
     })

@@ -42,18 +42,22 @@ use crate::config::{Config, RecognizeConfig};
 use crate::error::{BrotError, ErrorCode};
 use crate::hook::dispatch::{Applied, HookDispatcher};
 use crate::hook::output::HookOutput;
-use crate::hook::{EventKind, FileChange, HookEvent, IgnoreReason, ToolUse, WritePath};
+use crate::hook::{
+    EventKind, FileChange, HookEvent, IgnoreReason, PreToolTarget, ToolUse, WritePath,
+};
 use crate::model::{
     Harness, Liveness, SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source,
     StartSource,
 };
 use crate::ports::{HarnessRecordsPort, LivenessPort, ProcessPort, RefreshPort};
 use crate::recognize::{
-    Accepted, Change, CommandCall, DeleteCall, Exclusions, filter_candidates, origin,
-    recognize_command_with_config, recognize_deletes, recognize_file_write,
+    Accepted, Candidate, Change, CommandCall, DeleteCall, DeleteRule, DeleteTarget, Exclusions,
+    Rule, filter_candidates, origin, recognize_command_with_config, recognize_deletes_with_vars,
+    recognize_file_write,
 };
 use crate::rules::{CaptureRuleAction, GuardRuleAction};
 use crate::store::{StoreResult, StoreTx};
+use crate::types::RawLocator;
 
 use super::guard::PreparedGuard;
 use super::{Actor, Prepared, Services};
@@ -226,11 +230,10 @@ const fn spawn_rule(harness: Harness) -> &'static str {
 const fn fork_rule(harness: Harness) -> &'static str {
     match harness {
         Harness::OpenCode => "opencode.session_v2.fork_session_id",
-        Harness::ClaudeCode
-        | Harness::Codex
-        | Harness::Muse
-        | Harness::Antigravity
-        | Harness::Other => "harness-records",
+        Harness::Muse => "muse.sessions.msp_fork_source_session_id",
+        Harness::ClaudeCode | Harness::Codex | Harness::Antigravity | Harness::Other => {
+            "harness-records"
+        }
     }
 }
 
@@ -284,19 +287,74 @@ impl HookHandler<'_> {
         if !config.guard.is_active() {
             return HookFacts::PreToolOff;
         }
-        let targets = recognize_deletes(&DeleteCall {
-            command,
-            cwd,
-            home: self.home,
-            git_env: self.git_env,
-        });
+        let targets = recognize_deletes_with_vars(
+            &DeleteCall {
+                command,
+                cwd,
+                home: self.home,
+                git_env: self.git_env,
+            },
+            config.recognize.parse.static_var_assign,
+        );
+        self.prepare_guard_targets(&targets, &config)
+    }
+
+    /// Gather pre-tool guard facts for structured non-shell `EventKind::PreToolTargets`.
+    fn pre_tool_targets_facts(&self, event: &HookEvent, items: &[PreToolTarget]) -> HookFacts {
+        let config = match (self.guard_config)(event.cwd.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                return HookFacts::Failed(BrotError::new(
+                    e.code,
+                    format!(
+                        "{}: the configuration could not be read, so pre-tool guard was skipped",
+                        e.code
+                    ),
+                ));
+            }
+        };
+        if !config.guard.is_active() {
+            return HookFacts::PreToolOff;
+        }
+        let targets: Vec<DeleteTarget> = items
+            .iter()
+            .map(|t| match t {
+                PreToolTarget::HarnessWorktreeRemove { path, cwd } => DeleteTarget::Worktree {
+                    path: path.clone(),
+                    cwd: cwd.clone(),
+                    rule: DeleteRule::HarnessWorktreeRemove,
+                },
+                PreToolTarget::McpPrClose {
+                    url,
+                    number,
+                    repo,
+                    cwd,
+                } => DeleteTarget::Pr {
+                    url: url.clone(),
+                    number: *number,
+                    repo: repo.clone(),
+                    cwd: cwd.clone(),
+                    rule: DeleteRule::McpPrClose,
+                },
+                PreToolTarget::PatchDelete { path, cwd } => DeleteTarget::Path {
+                    path: path.clone(),
+                    cwd: cwd.clone(),
+                    recursive: false,
+                    rule: DeleteRule::PatchDelete,
+                },
+            })
+            .collect();
+        self.prepare_guard_targets(&targets, &config)
+    }
+
+    fn prepare_guard_targets(&self, targets: &[DeleteTarget], config: &Config) -> HookFacts {
         if targets.is_empty() {
             return HookFacts::PreToolBenign;
         }
         let clean_env = (self.clean_env)();
         let prepared = super::guard::prepare(
-            &targets,
-            &config,
+            targets,
+            config,
             clean_env.as_ref(),
             self.svc.types,
             &self.svc.ports,
@@ -372,6 +430,61 @@ impl HookHandler<'_> {
                     recognize_file_write(path, None, change)
                         .into_iter()
                         .collect()
+                }
+            }
+            ToolUse::FileWrites { writes } => {
+                if rec_cfg.effective_rule("file-write") != CaptureRuleAction::On {
+                    Vec::new()
+                } else {
+                    writes
+                        .iter()
+                        .filter_map(|wp| {
+                            let p = match wp {
+                                WritePath::Absolute(p) | WritePath::Relative(p) => p,
+                            };
+                            recognize_file_write(p, None, Change::Created)
+                        })
+                        .collect()
+                }
+            }
+            ToolUse::WorktreeCreated { path, branch, cwd } => {
+                if rec_cfg.effective_rule(Rule::HarnessWorktree.as_str()) != CaptureRuleAction::On {
+                    Vec::new()
+                } else {
+                    let mut out = Vec::new();
+                    if let Some(p_str) = path.to_str() {
+                        out.push(Candidate {
+                            type_key: "worktree",
+                            raw: RawLocator::with_cwd(p_str, cwd.clone()),
+                            rule: Rule::HarnessWorktree,
+                        });
+                    }
+                    if let Some(br) = branch.as_deref().filter(|b| !b.is_empty()) {
+                        let full = if br.starts_with("refs/heads/") {
+                            br.to_owned()
+                        } else {
+                            format!("refs/heads/{br}")
+                        };
+                        let mut raw = RawLocator::with_cwd(full, cwd.clone());
+                        raw.repo = Some(path.clone());
+                        out.push(Candidate {
+                            type_key: "branch",
+                            raw,
+                            rule: Rule::HarnessWorktree,
+                        });
+                    }
+                    out
+                }
+            }
+            ToolUse::PrCreated { url, cwd } => {
+                if rec_cfg.effective_rule(Rule::McpPrCreate.as_str()) != CaptureRuleAction::On {
+                    Vec::new()
+                } else {
+                    vec![Candidate {
+                        type_key: "pr",
+                        raw: RawLocator::with_cwd(url.clone(), cwd.clone()),
+                        rule: Rule::McpPrCreate,
+                    }]
                 }
             }
         };
@@ -744,6 +857,7 @@ impl HookDispatcher for HookHandler<'_> {
             EventKind::PreToolUse { command, cwd } => {
                 self.pre_tool_facts(event, command, cwd.as_deref())
             }
+            EventKind::PreToolTargets { targets } => self.pre_tool_targets_facts(event, targets),
             _ => HookFacts::Nothing,
         }
     }
@@ -765,37 +879,63 @@ impl HookDispatcher for HookHandler<'_> {
         let session = match &event.kind {
             EventKind::SessionStart { source, .. } => {
                 let sid = self.session_start(tx, event, *source, facts, now)?;
-                // The context is rendered after the links, so a `/clear`
-                // continuation already sees its inherited scope (§7).
-                // A context that cannot be rendered must not cost the
-                // session record (FR-SES-6): the context and its stamp are
-                // skipped, and the session writes commit.
-                match super::fyi::session_fyi(tx, sid) {
-                    Err(e) => {
-                        skipped =
-                            Some(format!("{}: the session-start context was skipped", e.code));
-                    }
-                    Ok(fyi) => {
-                        // A clear written after this hook's start time but before
-                        // its transaction is listed now; stamping the later time
-                        // keeps it from being listed again.
-                        let newest = fyi
-                            .cleared
-                            .iter()
-                            .filter_map(|i| i.cleared_at.as_deref())
-                            .max();
-                        tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
-                        if let Some(text) = fyi.render() {
-                            output = HookOutput::SessionContext(text);
+                if h == Harness::ClaudeCode && *source == StartSource::Compact {
+                    // Claude Code drops `hook_additional_context` on `PostCompact`
+                    // and injects context on `SessionStart(source="compact")`
+                    // instead. Render full post-compaction object + blocker context
+                    // here without triggering a network refresh (`NFR-2`).
+                    match super::fyi::post_compact_fyi(tx, sid) {
+                        Err(e) => {
+                            skipped = Some(format!(
+                                "{}: the post-compact session-start context was skipped",
+                                e.code
+                            ));
                         }
-                        refresh = fyi.checked > 0
-                            && matches!(
-                                facts,
-                                HookFacts::Start {
-                                    refresh_enabled: true,
-                                    ..
-                                }
-                            );
+                        Ok(fyi) => {
+                            let newest = fyi
+                                .cleared
+                                .iter()
+                                .filter_map(|i| i.cleared_at.as_deref())
+                                .max();
+                            tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
+                            if let Some(text) = fyi.render() {
+                                output = HookOutput::SessionContext(text);
+                            }
+                        }
+                    }
+                } else {
+                    // The context is rendered after the links, so a `/clear`
+                    // continuation already sees its inherited scope (§7).
+                    // A context that cannot be rendered must not cost the
+                    // session record (FR-SES-6): the context and its stamp are
+                    // skipped, and the session writes commit.
+                    match super::fyi::session_fyi(tx, sid) {
+                        Err(e) => {
+                            skipped =
+                                Some(format!("{}: the session-start context was skipped", e.code));
+                        }
+                        Ok(fyi) => {
+                            // A clear written after this hook's start time but before
+                            // its transaction is listed now; stamping the later time
+                            // keeps it from being listed again.
+                            let newest = fyi
+                                .cleared
+                                .iter()
+                                .filter_map(|i| i.cleared_at.as_deref())
+                                .max();
+                            tx.set_last_fyi(sid, newest.filter(|t| *t > now).unwrap_or(now))?;
+                            if let Some(text) = fyi.render() {
+                                output = HookOutput::SessionContext(text);
+                            }
+                            refresh = fyi.checked > 0
+                                && matches!(
+                                    facts,
+                                    HookFacts::Start {
+                                        refresh_enabled: true,
+                                        ..
+                                    }
+                                );
+                        }
                     }
                 }
                 sid
@@ -829,7 +969,7 @@ impl HookDispatcher for HookHandler<'_> {
                 skipped = note;
                 session
             }
-            EventKind::PreToolUse { .. } => match facts {
+            EventKind::PreToolUse { .. } | EventKind::PreToolTargets { .. } => match facts {
                 HookFacts::PreToolOff => {
                     return Ok(Applied {
                         ignored: Some(IgnoreReason::GuardDisabled),
@@ -872,6 +1012,15 @@ impl HookDispatcher for HookHandler<'_> {
                 self.spawned(tx, h, &event.session, child, false, now)?.0.id
             }
             EventKind::SubagentStop { child } if *child != event.session => {
+                // Ignore a SubagentStop for a child brot never saw start (for
+                // example Claude Code's internal ephemeral micro-agents that
+                // emit SubagentStop without SubagentStart).
+                if tx.session_by_harness(h, child)?.is_none() {
+                    return Ok(Applied {
+                        ignored: Some(IgnoreReason::UnstartedSession),
+                        ..Applied::default()
+                    });
+                }
                 let (parent, child) = self.spawned(tx, h, &event.session, child, true, now)?;
                 if child.liveness != Liveness::Ended {
                     tx.set_session_end(

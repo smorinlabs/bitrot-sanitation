@@ -22,7 +22,8 @@ pub mod opencode;
 pub mod output;
 
 pub use event::{
-    EventKind, FileChange, HookEvent, IgnoreReason, Ignored, Parsed, ToolUse, WritePath,
+    EventKind, FileChange, HookEvent, IgnoreReason, Ignored, Parsed, PreToolTarget, ToolUse,
+    WritePath,
 };
 
 use crate::error::BrotError;
@@ -43,9 +44,8 @@ pub const MAX_ID: usize = 256;
 #[must_use]
 pub fn reads_payload(harness: Harness, event: &str) -> bool {
     match harness {
-        Harness::ClaudeCode | Harness::Codex | Harness::Muse => {
-            claude_code::EVENTS.contains(&event)
-        }
+        Harness::ClaudeCode | Harness::Codex => claude_code::EVENTS.contains(&event),
+        Harness::Muse => claude_code::EVENTS.contains(&event) || event == "session-fork",
         Harness::OpenCode => opencode::EVENTS.contains(&event),
         Harness::Antigravity => antigravity::EVENTS.contains(&event),
         Harness::Other => false,

@@ -253,6 +253,9 @@ fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> 
                     .ok()
                     .map(|s| etcetera::BaseStrategy::data_dir(&s).join("opencode/opencode.db"))
             }),
+        muse_session_index_db: etcetera::base_strategy::choose_base_strategy()
+            .ok()
+            .map(|s| etcetera::BaseStrategy::data_dir(&s).join("muse/session-index.db")),
     };
     let recognize = |cwd: Option<&Path>| -> Result<RecognizeConfig, BrotError> {
         recognize_config(dirs, cwd).map(|c| c.recognize)

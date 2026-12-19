@@ -23,14 +23,17 @@ pub(crate) mod lex;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::config::{CloudRecognizer, ParseConfig, RecognizeConfig};
 use crate::rules::CaptureRuleAction;
 use crate::types::RawLocator;
-use lex::Op;
+use lex::{MAX_STATIC_VARS, Op};
 
-pub use delete::{DeleteCall, DeleteRule, DeleteTarget, recognize_deletes};
+pub use delete::{
+    DeleteCall, DeleteRule, DeleteTarget, recognize_deletes, recognize_deletes_with_vars,
+};
 pub use filter::{Accepted, Exclusions, Filtered, Rejected, filter_candidates};
 
 /// The recognizer rule that produced a candidate; the `<rule>` half of a
@@ -55,10 +58,16 @@ pub enum Rule {
     GitPushRemoteBranch,
     /// Opt-in: `git clone <url> [<dir>]` outside any git repo.
     GitClone,
-    /// Opt-in: shell file/dir creation (`>`, `tee`, `touch`, `mkdir`) outside repo.
+    /// Opt-in: shell file/dir creation (`>`, `tee`, `touch`, `mkdir`, `mktemp`) outside repo.
     ShellFileCreate,
     /// A `recognize.cloud` pattern.
     Cloud,
+    /// Built-in harness worktree tool (Claude Code `EnterWorktree`).
+    HarnessWorktree,
+    /// REST PR creation via `gh api repos/<o>/<r>/pulls`.
+    GhApiPrCreate,
+    /// MCP PR creation (Codex `mcp__codex_apps__github_create_pull_request`).
+    McpPrCreate,
 }
 
 impl Rule {
@@ -77,6 +86,9 @@ impl Rule {
             Rule::GitClone => "git-clone",
             Rule::ShellFileCreate => "shell-file-create",
             Rule::Cloud => "cloud-cli",
+            Rule::HarnessWorktree => "harness-worktree",
+            Rule::GhApiPrCreate => "gh-api-pr-create",
+            Rule::McpPrCreate => "mcp-pr-create",
         }
     }
 
@@ -95,6 +107,9 @@ impl Rule {
             Rule::GitClone => "capture.git-clone",
             Rule::ShellFileCreate => "capture.shell-file-create",
             Rule::Cloud => "capture.cloud-cli",
+            Rule::HarnessWorktree => "capture.harness-worktree",
+            Rule::GhApiPrCreate => "capture.gh-api-pr-create",
+            Rule::McpPrCreate => "capture.mcp-pr-create",
         }
     }
 }
@@ -234,12 +249,15 @@ fn recognize_counted_with(
         home: call.home.filter(|p| p.is_absolute()),
         git_env: call.git_env,
         errexit: false,
+        vars: BTreeMap::new(),
         pr_creates: 0,
         pr_blocked: false,
         pr_at: None,
+        pr_rule: Rule::GhPrCreate,
         stopped: false,
         steps: 0,
         last: false,
+        last_for_stdout: false,
         config,
         stdout: call.stdout,
         depth,
@@ -257,17 +275,22 @@ fn recognize_counted_with(
     }
     if let (1, false, Some((at, cwd)), Some(stdout)) =
         (st.pr_creates, st.pr_blocked, st.pr_at, call.stdout)
-        && config.effective_rule(Rule::GhPrCreate.as_str()) == CaptureRuleAction::On
-        && let Some(url) = single_pr_url(stdout, config.parse.pr_trailing_hint)
+        && config.effective_rule(st.pr_rule.as_str()) == CaptureRuleAction::On
     {
-        out.candidates.insert(
-            at,
-            Candidate {
-                type_key: "pr",
-                raw: RawLocator::with_cwd(url, cwd),
-                rule: Rule::GhPrCreate,
-            },
-        );
+        let url = match st.pr_rule {
+            Rule::GhApiPrCreate => extract_gh_api_pr_url(stdout, config.parse.pr_trailing_hint),
+            _ => single_pr_url(stdout, config.parse.pr_trailing_hint),
+        };
+        if let Some(url) = url {
+            out.candidates.insert(
+                at,
+                Candidate {
+                    type_key: "pr",
+                    raw: RawLocator::with_cwd(url, cwd),
+                    rule: st.pr_rule,
+                },
+            );
+        }
     }
     // Enforce per-rule capture enablement for every emitted candidate.
     out.candidates
@@ -278,20 +301,65 @@ fn recognize_counted_with(
     (out, st.steps)
 }
 
+/// Read-only output filter commands that may follow `gh pr create` or
+/// `gh api .../pulls` in a pipeline without obscuring the PR URL.
+const STDOUT_FILTER_CMDS: &[&str] = &[
+    "tail", "head", "grep", "egrep", "fgrep", "rg", "cat", "tee", "jq", "tr", "cut", "sed", "awk",
+];
+
+fn is_gh_upgrade_banner_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("a new release of gh is available")
+        || lower.starts_with("to upgrade, run:")
+        || lower.starts_with("https://github.com/cli/cli/releases/")
+}
+
 /// The PR URL on the last non-empty line of `stdout` (optionally ignoring
-/// trailing `hint:` lines when `allow_trailing_hint` is enabled), if no other
-/// distinct PR URL is printed and `gh` did not say the PR already exists.
+/// trailing `hint:` blocks — including multiline indented `gh event listen`
+/// continuations — and `gh` upgrade notices when `allow_trailing_hint` is
+/// enabled), if no other distinct PR URL is printed and `gh` did not say the
+/// PR already exists.
 fn single_pr_url(stdout: &str, allow_trailing_hint: bool) -> Option<String> {
     if stdout.to_ascii_lowercase().contains("already exists") {
         return None;
     }
-    let last = stdout.lines().map(str::trim).rfind(|l| {
-        !l.is_empty() && !(allow_trailing_hint && l.to_ascii_lowercase().starts_with("hint:"))
-    })?;
+    let effective_lines: Vec<&str> = if allow_trailing_hint {
+        let mut kept = Vec::new();
+        let mut in_hint_block = false;
+        for raw in stdout.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if is_gh_upgrade_banner_line(trimmed) {
+                continue;
+            }
+            if trimmed.to_ascii_lowercase().starts_with("hint:") {
+                in_hint_block = true;
+                continue;
+            }
+            if in_hint_block
+                && (raw.starts_with(' ') || raw.starts_with('\t') || trimmed.starts_with("- "))
+            {
+                continue;
+            }
+            in_hint_block = false;
+            kept.push(trimmed);
+        }
+        kept
+    } else {
+        stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect()
+    };
+
+    let last = *effective_lines.last()?;
     crate::types::canonical_pr_url(last).ok()?;
     let mut found: Option<(String, String)> = None;
-    for line in stdout.lines().map(str::trim) {
-        if line.is_empty() || line.chars().any(char::is_whitespace) {
+    for line in effective_lines {
+        if line.chars().any(char::is_whitespace) {
             continue;
         }
         let Ok(canonical) = crate::types::canonical_pr_url(line) else {
@@ -304,6 +372,97 @@ fn single_pr_url(stdout: &str, allow_trailing_hint: bool) -> Option<String> {
         }
     }
     found.map(|(_, line)| line)
+}
+
+/// Extract a canonical PR URL from `gh api repos/<o>/<r>/pulls` stdout:
+/// accepts either JSON containing `"html_url"` or plain-text PR URL output
+/// (e.g. from `--jq .html_url` or `| jq -r .html_url`).
+fn extract_gh_api_pr_url(stdout: &str, allow_trailing_hint: bool) -> Option<String> {
+    if stdout.to_ascii_lowercase().contains("already exists") {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim())
+        && let Some(url) = v.get("html_url").and_then(serde_json::Value::as_str)
+        && crate::types::canonical_pr_url(url).is_ok()
+    {
+        return Some(url.to_owned());
+    }
+    single_pr_url(stdout, allow_trailing_hint)
+}
+
+/// Whether `gh api <rest...>` is a REST PR-creation POST against
+/// `repos/<owner>/<repo>/pulls`.
+fn is_gh_api_pr_create(args: &[Option<String>]) -> bool {
+    let mut explicit_method: Option<&str> = None;
+    let mut has_post_field = false;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut options = true;
+    let mut i = 0;
+    while let Some(word) = args.get(i) {
+        let Some(a) = word.as_deref() else {
+            // Unresolvable flag/value in `-f title="$T"` is common and fine;
+            // skip safely.
+            i += 1;
+            continue;
+        };
+        if options && a == "--" {
+            options = false;
+            i += 1;
+            continue;
+        }
+        if options && a.starts_with('-') && a != "-" {
+            match a {
+                "-X" | "--method" => {
+                    explicit_method = args.get(i + 1).and_then(Option::as_deref);
+                    i += 2;
+                }
+                "-f" | "-F" | "--field" | "--raw-field" | "--input" => {
+                    has_post_field = true;
+                    i += 2;
+                }
+                "-H" | "--header" | "-q" | "--jq" | "-t" | "--template" | "--hostname" => {
+                    i += 2;
+                }
+                _ if a.starts_with("--method=") => {
+                    explicit_method = Some(&a["--method=".len()..]);
+                    i += 1;
+                }
+                _ if a.starts_with("--field=")
+                    || a.starts_with("--raw-field=")
+                    || a.starts_with("--input=")
+                    || a.starts_with("-f")
+                    || a.starts_with("-F") =>
+                {
+                    has_post_field = true;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        positional.push(a);
+        i += 1;
+    }
+    let is_post = match explicit_method {
+        Some(m) => m.eq_ignore_ascii_case("POST"),
+        None => has_post_field,
+    };
+    if !is_post {
+        return false;
+    }
+    let Some(endpoint) = positional.first().copied() else {
+        return false;
+    };
+    let trimmed = endpoint.trim_start_matches('/').trim_end_matches('/');
+    let Some(after_repos) = trimmed.strip_prefix("repos/") else {
+        return false;
+    };
+    let Some(owner_repo) = after_repos.strip_suffix("/pulls") else {
+        return false;
+    };
+    owner_repo.matches('/').count() == 1
+        && !owner_repo.starts_with('/')
+        && !owner_repo.ends_with('/')
 }
 
 /// A command line longer than this (bytes) is not scanned: far above any
@@ -359,24 +518,45 @@ struct State<'a> {
     home: Option<&'a Path>,
     /// `GIT_DIR` (or a sibling) was assigned or exported earlier.
     git_env: bool,
-    /// `set -e` / `set -euo pipefail` is active (for `parse.multiline-errexit-cd`).
+    /// `set -e` / `set -euo pipefail` / `set -o errexit` is active (`P104`).
     errexit: bool,
+    /// Same-command literal `NAME=value` assignments (`P105`).
+    vars: BTreeMap<String, String>,
     pr_creates: usize,
     pr_blocked: bool,
     /// Where the PR candidate goes, and the directory `gh` ran in.
     pr_at: Option<(usize, Option<PathBuf>)>,
+    /// Which PR-creation rule produced `pr_at` (`GhPrCreate` or `GhApiPrCreate`).
+    pr_rule: Rule,
     /// A compound command started: nothing more registers.
     stopped: bool,
     /// Path components visited by the directory tracking.
     steps: usize,
-    /// The command being recognized is the line's last.
+    /// The command being recognized is literally the line's last.
     last: bool,
+    /// The command's stdout reaches the line's final stdout (either `last` or
+    /// piped solely through read-only output filters when `P103` is on).
+    last_for_stdout: bool,
     config: &'a RecognizeConfig,
     stdout: Option<&'a str>,
     depth: usize,
 }
 
 impl State<'_> {
+    fn is_readonly_filter_cmd(&self, cmd: &lex::SimpleCommand) -> bool {
+        if cmd.opaque || cmd.stdout_redirected {
+            return false;
+        }
+        let Some(first) = cmd.words.iter().find(|w| w.assigns.is_none()) else {
+            return false;
+        };
+        let Some(raw) = self.resolve(first, &self.vars) else {
+            return false;
+        };
+        let base = raw.rsplit('/').next().unwrap_or(&raw);
+        STDOUT_FILTER_CMDS.contains(&base)
+    }
+
     fn and_or(
         &mut self,
         list: &[(lex::SimpleCommand, Option<Op>)],
@@ -395,9 +575,20 @@ impl State<'_> {
                 end += 1;
             }
             let pipeline = end > start;
+            let ends_line =
+                last_list && end + 1 == list.len() && matches!(list[end].1, None | Some(Op::Seq));
             for (k, (cmd, op)) in list.iter().enumerate().take(end + 1).skip(start) {
                 // Last on the line: nothing after it, and not backgrounded.
                 self.last = last_list && k + 1 == list.len() && matches!(op, None | Some(Op::Seq));
+                // For PR stdout capture (`P103`), also allow read-only filter
+                // pipes (`gh pr create ... | tail -n 1`, `| grep -m1 https`, `| jq -r .html_url`).
+                let filter_pipe_tail = self.config.parse.pr_trailing_hint
+                    && ends_line
+                    && k < end
+                    && list[k + 1..=end]
+                        .iter()
+                        .all(|(c, _)| self.is_readonly_filter_cmd(c));
+                self.last_for_stdout = self.last || filter_pipe_tail;
                 let effect = self.command(cmd, local.as_deref(), quiet, out);
                 match effect {
                     Effect::Neutral => {}
@@ -425,20 +616,37 @@ impl State<'_> {
             start = end + 1;
         }
         if moved {
-            // Under `set -e` (when `parse.multiline-errexit-cd` is on), an
-            // unconditional `cd` outside `||`/background aborts the script on
-            // failure, so later lines only run in `local`.
-            if self.config.parse.multiline_errexit_cd
-                && self.errexit
-                && !quiet
+            // Carry unconditional `cd` across `;`/newlines when `P106` (`seq-cd`) is
+            // enabled, OR when `P104` (`multiline-errexit-cd`) is enabled under `set -e`,
+            // outside `||`, background `&`, and conditional `&& cd`.
+            if !quiet
                 && !has_bg
                 && !cd_conditional
+                && (self.config.parse.seq_cd
+                    || (self.config.parse.multiline_errexit_cd && self.errexit))
             {
                 self.cwd = local;
             } else {
                 // Whether the cd ran is not known past its list.
                 self.cwd = None;
             }
+        }
+    }
+
+    fn record_var(&mut self, w: &lex::Word) {
+        let Some(name) = w.assigns.as_deref() else {
+            return;
+        };
+        if !self.config.parse.static_var_assign {
+            return;
+        }
+        if let Some(val) = w.resolve_assignment_value(&self.vars, self.home, true) {
+            if self.vars.len() < MAX_STATIC_VARS || self.vars.contains_key(name) {
+                self.vars.insert(name.to_owned(), val);
+            }
+        } else {
+            // Reassigned to a dynamic value: drop any stale literal binding.
+            self.vars.remove(name);
         }
     }
 
@@ -451,23 +659,43 @@ impl State<'_> {
         quiet: bool,
         out: &mut Recognized,
     ) -> Effect {
-        if self.stopped || cmd.opaque {
+        if self.stopped {
+            return Effect::Unknown;
+        }
+        if cmd.opaque {
+            if self.config.parse.cmd_wrappers {
+                // A `( ... )` subshell executes in a child process and cannot
+                // alter the parent shell's cwd; continue scanning sibling commands.
+                return Effect::Neutral;
+            }
             self.stopped = true;
             return Effect::Unknown;
         }
         let mut assigned_git_env = false;
-        let mut words = cmd.words.iter().peekable();
-        while let Some(name) = words.peek().and_then(|w| w.assigns.as_deref()) {
+        let mut cmd_vars = self.vars.clone();
+        let mut idx = 0usize;
+        while let Some(w) = cmd.words.get(idx) {
+            let Some(name) = w.assigns.as_deref() else {
+                break;
+            };
             assigned_git_env |= GIT_ENV.contains(&name);
-            words.next();
+            if self.config.parse.static_var_assign {
+                if let Some(val) = w.resolve_assignment_value(&cmd_vars, self.home, true) {
+                    if cmd_vars.len() < MAX_STATIC_VARS || cmd_vars.contains_key(name) {
+                        cmd_vars.insert(name.to_owned(), val);
+                    }
+                } else {
+                    cmd_vars.remove(name);
+                }
+            }
+            idx += 1;
         }
-        let argv: Vec<Option<String>> = words.map(|w| self.resolve(w)).collect();
         // Opt-in `capture.shell-file-create`: redirections `> <path>`.
         if !quiet
             && self.config.effective_rule(Rule::ShellFileCreate.as_str()) == CaptureRuleAction::On
         {
             for w in &cmd.write_redirects {
-                if let Some(target) = self.resolve(w)
+                if let Some(target) = self.resolve(w, &cmd_vars)
                     && !target.is_empty()
                     && (Path::new(&target).is_absolute() || cwd.is_some())
                 {
@@ -479,9 +707,171 @@ impl State<'_> {
                 }
             }
         }
-        let Some(first) = argv.first() else {
+        if idx == cmd.words.len() {
             // Assignments only: they stay set for later commands.
             self.git_env |= assigned_git_env;
+            if self.config.parse.static_var_assign {
+                for w in &cmd.words {
+                    self.record_var(w);
+                }
+            }
+            return Effect::Neutral;
+        }
+
+        // `P107` (`parse.cmd-wrappers`): strip transparent command wrappers
+        // (`env`, `command`, `nohup`, `nice`, `time`, `sudo`, `timeout`).
+        let mut local_cwd = cwd.map(Path::to_path_buf);
+        if self.config.parse.cmd_wrappers {
+            while let Some(w) = cmd.words.get(idx) {
+                let Some(word) = self.resolve(w, &cmd_vars) else {
+                    break;
+                };
+                let base = word.rsplit('/').next().unwrap_or(&word);
+                match base {
+                    "nohup" | "time" => idx += 1,
+                    "command" => {
+                        idx += 1;
+                        while let Some(a) =
+                            cmd.words.get(idx).and_then(|x| self.resolve(x, &cmd_vars))
+                        {
+                            match a.as_str() {
+                                "-p" => idx += 1,
+                                "--" => {
+                                    idx += 1;
+                                    break;
+                                }
+                                "-v" | "-V" => return Effect::Neutral,
+                                _ if a.starts_with('-') => idx += 1,
+                                _ => break,
+                            }
+                        }
+                    }
+                    "env" => {
+                        idx += 1;
+                        while let Some(ew) = cmd.words.get(idx) {
+                            if let Some(name) = ew.assigns.as_deref() {
+                                assigned_git_env |= GIT_ENV.contains(&name);
+                                idx += 1;
+                                continue;
+                            }
+                            let Some(a) = self.resolve(ew, &cmd_vars) else {
+                                return Effect::Neutral;
+                            };
+                            match a.as_str() {
+                                "-i" | "-0" | "--ignore-environment" | "--null" => idx += 1,
+                                "-u" | "--unset" => idx += 2,
+                                "-C" | "--chdir" => {
+                                    let next = cmd
+                                        .words
+                                        .get(idx + 1)
+                                        .and_then(|x| self.resolve(x, &cmd_vars));
+                                    local_cwd = next.and_then(|p| {
+                                        let path = Path::new(&p);
+                                        if path.is_absolute() {
+                                            Some(join_logical(Path::new("/"), path))
+                                        } else {
+                                            local_cwd.as_deref().map(|d| join_logical(d, path))
+                                        }
+                                    });
+                                    idx += 2;
+                                }
+                                "--" => {
+                                    idx += 1;
+                                    break;
+                                }
+                                _ if a.starts_with("--unset=") => idx += 1,
+                                _ if a.starts_with("--chdir=") => {
+                                    let p = Path::new(&a["--chdir=".len()..]);
+                                    local_cwd = if p.is_absolute() {
+                                        Some(join_logical(Path::new("/"), p))
+                                    } else {
+                                        local_cwd.as_deref().map(|d| join_logical(d, p))
+                                    };
+                                    idx += 1;
+                                }
+                                "-S" | "--split-string" => return Effect::Neutral,
+                                _ if a.starts_with('-') => idx += 1,
+                                _ => break,
+                            }
+                        }
+                    }
+                    "nice" => {
+                        idx += 1;
+                        while let Some(a) =
+                            cmd.words.get(idx).and_then(|x| self.resolve(x, &cmd_vars))
+                        {
+                            match a.as_str() {
+                                "-n" | "--adjustment" => idx += 2,
+                                "--" => {
+                                    idx += 1;
+                                    break;
+                                }
+                                _ if a.starts_with("--adjustment=")
+                                    || (a.starts_with('-')
+                                        && a.len() > 1
+                                        && a[1..].chars().all(|c| c.is_ascii_digit())) =>
+                                {
+                                    idx += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                    "sudo" => {
+                        idx += 1;
+                        while let Some(sw) = cmd.words.get(idx) {
+                            if let Some(name) = sw.assigns.as_deref() {
+                                assigned_git_env |= GIT_ENV.contains(&name);
+                                idx += 1;
+                                continue;
+                            }
+                            let Some(a) = self.resolve(sw, &cmd_vars) else {
+                                return Effect::Neutral;
+                            };
+                            match a.as_str() {
+                                "-u" | "-g" | "-p" | "-C" | "-h" | "-r" | "-t" | "-D" | "-U" => {
+                                    idx += 2;
+                                }
+                                "--" => {
+                                    idx += 1;
+                                    break;
+                                }
+                                _ if a.starts_with('-') => idx += 1,
+                                _ => break,
+                            }
+                        }
+                    }
+                    "timeout" => {
+                        idx += 1;
+                        while let Some(a) =
+                            cmd.words.get(idx).and_then(|x| self.resolve(x, &cmd_vars))
+                        {
+                            match a.as_str() {
+                                "-k" | "--kill-after" | "-s" | "--signal" => idx += 2,
+                                "--" => {
+                                    idx += 1;
+                                    break;
+                                }
+                                _ if a.starts_with('-') => idx += 1,
+                                _ => break,
+                            }
+                        }
+                        idx += 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        let eff_cwd = local_cwd.as_deref();
+        let argv: Vec<Option<String>> = cmd
+            .words
+            .get(idx..)
+            .unwrap_or_default()
+            .iter()
+            .map(|w| self.resolve(w, &cmd_vars))
+            .collect();
+        let Some(first) = argv.first() else {
             return Effect::Neutral;
         };
         let Some(raw_name) = first.as_deref().filter(|n| !KEYWORDS.contains(n)) else {
@@ -491,7 +881,10 @@ impl State<'_> {
         };
         let name = if self.config.parse.abs_bin_path && raw_name.starts_with('/') {
             let base = raw_name.rsplit('/').next().unwrap_or(raw_name);
-            if matches!(base, "git" | "gh" | "sh" | "bash" | "zsh" | "dash") {
+            if matches!(
+                base,
+                "git" | "gh" | "sh" | "bash" | "zsh" | "dash" | "mktemp"
+            ) {
                 base
             } else {
                 raw_name
@@ -518,14 +911,28 @@ impl State<'_> {
         }
         match name {
             "set" => {
-                for a in argv[1..].iter().flatten() {
+                let mut i = 1;
+                while let Some(word) = argv.get(i) {
+                    let Some(a) = word.as_deref() else {
+                        i += 1;
+                        continue;
+                    };
                     if a == "+e" {
                         self.errexit = false;
                     } else if a == "-o" {
-                        // handled below via windows/peek if needed; `-euo` already has 'e'
+                        if argv.get(i + 1).and_then(Option::as_deref) == Some("errexit") {
+                            self.errexit = true;
+                        }
+                        i += 1;
+                    } else if a == "+o" {
+                        if argv.get(i + 1).and_then(Option::as_deref) == Some("errexit") {
+                            self.errexit = false;
+                        }
+                        i += 1;
                     } else if a.starts_with('-') && !a.starts_with("--") && a[1..].contains('e') {
                         self.errexit = true;
                     }
+                    i += 1;
                 }
                 Effect::Neutral
             }
@@ -533,8 +940,8 @@ impl State<'_> {
                 if let Some(inner) = delete::shell_c_script(&argv[1..]) {
                     let sub_call = CommandCall {
                         command: inner,
-                        cwd,
-                        stdout: if self.last && !cmd.stdout_redirected {
+                        cwd: eff_cwd,
+                        stdout: if self.last_for_stdout && !cmd.stdout_redirected {
                             self.stdout
                         } else {
                             None
@@ -552,35 +959,85 @@ impl State<'_> {
                 Effect::Neutral
             }
             "git" => {
-                if let Some(argv) = &static_argv
-                    && !quiet
-                    && !assigned_git_env
-                    && !self.git_env
-                {
+                if !quiet && !assigned_git_env && !self.git_env {
                     let push_remote = self
                         .config
                         .effective_rule(Rule::GitPushRemoteBranch.as_str())
                         == CaptureRuleAction::On;
                     let clone_on = self.config.effective_rule(Rule::GitClone.as_str())
                         == CaptureRuleAction::On;
-                    out.candidates
-                        .extend(git::recognize(&argv[1..], cwd, push_remote, clone_on));
+                    out.candidates.extend(git::recognize(
+                        &argv[1..],
+                        eff_cwd,
+                        push_remote,
+                        clone_on,
+                    ));
                 }
                 Effect::Neutral
             }
             "gh" => {
-                if argv.get(1).cloned().flatten().as_deref() == Some("pr")
-                    && argv.get(2).cloned().flatten().as_deref() == Some("create")
-                {
-                    self.pr_creates += 1;
-                    self.pr_blocked |= quiet
-                        || !self.last
-                        || cmd.stdout_redirected
-                        || argv[3..]
-                            .iter()
-                            .flatten()
-                            .any(|a| matches!(a.as_str(), "-w" | "--web" | "--dry-run"));
-                    self.pr_at = Some((out.candidates.len(), cwd.map(Path::to_path_buf)));
+                match (
+                    argv.get(1).and_then(Option::as_deref),
+                    argv.get(2).and_then(Option::as_deref),
+                ) {
+                    (Some("pr"), Some("create")) => {
+                        self.pr_creates += 1;
+                        self.pr_blocked |= quiet
+                            || !self.last_for_stdout
+                            || cmd.stdout_redirected
+                            || argv[3..]
+                                .iter()
+                                .flatten()
+                                .any(|a| matches!(a.as_str(), "-w" | "--web" | "--dry-run"));
+                        self.pr_at = Some((out.candidates.len(), eff_cwd.map(Path::to_path_buf)));
+                        self.pr_rule = Rule::GhPrCreate;
+                    }
+                    (Some("api"), _) if is_gh_api_pr_create(&argv[2..]) => {
+                        self.pr_creates += 1;
+                        self.pr_blocked |= quiet || !self.last_for_stdout || cmd.stdout_redirected;
+                        self.pr_at = Some((out.candidates.len(), eff_cwd.map(Path::to_path_buf)));
+                        self.pr_rule = Rule::GhApiPrCreate;
+                    }
+                    (Some("repo"), Some("clone"))
+                        if !quiet
+                            && self.config.effective_rule(Rule::GitClone.as_str())
+                                == CaptureRuleAction::On =>
+                    {
+                        out.candidates
+                            .extend(git::gh_repo_clone(&argv[3..], eff_cwd));
+                    }
+                    _ => {}
+                }
+                Effect::Neutral
+            }
+            "mktemp"
+                if !quiet
+                    && self.last
+                    && !cmd.stdout_redirected
+                    && self.config.effective_rule(Rule::ShellFileCreate.as_str())
+                        == CaptureRuleAction::On =>
+            {
+                if let Some(stdout) = self.stdout {
+                    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+                    if let (Some(first_line), None) = (lines.next(), lines.next())
+                        && Path::new(first_line).is_absolute()
+                    {
+                        let is_dir = argv[1..].iter().flatten().any(|a| {
+                            a == "-d"
+                                || a == "--directory"
+                                || (a.starts_with('-')
+                                    && !a.starts_with("--")
+                                    && a[1..].contains('d'))
+                        });
+                        out.candidates.push(Candidate {
+                            type_key: if is_dir { "directory" } else { "file" },
+                            raw: RawLocator::with_cwd(
+                                first_line.to_owned(),
+                                eff_cwd.map(Path::to_path_buf),
+                            ),
+                            rule: Rule::ShellFileCreate,
+                        });
+                    }
                 }
                 Effect::Neutral
             }
@@ -639,10 +1096,10 @@ impl State<'_> {
                         }
                         continue;
                     }
-                    if !a.is_empty() && (Path::new(a).is_absolute() || cwd.is_some()) {
+                    if !a.is_empty() && (Path::new(a).is_absolute() || eff_cwd.is_some()) {
                         out.candidates.push(Candidate {
                             type_key,
-                            raw: RawLocator::with_cwd(a.to_owned(), cwd.map(Path::to_path_buf)),
+                            raw: RawLocator::with_cwd(a.to_owned(), eff_cwd.map(Path::to_path_buf)),
                             rule: Rule::ShellFileCreate,
                         });
                     }
@@ -655,6 +1112,11 @@ impl State<'_> {
                     .iter()
                     .filter_map(|w| w.assigns.as_deref())
                     .any(|n| GIT_ENV.contains(&n));
+                if self.config.parse.static_var_assign {
+                    for w in cmd.words.get(idx + 1..).unwrap_or_default() {
+                        self.record_var(w);
+                    }
+                }
                 Effect::Neutral
             }
             "cd" | "pushd" => Effect::Cd(self.cd(name, &argv[1..])),
@@ -676,16 +1138,9 @@ impl State<'_> {
         }
     }
 
-    /// A word's static value, with a leading `~` expanded.
-    fn resolve(&self, w: &lex::Word) -> Option<String> {
-        if w.unresolvable {
-            return None;
-        }
-        if w.tilde {
-            let home = self.home?.to_str()?;
-            return Some(format!("{home}{}", &w.text[1..]));
-        }
-        Some(w.text.clone())
+    /// A word's static value, with leading `~` and optional `P105` local vars expanded.
+    fn resolve(&self, w: &lex::Word, vars: &BTreeMap<String, String>) -> Option<String> {
+        w.resolve_with(vars, self.home, self.config.parse.static_var_assign)
     }
 
     /// Where `cd` / `pushd` with `args` goes.
