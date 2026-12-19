@@ -294,7 +294,7 @@ brot rule list                                  # every built-in & custom rule w
 brot rule list --family close --show-origin     # filter by family (capture|close|guard|parse), harness, or state
 brot rule list --source custom                  # list only user-defined custom rules (UC/UX/UG)
 brot rule view X202                             # full description, matching criteria, examples & config
-brot rule view guard.git-push-delete            # same rule by full ID (unique short keys also work)
+brot rule view close.gh-pr-merge                # same rule by full ID (unique short keys also work)
 brot rule explain "gh pr merge 42 --squash"     # preview capture, close & guard matches under active config
 brot object list --all --bypassed               # audit out-of-band closes that bypassed keep/blockers/cleaning/quarantine
 brot object list --all --unverified-close       # list remote/PR auto-closes awaiting verification

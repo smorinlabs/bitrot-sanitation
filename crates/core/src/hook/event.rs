@@ -125,6 +125,10 @@ fn is_true(v: &bool) -> bool {
     *v
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// A tool use the recognizers (FR-OBJ-9) read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "tool", rename_all = "kebab-case")]
@@ -146,6 +150,10 @@ pub enum ToolUse {
         /// without an exit code, and on Muse `background_running`).
         #[serde(skip_serializing_if = "is_true")]
         exit_known: bool,
+        /// Whether the command is still running in the background and has not
+        /// exited yet (Muse `execution_state: "background_running"`).
+        #[serde(skip_serializing_if = "is_false")]
+        pending: bool,
         /// Its output, when the payload gives it (`gh pr create` prints the
         /// PR URL).
         output: Option<String>,

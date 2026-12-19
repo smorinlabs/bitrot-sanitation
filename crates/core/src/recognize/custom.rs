@@ -118,6 +118,31 @@ pub fn extract_operands(rest: &[Option<String>]) -> Vec<String> {
     out
 }
 
+/// Extract positional non-flag operands after `argv_prefix`, preserving
+/// unresolved words (`None`) in their original slot so `Arg(n)` / `LastArg`
+/// never shifts a later literal into an earlier unresolved position.
+fn extract_positional_slots(rest: &[Option<String>]) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    let mut options = true;
+    for word in rest {
+        let Some(a) = word.as_deref() else {
+            out.push(None);
+            continue;
+        };
+        if options && a == "--" {
+            options = false;
+            continue;
+        }
+        if options && a.starts_with('-') && a != "-" {
+            continue;
+        }
+        if !a.is_empty() {
+            out.push(Some(a.to_owned()));
+        }
+    }
+    out
+}
+
 /// Extract a raw locator from `rest` or `stdout` per `source`.
 #[must_use]
 pub fn extract_locator(
@@ -128,8 +153,8 @@ pub fn extract_locator(
     stdout_redirected: bool,
 ) -> Option<String> {
     match source {
-        CustomLocatorSource::LastArg => extract_operands(rest).pop(),
-        CustomLocatorSource::Arg(idx) => extract_operands(rest).into_iter().nth(*idx),
+        CustomLocatorSource::LastArg => extract_positional_slots(rest).pop().flatten(),
+        CustomLocatorSource::Arg(idx) => extract_positional_slots(rest).into_iter().nth(*idx)?,
         CustomLocatorSource::Flag(flag) => extract_flag_value(rest, flag),
         CustomLocatorSource::StdoutLine => {
             if !last_for_stdout || stdout_redirected {

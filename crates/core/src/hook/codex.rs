@@ -102,6 +102,7 @@ fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotEr
                 cwd,
                 failed: failed || exit.is_some_and(|e| e != 0),
                 exit_known: failed || exit.is_some(),
+                pending: false,
                 output,
             }))
         }

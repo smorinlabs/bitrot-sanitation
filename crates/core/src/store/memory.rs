@@ -542,6 +542,11 @@ impl StoreRead for State {
         if key == "machine_id" {
             return Ok(Some(self.machine_id.clone()));
         }
+        if let Some(table) = key.strip_prefix(crate::dbio::ID_FLOOR_PREFIX)
+            && crate::dbio::ID_TABLES.contains(&table)
+        {
+            return Ok(self.floors.get(table).map(i64::to_string));
+        }
         Ok(self.meta.get(key).cloned())
     }
 }
@@ -606,6 +611,21 @@ impl StoreTx for State {
     }
 
     fn meta_set(&mut self, key: &str, value: &str) -> StoreResult<()> {
+        if key == "machine_id" {
+            self.machine_id = value.to_owned();
+            return Ok(());
+        }
+        if let Some(table) = key.strip_prefix(crate::dbio::ID_FLOOR_PREFIX)
+            && crate::dbio::ID_TABLES.contains(&table)
+        {
+            let floor = value
+                .parse::<i64>()
+                .ok()
+                .filter(|&v| v >= 0)
+                .ok_or_else(|| constraint(format!("invalid id floor value '{value}' for {key}")))?;
+            self.floors.insert(table.to_owned(), floor);
+            return Ok(());
+        }
         self.meta.insert(key.to_owned(), value.to_owned());
         Ok(())
     }

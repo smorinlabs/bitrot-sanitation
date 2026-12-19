@@ -1375,7 +1375,11 @@ impl Services<'_> {
                     Verified::Exists => !matches!(current, Status::Cleaned | Status::Gone),
                     Verified::Unverifiable => false,
                 };
-            if revived || verified != Verified::Exists {
+            // Preserve an existing `unverified` close guard when `mark-cleaned`
+            // runs on an already-`cleaned` object and gets `Unverifiable`.
+            let preserve_unverified =
+                current == Status::Cleaned && verified == Verified::Unverifiable;
+            if revived || (verified != Verified::Exists && !preserve_unverified) {
                 tx.set_close_metadata(id, &CloseMetadata::NONE)?;
             }
             // A revival by an unattributed caller needs validation, as any

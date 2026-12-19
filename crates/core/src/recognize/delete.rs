@@ -483,9 +483,61 @@ fn target_is_unverified_remote(target: &DeleteTarget) -> bool {
     }
 }
 
+/// True when `commands[idx]` is statically guaranteed NOT to have executed:
+/// immediately preceded by `true ||` or `false &&`, or preceded anywhere earlier
+/// in the script by an unconditional `exit`/`return` command.
+fn command_statically_skipped(commands: &[(SimpleCommand, Option<Op>)], idx: usize) -> bool {
+    if idx > 0 {
+        let (prev, prev_op) = &commands[idx - 1];
+        if let Some(first) = prev.words.first()
+            && !first.quoted
+        {
+            if *prev_op == Some(Op::Or) && first.text == "true" {
+                return true;
+            }
+            if *prev_op == Some(Op::And)
+                && matches!(first.text.as_str(), "false" | "exit" | "return")
+            {
+                return true;
+            }
+        }
+    }
+    // An earlier `&&` chain element of `false`/`exit`/`return` also skips the rest of the chain.
+    let mut k = idx;
+    while k > 0 && commands[k - 1].1 == Some(Op::And) {
+        let prev = &commands[k - 1].0;
+        if let Some(first) = prev.words.first()
+            && !first.quoted
+            && matches!(first.text.as_str(), "false" | "exit" | "return")
+        {
+            return true;
+        }
+        k -= 1;
+    }
+    // An earlier top-level `exit` or `return` terminates the shell before `idx` runs
+    // unless that `exit`/`return` was itself guarded by `||`/`&&`/conditional syntax.
+    for p in 0..idx {
+        let (prev, prev_op) = &commands[p];
+        if prev.opaque {
+            continue;
+        }
+        let guarded = p > 0 && matches!(commands[p - 1].1, Some(Op::And | Op::Or | Op::Pipe));
+        if guarded || matches!(prev_op, Some(Op::Pipe | Op::Background)) {
+            continue;
+        }
+        if let Some(first) = prev.words.first()
+            && !first.quoted
+            && matches!(first.text.as_str(), "exit" | "return")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// True when overall shell exit code 0 guarantees `commands[idx]` executed and
-/// exited 0 (neither skipped by `||`/conditionals/`false &&` nor masked by
-/// trailing `||`, `;`, `|`, `&`, or leading `!`).
+/// exited 0 (neither skipped by `||`/conditionals/`false &&`/`exit` nor masked by
+/// trailing `||`, non-final `;`, `|`, `&`, or leading `!`).
 fn command_certain_on_zero_exit(
     commands: &[(SimpleCommand, Option<Op>)],
     idx: usize,
@@ -517,6 +569,15 @@ fn command_certain_on_zero_exit(
     if idx > 0 && commands[idx - 1].1 == Some(Op::Or) {
         return false;
     }
+    // Any earlier `exit` or `return` command is a reachability boundary.
+    for (prev, _) in &commands[..idx] {
+        if let Some(first) = prev.words.first()
+            && !first.quoted
+            && matches!(first.text.as_str(), "exit" | "return")
+        {
+            return false;
+        }
+    }
     // Preceded by `false &&` in the same `&&` chain means it never ran.
     let mut k = idx;
     while k > 0 && commands[k - 1].1 == Some(Op::And) {
@@ -529,11 +590,16 @@ fn command_certain_on_zero_exit(
         }
         k -= 1;
     }
-    // Any trailing `||`, `;`, `|`, or `&` at or after `idx` means overall exit 0
-    // does not prove `commands[idx]` ran and exited 0.
-    for (_, trailing) in &commands[idx..] {
-        if matches!(trailing, Some(Op::Or | Op::Seq | Op::Pipe | Op::Background)) {
-            return false;
+    // Any trailing `||`, `|`, `&`, or non-final `;` at or after `idx` means
+    // overall exit 0 does not prove `commands[idx]` ran and exited 0. A terminal
+    // `;` or newline on the final command (`pos + 1 == commands.len()`) has no
+    // subsequent command to mask its exit status.
+    for (offset, (_, trailing)) in commands[idx..].iter().enumerate() {
+        let pos = idx + offset;
+        match trailing {
+            Some(Op::Or | Op::Pipe | Op::Background) => return false,
+            Some(Op::Seq) if pos + 1 < commands.len() => return false,
+            _ => {}
         }
     }
     true
@@ -608,9 +674,17 @@ impl DeleteState<'_> {
             }
             let certain =
                 self.parent_certain && command_certain_on_zero_exit(commands, i, cond_depth > 0);
+            let skipped = self.include_plain_pr_merge
+                && cond_depth == 0
+                && command_statically_skipped(commands, i);
             let before = out.len();
             self.scan_command(cmd, *op, depth, out);
-            if self.include_plain_pr_merge && !certain {
+            if skipped {
+                // Command is statically unreachable (`true ||`, `false &&`, or
+                // after an unconditional `exit`/`return`); never attribute an
+                // already-missing local path or remote close to it.
+                out.truncate(before);
+            } else if self.include_plain_pr_merge && !certain {
                 // Keep only local targets (Phase 1 verifies them absent on disk/git);
                 // drop unverified remote/custom targets whose execution wasn't guaranteed.
                 let mut keep = out.split_off(before);
@@ -1139,9 +1213,11 @@ fn resolve_path(cwd: Option<&Path>, operand: &str) -> Option<PathBuf> {
 }
 
 /// Extract the `<script>` argument from `sh -c <script>` / `bash -lc <script>`.
+/// Returns `None` for syntax-check-only invocations (`-n`, `-nc`, `-o noexec`).
 pub(super) fn shell_c_script(args: &[Option<String>]) -> Option<&str> {
     let mut i = 0;
     let mut saw_c = false;
+    let mut saw_noexec = false;
     while let Some(a) = args.get(i) {
         let a = a.as_deref()?;
         if a == "--" {
@@ -1149,6 +1225,9 @@ pub(super) fn shell_c_script(args: &[Option<String>]) -> Option<&str> {
             break;
         }
         if a == "-o" || a == "+o" {
+            if a == "-o" && args.get(i + 1).and_then(Option::as_deref) == Some("noexec") {
+                saw_noexec = true;
+            }
             i += 2;
             continue;
         }
@@ -1156,12 +1235,15 @@ pub(super) fn shell_c_script(args: &[Option<String>]) -> Option<&str> {
             if a[1..].contains('c') {
                 saw_c = true;
             }
+            if a[1..].contains('n') {
+                saw_noexec = true;
+            }
             i += 1;
             continue;
         }
         break;
     }
-    if saw_c {
+    if saw_c && !saw_noexec {
         args.get(i).and_then(Option::as_deref)
     } else {
         None
@@ -1509,6 +1591,15 @@ fn parse_git_push_delete(args: &[Option<String>], dir: Option<&Path>, out: &mut 
                 i += 1;
             } else if matches!(a, "-o" | "--push-option" | "--repo") {
                 i += 2;
+            } else if !a.starts_with("--") && !a.starts_with("-o") {
+                let flags = &a[1..];
+                if flags.contains('n') {
+                    return;
+                }
+                if flags.contains('d') {
+                    delete_flag = true;
+                }
+                i += 1;
             } else {
                 i += 1;
             }
@@ -1784,7 +1875,7 @@ fn parse_gh_pr_target(
         positional.push(a);
         i += 1;
     }
-    if !delete_branch || (skip_auto_queue && auto_queue_only) {
+    if (require_delete_branch && !delete_branch) || (skip_auto_queue && auto_queue_only) {
         return;
     }
     let Some(target) = positional.first().copied() else {
@@ -2282,21 +2373,31 @@ mod close_certainty_tests {
             )
         };
 
-        // Unconditional / proven-on-exit-0 remote closes still match.
+        // Unconditional / proven-on-exit-0 remote closes still match (including
+        // terminal `;`/newline and `gh pr merge --delete-branch=false`).
         assert_eq!(run("gh pr close 71 -R acme/app").len(), 1);
+        assert_eq!(run("gh pr close 71 -R acme/app;\n").len(), 1);
         assert_eq!(
             run("cd /Users/dev/repo && gh pr merge 72 --squash -R acme/app").len(),
             1
         );
+        assert_eq!(
+            run("gh pr merge 72 --squash --delete-branch=false -R acme/app").len(),
+            1
+        );
         assert_eq!(run("git status; gh pr close 71 -R acme/app").len(), 1);
         assert_eq!(run("gh pr merge 72 -R acme/app && echo done").len(), 1);
+        assert_eq!(run("git push -q origin :feat/a").len(), 1);
+        assert_eq!(run("git push -dq origin feat/a").len(), 1);
 
-        // Skipped, conditional, negated, or failure-masked remote closes must NOT fire.
+        // Skipped, conditional, negated, syntax-only, dry-run, or failure-masked
+        // remote closes must NOT fire.
         for skipped in [
             "true || gh pr close 71 -R acme/app",
             "gh pr close 71 -R acme/app || true",
             "false && gh pr close 71 -R acme/app",
             "false && gh pr close 71 -R acme/app; true",
+            "exit 0; gh pr close 71 -R acme/app",
             "gh pr close 71 -R acme/app; echo done",
             "if false; then gh pr close 71 -R acme/app; fi",
             "! gh pr close 71 -R acme/app",
@@ -2306,6 +2407,10 @@ mod close_certainty_tests {
             "gh pr merge 72 --disable-auto=true -R acme/app",
             "gh pr merge 72 --merge-queue -R acme/app",
             "bash -lc 'true || gh pr close 71 -R acme/app'",
+            "bash -nc 'gh pr close 71 -R acme/app'",
+            "bash -o noexec -c 'gh pr close 71 -R acme/app'",
+            "git push -nq origin :feat/a",
+            "git push -dn origin feat/a",
         ] {
             assert!(
                 run(skipped).is_empty(),
@@ -2313,8 +2418,53 @@ mod close_certainty_tests {
             );
         }
 
-        // Local targets still match (Phase 1 verifies absence on disk/git).
-        assert_eq!(run("true || rm /Users/dev/tmp/x.txt").len(), 1);
+        // Statically skipped local commands must NOT emit candidates (even if
+        // the path was already missing), while executed local commands still do.
+        for skipped_local in [
+            "true || rm /Users/dev/tmp/x.txt",
+            "false && rm /Users/dev/tmp/x.txt",
+            "exit 0; rm /Users/dev/tmp/x.txt",
+        ] {
+            assert!(
+                run(skipped_local).is_empty(),
+                "statically skipped local command must not emit candidate: `{skipped_local}`"
+            );
+        }
         assert_eq!(run("rm /Users/dev/tmp/x.txt; echo done").len(), 1);
+
+        // Custom `arg:0` must not shift a later literal past an unresolved `$VAR`.
+        let custom_cfg = crate::config::resolve(&[crate::config::LayerTable {
+            layer: crate::config::Layer::User,
+            origin: "/u/brot_config.toml".to_owned(),
+            table: serde_json::json!({
+                "close": {
+                    "custom-rules": [{
+                        "name": "sandbox-del",
+                        "code": "UX101",
+                        "argv-prefix": ["sandboxctl", "delete"],
+                        "object-type": "custom",
+                        "subtype": "vm",
+                        "locator-from": "arg:0"
+                    }]
+                }
+            }),
+        }])
+        .unwrap();
+        let run_custom = |cmd: &str| {
+            recognize_closes_with_config(
+                &DeleteCall {
+                    command: cmd,
+                    cwd: Some(Path::new("/Users/dev/repo")),
+                    home: Some(Path::new("/Users/dev")),
+                    git_env: false,
+                },
+                &custom_cfg,
+            )
+        };
+        assert!(
+            run_custom(r#"sandboxctl delete "$VM" dev"#).is_empty(),
+            "unresolved arg:0 must not shift `dev` into index 0"
+        );
+        assert_eq!(run_custom("sandboxctl delete vm-01 dev").len(), 1);
     }
 }

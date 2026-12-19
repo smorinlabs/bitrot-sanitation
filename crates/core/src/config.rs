@@ -632,12 +632,14 @@ impl GuardConfig {
     /// (`guard.custom.<name>`), config key (`custom.<name>`), or short `<name>`.
     #[must_use]
     pub fn find_custom_rule(&self, key_or_code: &str) -> Option<&CustomGuardRule> {
-        self.custom_rules.iter().find(|r| {
-            r.code.eq_ignore_ascii_case(key_or_code)
-                || r.id == key_or_code
-                || r.config_key == key_or_code
-                || r.name == key_or_code
-        })
+        self.custom_rules
+            .iter()
+            .find(|r| r.code.eq_ignore_ascii_case(key_or_code))
+            .or_else(|| {
+                self.custom_rules.iter().find(|r| {
+                    r.id == key_or_code || r.config_key == key_or_code || r.name == key_or_code
+                })
+            })
     }
 
     /// Effective action for a user-defined guard rule identified by code, ID,
@@ -843,12 +845,14 @@ impl RecognizeConfig {
     /// (`capture.custom.<name>`), config key (`custom.<name>`), or short `<name>`.
     #[must_use]
     pub fn find_custom_rule(&self, key_or_code: &str) -> Option<&CustomCaptureRule> {
-        self.custom_rules.iter().find(|r| {
-            r.code.eq_ignore_ascii_case(key_or_code)
-                || r.id == key_or_code
-                || r.config_key == key_or_code
-                || r.name == key_or_code
-        })
+        self.custom_rules
+            .iter()
+            .find(|r| r.code.eq_ignore_ascii_case(key_or_code))
+            .or_else(|| {
+                self.custom_rules.iter().find(|r| {
+                    r.id == key_or_code || r.config_key == key_or_code || r.name == key_or_code
+                })
+            })
     }
 
     /// Effective action for a user-defined capture rule.
@@ -931,12 +935,14 @@ impl CloseConfig {
     /// (`close.custom.<name>`), config key (`custom.<name>`), or short `<name>`.
     #[must_use]
     pub fn find_custom_rule(&self, key_or_code: &str) -> Option<&CustomCloseRule> {
-        self.custom_rules.iter().find(|r| {
-            r.code.eq_ignore_ascii_case(key_or_code)
-                || r.id == key_or_code
-                || r.config_key == key_or_code
-                || r.name == key_or_code
-        })
+        self.custom_rules
+            .iter()
+            .find(|r| r.code.eq_ignore_ascii_case(key_or_code))
+            .or_else(|| {
+                self.custom_rules.iter().find(|r| {
+                    r.id == key_or_code || r.config_key == key_or_code || r.name == key_or_code
+                })
+            })
     }
 
     /// Effective action for a user-defined close rule.
@@ -1477,8 +1483,10 @@ fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
             .cloned()
             .collect();
         for k in stale {
+            let full = format!("recognize.rules.{k}");
             config.recognize.rules.remove(&k);
-            config.origins.remove(&format!("recognize.rules.{k}"));
+            config.origins.remove(&full);
+            config.origin_layers.remove(&full);
         }
         set_origin(config, cx, key);
     }
@@ -1681,8 +1689,10 @@ fn apply_guard(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotE
             .cloned()
             .collect();
         for k in stale {
+            let full = format!("guard.rules.{k}");
             config.guard.rules.remove(&k);
-            config.origins.remove(&format!("guard.rules.{k}"));
+            config.origins.remove(&full);
+            config.origin_layers.remove(&full);
         }
         set_origin(config, cx, key);
     }
@@ -1918,7 +1928,7 @@ fn parse_guard_custom_rules(
                             format!("'{s}' must be kebab-case ASCII (1..=64 chars, [a-z0-9-])"),
                         ));
                     }
-                    if rules::collides_with_builtin(s) {
+                    if rules::collides_with_builtin_in_family(RuleFamily::Guard, s) {
                         return Err(cx.invalid(
                             &fkey,
                             format!("custom rule name '{s}' collides with a built-in rule"),
@@ -2120,7 +2130,7 @@ fn parse_recognize_custom_rules(
                             format!("'{s}' must be kebab-case ASCII (1..=64 chars, [a-z0-9-])"),
                         ));
                     }
-                    if rules::collides_with_builtin(s) {
+                    if rules::collides_with_builtin_in_family(RuleFamily::Capture, s) {
                         return Err(cx.invalid(
                             &fkey,
                             format!("custom rule name '{s}' collides with a built-in rule"),
@@ -2325,8 +2335,10 @@ fn apply_close(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotE
             .cloned()
             .collect();
         for k in stale {
+            let full = format!("close.rules.{k}");
             config.close.rules.remove(&k);
-            config.origins.remove(&format!("close.rules.{k}"));
+            config.origins.remove(&full);
+            config.origin_layers.remove(&full);
         }
         set_origin(config, cx, key);
     }
@@ -2457,7 +2469,7 @@ fn parse_close_custom_rules(
                             format!("'{s}' must be kebab-case ASCII (1..=64 chars, [a-z0-9-])"),
                         ));
                     }
-                    if rules::collides_with_builtin(s) {
+                    if rules::collides_with_builtin_in_family(RuleFamily::Close, s) {
                         return Err(cx.invalid(
                             &fkey,
                             format!("custom rule name '{s}' collides with a built-in rule"),
@@ -4097,6 +4109,59 @@ mod tests {
         assert_eq!(
             replaced.close.effective_custom_rule("UX101"),
             CloseRuleAction::On
+        );
+        assert!(
+            !replaced.origins.contains_key("close.rules.custom.my-tool")
+                && !replaced
+                    .origin_layers
+                    .contains_key("close.rules.custom.my-tool"),
+            "pruned override must be cleared from both origins and origin_layers"
+        );
+
+        // 7. Fixed codes take precedence over short names in `find_custom_rule`,
+        //    and cross-family built-in short names (like `gh-pr-merge`) remain valid
+        //    for custom guard/capture rules.
+        let precedence = resolve(&[user(json!({
+            "guard": {
+                "custom-rules": [{
+                    "name": "gh-pr-merge",
+                    "code": "UG101",
+                    "argv-prefix": ["gh", "pr", "merge"],
+                    "action": "warn"
+                }]
+            },
+            "close": {
+                "custom-rules": [
+                    {
+                        "name": "ux002",
+                        "code": "UX001",
+                        "argv-prefix": ["tool-a"],
+                        "object-type": "file",
+                        "locator-from": "last-arg"
+                    },
+                    {
+                        "name": "tool-b",
+                        "code": "UX002",
+                        "argv-prefix": ["tool-b"],
+                        "object-type": "file",
+                        "locator-from": "last-arg"
+                    }
+                ],
+                "rules": { "ux002": "off" }
+            }
+        }))])
+        .unwrap();
+        assert_eq!(
+            precedence.close.effective_custom_rule("UX001"),
+            CloseRuleAction::On
+        );
+        assert_eq!(
+            precedence.close.effective_custom_rule("UX002"),
+            CloseRuleAction::Off
+        );
+        assert_eq!(
+            precedence.guard.effective_custom_rule("UG101"),
+            GuardRuleAction::Warn
         );
     }
 }

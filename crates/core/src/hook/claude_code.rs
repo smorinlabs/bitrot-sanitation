@@ -153,6 +153,7 @@ fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotEr
                 || !responded
                 || v.pointer("/tool_response/interrupted") == Some(&Value::Bool(true)),
             exit_known: true,
+            pending: false,
             output: str_at(v, "/tool_response/stdout").map(str::to_owned),
         }),
         "Write" if failed => Err(IgnoreReason::FailedFileWrite),

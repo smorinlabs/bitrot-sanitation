@@ -277,14 +277,85 @@ pub(crate) fn run(
             *show_origin,
         )?))),
         RuleCmd::View { id } => {
-            if let Some(spec) = rules::find_rule(id) {
+            let id = id.as_str();
+            // Exact fixed code or full ID always uniquely identifies one rule.
+            if let Some(spec) = rules::RULES
+                .iter()
+                .find(|r| r.code.eq_ignore_ascii_case(id) || r.id == id)
+            {
                 return Ok(Rendered::RuleDetail(Box::new(build_detail(spec, config))));
             }
-            let ambiguous = rules::find_rules_by_key(id);
-            if ambiguous.len() > 1 {
-                let choices: Vec<String> = ambiguous
+            if let Some(cg) = config
+                .guard
+                .custom_rules
+                .iter()
+                .find(|r| r.code.eq_ignore_ascii_case(id) || r.id == id)
+            {
+                return Ok(Rendered::RuleDetail(Box::new(build_custom_guard_detail(
+                    cg, config,
+                ))));
+            }
+            if let Some(cx) = config
+                .close
+                .custom_rules
+                .iter()
+                .find(|r| r.code.eq_ignore_ascii_case(id) || r.id == id)
+            {
+                return Ok(Rendered::RuleDetail(Box::new(build_custom_close_detail(
+                    cx, config,
+                ))));
+            }
+            if let Some(cc) = config
+                .recognize
+                .custom_rules
+                .iter()
+                .find(|r| r.code.eq_ignore_ascii_case(id) || r.id == id)
+            {
+                return Ok(Rendered::RuleDetail(Box::new(build_custom_capture_detail(
+                    cc, config,
+                ))));
+            }
+
+            // Unqualified short key / custom name: detect cross-family ambiguity
+            // across built-in and custom rules before resolving.
+            enum ViewMatch<'a> {
+                Builtin(&'static RuleSpec),
+                CustomGuard(&'a CustomGuardRule),
+                CustomClose(&'a CustomCloseRule),
+                CustomCapture(&'a CustomCaptureRule),
+            }
+            let mut matches: Vec<(String, String, ViewMatch<'_>)> = Vec::new();
+            for r in rules::find_rules_by_key(id) {
+                matches.push((r.code.to_owned(), r.id.to_owned(), ViewMatch::Builtin(r)));
+            }
+            if let Some(cg) = config
+                .guard
+                .custom_rules
+                .iter()
+                .find(|r| r.config_key == id || r.name == id)
+            {
+                matches.push((cg.code.clone(), cg.id.clone(), ViewMatch::CustomGuard(cg)));
+            }
+            if let Some(cx) = config
+                .close
+                .custom_rules
+                .iter()
+                .find(|r| r.config_key == id || r.name == id)
+            {
+                matches.push((cx.code.clone(), cx.id.clone(), ViewMatch::CustomClose(cx)));
+            }
+            if let Some(cc) = config
+                .recognize
+                .custom_rules
+                .iter()
+                .find(|r| r.config_key == id || r.name == id)
+            {
+                matches.push((cc.code.clone(), cc.id.clone(), ViewMatch::CustomCapture(cc)));
+            }
+            if matches.len() > 1 {
+                let choices: Vec<String> = matches
                     .iter()
-                    .map(|r| format!("{} ({})", r.code, r.id))
+                    .map(|(code, rid, _)| format!("{code} ({rid})"))
                     .collect();
                 return Err(BrotError::new(
                     ErrorCode::Usage,
@@ -293,22 +364,15 @@ pub(crate) fn run(
                         choices.join(", ")
                     ),
                 )
-                .with_hint("specify a fixed code (e.g. G104 / X104) or full rule ID (e.g. guard.rm / close.rm)"));
+                .with_hint("specify a fixed code (e.g. G104 / X104 / UG101) or full rule ID (e.g. guard.rm / close.rm)"));
             }
-            if let Some(cg) = config.guard.find_custom_rule(id) {
-                return Ok(Rendered::RuleDetail(Box::new(build_custom_guard_detail(
-                    cg, config,
-                ))));
-            }
-            if let Some(cx) = config.close.find_custom_rule(id) {
-                return Ok(Rendered::RuleDetail(Box::new(build_custom_close_detail(
-                    cx, config,
-                ))));
-            }
-            if let Some(cc) = config.recognize.find_custom_rule(id) {
-                return Ok(Rendered::RuleDetail(Box::new(build_custom_capture_detail(
-                    cc, config,
-                ))));
+            if let Some((_, _, single)) = matches.into_iter().next() {
+                return Ok(Rendered::RuleDetail(Box::new(match single {
+                    ViewMatch::Builtin(spec) => build_detail(spec, config),
+                    ViewMatch::CustomGuard(cg) => build_custom_guard_detail(cg, config),
+                    ViewMatch::CustomClose(cx) => build_custom_close_detail(cx, config),
+                    ViewMatch::CustomCapture(cc) => build_custom_capture_detail(cc, config),
+                })));
             }
             Err(
                 BrotError::new(ErrorCode::NotFound, format!("unknown rule '{id}'")).with_hint(
@@ -852,18 +916,33 @@ fn build_custom_close_detail(rule: &CustomCloseRule, config: &Config) -> RuleDet
             rule.object_type
         ),
     };
+    let locator_args = match &rule.locator_from {
+        CustomLocatorSource::Flag(flag) => format!("{flag} /tmp/target"),
+        CustomLocatorSource::Arg(0) | CustomLocatorSource::LastArg => "/tmp/target".to_owned(),
+        CustomLocatorSource::Arg(n) => {
+            let mut parts: Vec<String> = (0..*n).map(|i| format!("arg{i}")).collect();
+            parts.push("/tmp/target".to_owned());
+            parts.join(" ")
+        }
+        CustomLocatorSource::StdoutLine => "/tmp/target".to_owned(),
+    };
     let ex_match = if let Some(req) = rule.require_any_flag.first() {
-        format!("{prefix} {req} /tmp/target")
+        format!("{prefix} {req} {locator_args}")
     } else {
-        format!("{prefix} /tmp/target")
+        format!("{prefix} {locator_args}")
     };
     let ex_ignore = if let Some(excl) = rule.exclude_any_flag.first() {
-        format!("{prefix} {excl} /tmp/target")
+        format!("{prefix} {excl} {locator_args}")
     } else {
-        format!("echo \"{prefix} /tmp/target\"")
+        format!("echo \"{prefix} {locator_args}\"")
     };
+    let subtype_line = rule
+        .subtype
+        .as_deref()
+        .map(|st| format!("\nsubtype = {st:?}"))
+        .unwrap_or_default();
     let config_snippet = format!(
-        "[[close.custom-rules]]\nname = {:?}\ncode = {:?}\nargv-prefix = {:?}\nobject-type = {:?}\nlocator-from = {:?}\naction = {:?}\n\n# Override per rule:\n# [close.rules]\n# {} = \"off\"",
+        "[[close.custom-rules]]\nname = {:?}\ncode = {:?}\nargv-prefix = {:?}\nobject-type = {:?}{subtype_line}\nlocator-from = {:?}\naction = {:?}\n\n# Override per rule:\n# [close.rules]\n# {} = \"off\"",
         rule.name,
         rule.code,
         rule.argv_prefix,
@@ -2143,6 +2222,79 @@ mod tests {
             serde_json::from_str(&h.ok(&["brot", "rule", "view", "UX101", "-o", "json"])).unwrap();
         assert_eq!(ux["rule"]["code"], "UX101");
         assert_eq!(ux["rule"]["source"], "custom");
+        assert!(
+            ux["rule"]["config_snippet"]
+                .as_str()
+                .unwrap()
+                .contains("subtype = \"lima-vm\""),
+            "custom object-type snippet must include subtype: {}",
+            ux["rule"]["config_snippet"]
+        );
+
+        // Flag and positional-arg custom close rules emit matching examples, and
+        // family-scoped custom guard names (e.g. `gh-pr-merge`) stay loadable while
+        // unqualified `rule view` reports cross-family ambiguity.
+        let mut h2 = Harness::new();
+        h2.config = resolve(&[LayerTable {
+            layer: Layer::User,
+            origin: "/Users/dev/.config/brot/brot_config.toml".to_owned(),
+            table: json!({
+                "guard": {
+                    "custom-rules": [{
+                        "name": "gh-pr-merge",
+                        "code": "UG101",
+                        "argv-prefix": ["gh", "pr", "merge"],
+                        "action": "warn"
+                    }]
+                },
+                "close": {
+                    "custom-rules": [
+                        {
+                            "name": "unlink-flag",
+                            "code": "UX102",
+                            "argv-prefix": ["unlink-by-name"],
+                            "object-type": "file",
+                            "locator-from": "flag:--path"
+                        },
+                        {
+                            "name": "unlink-pos",
+                            "code": "UX103",
+                            "argv-prefix": ["unlink-pos"],
+                            "object-type": "file",
+                            "locator-from": "arg:2"
+                        }
+                    ]
+                }
+            }),
+        }])
+        .unwrap();
+        let flag_v: serde_json::Value =
+            serde_json::from_str(&h2.ok(&["brot", "rule", "view", "UX102", "-o", "json"])).unwrap();
+        assert_eq!(
+            flag_v["rule"]["examples_match"][0],
+            "unlink-by-name --path /tmp/target"
+        );
+        let pos_v: serde_json::Value =
+            serde_json::from_str(&h2.ok(&["brot", "rule", "view", "UX103", "-o", "json"])).unwrap();
+        assert_eq!(
+            pos_v["rule"]["examples_match"][0],
+            "unlink-pos arg0 arg1 /tmp/target"
+        );
+        let amb = h2
+            .run_with(
+                &["brot", "rule", "view", "gh-pr-merge"],
+                &crate::tests_support::INFO,
+            )
+            .0
+            .unwrap_err()
+            .to_string();
+        assert!(
+            amb.contains("BROT201") && amb.contains("X202") && amb.contains("UG101"),
+            "{amb}"
+        );
+        let by_code: serde_json::Value =
+            serde_json::from_str(&h2.ok(&["brot", "rule", "view", "UG101", "-o", "json"])).unwrap();
+        assert_eq!(by_code["rule"]["id"], "guard.custom.gh-pr-merge");
 
         // `rule explain --phase close` reports both `X202` and `UX101`.
         let exp: serde_json::Value = serde_json::from_str(&h.ok(&[

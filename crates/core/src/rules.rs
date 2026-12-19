@@ -1714,7 +1714,7 @@ pub const RULES: &[RuleSpec] = &[
                 "git [-C <dir>] push <remote> (-d|--delete) <branch>...",
                 "git [-C <dir>] push <remote> :<branch>",
             ],
-            resolution: "Resolves `common_dir` and matches `branch:<common_dir>?remote=<remote>#refs/heads/<branch>`.",
+            resolution: "Resolves `common_dir` and matches `branch:<common_dir>#refs/heads/<branch>@<remote>=<url>`.",
             exclusions: &[
                 "`--dry-run` / `-n`",
                 "Failed commands",
@@ -1863,7 +1863,7 @@ pub const RULES: &[RuleSpec] = &[
         summary: "Record a tracked remote branch as `cleaned` after `gh api -X DELETE repos/<o>/<r>/git/refs/heads/<branch>` succeeds.",
         criteria: MatchingCriteria {
             patterns: &["gh api (-X|--method) DELETE repos/<owner>/<repo>/git/refs/heads/<branch>"],
-            resolution: "Matches `<owner>/<repo>` against local git remotes and resolves `branch:<common_dir>?remote=<r>#refs/heads/<branch>`.",
+            resolution: "Matches `<owner>/<repo>` against the local `origin` remote and resolves `branch:<common_dir>#refs/heads/<branch>@origin=<url>`.",
             exclusions: &[
                 "Non-DELETE calls",
                 "Non-`heads/` refs",
@@ -2319,6 +2319,17 @@ pub fn find_by_family_key(family: RuleFamily, key_or_code: &str) -> Option<&'sta
 #[must_use]
 pub fn find_rules_by_key(key: &str) -> Vec<&'static RuleSpec> {
     RULES.iter().filter(|r| r.config_key == key).collect()
+}
+
+/// Whether `name` collides with any built-in rule code or full ID globally,
+/// or with a built-in short `config_key` in `family`.
+#[must_use]
+pub fn collides_with_builtin_in_family(family: RuleFamily, name: &str) -> bool {
+    RULES.iter().any(|r| {
+        r.code.eq_ignore_ascii_case(name)
+            || r.id == name
+            || (r.family == family && r.config_key == name)
+    })
 }
 
 /// Whether `name` collides with any built-in rule code, full ID, or short config key.
