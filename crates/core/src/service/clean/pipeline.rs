@@ -351,33 +351,64 @@ impl Run<'_, '_> {
         }
     }
 
-    /// Brot-registered live peer `worktree` and `directory` objects for
-    /// Stage 6d / Step 10b `objects/info/alternates` borrower scanning (D-H).
+    /// Brot-registered live and held-quarantine peer `worktree` and `directory`
+    /// objects for Stage 6d / Step 10b `objects/info/alternates` borrower
+    /// scanning (D-H).
+    ///
+    /// A `Quarantined` `worktree` (archive mode) already removed its working
+    /// tree and does not archive gitignored nested repositories (D-B), so it is
+    /// skipped. A `Quarantined` `directory` retains its intact payload at
+    /// `quarantine_items.quarantine_path` until purged, so its held payload is
+    /// resolved and scanned (failing closed if missing/unreadable).
     pub(super) fn registered_peers(&self) -> Result<Vec<RegisteredPeer>, BrotError> {
-        let rows = store::read(self.svc.store, |r| r.objects(None))?;
-        let mut peers = Vec::new();
-        for row in rows {
-            if matches!(row.status, Status::Cleaned | Status::Gone) {
-                continue;
+        store::read(self.svc.store, |r| {
+            let rows = r.objects(None)?;
+            let mut peers = Vec::new();
+            for row in rows {
+                if matches!(row.status, Status::Cleaned | Status::Gone) {
+                    continue;
+                }
+                if !matches!(row.type_key.as_str(), "worktree" | "directory") {
+                    continue;
+                }
+                if row.status == Status::Quarantined && row.type_key == "worktree" {
+                    continue;
+                }
+                let Ok(fields) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(
+                    &row.locator_json,
+                ) else {
+                    continue;
+                };
+                let Some(path) = fields.get("path").map(PathBuf::from) else {
+                    continue;
+                };
+                if !path.is_absolute() {
+                    continue;
+                }
+                let repo = fields.get("repo").map(PathBuf::from);
+                if row.status == Status::Quarantined {
+                    let quarantine_path = r
+                        .live_quarantine_item(row.id)?
+                        .filter(|q| q.state == QuarantineState::Held)
+                        .map(|q| PathBuf::from(q.quarantine_path))
+                        .filter(|p| p.is_absolute());
+                    peers.push(RegisteredPeer {
+                        path,
+                        repo,
+                        quarantine_path,
+                        quarantined: true,
+                    });
+                } else {
+                    peers.push(RegisteredPeer {
+                        path,
+                        repo,
+                        quarantine_path: None,
+                        quarantined: false,
+                    });
+                }
             }
-            if !matches!(row.type_key.as_str(), "worktree" | "directory") {
-                continue;
-            }
-            let Ok(fields) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(
-                &row.locator_json,
-            ) else {
-                continue;
-            };
-            let Some(path) = fields.get("path").map(PathBuf::from) else {
-                continue;
-            };
-            if !path.is_absolute() {
-                continue;
-            }
-            let repo = fields.get("repo").map(PathBuf::from);
-            peers.push(RegisteredPeer { path, repo });
-        }
-        Ok(peers)
+            Ok(peers)
+        })
     }
 
     /// Every stage for object `id`. `Ok` carries a result that may still
@@ -1130,6 +1161,8 @@ impl Run<'_, '_> {
             effective_policy: self.req.config.clean.policy,
             stale_entry: p.stale_entry,
         });
+        view.nested_repositories
+            .clone_from(&p.view.nested_repositories);
         view.unused_overrides.clone_from(&p.view.unused_overrides);
         view.not_evaluated.clone_from(&p.view.not_evaluated);
         view.notes.clone_from(&p.view.notes);

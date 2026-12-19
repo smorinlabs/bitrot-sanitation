@@ -27,8 +27,18 @@ use crate::types::CheckPorts;
 /// Maximum `objects/info/alternates` file size brot reads before failing closed.
 const ALTERNATES_MAX: usize = 256 * 1024;
 
+/// Maximum `.git` gitfile size brot reads when resolving sibling git directories.
+const GIT_FILE_MAX: usize = 4096;
+
 /// Maximum directory depth when scanning a sibling peer for `objects/info/alternates`.
 const MAX_SCAN_DEPTH: usize = 64;
+
+fn is_absent(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
 
 /// Match a nested repository's relative path `rel` against lossless valid-UTF-8
 /// ignored entries from `git status --porcelain=v2 -z --ignored=matching`.
@@ -214,7 +224,8 @@ pub(crate) fn check_repo_hazards(
 pub(crate) struct AlternateEntry {
     /// Path to the `objects/info/alternates` file itself.
     pub alternates_file: PathBuf,
-    /// Resolved target object directory (normalized lexically).
+    /// Raw target object directory (preserving `..` components so symlink
+    /// resolution runs before lexical collapsing).
     pub target: PathBuf,
 }
 
@@ -222,7 +233,8 @@ pub(crate) struct AlternateEntry {
 /// `gitrepository-layout(5)`:
 /// - blank lines and `#` comment lines are skipped;
 /// - lines starting with `"` are parsed as Git C-quoted paths;
-/// - relative paths are resolved against `objects_dir`.
+/// - relative paths are joined onto `objects_dir` without collapsing `..` so
+///   callers resolve symlinks before lexical normalization.
 ///
 /// Fails closed with `Err(reason)` on malformed quotes, bad escapes, or
 /// non-UTF-8 bytes.
@@ -244,12 +256,12 @@ pub(crate) fn parse_alternates(bytes: &[u8], objects_dir: &Path) -> Result<Vec<P
             continue;
         }
         let p = Path::new(&decoded);
-        let resolved = if p.is_absolute() {
-            normalize(p)
+        let raw = if p.is_absolute() {
+            p.to_path_buf()
         } else {
-            normalize(&objects_dir.join(p))
+            objects_dir.join(p)
         };
-        out.push(resolved);
+        out.push(raw);
     }
     Ok(out)
 }
@@ -339,31 +351,40 @@ fn unescape_c_quoted(line: &[u8]) -> Result<String, String> {
 }
 
 /// Scan `peer_root` using `O_NOFOLLOW`, staying on one filesystem (`st_dev`),
-/// for every `objects/info/alternates` file, skipping `skip_ids` / `skip_path`
-/// and pruning Git-internal leaf subtrees (`objects/pack`, `objects/00..ff`,
-/// `.git/{refs,logs,hooks,rr-cache,branches,reftable}`).
+/// for every `objects/info/alternates` file, skipping `skip_ids` / `skip_path`,
+/// following `.git` gitfiles (`gitdir: ...`) to their effective Git directories
+/// (bounded by `visited` and `MAX_SCAN_DEPTH`), and pruning Git-internal leaf
+/// subtrees (`objects/pack`, `objects/00..ff`, `.git/{refs,logs,hooks,rr-cache,
+/// branches,reftable}`).
 ///
 /// Missing `peer_root` (`NotFound` / `NotADirectory`) returns `Ok(vec![])`.
-/// Any unreadable `peer_root`, unreadable `alternates` file, or malformed
-/// `alternates` entry returns `Err(reason)` so callers fail closed.
+/// Any unreadable `peer_root`, symlinked Git object storage, unreadable
+/// `alternates` file, or malformed `alternates` entry returns `Err(reason)` so
+/// callers fail closed.
 pub(crate) fn scan_alternates(
     at: &dyn FsAtPort,
+    fs: &dyn FsPort,
     peer_root: &Path,
     skip_ids: &[FileId],
     skip_path: Option<&Path>,
+) -> Result<Vec<AlternateEntry>, String> {
+    scan_alternates_inner(at, fs, peer_root, None, skip_ids, skip_path, false)
+}
+
+fn scan_alternates_inner(
+    at: &dyn FsAtPort,
+    fs: &dyn FsPort,
+    peer_root: &Path,
+    logical_root: Option<&Path>,
+    skip_ids: &[FileId],
+    skip_path: Option<&Path>,
+    force_in_git: bool,
 ) -> Result<Vec<AlternateEntry>, String> {
     let root_stat = match stat_path(at, peer_root) {
         Ok(Some(s)) if s.kind == FileKind::Dir => s,
         Ok(None) => return Ok(Vec::new()),
         Ok(Some(_)) => return Ok(Vec::new()),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(Vec::new());
-        }
+        Err(e) if is_absent(&e) => return Ok(Vec::new()),
         Err(e) => {
             return Err(format!("cannot stat sibling {} ({e})", peer_root.display()));
         }
@@ -373,29 +394,29 @@ pub(crate) fn scan_alternates(
     }
     let dir = match OpenDir::open(at, peer_root) {
         Ok(d) => d,
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(Vec::new());
-        }
+        Err(e) if is_absent(&e) => return Ok(Vec::new()),
         Err(e) => {
             return Err(format!("cannot open sibling {} ({e})", peer_root.display()));
         }
     };
     let mut entries = Vec::new();
-    let in_git = peer_root
-        .file_name()
-        .is_some_and(|n| n.as_encoded_bytes().eq_ignore_ascii_case(b".git"));
+    let mut visited = HashSet::new();
+    visited.insert(root_stat.id);
+    let in_git = force_in_git
+        || peer_root
+            .file_name()
+            .is_some_and(|n| n.as_encoded_bytes().eq_ignore_ascii_case(b".git"));
+    let logical = logical_root.unwrap_or(peer_root);
     scan_dir(
         at,
+        fs,
         &dir,
         peer_root,
+        logical,
         root_stat.id.dev,
         skip_ids,
         skip_path,
+        &mut visited,
         in_git,
         0,
         &mut entries,
@@ -403,17 +424,44 @@ pub(crate) fn scan_alternates(
     Ok(entries)
 }
 
+fn parse_gitfile_target(bytes: &[u8], file_path: &Path) -> Result<Option<PathBuf>, String> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        format!(
+            "{} contains non-UTF-8 bytes (failing closed)",
+            file_path.display()
+        )
+    })?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    let Some(rest) = trimmed.strip_prefix("gitdir:") else {
+        return Ok(None);
+    };
+    let target = rest.trim();
+    if target.is_empty() {
+        return Err(format!(
+            "{} has an empty gitdir target (failing closed)",
+            file_path.display()
+        ));
+    }
+    Ok(Some(PathBuf::from(target)))
+}
+
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal recursive scan helper threads walk bounds and skip filters directly"
+    reason = "internal recursive scan helper threads walk bounds, logical root, and cycle guard directly"
 )]
 fn scan_dir(
     at: &dyn FsAtPort,
+    fs: &dyn FsPort,
     dir: &OpenDir<'_>,
     path: &Path,
+    logical_path: &Path,
     root_dev: u64,
     skip_ids: &[FileId],
     skip_path: Option<&Path>,
+    visited: &mut HashSet<FileId>,
     in_git_dir: bool,
     depth: usize,
     out: &mut Vec<AlternateEntry>,
@@ -427,8 +475,9 @@ fn scan_dir(
     let names = at
         .list(dir.id())
         .map_err(|e| format!("cannot list {} ({e})", path.display()))?;
-    let looks_like_git_dir =
-        in_git_dir || (names.iter().any(|n| n == "HEAD") && names.iter().any(|n| n == "refs"));
+    let looks_like_git_dir = in_git_dir
+        || (names.iter().any(|n| n == "HEAD")
+            && (names.iter().any(|n| n == "refs") || names.iter().any(|n| n == "reftable")));
 
     for name in &names {
         let bytes = name.as_encoded_bytes();
@@ -447,40 +496,196 @@ fn scan_dir(
                 return Err(format!("cannot stat {} ({e})", path.join(name).display()));
             }
         };
+        let child_path = path.join(name);
+        let child_logical = logical_path.join(name);
+
+        // Safely inspect symlinked object storage (non-recursively) or fail
+        // closed when it cannot be verified: Git follows `objects` symlinks
+        // when reading loose/packed objects and `objects/info/alternates`.
+        if looks_like_git_dir && bytes == b"objects" {
+            if stat.kind == FileKind::Symlink {
+                read_symlinked_objects_alternates(at, fs, &child_path, &child_logical, out)?;
+                continue;
+            }
+            if stat.kind != FileKind::Dir || stat.id.dev != root_dev {
+                return Err(format!(
+                    "{} is not a same-filesystem directory (cannot inspect alternates safely)",
+                    child_path.display()
+                ));
+            }
+            if skip_ids.contains(&stat.id) || skip_path.is_some_and(|p| p == child_path) {
+                continue;
+            }
+            let child = match dir.open_at(name) {
+                Ok(c) => c,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(format!("cannot open {} ({e})", child_path.display()));
+                }
+            };
+            read_objects_alternates(at, fs, &child, &child_path, &child_logical, root_dev, out)?;
+            continue;
+        }
+
+        let is_dot_git = bytes.eq_ignore_ascii_case(b".git");
+        if is_dot_git && stat.kind == FileKind::Symlink {
+            return Err(format!(
+                "{} is a symlink (cannot inspect alternates safely)",
+                child_path.display()
+            ));
+        }
+        if is_dot_git && stat.kind == FileKind::File {
+            let file_bytes = at
+                .read_file_at(dir.id(), name, GIT_FILE_MAX + 1)
+                .map_err(|e| format!("cannot read {} ({e})", child_path.display()))?;
+            if file_bytes.len() > GIT_FILE_MAX {
+                return Err(format!(
+                    "{} exceeds the {} byte read limit (failing closed)",
+                    child_path.display(),
+                    GIT_FILE_MAX
+                ));
+            }
+            if let Some(target) = parse_gitfile_target(&file_bytes, &child_path)? {
+                let raw_gitdir = if target.is_absolute() {
+                    target.clone()
+                } else {
+                    path.join(&target)
+                };
+                let resolved_gitdir = match fs.realpath(&raw_gitdir) {
+                    Ok(real) => Some(real),
+                    Err(e) if is_absent(&e) => {
+                        if !target.is_absolute() && logical_path != path {
+                            let logical_raw = logical_path.join(&target);
+                            match fs.realpath(&logical_raw) {
+                                Ok(r) => Some(r),
+                                Err(e2) if is_absent(&e2) => {
+                                    match fs.realpath(&normalize(&logical_raw)) {
+                                        Ok(r) => Some(r),
+                                        Err(e3) if is_absent(&e3) => None,
+                                        Err(e3) => {
+                                            return Err(format!(
+                                                "cannot resolve gitdir {} from {} ({e3})",
+                                                logical_raw.display(),
+                                                child_path.display()
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(e2) => {
+                                    return Err(format!(
+                                        "cannot resolve gitdir {} from {} ({e2})",
+                                        logical_raw.display(),
+                                        child_path.display()
+                                    ));
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "cannot resolve gitdir {} from {} ({e})",
+                            raw_gitdir.display(),
+                            child_path.display()
+                        ));
+                    }
+                };
+                if let Some(real_gitdir) = resolved_gitdir {
+                    let gstat = match stat_path(at, &real_gitdir) {
+                        Ok(Some(s)) if s.kind == FileKind::Dir => s,
+                        Ok(None) => continue,
+                        Ok(Some(_)) => {
+                            return Err(format!(
+                                "gitdir {} referenced by {} is not a directory (failing closed)",
+                                real_gitdir.display(),
+                                child_path.display()
+                            ));
+                        }
+                        Err(e) if is_absent(&e) => continue,
+                        Err(e) => {
+                            return Err(format!(
+                                "cannot stat gitdir {} referenced by {} ({e})",
+                                real_gitdir.display(),
+                                child_path.display()
+                            ));
+                        }
+                    };
+                    if skip_ids.contains(&gstat.id)
+                        || skip_path.is_some_and(|p| p == real_gitdir)
+                        || !visited.insert(gstat.id)
+                    {
+                        continue;
+                    }
+                    let gdir = OpenDir::open(at, &real_gitdir).map_err(|e| {
+                        format!(
+                            "cannot open gitdir {} referenced by {} ({e})",
+                            real_gitdir.display(),
+                            child_path.display()
+                        )
+                    })?;
+                    // If `real_gitdir` lies inside a quarantined directory copy, map its
+                    // logical path back to the restored location so relative alternates
+                    // inside nested submodules still resolve accurately.
+                    let gitdir_logical = if logical_path != path
+                        && let Ok(rel) = real_gitdir.strip_prefix(path)
+                    {
+                        logical_path.join(rel)
+                    } else {
+                        real_gitdir.clone()
+                    };
+                    scan_dir(
+                        at,
+                        fs,
+                        &gdir,
+                        &real_gitdir,
+                        &gitdir_logical,
+                        gstat.id.dev,
+                        skip_ids,
+                        skip_path,
+                        visited,
+                        true,
+                        depth + 1,
+                        out,
+                    )?;
+                }
+            }
+            continue;
+        }
+
+        if is_dot_git && stat.kind == FileKind::Dir && stat.id.dev != root_dev {
+            return Err(format!(
+                "{} is on another filesystem (cannot inspect alternates safely)",
+                child_path.display()
+            ));
+        }
         if stat.kind != FileKind::Dir || stat.id.dev != root_dev {
             continue;
         }
-        let child_path = path.join(name);
-        if skip_ids.contains(&stat.id) || skip_path.is_some_and(|p| p == child_path) {
+        if skip_ids.contains(&stat.id)
+            || skip_path.is_some_and(|p| p == child_path)
+            || !visited.insert(stat.id)
+        {
             continue;
         }
         let child = match dir.open_at(name) {
             Ok(c) => c,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                continue;
-            }
+            Err(e) if is_absent(&e) => continue,
             Err(e) => {
                 return Err(format!("cannot open {} ({e})", child_path.display()));
             }
         };
-        if looks_like_git_dir && bytes == b"objects" {
-            read_objects_alternates(at, &child, &child_path, root_dev, out)?;
-            continue;
-        }
-        let child_in_git = bytes.eq_ignore_ascii_case(b".git");
         scan_dir(
             at,
+            fs,
             &child,
             &child_path,
+            &child_logical,
             root_dev,
             skip_ids,
             skip_path,
-            child_in_git,
+            visited,
+            is_dot_git,
             depth + 1,
             out,
         )?;
@@ -488,42 +693,147 @@ fn scan_dir(
     Ok(())
 }
 
+/// Inspect a symlinked `objects` entry inside a recognized Git directory
+/// without following arbitrary directory trees:
+/// - records the resolved target itself (so a direct symlink `objects -> <provider>/objects`
+///   is detected as a borrower), and
+/// - inspects the single `info/alternates` file under the resolved target;
+/// - fails closed if the target cannot be resolved/opened/read or is not a directory.
+fn read_symlinked_objects_alternates(
+    at: &dyn FsAtPort,
+    fs: &dyn FsPort,
+    objects_link: &Path,
+    logical_objects_path: &Path,
+    out: &mut Vec<AlternateEntry>,
+) -> Result<(), String> {
+    let real_objects = match fs.realpath(objects_link) {
+        Ok(r) => r,
+        Err(e) if is_absent(&e) => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "cannot resolve symlinked {} ({e})",
+                objects_link.display()
+            ));
+        }
+    };
+    let obj_stat = match stat_path(at, &real_objects) {
+        Ok(Some(s)) if s.kind == FileKind::Dir => s,
+        Ok(None) => return Ok(()),
+        Ok(Some(_)) => {
+            return Err(format!(
+                "symlinked {} target {} is not a directory (failing closed)",
+                objects_link.display(),
+                real_objects.display()
+            ));
+        }
+        Err(e) if is_absent(&e) => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "cannot stat symlinked {} target {} ({e})",
+                objects_link.display(),
+                real_objects.display()
+            ));
+        }
+    };
+    // Direct symlink into a provider's object store borrows its objects even
+    // without an `info/alternates` file.
+    out.push(AlternateEntry {
+        alternates_file: objects_link.to_path_buf(),
+        target: real_objects.clone(),
+    });
+    let obj_dir = OpenDir::open(at, &real_objects).map_err(|e| {
+        format!(
+            "cannot open symlinked {} target {} ({e})",
+            objects_link.display(),
+            real_objects.display()
+        )
+    })?;
+    read_objects_alternates(
+        at,
+        fs,
+        &obj_dir,
+        &real_objects,
+        logical_objects_path,
+        obj_stat.id.dev,
+        out,
+    )
+}
+
 fn read_objects_alternates(
     at: &dyn FsAtPort,
+    fs: &dyn FsPort,
     objects_dir: &OpenDir<'_>,
     objects_path: &Path,
+    logical_objects_path: &Path,
     root_dev: u64,
     out: &mut Vec<AlternateEntry>,
 ) -> Result<(), String> {
-    let info_stat = match at.stat_at(objects_dir.id(), OsStr::new("info")) {
-        Ok(Some(s)) if s.kind == FileKind::Dir && s.id.dev == root_dev => s,
-        Ok(None) | Ok(Some(_)) => return Ok(()),
-        Err(e) => {
+    let info_entry_path = objects_path.join("info");
+    let (info_dir, info_display_path) = match at.stat_at(objects_dir.id(), OsStr::new("info")) {
+        Ok(None) => return Ok(()),
+        Ok(Some(s)) if s.kind == FileKind::Dir && s.id.dev == root_dev => {
+            let d = match objects_dir.open_at(OsStr::new("info")) {
+                Ok(d) => d,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    return Err(format!("cannot open {} ({e})", info_entry_path.display()));
+                }
+            };
+            (d, info_entry_path)
+        }
+        Ok(Some(s)) if s.kind == FileKind::Symlink => {
+            // Git follows a symlinked `objects/info` directory when reading
+            // `alternates`: resolve and inspect that single directory without
+            // recursing, failing closed if it cannot be verified safely.
+            let real_info = match fs.realpath(&info_entry_path) {
+                Ok(r) => r,
+                Err(e) if is_absent(&e) => return Ok(()),
+                Err(e) => {
+                    return Err(format!(
+                        "cannot resolve symlinked {} ({e})",
+                        info_entry_path.display()
+                    ));
+                }
+            };
+            match stat_path(at, &real_info) {
+                Ok(Some(rs)) if rs.kind == FileKind::Dir => {}
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) => {
+                    return Err(format!(
+                        "symlinked {} target {} is not a directory (failing closed)",
+                        info_entry_path.display(),
+                        real_info.display()
+                    ));
+                }
+                Err(e) if is_absent(&e) => return Ok(()),
+                Err(e) => {
+                    return Err(format!(
+                        "cannot stat symlinked {} target {} ({e})",
+                        info_entry_path.display(),
+                        real_info.display()
+                    ));
+                }
+            }
+            let d = OpenDir::open(at, &real_info).map_err(|e| {
+                format!(
+                    "cannot open symlinked {} target {} ({e})",
+                    info_entry_path.display(),
+                    real_info.display()
+                )
+            })?;
+            (d, info_entry_path)
+        }
+        Ok(Some(_)) => {
             return Err(format!(
-                "cannot stat {} ({e})",
-                objects_path.join("info").display()
+                "{} is not a same-filesystem directory (failing closed)",
+                info_entry_path.display()
             ));
         }
-    };
-    let _ = info_stat;
-    let info_dir = match objects_dir.open_at(OsStr::new("info")) {
-        Ok(d) => d,
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(());
-        }
         Err(e) => {
-            return Err(format!(
-                "cannot open {} ({e})",
-                objects_path.join("info").display()
-            ));
+            return Err(format!("cannot stat {} ({e})", info_entry_path.display()));
         }
     };
-    let alt_path = objects_path.join("info").join("alternates");
+    let alt_path = info_display_path.join("alternates");
     match at.stat_at(info_dir.id(), OsStr::new("alternates")) {
         Ok(None) => Ok(()),
         Ok(Some(s)) if s.kind == FileKind::File => {
@@ -537,8 +847,17 @@ fn read_objects_alternates(
                     ALTERNATES_MAX
                 ));
             }
-            let targets = parse_alternates(&bytes, objects_path)
+            let mut targets = parse_alternates(&bytes, logical_objects_path)
                 .map_err(|why| format!("{}: {why}", alt_path.display()))?;
+            if logical_objects_path != objects_path {
+                for phys in parse_alternates(&bytes, objects_path)
+                    .map_err(|why| format!("{}: {why}", alt_path.display()))?
+                {
+                    if !targets.contains(&phys) {
+                        targets.push(phys);
+                    }
+                }
+            }
             for target in targets {
                 out.push(AlternateEntry {
                     alternates_file: alt_path.clone(),
@@ -606,23 +925,49 @@ impl ProviderTarget {
         }
     }
 
-    fn matches(&self, target: &Path, fs: &dyn FsPort, at: &dyn FsAtPort) -> bool {
-        let tk = key(target);
-        if self.keys.iter().any(|pk| tk.starts_with(pk)) {
-            return true;
-        }
-        if let Ok(real) = fs.realpath(target) {
-            let rk = key(&real);
-            if self.keys.iter().any(|pk| rk.starts_with(pk)) {
-                return true;
+    /// Resolve `target` (preserving `..` before symlink resolution) and test
+    /// whether it points into this provider. Fails closed (`Err`) when
+    /// resolution fails for any reason other than `NotFound`/`NotADirectory`,
+    /// or when a `..` component cannot be resolved against the filesystem on a
+    /// non-quarantined path.
+    fn matches(&self, target: &Path, fs: &dyn FsPort, at: &dyn FsAtPort) -> Result<bool, String> {
+        match fs.realpath(target) {
+            Ok(real) => {
+                let rk = key(&real);
+                if self.keys.iter().any(|pk| rk.starts_with(pk)) {
+                    return Ok(true);
+                }
+                if let Ok(Some(id)) = dir_identity(at, &real)
+                    && self.ids.contains(&id)
+                {
+                    return Ok(true);
+                }
+                Ok(false)
             }
+            Err(e) if is_absent(&e) => {
+                let norm = normalize(target);
+                let tk = key(&norm);
+                if self.keys.iter().any(|pk| tk.starts_with(pk)) {
+                    return Ok(true);
+                }
+                if let Ok(real_norm) = fs.realpath(&norm) {
+                    let rk = key(&real_norm);
+                    if self.keys.iter().any(|pk| rk.starts_with(pk)) {
+                        return Ok(true);
+                    }
+                    if let Ok(Some(id)) = dir_identity(at, &real_norm)
+                        && self.ids.contains(&id)
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Err(e) => Err(format!(
+                "cannot resolve alternate target {} ({e})",
+                target.display()
+            )),
         }
-        if let Ok(Some(id)) = dir_identity(at, target)
-            && self.ids.contains(&id)
-        {
-            return true;
-        }
-        false
     }
 }
 
@@ -642,13 +987,127 @@ pub(crate) struct BorrowerHit {
 /// A brot-registered peer path that may borrow objects from a candidate repo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RegisteredPeer {
-    /// Canonical path of the peer worktree or directory.
+    /// Canonical original locator path of the peer worktree or directory.
     pub path: PathBuf,
     /// Common git directory when this peer is a `worktree` object.
     pub repo: Option<PathBuf>,
+    /// Held quarantine payload path when this peer is a `Quarantined`
+    /// `directory` object.
+    pub quarantine_path: Option<PathBuf>,
+    /// Whether this peer is a `Quarantined` `directory` object (missing or
+    /// unreadable payload fails closed).
+    pub quarantined: bool,
 }
 
-/// Check sibling worktrees (from `git worktree list` and `registered_peers`) for
+struct PeerTarget {
+    display_path: PathBuf,
+    scan_path: PathBuf,
+    logical_root: Option<PathBuf>,
+    quarantined: bool,
+}
+
+fn read_self_worktree_entry_id(
+    at: &dyn FsAtPort,
+    fs: &dyn FsPort,
+    root_norm: &Path,
+) -> Option<FileId> {
+    let dir = OpenDir::open(at, root_norm).ok()?;
+    let stat = at.stat_at(dir.id(), OsStr::new(".git")).ok()??;
+    if stat.kind != FileKind::File {
+        return None;
+    }
+    let bytes = at
+        .read_file_at(dir.id(), OsStr::new(".git"), GIT_FILE_MAX + 1)
+        .ok()?;
+    if bytes.len() > GIT_FILE_MAX {
+        return None;
+    }
+    let target = parse_gitfile_target(&bytes, &root_norm.join(".git")).ok()??;
+    let raw = if target.is_absolute() {
+        target
+    } else {
+        root_norm.join(target)
+    };
+    let real = fs.realpath(&raw).ok()?;
+    dir_identity(at, &real).ok().flatten()
+}
+
+fn read_worktree_entry_gitdir(
+    at: &dyn FsAtPort,
+    fs: &dyn FsPort,
+    entry_dir: &OpenDir<'_>,
+    entry_path: &Path,
+) -> Option<PathBuf> {
+    let bytes = at
+        .read_file_at(entry_dir.id(), OsStr::new("gitdir"), GIT_FILE_MAX)
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.strip_suffix("/.git").unwrap_or(trimmed);
+    let p = Path::new(stripped);
+    if p.is_absolute() {
+        Some(p.to_path_buf())
+    } else {
+        let joined = entry_path.join(p);
+        Some(fs.realpath(&joined).unwrap_or_else(|_| normalize(&joined)))
+    }
+}
+
+fn record_alt_matches(
+    ports: &CheckPorts<'_>,
+    alts: &[AlternateEntry],
+    providers: &[ProviderTarget],
+    borrower: &Path,
+    detail_suffix: &str,
+    assumed: bool,
+    hits: &mut Vec<BorrowerHit>,
+) {
+    let fs = ports.local.fs;
+    let at = ports.at;
+    for alt in alts {
+        for prov in providers {
+            match prov.matches(&alt.target, fs, at) {
+                Ok(true) => {
+                    let detail = if detail_suffix.is_empty() {
+                        alt.alternates_file.display().to_string()
+                    } else {
+                        format!("{}{detail_suffix}", alt.alternates_file.display())
+                    };
+                    let hit = BorrowerHit {
+                        provider: prov.repo_root.clone(),
+                        borrower: borrower.to_path_buf(),
+                        detail,
+                        assumed_in_dry_run: assumed,
+                    };
+                    if !hits.contains(&hit) {
+                        hits.push(hit);
+                    }
+                }
+                Ok(false) => {}
+                Err(why) => {
+                    if !assumed {
+                        let hit = BorrowerHit {
+                            provider: prov.repo_root.clone(),
+                            borrower: borrower.to_path_buf(),
+                            detail: format!("{}: {why}", alt.alternates_file.display()),
+                            assumed_in_dry_run: false,
+                        };
+                        if !hits.contains(&hit) {
+                            hits.push(hit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Check sibling worktrees (from `git worktree list`, the outer common Git
+/// directory including its `modules/` and sibling `worktrees/`, and
+/// `registered_peers` including held quarantined sibling directories) for
 /// `objects/info/alternates` pointing into any `providers`.
 ///
 /// `dry_run_assumed_removed` MUST be empty on every real run and in Step 10b;
@@ -668,30 +1127,93 @@ pub(crate) fn check_external_borrowers(
     let fs = ports.local.fs;
     let at = ports.at;
     let self_norm = normalize(root_path);
+    let self_real = fs.realpath(&self_norm).ok();
     let self_id = dir_identity(at, &self_norm).ok().flatten();
+    let self_entry_id = read_self_worktree_entry_id(at, fs, &self_norm);
+
     let mut skip_ids = Vec::new();
     if let Some(id) = self_id {
         skip_ids.push(id);
     }
+    if let Some(id) = self_entry_id
+        && !skip_ids.contains(&id)
+    {
+        skip_ids.push(id);
+    }
 
-    let mut peers: Vec<PathBuf> = Vec::new();
-    let mut seen_keys: HashSet<Key> = HashSet::new();
-    let mut seen_ids: HashSet<FileId> = HashSet::new();
-    let mut push_peer = |p: PathBuf| {
-        let norm = normalize(&p);
-        let k = key(&norm);
-        if k == key(&self_norm) {
-            return;
+    let is_self_path = |p: &Path, pid: Option<FileId>, preal: Option<&Path>| -> bool {
+        if let (Some(sid), Some(id)) = (self_id, pid) {
+            return sid == id;
         }
-        let pid = dir_identity(at, &norm).ok().flatten();
-        if let Some(id) = pid
-            && (self_id == Some(id) || !seen_ids.insert(id))
+        p == self_norm || preal.is_some_and(|r| self_real.as_deref() == Some(r))
+    };
+
+    // Exact canonical paths and verified FileIds for dry-run assumed-removed
+    // peers: lifting a refusal must never ignore case (design §9.1).
+    let assumed_paths: Vec<PathBuf> = dry_run_assumed_removed
+        .iter()
+        .flat_map(|p| {
+            let n = normalize(p);
+            let mut ps = vec![n.clone()];
+            if let Ok(r) = fs.realpath(&n)
+                && !ps.contains(&r)
+            {
+                ps.push(r);
+            }
+            ps
+        })
+        .collect();
+    let assumed_ids: Vec<FileId> = dry_run_assumed_removed
+        .iter()
+        .filter_map(|p| dir_identity(at, p).ok().flatten())
+        .collect();
+    let is_assumed_removed = |peer: &Path| -> bool {
+        if dry_run_assumed_removed.is_empty() {
+            return false;
+        }
+        if let Ok(Some(id)) = dir_identity(at, peer)
+            && assumed_ids.contains(&id)
         {
+            return true;
+        }
+        let norm = normalize(peer);
+        if assumed_paths.contains(&norm) {
+            return true;
+        }
+        fs.realpath(&norm)
+            .ok()
+            .is_some_and(|r| assumed_paths.contains(&r))
+    };
+
+    let mut peers: Vec<PeerTarget> = Vec::new();
+    let mut seen_ids: HashSet<FileId> = HashSet::new();
+    let mut seen_exact_paths: HashSet<PathBuf> = HashSet::new();
+    let push_live_peer = |p: PathBuf,
+                          peers: &mut Vec<PeerTarget>,
+                          seen_ids: &mut HashSet<FileId>,
+                          seen_exact_paths: &mut HashSet<PathBuf>| {
+        let norm = normalize(&p);
+        let real = fs.realpath(&norm).ok();
+        let pid = dir_identity(at, &norm).ok().flatten();
+        if is_self_path(&norm, pid, real.as_deref()) {
             return;
         }
-        if seen_keys.insert(k) {
-            peers.push(norm);
+        if let Some(id) = pid {
+            if !seen_ids.insert(id) {
+                return;
+            }
+        } else {
+            let exact = real.unwrap_or_else(|| norm.clone());
+            if !seen_exact_paths.insert(exact) {
+                return;
+            }
         }
+        peers.push(PeerTarget {
+            display_path: norm.clone(),
+            scan_path: norm,
+            logical_root: None,
+            quarantined: false,
+        });
     };
 
     let mut hits = Vec::new();
@@ -701,7 +1223,7 @@ pub(crate) fn check_external_borrowers(
                 for l in list {
                     let p = PathBuf::from(l.path);
                     if p.is_absolute() {
-                        push_peer(p);
+                        push_live_peer(p, &mut peers, &mut seen_ids, &mut seen_exact_paths);
                     }
                 }
             }
@@ -717,45 +1239,330 @@ pub(crate) fn check_external_borrowers(
                 return hits;
             }
         }
-        // Also check the outer common git directory itself for an alternates file.
+
+        // Inspect the outer common git directory: its own `objects/`, its
+        // primary-checkout `modules/`, and every sibling worktree's
+        // administrative entry under `worktrees/` (excluding `self`'s own entry).
         let common_norm = normalize(common);
-        if key(&common_norm) != key(&self_norm)
+        let common_real = fs.realpath(&common_norm).ok();
+        let common_id = dir_identity(at, &common_norm).ok().flatten();
+        if !is_self_path(&common_norm, common_id, common_real.as_deref())
             && !self_norm.starts_with(&common_norm)
-            && let Ok(open_common) = OpenDir::open(at, &common_norm)
-            && let Ok(Some(obj_stat)) = at.stat_at(open_common.id(), OsStr::new("objects"))
-            && obj_stat.kind == FileKind::Dir
-            && let Ok(obj_dir) = open_common.open_at(OsStr::new("objects"))
         {
-            let mut common_alts = Vec::new();
-            match read_objects_alternates(
-                at,
-                &obj_dir,
-                &common_norm.join("objects"),
-                obj_stat.id.dev,
-                &mut common_alts,
-            ) {
-                Ok(()) => {
-                    for alt in common_alts {
-                        for prov in providers {
-                            if prov.matches(&alt.target, fs, at) {
-                                hits.push(BorrowerHit {
-                                    provider: prov.repo_root.clone(),
+            match OpenDir::open(at, &common_norm) {
+                Ok(open_common) => {
+                    let common_dev = at.stat_dir(open_common.id()).map(|s| s.id.dev);
+                    match common_dev {
+                        Ok(cdev) => {
+                            // 1. `<common>/objects/info/alternates` (safely verify symlinked objects,
+                            //    failing closed if uninspectable or borrowing).
+                            let common_obj_path = common_norm.join("objects");
+                            match at.stat_at(open_common.id(), OsStr::new("objects")) {
+                                Ok(None) => {}
+                                Ok(Some(s)) if s.kind == FileKind::Symlink => {
+                                    let mut common_alts = Vec::new();
+                                    match read_symlinked_objects_alternates(
+                                        at,
+                                        fs,
+                                        &common_obj_path,
+                                        &common_obj_path,
+                                        &mut common_alts,
+                                    ) {
+                                        Ok(()) => record_alt_matches(
+                                            ports,
+                                            &common_alts,
+                                            providers,
+                                            &common_norm,
+                                            "",
+                                            false,
+                                            &mut hits,
+                                        ),
+                                        Err(why) => hits.push(BorrowerHit {
+                                            provider: providers[0].repo_root.clone(),
+                                            borrower: common_norm.clone(),
+                                            detail: why,
+                                            assumed_in_dry_run: false,
+                                        }),
+                                    }
+                                }
+                                Ok(Some(s)) if s.kind == FileKind::Dir && s.id.dev == cdev => {
+                                    match open_common.open_at(OsStr::new("objects")) {
+                                        Ok(obj_dir) => {
+                                            let mut common_alts = Vec::new();
+                                            match read_objects_alternates(
+                                                at,
+                                                fs,
+                                                &obj_dir,
+                                                &common_obj_path,
+                                                &common_obj_path,
+                                                cdev,
+                                                &mut common_alts,
+                                            ) {
+                                                Ok(()) => record_alt_matches(
+                                                    ports,
+                                                    &common_alts,
+                                                    providers,
+                                                    &common_norm,
+                                                    "",
+                                                    false,
+                                                    &mut hits,
+                                                ),
+                                                Err(why) => hits.push(BorrowerHit {
+                                                    provider: providers[0].repo_root.clone(),
+                                                    borrower: common_norm.clone(),
+                                                    detail: why,
+                                                    assumed_in_dry_run: false,
+                                                }),
+                                            }
+                                        }
+                                        Err(e) => hits.push(BorrowerHit {
+                                            provider: providers[0].repo_root.clone(),
+                                            borrower: common_norm.clone(),
+                                            detail: format!(
+                                                "cannot open {} ({e})",
+                                                common_obj_path.display()
+                                            ),
+                                            assumed_in_dry_run: false,
+                                        }),
+                                    }
+                                }
+                                Ok(Some(_)) => hits.push(BorrowerHit {
+                                    provider: providers[0].repo_root.clone(),
                                     borrower: common_norm.clone(),
-                                    detail: alt.alternates_file.display().to_string(),
+                                    detail: format!(
+                                        "{} is not a same-filesystem directory (cannot inspect alternates safely)",
+                                        common_obj_path.display()
+                                    ),
                                     assumed_in_dry_run: false,
-                                });
+                                }),
+                                Err(e) => hits.push(BorrowerHit {
+                                    provider: providers[0].repo_root.clone(),
+                                    borrower: common_norm.clone(),
+                                    detail: format!(
+                                        "cannot stat {} ({e})",
+                                        common_obj_path.display()
+                                    ),
+                                    assumed_in_dry_run: false,
+                                }),
+                            }
+
+                            // 2. `<common>/modules/` (primary-checkout submodules).
+                            let modules_path = common_norm.join("modules");
+                            match at.stat_at(open_common.id(), OsStr::new("modules")) {
+                                Ok(None) => {}
+                                Ok(Some(s)) if s.kind == FileKind::Dir && s.id.dev == cdev => {
+                                    match scan_alternates_inner(
+                                        at,
+                                        fs,
+                                        &modules_path,
+                                        None,
+                                        &skip_ids,
+                                        Some(&self_norm),
+                                        false,
+                                    ) {
+                                        Ok(alts) => record_alt_matches(
+                                            ports,
+                                            &alts,
+                                            providers,
+                                            &common_norm,
+                                            "",
+                                            false,
+                                            &mut hits,
+                                        ),
+                                        Err(why) => hits.push(BorrowerHit {
+                                            provider: providers[0].repo_root.clone(),
+                                            borrower: common_norm.clone(),
+                                            detail: why,
+                                            assumed_in_dry_run: false,
+                                        }),
+                                    }
+                                }
+                                Ok(Some(_)) => hits.push(BorrowerHit {
+                                    provider: providers[0].repo_root.clone(),
+                                    borrower: common_norm.clone(),
+                                    detail: format!(
+                                        "{} is not a same-filesystem directory (failing closed)",
+                                        modules_path.display()
+                                    ),
+                                    assumed_in_dry_run: false,
+                                }),
+                                Err(e) => hits.push(BorrowerHit {
+                                    provider: providers[0].repo_root.clone(),
+                                    borrower: common_norm.clone(),
+                                    detail: format!("cannot stat {} ({e})", modules_path.display()),
+                                    assumed_in_dry_run: false,
+                                }),
+                            }
+
+                            // 3. `<common>/worktrees/<entry>/` (sibling linked-worktree
+                            //    submodules, excluding `self`'s own entry).
+                            let wts_path = common_norm.join("worktrees");
+                            match at.stat_at(open_common.id(), OsStr::new("worktrees")) {
+                                Ok(None) => {}
+                                Ok(Some(s)) if s.kind == FileKind::Dir && s.id.dev == cdev => {
+                                    match open_common.open_at(OsStr::new("worktrees")) {
+                                        Ok(wts_dir) => match at.list(wts_dir.id()) {
+                                            Ok(entry_names) => {
+                                                for name in entry_names {
+                                                    let entry_path = wts_path.join(&name);
+                                                    let estat = match at
+                                                        .stat_at(wts_dir.id(), &name)
+                                                    {
+                                                        Ok(Some(s)) if s.kind == FileKind::Dir => s,
+                                                        Ok(None) => continue,
+                                                        Ok(Some(_)) => {
+                                                            hits.push(BorrowerHit {
+                                                                provider: providers[0]
+                                                                    .repo_root
+                                                                    .clone(),
+                                                                borrower: entry_path,
+                                                                detail: "worktree admin entry is not a directory (failing closed)".to_owned(),
+                                                                assumed_in_dry_run: false,
+                                                            });
+                                                            continue;
+                                                        }
+                                                        Err(e) => {
+                                                            hits.push(BorrowerHit {
+                                                                provider: providers[0]
+                                                                    .repo_root
+                                                                    .clone(),
+                                                                borrower: entry_path.clone(),
+                                                                detail: format!(
+                                                                    "cannot stat {} ({e})",
+                                                                    entry_path.display()
+                                                                ),
+                                                                assumed_in_dry_run: false,
+                                                            });
+                                                            continue;
+                                                        }
+                                                    };
+                                                    if skip_ids.contains(&estat.id) {
+                                                        continue;
+                                                    }
+                                                    let entry_wt =
+                                                        wts_dir.open_at(&name).ok().and_then(|d| {
+                                                            read_worktree_entry_gitdir(
+                                                                at,
+                                                                fs,
+                                                                &d,
+                                                                &entry_path,
+                                                            )
+                                                        });
+                                                    if let Some(wt_p) = &entry_wt {
+                                                        let wt_norm = normalize(wt_p);
+                                                        let wt_real = fs.realpath(&wt_norm).ok();
+                                                        let wt_id = dir_identity(at, &wt_norm)
+                                                            .ok()
+                                                            .flatten();
+                                                        if is_self_path(
+                                                            &wt_norm,
+                                                            wt_id,
+                                                            wt_real.as_deref(),
+                                                        ) {
+                                                            skip_ids.push(estat.id);
+                                                            continue;
+                                                        }
+                                                    }
+                                                    let borrower_label = entry_wt
+                                                        .as_deref()
+                                                        .map(normalize)
+                                                        .unwrap_or_else(|| entry_path.clone());
+                                                    let assumed = entry_wt
+                                                        .as_deref()
+                                                        .is_some_and(&is_assumed_removed);
+                                                    match scan_alternates_inner(
+                                                        at,
+                                                        fs,
+                                                        &entry_path,
+                                                        None,
+                                                        &skip_ids,
+                                                        Some(&self_norm),
+                                                        false,
+                                                    ) {
+                                                        Ok(alts) => record_alt_matches(
+                                                            ports,
+                                                            &alts,
+                                                            providers,
+                                                            &borrower_label,
+                                                            "",
+                                                            assumed,
+                                                            &mut hits,
+                                                        ),
+                                                        Err(why) => {
+                                                            if !assumed {
+                                                                hits.push(BorrowerHit {
+                                                                    provider: providers[0]
+                                                                        .repo_root
+                                                                        .clone(),
+                                                                    borrower: borrower_label,
+                                                                    detail: why,
+                                                                    assumed_in_dry_run: false,
+                                                                });
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => hits.push(BorrowerHit {
+                                                provider: providers[0].repo_root.clone(),
+                                                borrower: common_norm.clone(),
+                                                detail: format!(
+                                                    "cannot list {} ({e})",
+                                                    wts_path.display()
+                                                ),
+                                                assumed_in_dry_run: false,
+                                            }),
+                                        },
+                                        Err(e) => hits.push(BorrowerHit {
+                                            provider: providers[0].repo_root.clone(),
+                                            borrower: common_norm.clone(),
+                                            detail: format!(
+                                                "cannot open {} ({e})",
+                                                wts_path.display()
+                                            ),
+                                            assumed_in_dry_run: false,
+                                        }),
+                                    }
+                                }
+                                Ok(Some(_)) => hits.push(BorrowerHit {
+                                    provider: providers[0].repo_root.clone(),
+                                    borrower: common_norm.clone(),
+                                    detail: format!(
+                                        "{} is not a same-filesystem directory (failing closed)",
+                                        wts_path.display()
+                                    ),
+                                    assumed_in_dry_run: false,
+                                }),
+                                Err(e) => hits.push(BorrowerHit {
+                                    provider: providers[0].repo_root.clone(),
+                                    borrower: common_norm.clone(),
+                                    detail: format!("cannot stat {} ({e})", wts_path.display()),
+                                    assumed_in_dry_run: false,
+                                }),
                             }
                         }
+                        Err(e) => hits.push(BorrowerHit {
+                            provider: providers[0].repo_root.clone(),
+                            borrower: common_norm.clone(),
+                            detail: format!("cannot stat {} ({e})", common_norm.display()),
+                            assumed_in_dry_run: false,
+                        }),
+                    }
+                    // Already inspected `common_norm` directly with self-exclusion
+                    // and per-worktree attribution; skip it during peer walks.
+                    if let Some(cid) = common_id
+                        && !skip_ids.contains(&cid)
+                    {
+                        skip_ids.push(cid);
                     }
                 }
-                Err(why) => {
-                    hits.push(BorrowerHit {
-                        provider: providers[0].repo_root.clone(),
-                        borrower: common_norm.clone(),
-                        detail: why,
-                        assumed_in_dry_run: false,
-                    });
-                }
+                Err(e) if is_absent(&e) => {}
+                Err(e) => hits.push(BorrowerHit {
+                    provider: providers[0].repo_root.clone(),
+                    borrower: common_norm,
+                    detail: format!("cannot open outer git common directory ({e})"),
+                    assumed_in_dry_run: false,
+                }),
             }
         }
     }
@@ -772,6 +1579,11 @@ pub(crate) fn check_external_borrowers(
     });
     let self_parent = self_norm.parent().map(key);
     for rp in registered_peers {
+        let same_parent = rp
+            .path
+            .parent()
+            .map(|p| key(&normalize(p)))
+            .is_some_and(|pk| self_parent.as_ref() == Some(&pk));
         let relevant = match (&rp.repo, outer_common) {
             (Some(repo), Some(_)) => {
                 let rk = key(&normalize(repo));
@@ -781,81 +1593,119 @@ pub(crate) fn check_external_borrowers(
                         .ok()
                         .is_some_and(|r| common_keys.contains(&key(&r)))
             }
-            (_, None) => rp
-                .path
-                .parent()
-                .map(|p| key(&normalize(p)))
-                .is_some_and(|pk| self_parent.as_ref() == Some(&pk)),
-            _ => false,
+            (_, None) => same_parent,
+            (None, Some(_)) => same_parent,
         };
-        if relevant {
-            push_peer(rp.path.clone());
+        if !relevant {
+            continue;
+        }
+        if rp.quarantined {
+            let orig_norm = normalize(&rp.path);
+            let orig_real = fs.realpath(&orig_norm).ok();
+            let orig_id = dir_identity(at, &orig_norm).ok().flatten();
+            if is_self_path(&orig_norm, orig_id, orig_real.as_deref()) {
+                continue;
+            }
+            let Some(qpath) = &rp.quarantine_path else {
+                hits.push(BorrowerHit {
+                    provider: providers[0].repo_root.clone(),
+                    borrower: orig_norm,
+                    detail: "quarantined peer has no held quarantine payload (failing closed)"
+                        .to_owned(),
+                    assumed_in_dry_run: false,
+                });
+                continue;
+            };
+            let qnorm = normalize(qpath);
+            let qid = match stat_path(at, &qnorm) {
+                Ok(Some(s)) if s.kind == FileKind::Dir => s.id,
+                Ok(None) => {
+                    hits.push(BorrowerHit {
+                        provider: providers[0].repo_root.clone(),
+                        borrower: orig_norm,
+                        detail: format!(
+                            "quarantined peer payload {} is missing (failing closed)",
+                            qnorm.display()
+                        ),
+                        assumed_in_dry_run: false,
+                    });
+                    continue;
+                }
+                Ok(Some(_)) => {
+                    hits.push(BorrowerHit {
+                        provider: providers[0].repo_root.clone(),
+                        borrower: orig_norm,
+                        detail: format!(
+                            "quarantined peer payload {} is not a directory (failing closed)",
+                            qnorm.display()
+                        ),
+                        assumed_in_dry_run: false,
+                    });
+                    continue;
+                }
+                Err(e) => {
+                    hits.push(BorrowerHit {
+                        provider: providers[0].repo_root.clone(),
+                        borrower: orig_norm,
+                        detail: format!(
+                            "cannot stat quarantined peer payload {} ({e})",
+                            qnorm.display()
+                        ),
+                        assumed_in_dry_run: false,
+                    });
+                    continue;
+                }
+            };
+            if self_id == Some(qid) || !seen_ids.insert(qid) {
+                continue;
+            }
+            peers.push(PeerTarget {
+                display_path: orig_norm.clone(),
+                scan_path: qnorm,
+                logical_root: Some(orig_norm),
+                quarantined: true,
+            });
+        } else {
+            push_live_peer(
+                rp.path.clone(),
+                &mut peers,
+                &mut seen_ids,
+                &mut seen_exact_paths,
+            );
         }
     }
 
-    let assumed_keys: Vec<Key> = dry_run_assumed_removed
-        .iter()
-        .flat_map(|p| {
-            let n = normalize(p);
-            let mut ks = vec![key(&n)];
-            if let Ok(r) = fs.realpath(&n) {
-                let rk = key(&r);
-                if !ks.contains(&rk) {
-                    ks.push(rk);
-                }
-            }
-            ks
-        })
-        .collect();
-    let assumed_ids: Vec<FileId> = dry_run_assumed_removed
-        .iter()
-        .filter_map(|p| dir_identity(at, p).ok().flatten())
-        .collect();
-    let is_assumed_removed = |peer: &Path| -> bool {
-        if dry_run_assumed_removed.is_empty() {
-            return false;
-        }
-        let pk = key(peer);
-        if assumed_keys.contains(&pk) {
-            return true;
-        }
-        if let Ok(r) = fs.realpath(peer)
-            && assumed_keys.contains(&key(&r))
-        {
-            return true;
-        }
-        dir_identity(at, peer)
-            .ok()
-            .flatten()
-            .is_some_and(|id| assumed_ids.contains(&id))
-    };
-
     for peer in peers {
-        let assumed = is_assumed_removed(&peer);
-        match scan_alternates(at, &peer, &skip_ids, Some(&self_norm)) {
-            Ok(alts) => {
-                for alt in alts {
-                    for prov in providers {
-                        if prov.matches(&alt.target, fs, at) {
-                            let hit = BorrowerHit {
-                                provider: prov.repo_root.clone(),
-                                borrower: peer.clone(),
-                                detail: alt.alternates_file.display().to_string(),
-                                assumed_in_dry_run: assumed,
-                            };
-                            if !hits.contains(&hit) {
-                                hits.push(hit);
-                            }
-                        }
-                    }
-                }
-            }
+        let assumed = !peer.quarantined && is_assumed_removed(&peer.display_path);
+        let suffix = if peer.quarantined {
+            " (held in quarantine)"
+        } else {
+            ""
+        };
+        match scan_alternates_inner(
+            at,
+            fs,
+            &peer.scan_path,
+            peer.logical_root.as_deref(),
+            &skip_ids,
+            Some(&self_norm),
+            false,
+        ) {
+            Ok(alts) => record_alt_matches(
+                ports,
+                &alts,
+                providers,
+                &peer.display_path,
+                suffix,
+                assumed,
+                &mut hits,
+            ),
             Err(why) => {
                 // Fail closed if a surviving sibling cannot be inspected.
                 if !assumed {
                     hits.push(BorrowerHit {
                         provider: providers[0].repo_root.clone(),
-                        borrower: peer.clone(),
+                        borrower: peer.display_path,
                         detail: why,
                         assumed_in_dry_run: false,
                     });
@@ -936,20 +1786,32 @@ pub(crate) fn batch_worktree_order(
 
     let mut edges = Vec::new();
     for (b_idx, b_path, _, _) in &live {
-        let Ok(alts) = scan_alternates(at, b_path, &[], None) else {
+        let Ok(alts) = scan_alternates(at, fs, b_path, &[], None) else {
             continue;
         };
         for alt in &alts {
-            let tk = key(&alt.target);
-            let real_tk = fs.realpath(&alt.target).ok().map(|r| key(&r));
-            let target_id = dir_identity(at, &alt.target).ok().flatten();
+            let resolved_target = match fs.realpath(&alt.target) {
+                Ok(real) => (Some(key(&real)), dir_identity(at, &real).ok().flatten()),
+                Err(e) if is_absent(&e) => {
+                    let norm = normalize(&alt.target);
+                    let rk = fs.realpath(&norm).ok();
+                    let k = rk.as_deref().map_or_else(|| key(&norm), key);
+                    let id = dir_identity(at, rk.as_deref().unwrap_or(&norm))
+                        .ok()
+                        .flatten();
+                    (Some(k), id)
+                }
+                Err(_) => (None, None),
+            };
+            let (target_key, target_id) = resolved_target;
             for (p_idx, _, p_keys, p_id) in &live {
                 if p_idx == b_idx {
                     continue;
                 }
-                let matched = p_keys.iter().any(|pk| {
-                    tk.starts_with(pk) || real_tk.as_ref().is_some_and(|rk| rk.starts_with(pk))
-                }) || (target_id.is_some() && target_id == *p_id);
+                let matched = target_key
+                    .as_ref()
+                    .is_some_and(|tk| p_keys.iter().any(|pk| tk.starts_with(pk)))
+                    || (target_id.is_some() && target_id == *p_id);
                 if matched {
                     edges.push((*b_idx, *p_idx));
                 }
@@ -1032,7 +1894,7 @@ mod tests {
             got,
             vec![
                 PathBuf::from("/w/wt1/.build/SourcePackages/repositories/pkg/objects"),
-                PathBuf::from("/w/wt1/rel/objects"),
+                objects.join("../../../../../../../wt1/rel/objects"),
                 PathBuf::from("/w/wt1/dir with spaces/pkg/objects"),
             ]
         );
@@ -1180,5 +2042,505 @@ mod tests {
         assert_eq!(batch_toposort(3, &[(2, 1), (1, 0)]), vec![2, 1, 0]);
         // Cycle 0 <-> 1 with independent 2 -> 2 first, cycle preserves input order [2, 0, 1].
         assert_eq!(batch_toposort(3, &[(0, 1), (1, 0)]), vec![2, 0, 1]);
+    }
+
+    fn make_ports<'a>(
+        fs: &'a FakeFs,
+        git: &'a FakeGit,
+        run: &'a FakeGitRun,
+        forge: &'a crate::fakes::FakeForgeEffects,
+        env: &'a CleanEnv,
+    ) -> CheckPorts<'a> {
+        CheckPorts {
+            local: Ports { fs, git },
+            at: fs,
+            mounts: fs,
+            git: run,
+            forge,
+            check_pr_merge: crate::config::CheckPrMerge::Auto,
+            delete_mode: None,
+            env,
+        }
+    }
+
+    #[test]
+    fn p25_review_alternates_resolve_symlinks_before_parent_dir_and_fail_closed() {
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let run = FakeGitRun::new();
+        let forge = crate::fakes::FakeForgeEffects::new();
+        let env = crate::clean::deny::tests::env();
+
+        // Provider lives at `/w/wt1/.build/links/store`; `/w/wt1/.build/links/deep`
+        // is targeted by symlink `/w/wt2/link`, so `/w/wt2/link/../store` resolves
+        // via POSIX/Git to `/w/wt1/.build/links/store` (NOT `/w/wt2/store`).
+        let provider_repo = PathBuf::from("/w/wt1/.build/links/store");
+        fs.dir("/r/.git/objects")
+            .write(provider_repo.join("HEAD"), b"ref: refs/heads/main\n")
+            .dir(provider_repo.join("objects"))
+            .dir(provider_repo.join("refs"))
+            .dir("/w/wt1/.build/links/deep")
+            .dir("/w/wt2/.build/pkg/.git/objects/info")
+            .dir("/w/wt2/.build/pkg/.git/refs")
+            .write("/w/wt2/.build/pkg/.git/HEAD", b"ref: refs/heads/main\n")
+            .symlink("/w/wt2/link", "/w/wt1/.build/links/deep")
+            .write(
+                "/w/wt2/.build/pkg/.git/objects/info/alternates",
+                b"/w/wt2/link/../store/objects\n",
+            );
+
+        run.on(
+            &["worktree", "list"],
+            GitOutput::ok(
+                "worktree /r\0HEAD 1111111111111111111111111111111111111111\0\0\
+                 worktree /w/wt1\0HEAD 1111111111111111111111111111111111111111\0\0\
+                 worktree /w/wt2\0HEAD 1111111111111111111111111111111111111111\0\0",
+            ),
+        );
+
+        let cp = make_ports(&fs, &git, &run, &forge, &env);
+        let prov = ProviderTarget::new(provider_repo.clone(), &provider_repo, &[], &fs, &fs);
+        let hits = check_external_borrowers(
+            &cp,
+            Path::new("/w/wt1"),
+            Some(Path::new("/r/.git")),
+            std::slice::from_ref(&prov),
+            &[],
+            &[],
+        );
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].borrower, PathBuf::from("/w/wt2"));
+        assert!(!hits[0].assumed_in_dry_run);
+
+        // Batch ordering must also resolve symlinks before `..` and order wt2 before wt1.
+        let order = batch_worktree_order(
+            &fs,
+            &fs,
+            &[Some(PathBuf::from("/w/wt1")), Some(PathBuf::from("/w/wt2"))],
+        );
+        assert_eq!(order, vec![1, 0]);
+
+        // If resolution fails with PermissionDenied (unsearchable intermediate dir),
+        // fail closed instead of treating the rewritten path as proof of no borrower.
+        fs.unsearchable("/w/wt1/.build/links");
+        let hits = check_external_borrowers(
+            &cp,
+            Path::new("/w/wt1"),
+            Some(Path::new("/r/.git")),
+            &[prov],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            hits.len(),
+            1,
+            "unresolvable alternate must fail closed: {hits:?}"
+        );
+        assert!(
+            hits[0].detail.contains("cannot resolve alternate target"),
+            "{hits:?}"
+        );
+    }
+
+    #[test]
+    fn p25_review_symlinked_object_storage_fails_closed() {
+        let git = FakeGit::new();
+        let forge = crate::fakes::FakeForgeEffects::new();
+        let env = crate::clean::deny::tests::env();
+
+        let provider_repo = PathBuf::from("/w/wt1/.build/mirror");
+        let wt_list = GitOutput::ok(
+            "worktree /r\0HEAD 1111111111111111111111111111111111111111\0\0\
+             worktree /w/wt1\0HEAD 1111111111111111111111111111111111111111\0\0\
+             worktree /w/wt2\0HEAD 1111111111111111111111111111111111111111\0\0",
+        );
+
+        // 1. Symlinked `objects/info` in sibling repo -> fail closed.
+        let fs = FakeFs::new();
+        let run = FakeGitRun::new();
+        run.on(&["worktree", "list"], wt_list.clone());
+        fs.dir("/r/.git/objects")
+            .write(provider_repo.join("HEAD"), b"ref\n")
+            .dir(provider_repo.join("objects"))
+            .dir(provider_repo.join("refs"))
+            .dir("/w/external_info")
+            .write(
+                "/w/external_info/alternates",
+                format!("{}/objects\n", provider_repo.display()).as_bytes(),
+            )
+            .write("/w/wt2/.build/pkg/.git/HEAD", b"ref\n")
+            .dir("/w/wt2/.build/pkg/.git/refs")
+            .dir("/w/wt2/.build/pkg/.git/objects")
+            .symlink("/w/wt2/.build/pkg/.git/objects/info", "/w/external_info");
+        let cp = make_ports(&fs, &git, &run, &forge, &env);
+        let prov = ProviderTarget::new(provider_repo.clone(), &provider_repo, &[], &fs, &fs);
+        let hits = check_external_borrowers(
+            &cp,
+            Path::new("/w/wt1"),
+            Some(Path::new("/r/.git")),
+            &[prov],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            hits.len(),
+            1,
+            "symlinked objects/info must fail closed: {hits:?}"
+        );
+        assert!(hits[0].detail.contains("objects/info"), "{hits:?}");
+
+        // 2. Symlinked `objects` directory pointing to a dir with borrowing
+        //    `info/alternates` -> blocks; unrelated clean symlinked `objects`
+        //    -> safely verified; direct symlink `objects -> provider/objects`
+        //    -> blocks; unreadable symlinked `<common>/objects` -> fails closed.
+        let fs = FakeFs::new();
+        let run = FakeGitRun::new();
+        run.on(&["worktree", "list"], wt_list.clone());
+        fs.dir("/r/.git/objects")
+            .write(provider_repo.join("HEAD"), b"ref\n")
+            .dir(provider_repo.join("objects"))
+            .dir(provider_repo.join("refs"))
+            .dir("/w/external_objects/info")
+            .write(
+                "/w/external_objects/info/alternates",
+                format!("{}/objects\n", provider_repo.display()).as_bytes(),
+            )
+            .write("/w/wt2/.build/pkg/.git/HEAD", b"ref\n")
+            .dir("/w/wt2/.build/pkg/.git/refs")
+            .symlink("/w/wt2/.build/pkg/.git/objects", "/w/external_objects");
+        let cp = make_ports(&fs, &git, &run, &forge, &env);
+        let prov = ProviderTarget::new(provider_repo.clone(), &provider_repo, &[], &fs, &fs);
+        let hits = check_external_borrowers(
+            &cp,
+            Path::new("/w/wt1"),
+            Some(Path::new("/r/.git")),
+            std::slice::from_ref(&prov),
+            &[],
+            &[],
+        );
+        assert_eq!(
+            hits.len(),
+            1,
+            "symlinked objects dir with borrowing alternates must block: {hits:?}"
+        );
+        assert!(hits[0].detail.contains("alternates"), "{hits:?}");
+
+        // Removing the alternates file leaves a clean unrelated symlinked objects dir -> passes.
+        fs.remove("/w/external_objects/info/alternates");
+        let hits = check_external_borrowers(
+            &cp,
+            Path::new("/w/wt1"),
+            Some(Path::new("/r/.git")),
+            std::slice::from_ref(&prov),
+            &[],
+            &[],
+        );
+        assert!(
+            hits.is_empty(),
+            "unrelated clean symlinked objects dir should pass once verified: {hits:?}"
+        );
+
+        // Direct symlink `objects -> provider/objects` (no alternates file) blocks.
+        let fs = FakeFs::new();
+        let run = FakeGitRun::new();
+        run.on(&["worktree", "list"], wt_list.clone());
+        fs.dir("/r/.git/objects")
+            .write(provider_repo.join("HEAD"), b"ref\n")
+            .dir(provider_repo.join("objects"))
+            .dir(provider_repo.join("refs"))
+            .write("/w/wt2/.build/pkg/.git/HEAD", b"ref\n")
+            .dir("/w/wt2/.build/pkg/.git/refs")
+            .symlink(
+                "/w/wt2/.build/pkg/.git/objects",
+                provider_repo.join("objects"),
+            );
+        let cp = make_ports(&fs, &git, &run, &forge, &env);
+        let prov = ProviderTarget::new(provider_repo.clone(), &provider_repo, &[], &fs, &fs);
+        let hits = check_external_borrowers(
+            &cp,
+            Path::new("/w/wt1"),
+            Some(Path::new("/r/.git")),
+            &[prov],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            hits.len(),
+            1,
+            "direct symlinked objects -> provider/objects must block: {hits:?}"
+        );
+        assert!(hits[0].detail.contains("objects"), "{hits:?}");
+
+        // 3. Unreadable / unresolvable symlinked `<common>/objects` -> fails closed.
+        let fs = FakeFs::new();
+        let run = FakeGitRun::new();
+        run.on(&["worktree", "list"], wt_list);
+        fs.dir("/r/.git")
+            .dir("/w/unreadable_dir/objects/info")
+            .unsearchable("/w/unreadable_dir")
+            .symlink("/r/.git/objects", "/w/unreadable_dir/objects")
+            .write(provider_repo.join("HEAD"), b"ref\n")
+            .dir(provider_repo.join("objects"))
+            .dir(provider_repo.join("refs"))
+            .dir("/w/wt2");
+        let cp = make_ports(&fs, &git, &run, &forge, &env);
+        let prov = ProviderTarget::new(provider_repo.clone(), &provider_repo, &[], &fs, &fs);
+        let hits = check_external_borrowers(
+            &cp,
+            Path::new("/w/wt1"),
+            Some(Path::new("/r/.git")),
+            &[prov],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            hits.len(),
+            1,
+            "unreadable symlinked common/objects must fail closed: {hits:?}"
+        );
+        assert!(hits[0].detail.contains("/r/.git/objects"), "{hits:?}");
+    }
+
+    #[test]
+    fn p25_review_distinct_case_peers_and_dry_run_assumed_require_exact_identity() {
+        let fs = FakeFs::new(); // case-sensitive
+        let git = FakeGit::new();
+        let run = FakeGitRun::new();
+        let forge = crate::fakes::FakeForgeEffects::new();
+        let env = crate::clean::deny::tests::env();
+
+        let provider_repo = PathBuf::from("/w/wt1/.build/mirror");
+        fs.dir("/r/.git/objects")
+            .write(provider_repo.join("HEAD"), b"ref\n")
+            .dir(provider_repo.join("objects"))
+            .dir(provider_repo.join("refs"))
+            // `/w/PEER` is listed BEFORE `/w/peer`, and only `/w/peer` borrows!
+            .dir("/w/PEER")
+            .write("/w/peer/.build/pkg/.git/HEAD", b"ref\n")
+            .dir("/w/peer/.build/pkg/.git/refs")
+            .write(
+                "/w/peer/.build/pkg/.git/objects/info/alternates",
+                format!("{}/objects\n", provider_repo.display()).as_bytes(),
+            )
+            // `/w/WT1` differs only in case from self `/w/wt1` and also borrows!
+            .write("/w/WT1/.build/pkg/.git/HEAD", b"ref\n")
+            .dir("/w/WT1/.build/pkg/.git/refs")
+            .write(
+                "/w/WT1/.build/pkg/.git/objects/info/alternates",
+                format!("{}/objects\n", provider_repo.display()).as_bytes(),
+            );
+
+        run.on(
+            &["worktree", "list"],
+            GitOutput::ok(
+                "worktree /r\0HEAD 1111111111111111111111111111111111111111\0\0\
+                 worktree /w/wt1\0HEAD 1111111111111111111111111111111111111111\0\0\
+                 worktree /w/PEER\0HEAD 1111111111111111111111111111111111111111\0\0\
+                 worktree /w/peer\0HEAD 1111111111111111111111111111111111111111\0\0\
+                 worktree /w/WT1\0HEAD 1111111111111111111111111111111111111111\0\0",
+            ),
+        );
+
+        let cp = make_ports(&fs, &git, &run, &forge, &env);
+        let prov = ProviderTarget::new(provider_repo.clone(), &provider_repo, &[], &fs, &fs);
+
+        // Passing non-borrowing `/w/PEER` as assumed-removed must NOT mark
+        // borrowing `/w/peer` as assumed-removed, nor drop `/w/peer` or `/w/WT1`.
+        let hits = check_external_borrowers(
+            &cp,
+            Path::new("/w/wt1"),
+            Some(Path::new("/r/.git")),
+            std::slice::from_ref(&prov),
+            &[],
+            &[PathBuf::from("/w/PEER")],
+        );
+        let borrowers: Vec<(&Path, bool)> = hits
+            .iter()
+            .map(|h| (h.borrower.as_path(), h.assumed_in_dry_run))
+            .collect();
+        assert!(
+            borrowers.contains(&(Path::new("/w/peer"), false)),
+            "must detect /w/peer without assuming it removed: {hits:?}"
+        );
+        assert!(
+            borrowers.contains(&(Path::new("/w/WT1"), false)),
+            "must NOT self-skip distinct-case /w/WT1: {hits:?}"
+        );
+
+        // Passing the exact `/w/peer` DOES mark `/w/peer` assumed_in_dry_run == true.
+        let hits2 = check_external_borrowers(
+            &cp,
+            Path::new("/w/wt1"),
+            Some(Path::new("/r/.git")),
+            &[prov],
+            &[],
+            &[PathBuf::from("/w/peer")],
+        );
+        assert!(
+            hits2
+                .iter()
+                .any(|h| h.borrower == Path::new("/w/peer") && h.assumed_in_dry_run),
+            "{hits2:?}"
+        );
+    }
+
+    #[test]
+    fn p25_review_sibling_worktree_submodule_in_admin_dir_is_detected() {
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let run = FakeGitRun::new();
+        let forge = crate::fakes::FakeForgeEffects::new();
+        let env = crate::clean::deny::tests::env();
+
+        // Outer repo uses a separate git dir (`/var/git/r.git`) so walking `/r`
+        // alone never visits `worktrees/wt2/modules/sub`.
+        let provider_repo = PathBuf::from("/w/wt1/.build/mirror");
+        fs.dir("/r")
+            .write("/r/.git", b"gitdir: /var/git/r.git\n")
+            .dir("/var/git/r.git/objects")
+            .write("/var/git/r.git/worktrees/wt1/gitdir", b"/w/wt1/.git\n")
+            .write("/var/git/r.git/worktrees/wt1/commondir", b"../..\n")
+            // wt1's OWN submodule borrowing from wt1's mirror must NOT self-block.
+            .write("/var/git/r.git/worktrees/wt1/modules/own/HEAD", b"ref\n")
+            .dir("/var/git/r.git/worktrees/wt1/modules/own/refs")
+            .write(
+                "/var/git/r.git/worktrees/wt1/modules/own/objects/info/alternates",
+                format!("{}/objects\n", provider_repo.display()).as_bytes(),
+            )
+            // wt2's initialized submodule in worktree admin dir borrows from wt1!
+            .write("/var/git/r.git/worktrees/wt2/gitdir", b"/w/wt2/.git\n")
+            .write("/var/git/r.git/worktrees/wt2/commondir", b"../..\n")
+            .write("/var/git/r.git/worktrees/wt2/modules/sub/HEAD", b"ref\n")
+            .dir("/var/git/r.git/worktrees/wt2/modules/sub/refs")
+            .write(
+                "/var/git/r.git/worktrees/wt2/modules/sub/objects/info/alternates",
+                format!("{}/objects\n", provider_repo.display()).as_bytes(),
+            )
+            .write(provider_repo.join("HEAD"), b"ref\n")
+            .dir(provider_repo.join("objects"))
+            .dir(provider_repo.join("refs"))
+            .write("/w/wt1/.git", b"gitdir: /var/git/r.git/worktrees/wt1\n")
+            .write("/w/wt2/.git", b"gitdir: /var/git/r.git/worktrees/wt2\n")
+            .write(
+                "/w/wt2/sub/.git",
+                b"gitdir: /var/git/r.git/worktrees/wt2/modules/sub\n",
+            );
+
+        run.on(
+            &["worktree", "list"],
+            GitOutput::ok(
+                "worktree /r\0HEAD 1111111111111111111111111111111111111111\0\0\
+                 worktree /w/wt1\0HEAD 1111111111111111111111111111111111111111\0\0\
+                 worktree /w/wt2\0HEAD 1111111111111111111111111111111111111111\0\0",
+            ),
+        );
+
+        let cp = make_ports(&fs, &git, &run, &forge, &env);
+        let prov = ProviderTarget::new(provider_repo.clone(), &provider_repo, &[], &fs, &fs);
+        let hits = check_external_borrowers(
+            &cp,
+            Path::new("/w/wt1"),
+            Some(Path::new("/var/git/r.git")),
+            std::slice::from_ref(&prov),
+            &[],
+            &[],
+        );
+        assert_eq!(
+            hits.len(),
+            1,
+            "must detect wt2 submodule and ignore wt1 own: {hits:?}"
+        );
+        assert_eq!(hits[0].borrower, PathBuf::from("/w/wt2"));
+        assert!(
+            hits[0].detail.contains("worktrees/wt2/modules/sub"),
+            "{hits:?}"
+        );
+        assert!(!hits[0].assumed_in_dry_run);
+
+        // Batch ordering also follows `.git` gitfiles and orders wt2 before wt1.
+        let order = batch_worktree_order(
+            &fs,
+            &fs,
+            &[Some(PathBuf::from("/w/wt1")), Some(PathBuf::from("/w/wt2"))],
+        );
+        assert_eq!(order, vec![1, 0]);
+
+        // In dry-run batch with wt2 assumed removed, the hit is attributed to wt2.
+        let dry_hits = check_external_borrowers(
+            &cp,
+            Path::new("/w/wt1"),
+            Some(Path::new("/var/git/r.git")),
+            &[prov],
+            &[],
+            &[PathBuf::from("/w/wt2")],
+        );
+        assert_eq!(dry_hits.len(), 1, "{dry_hits:?}");
+        assert!(dry_hits[0].assumed_in_dry_run);
+    }
+
+    #[test]
+    fn p25_review_quarantined_directory_peer_payload_is_scanned() {
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let run = FakeGitRun::new();
+        let forge = crate::fakes::FakeForgeEffects::new();
+        let env = crate::clean::deny::tests::env();
+
+        // Provider lives at `/w/provider/mirror`. Borrower originally lived at
+        // `/w/borrower` (now absent) and is held at `/db/quarantine/m1/2/1/item/borrower`
+        // with a relative alternate back to `/w/provider/mirror/objects`.
+        let provider_repo = PathBuf::from("/w/provider/mirror");
+        let qpath = PathBuf::from("/db/quarantine/m1/2/1/item/borrower");
+        fs.write(provider_repo.join("HEAD"), b"ref\n")
+            .dir(provider_repo.join("objects"))
+            .dir(provider_repo.join("refs"))
+            .write(qpath.join("sub/.git/HEAD"), b"ref\n")
+            .dir(qpath.join("sub/.git/refs"))
+            .write(
+                qpath.join("sub/.git/objects/info/alternates"),
+                b"../../../../provider/mirror/objects\n",
+            );
+
+        let cp = make_ports(&fs, &git, &run, &forge, &env);
+        let prov = ProviderTarget::new(provider_repo.clone(), &provider_repo, &[], &fs, &fs);
+        let hits = check_external_borrowers(
+            &cp,
+            Path::new("/w/provider"),
+            None,
+            std::slice::from_ref(&prov),
+            &[RegisteredPeer {
+                path: PathBuf::from("/w/borrower"),
+                repo: None,
+                quarantine_path: Some(qpath),
+                quarantined: true,
+            }],
+            &[],
+        );
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].borrower, PathBuf::from("/w/borrower"));
+        assert!(hits[0].detail.contains("held in quarantine"), "{hits:?}");
+        assert!(!hits[0].assumed_in_dry_run);
+
+        // Missing quarantined payload fails closed.
+        let missing_hits = check_external_borrowers(
+            &cp,
+            Path::new("/w/provider"),
+            None,
+            &[prov],
+            &[RegisteredPeer {
+                path: PathBuf::from("/w/borrower"),
+                repo: None,
+                quarantine_path: None,
+                quarantined: true,
+            }],
+            &[],
+        );
+        assert_eq!(missing_hits.len(), 1, "{missing_hits:?}");
+        assert!(
+            missing_hits[0]
+                .detail
+                .contains("no held quarantine payload"),
+            "{missing_hits:?}"
+        );
     }
 }

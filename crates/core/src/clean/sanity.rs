@@ -327,10 +327,7 @@ pub fn run_with_context(
         let manifest = expand(root, ports, &mounts)?;
         manifests.push((root.path.clone(), manifest));
     }
-    if !denials.is_empty() {
-        return Err(format_denials(&denials));
-    }
-    evaluate_manifests(plan, manifests, ports, &resolved, ctx)
+    evaluate_manifests(plan, manifests, ports, &resolved, ctx, denials)
 }
 
 /// Re-run Stage 6d & 6b over freshly walked Step 10b manifests without
@@ -348,8 +345,10 @@ pub fn reverify_with_manifests(
     let fs = ports.local.fs;
     let resolved = deny.resolve(fs)?;
     let mut denials = Vec::new();
+    let mut denied_roots: HashSet<&Path> = HashSet::new();
     for root in &plan.roots {
         if let Some(d) = resolved.matches(&root.path, fs)? {
+            denied_roots.insert(root.path.as_path());
             push_unique_denial(
                 &mut denials,
                 FoundDenial {
@@ -361,10 +360,12 @@ pub fn reverify_with_manifests(
             );
         }
     }
-    if !denials.is_empty() {
-        return Err(format_denials(&denials));
-    }
-    evaluate_manifests(plan, manifests.to_vec(), ports, &resolved, ctx)
+    let remaining: Vec<(PathBuf, Option<WalkManifest>)> = manifests
+        .iter()
+        .filter(|(p, _)| !denied_roots.contains(p.as_path()))
+        .cloned()
+        .collect();
+    evaluate_manifests(plan, remaining, ports, &resolved, ctx, denials)
 }
 
 #[derive(Debug, Clone)]
@@ -394,6 +395,7 @@ fn evaluate_manifests(
     ports: &CheckPorts<'_>,
     resolved: &Resolved,
     ctx: &SanityContext,
+    mut denials: Vec<FoundDenial>,
 ) -> Result<SanityReport, BrotError> {
     let worktree_roots: Vec<&Path> = plan
         .effects
@@ -405,7 +407,6 @@ fn evaluate_manifests(
         .collect();
     let mut report = SanityReport::default();
     let mut escaping = Vec::new();
-    let mut denials = Vec::new();
     let mut ignored_repos: Vec<NestedRepo> = Vec::new();
     let mut dir_nested_repos: Vec<NestedRepo> = Vec::new();
     let mut realpath_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
@@ -789,7 +790,33 @@ fn check_entries(
         }
     }
 
-    // 3. Repository-root and bare-repository rules on walked directories below the root.
+    // 3. Repository-root and bare-repository rules on the root's indexed `.git`
+    //    variants and on walked directories below the root.
+    //    Root-level `.git` directory variants (e.g. uppercase `.GIT` on a
+    //    case-sensitive filesystem, missed by literal `lstat(root/.git)`) stay
+    //    hard `BROT505` unless the root itself is explicitly in `deny.unprotect`;
+    //    the reversible nested-repository exception applies only strictly below
+    //    the plan root.
+    if let Some(root_git_children) = dot_git_parents.get(Path::new(""))
+        && !resolved.unprotects(&root.path, fs)?
+    {
+        for git_rel in root_git_children {
+            let git_path = root.path.join(git_rel);
+            push_unique_denial(
+                denials,
+                FoundDenial {
+                    path: git_path,
+                    kind: DenialKind::RepositoryMetadata(root.path.clone()),
+                    why: format!(
+                        "the git directory of the repository {}",
+                        root.path.display()
+                    ),
+                    hint_context: RepoHintContext::Generic,
+                },
+            );
+        }
+    }
+
     let mut candidates: Vec<CandidateRepo> = Vec::new();
     for e in manifest
         .entries
@@ -2216,5 +2243,80 @@ mod tests {
         let e = w.run(&plan(&["/Users/s/tmp/dir"])).unwrap_err();
         assert_eq!(e.code, ErrorCode::DenyList);
         assert!(e.message.contains("merge"), "{}", e.message);
+    }
+
+    /// Review Thread 5: uppercase `.GIT` directory at the plan root must stay a
+    /// hard `BROT505` on a case-sensitive filesystem (never skipped as a metadata
+    /// descendant or converted to `BROT506:nested-repository`), while exact
+    /// `deny.unprotect` on the root still lifts it.
+    #[test]
+    fn p25_review_uppercase_dot_git_at_plan_root_stays_hard_brot505() {
+        let w = World::new(); // case-sensitive FakeFs
+        w.fs.write("/Users/s/tmp/repo/.GIT/HEAD", b"ref: refs/heads/main\n")
+            .dir("/Users/s/tmp/repo/.GIT/objects")
+            .dir("/Users/s/tmp/repo/.GIT/refs");
+        for p in [
+            plan(&["/Users/s/tmp/repo"]),
+            trash_plan(&["/Users/s/tmp/repo"]),
+        ] {
+            let e = w.run(&p).unwrap_err();
+            assert_eq!(e.code, ErrorCode::DenyList, "{e:?}");
+            let details = e.details.as_ref().expect("details present");
+            assert!(
+                details.reasons.contains(&"repository-metadata".to_owned()),
+                "{details:?}"
+            );
+            assert!(
+                e.message.contains("/Users/s/tmp/repo/.GIT"),
+                "{}",
+                e.message
+            );
+        }
+
+        // Exact `deny.unprotect` on the root lifts the root `.GIT` metadata rule,
+        // matching `deny.rs`.
+        let mut c = Config::default();
+        c.deny.unprotect = vec!["/Users/s/tmp/repo".to_owned()];
+        assert!(w.run_with(&plan(&["/Users/s/tmp/repo"]), &c).is_ok());
+    }
+
+    /// Review Additional Comment #1: in a multi-root plan where root 1 matches
+    /// `deny.paths` and root 2 contains a `deny.prefixes` entry, both
+    /// `run_with_context` and `reverify_with_manifests` combine root and entry
+    /// denials instead of returning early after root 1.
+    #[test]
+    fn p25_review_multi_root_combines_root_and_entry_denials() {
+        let w = World::new();
+        w.fs.dir("/Users/s/tmp/r1")
+            .file("/Users/s/tmp/r1/a.txt")
+            .dir("/Users/s/tmp/r2/secret")
+            .file("/Users/s/tmp/r2/secret/k");
+        let mut c = Config::default();
+        c.deny.paths = vec!["/Users/s/tmp/r1".to_owned()];
+        c.deny.prefixes = vec!["/Users/s/tmp/r2/secret".to_owned()];
+        let p = plan(&["/Users/s/tmp/r1", "/Users/s/tmp/r2"]);
+        let e = w.run_with(&p, &c).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList, "{e:?}");
+        let details = e.details.as_ref().expect("details");
+        assert_eq!(details.total, 2, "{details:?}\nmsg: {}", e.message);
+        assert!(details.reasons.contains(&"configured-path".to_owned()));
+        assert!(details.reasons.contains(&"protected-prefix".to_owned()));
+
+        // Same combination for `reverify_with_manifests`.
+        let clean_r2 = w.run(&plan(&["/Users/s/tmp/r2"])).unwrap();
+        let deny = DenyList::build(&w.env, &c).unwrap();
+        let e2 = reverify_with_manifests(
+            &p,
+            &clean_r2.manifests,
+            &w.ports(),
+            &deny,
+            &SanityContext::default(),
+        )
+        .unwrap_err();
+        assert_eq!(e2.code, ErrorCode::DenyList, "{e2:?}");
+        let details2 = e2.details.as_ref().expect("details2");
+        assert_eq!(details2.total, 2, "{details2:?}\nmsg: {}", e2.message);
+        assert!(details2.reasons.contains(&"configured-path".to_owned()));
+        assert!(details2.reasons.contains(&"protected-prefix".to_owned()));
     }
 }

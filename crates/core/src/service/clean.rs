@@ -315,7 +315,9 @@ impl Services<'_> {
             };
             if req.dry_run
                 && result.outcome == "planned"
+                && result.error.is_none()
                 && let Some(plan) = &result.plan
+                && plan.mode != "quarantine"
             {
                 for root in &plan.roots {
                     let p = PathBuf::from(root);
@@ -403,9 +405,11 @@ impl Services<'_> {
                     } else if !p.approved.plan.claims() {
                         staged.push(Staged::PrintOnly(id, Box::new(p)));
                     } else {
-                        for root in &p.approved.plan.roots {
-                            if !staged_assumed_removed.contains(&root.path) {
-                                staged_assumed_removed.push(root.path.clone());
+                        if p.approved.plan.mode != Some(DeleteMode::Quarantine) {
+                            for root in &p.approved.plan.roots {
+                                if !staged_assumed_removed.contains(&root.path) {
+                                    staged_assumed_removed.push(root.path.clone());
+                                }
                             }
                         }
                         staged.push(Staged::Claim(id, Box::new(p)));

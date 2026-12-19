@@ -622,6 +622,25 @@ fn p25_ts05_ignored_repo_cleans_without_force_and_logs_inventory() {
         .expect("cleaned without --force");
     assert_eq!(r.status(), Status::Quarantined);
     assert_eq!(report.objects[0].outcome, "quarantined");
+    // Review Thread 8: successful result view preserves `nested_repositories`.
+    let plan_view = report.objects[0]
+        .plan
+        .as_ref()
+        .expect("executed result carries plan view");
+    assert_eq!(
+        plan_view.nested_repositories.len(),
+        2,
+        "{:?}",
+        plan_view.nested_repositories
+    );
+    assert_eq!(
+        plan_view.nested_repositories[0].rel_path,
+        ".build/SourcePackages/checkouts/pkg"
+    );
+    assert_eq!(
+        plan_view.nested_repositories[1].rel_path,
+        ".build/SourcePackages/repositories/pkg-1"
+    );
     let ran = r.ran();
     assert!(
         ran.iter().any(|a| a == &format!("worktree remove {WT}")),
@@ -948,6 +967,45 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
         "{p_notes:?}"
     );
 
+    // 1b. Review Thread 6: when a dry-run borrower has an uncleared refusal
+    //     (e.g. an escaping symlink without `--override BROT506:escaping-symlink`),
+    //     its roots must NOT be added to `dry_run_assumed_removed`, so the
+    //     provider still reports its hard `BROT505` borrower denial.
+    let (cw, store, provider, borrower) = batch_world(Status::Active, false);
+    cw.fs.symlink("/w/wt-borrower/escape", "/outside/target");
+    let report = run_batch(
+        &cw,
+        &store,
+        &[provider, borrower],
+        true,
+        &[RefusalKey::IgnoredRepository],
+    );
+    assert_eq!(report.reordered, Some(vec![borrower, provider]));
+    assert_eq!(report.objects[0].id, borrower);
+    assert_eq!(report.objects[0].outcome, "planned");
+    assert_eq!(
+        report.objects[0].code,
+        Some("BROT506"),
+        "borrower must carry uncleared escaping-symlink refusal: {:?}",
+        report.objects[0]
+    );
+    assert_eq!(report.objects[1].id, provider);
+    assert_eq!(
+        report.objects[1].code,
+        Some("BROT505"),
+        "provider must NOT assume refused dry-run borrower was removed: {:?}",
+        report.objects[1]
+    );
+    assert!(
+        report.objects[1]
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("/w/wt-borrower"),
+        "{:?}",
+        report.objects[1]
+    );
+
     // 2. If borrower fails (pinned `keep`), provider STILL hard-blocks with BROT505!
     let (cw, store, provider, borrower) = batch_world(Status::Keep, false);
     let report = run_batch(
@@ -1064,5 +1122,147 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
             .contains("/w/wt-borrower"),
         "{:?}",
         report.objects[1]
+    );
+}
+
+/// Review Thread 7 + Architecture Finding #1: quarantining a borrowing sibling
+/// directory moves its payload into quarantine rather than deleting it, so
+/// attempting to clean the provider directory afterward MUST still refuse with
+/// hard `BROT505` (naming the held borrower) until the borrower is purged.
+#[test]
+fn p25_review_quarantined_borrower_directory_blocks_provider_clean() {
+    use bitrot_sanitation_core::types::PathType;
+
+    let cw = ContractWorld::default();
+    let dir_p = "/w/dir-provider";
+    let dir_b = "/w/dir-borrower";
+    cw.fs
+        .file("/db/brot.db")
+        .dir("/db/quarantine")
+        .write(format!("{dir_p}/mirror/HEAD"), b"ref: refs/heads/main\n")
+        .dir(format!("{dir_p}/mirror/objects"))
+        .dir(format!("{dir_p}/mirror/refs"))
+        .write(format!("{dir_b}/sub/.git/HEAD"), b"ref: refs/heads/main\n")
+        .dir(format!("{dir_b}/sub/.git/refs"))
+        .write(
+            format!("{dir_b}/sub/.git/objects/info/alternates"),
+            b"../../../../dir-provider/mirror/objects\n",
+        );
+
+    let loc_p = PathType::DIRECTORY
+        .canonicalize(&RawLocator::new(dir_p, "/w"), &cw.ports())
+        .unwrap();
+    let loc_b = PathType::DIRECTORY
+        .canonicalize(&RawLocator::new(dir_b, "/w"), &cw.ports())
+        .unwrap();
+    let store = InMemoryStore::new();
+    let id_p = store::write(&store, |tx| {
+        tx.insert_object(&NewObject {
+            type_key: "directory".to_owned(),
+            subtype: None,
+            locator_key: loc_p.key.clone(),
+            locator_json: loc_p.json(),
+            status: Status::Active,
+            needs_validation: false,
+            status_reason: "seeded".to_owned(),
+            now: "2026-01-01T00:00:00Z".to_owned(),
+        })
+    })
+    .unwrap();
+    let id_b = store::write(&store, |tx| {
+        tx.insert_object(&NewObject {
+            type_key: "directory".to_owned(),
+            subtype: None,
+            locator_key: loc_b.key.clone(),
+            locator_json: loc_b.json(),
+            status: Status::Active,
+            needs_validation: false,
+            status_reason: "seeded".to_owned(),
+            now: "2026-01-01T00:00:00Z".to_owned(),
+        })
+    })
+    .unwrap();
+
+    let types = builtin_registry();
+    let host = HostFacts {
+        hostname: "h".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.10.0".to_owned(),
+    };
+    let svc = Services {
+        store: &store,
+        types: &types,
+        ports: cw.ports(),
+        clock: &cw.clock,
+        host: &host,
+    };
+    let config = Config::default();
+    let live = FakeLiveness::new();
+    let confirm = |_: &str| -> Result<bool, BrotError> { panic!("no prompt") };
+    let clean = |ids: &[ObjectId], dry_run: bool| {
+        svc.object_clean(
+            &Caller {
+                session: None,
+                source: Source::Agent,
+            },
+            &CleanRequest {
+                ids,
+                mode: None,
+                dry_run,
+                force: false,
+                force_agent: true,
+                overrides: &[RefusalKey::NestedRepository],
+                reason: Some("test"),
+                yes: false,
+                fail_fast: false,
+                no_input: false,
+                stdin_tty: false,
+                config: &config,
+                confirm: &confirm,
+                forge: &cw.forge,
+                liveness: &live,
+            },
+            &cw.clean_ports(),
+        )
+    };
+
+    // 1. Dry-run batch of [borrower, provider] in default `quarantine` mode
+    //    must NOT assume the quarantined borrower is removed, so provider still
+    //    fails with hard `BROT505`.
+    let dry = clean(&[id_b, id_p], true).unwrap();
+    assert_eq!(dry.objects[0].outcome, "planned");
+    assert!(dry.objects[0].error.is_none());
+    assert_eq!(
+        dry.objects[1].code,
+        Some("BROT505"),
+        "quarantining borrower does not delete it: {:?}",
+        dry.objects[1]
+    );
+
+    // 2. Quarantine the borrower directory (moves `/w/dir-borrower` into quarantine).
+    let res_b = clean(&[id_b], false).unwrap();
+    assert_eq!(res_b.objects[0].outcome, "quarantined");
+    assert_eq!(
+        res_b.objects[0]
+            .plan
+            .as_ref()
+            .unwrap()
+            .nested_repositories
+            .len(),
+        1
+    );
+    assert!(
+        cw.fs.lstat(std::path::Path::new(dir_b)).unwrap().is_none(),
+        "original borrower path moved to quarantine"
+    );
+
+    // 3. Attempting to clean the provider while the borrower is still held in
+    //    quarantine MUST refuse with hard `BROT505` naming the borrower.
+    let err_p = clean(&[id_p], false).expect_err("provider must refuse while borrower is held");
+    assert_eq!(err_p.code.as_str(), "BROT505", "{err_p:?}");
+    assert!(
+        err_p.message.contains(dir_b) && err_p.message.contains("held in quarantine"),
+        "{}",
+        err_p.message
     );
 }
