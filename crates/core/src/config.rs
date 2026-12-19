@@ -14,7 +14,12 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::{BrotError, ErrorCode};
-use crate::rules::{self, CaptureRuleAction, GuardRuleAction, RuleDefault, RuleFamily};
+use crate::rules::{
+    self, CaptureRuleAction, CustomCaptureRule, CustomGuardAction, CustomGuardRule,
+    CustomGuardTarget, CustomLocatorSource, GuardRuleAction, MAX_CUSTOM_FLAGS,
+    MAX_CUSTOM_PREFIX_TOKENS, MAX_CUSTOM_RULES, MAX_CUSTOM_TEXT_BYTES, MAX_CUSTOM_TOKEN_BYTES,
+    RuleDefault, RuleFamily,
+};
 
 /// Where a configuration table came from, lowest precedence first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -590,8 +595,10 @@ pub struct GuardConfig {
     /// Baseline guard mode (`guard.mode`; default `off`).
     pub mode: GuardMode,
     /// Per-rule severity overrides (`[guard.rules]`), keyed by
-    /// [`crate::rules::RuleSpec::config_key`].
+    /// [`crate::rules::RuleSpec::config_key`] or `custom.<name>`.
     pub rules: BTreeMap<String, GuardRuleAction>,
+    /// User-defined pre-tool guard rules (`[[guard.custom-rules]]`).
+    pub custom_rules: Vec<CustomGuardRule>,
 }
 
 impl Default for GuardConfig {
@@ -600,6 +607,7 @@ impl Default for GuardConfig {
             enabled: true,
             mode: GuardMode::Off,
             rules: BTreeMap::new(),
+            custom_rules: Vec::new(),
         }
     }
 }
@@ -612,7 +620,49 @@ impl GuardConfig {
         if !self.enabled {
             return false;
         }
-        self.mode != GuardMode::Off || self.rules.values().any(|a| *a != GuardRuleAction::Ignore)
+        self.mode != GuardMode::Off
+            || self.rules.values().any(|a| *a != GuardRuleAction::Ignore)
+            || self
+                .custom_rules
+                .iter()
+                .any(|r| self.effective_custom_rule(&r.config_key) != GuardRuleAction::Ignore)
+    }
+
+    /// Find a user-defined guard rule by code (`UG101`), full ID
+    /// (`guard.custom.<name>`), config key (`custom.<name>`), or short `<name>`.
+    #[must_use]
+    pub fn find_custom_rule(&self, key_or_code: &str) -> Option<&CustomGuardRule> {
+        self.custom_rules.iter().find(|r| {
+            r.code.eq_ignore_ascii_case(key_or_code)
+                || r.id == key_or_code
+                || r.config_key == key_or_code
+                || r.name == key_or_code
+        })
+    }
+
+    /// Effective action for a user-defined guard rule identified by code, ID,
+    /// config key (`custom.<name>`), or `<name>`.
+    #[must_use]
+    pub fn effective_custom_rule(&self, key_or_code: &str) -> GuardRuleAction {
+        if !self.enabled {
+            return GuardRuleAction::Ignore;
+        }
+        let Some(rule) = self.find_custom_rule(key_or_code) else {
+            return GuardRuleAction::Ignore;
+        };
+        if let Some(&overridden) = self.rules.get(&rule.config_key) {
+            return overridden;
+        }
+        match rule.default_action {
+            CustomGuardAction::Inherit => match self.mode {
+                GuardMode::Off => GuardRuleAction::Ignore,
+                GuardMode::Warn => GuardRuleAction::Warn,
+                GuardMode::Block => GuardRuleAction::Block,
+            },
+            CustomGuardAction::Ignore => GuardRuleAction::Ignore,
+            CustomGuardAction::Warn => GuardRuleAction::Warn,
+            CustomGuardAction::Block => GuardRuleAction::Block,
+        }
     }
 
     /// Effective action for a guard rule identified by its short `config_key`,
@@ -769,6 +819,8 @@ pub struct RecognizeConfig {
     pub cloud: Vec<CloudRecognizer>,
     /// Per-rule auto-capture overrides (`[recognize.rules]`).
     pub rules: BTreeMap<String, CaptureRuleAction>,
+    /// User-defined post-tool capture/hint rules (`[[recognize.custom-rules]]`).
+    pub custom_rules: Vec<CustomCaptureRule>,
     /// Shell parser normalization toggles (`[recognize.parse]`).
     pub parse: ParseConfig,
 }
@@ -780,12 +832,39 @@ impl Default for RecognizeConfig {
             file_exclude_prefixes: Vec::new(),
             cloud: Vec::new(),
             rules: BTreeMap::new(),
+            custom_rules: Vec::new(),
             parse: ParseConfig::default(),
         }
     }
 }
 
 impl RecognizeConfig {
+    /// Find a user-defined capture rule by code (`UC101`), full ID
+    /// (`capture.custom.<name>`), config key (`custom.<name>`), or short `<name>`.
+    #[must_use]
+    pub fn find_custom_rule(&self, key_or_code: &str) -> Option<&CustomCaptureRule> {
+        self.custom_rules.iter().find(|r| {
+            r.code.eq_ignore_ascii_case(key_or_code)
+                || r.id == key_or_code
+                || r.config_key == key_or_code
+                || r.name == key_or_code
+        })
+    }
+
+    /// Effective action for a user-defined capture rule.
+    #[must_use]
+    pub fn effective_custom_rule(&self, key_or_code: &str) -> CaptureRuleAction {
+        if !self.enabled {
+            return CaptureRuleAction::Off;
+        }
+        let Some(rule) = self.find_custom_rule(key_or_code) else {
+            return CaptureRuleAction::Off;
+        };
+        if let Some(&overridden) = self.rules.get(&rule.config_key) {
+            return overridden;
+        }
+        rule.default_action
+    }
     /// Effective action for a capture rule identified by its short `config_key`,
     /// fixed code (`"C101"` / `"c101"`), or full ID (`"capture.git-worktree-add"`).
     #[must_use]
@@ -1293,7 +1372,21 @@ fn apply_deny(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotEr
 }
 
 fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
+    // Parse `custom-rules` before `rules` so `[recognize.rules]` can reference
+    // custom rules declared in the same file regardless of TOML key order.
+    if let Some(v) = t.get("custom-rules") {
+        let key = "recognize.custom-rules";
+        cx.not_in_project(
+            key,
+            "a cloned repository may not define custom capture rules",
+        )?;
+        config.recognize.custom_rules = parse_recognize_custom_rules(cx, key, v)?;
+        set_origin(config, cx, key);
+    }
     for (k, v) in t {
+        if k == "custom-rules" {
+            continue;
+        }
         let key = format!("recognize.{k}");
         match k.as_str() {
             "enabled" => {
@@ -1355,18 +1448,32 @@ fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
                 let mut seen = std::collections::BTreeSet::new();
                 for (rule_key, rv) in table {
                     let raw_full_key = format!("{key}.{rule_key}");
-                    let Some(spec) = rules::find_by_family_key(RuleFamily::Capture, rule_key)
-                    else {
+                    let (canonical_key, code_label, id_label, is_cloud_custom) = if let Some(spec) =
+                        rules::find_by_family_key(RuleFamily::Capture, rule_key)
+                    {
+                        (
+                            spec.config_key.to_owned(),
+                            spec.code.to_owned(),
+                            spec.id.to_owned(),
+                            false,
+                        )
+                    } else if let Some(custom) = config.recognize.find_custom_rule(rule_key) {
+                        (
+                            custom.config_key.clone(),
+                            custom.code.clone(),
+                            custom.id.clone(),
+                            custom.object_type == "cloud",
+                        )
+                    } else {
                         return Err(cx
-                            .invalid(&raw_full_key, format!("unknown capture rule '{rule_key}'"))
-                            .with_hint("run 'brot rule list --family capture' to see valid capture rule codes and names"));
+                                .invalid(&raw_full_key, format!("unknown capture rule '{rule_key}'"))
+                                .with_hint("run 'brot rule list --family capture' to see valid capture rule codes and names"));
                     };
-                    if !seen.insert(spec.config_key) {
+                    if !seen.insert(canonical_key.clone()) {
                         return Err(cx.invalid(
                             &raw_full_key,
                             format!(
-                                "duplicate configuration for capture rule {} ({}) in the same table",
-                                spec.code, spec.id
+                                "duplicate configuration for capture rule {code_label} ({id_label}) in the same table"
                             ),
                         ));
                     }
@@ -1377,20 +1484,18 @@ fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
                             format!("'{raw}' is not a capture rule state (on, hint, off)"),
                         )
                     })?;
-                    if spec.config_key == "cloud-cli" && action == CaptureRuleAction::On {
+                    if (canonical_key == "cloud-cli" || is_cloud_custom)
+                        && action == CaptureRuleAction::On
+                    {
                         return Err(cx.invalid(
                             &raw_full_key,
                             format!(
-                                "capture rule {} ({}) is hint-only and does not support 'on' (use 'hint' or 'off')",
-                                spec.code, spec.id
+                                "capture rule {code_label} ({id_label}) is hint-only and does not support 'on' (use 'hint' or 'off')"
                             ),
                         ));
                     }
-                    let canonical_full = format!("{key}.{}", spec.config_key);
-                    config
-                        .recognize
-                        .rules
-                        .insert(spec.config_key.to_owned(), action);
+                    let canonical_full = format!("{key}.{canonical_key}");
+                    config.recognize.rules.insert(canonical_key, action);
                     set_origin(config, cx, &canonical_full);
                 }
                 continue;
@@ -1459,7 +1564,21 @@ fn apply_liveness(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), Br
 
 fn apply_guard(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
     let pre_layer = config.guard.clone();
+    // Parse `custom-rules` before `rules` so `[guard.rules]` can reference
+    // custom rules declared in the same file regardless of TOML key order.
+    if let Some(v) = t.get("custom-rules") {
+        let key = "guard.custom-rules";
+        cx.not_in_project(
+            key,
+            "a cloned repository may not define custom pre-tool guard rules",
+        )?;
+        config.guard.custom_rules = parse_guard_custom_rules(cx, key, v)?;
+        set_origin(config, cx, key);
+    }
     for (k, v) in t {
+        if k == "custom-rules" {
+            continue;
+        }
         let key = format!("guard.{k}");
         match k.as_str() {
             "enabled" => {
@@ -1498,19 +1617,40 @@ fn apply_guard(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotE
                 let mut seen = std::collections::BTreeSet::new();
                 for (rule_key, rv) in table {
                     let raw_full_key = format!("{key}.{rule_key}");
-                    let Some(spec) = rules::find_by_family_key(RuleFamily::Guard, rule_key) else {
+                    let (canonical_key, code_label, id_label, is_custom) = if let Some(spec) =
+                        rules::find_by_family_key(RuleFamily::Guard, rule_key)
+                    {
+                        (
+                            spec.config_key.to_owned(),
+                            spec.code.to_owned(),
+                            spec.id.to_owned(),
+                            false,
+                        )
+                    } else if let Some(custom) = config.guard.find_custom_rule(rule_key) {
+                        (
+                            custom.config_key.clone(),
+                            custom.code.clone(),
+                            custom.id.clone(),
+                            true,
+                        )
+                    } else {
                         return Err(cx
-                            .invalid(&raw_full_key, format!("unknown guard rule '{rule_key}'"))
-                            .with_hint(
-                                "run 'brot rule list --family guard' to see valid guard rule codes and names",
-                            ));
+                                .invalid(&raw_full_key, format!("unknown guard rule '{rule_key}'"))
+                                .with_hint(
+                                    "run 'brot rule list --family guard' to see valid guard rule codes and names",
+                                ));
                     };
-                    if !seen.insert(spec.config_key) {
+                    if is_custom {
+                        cx.not_in_project(
+                            &raw_full_key,
+                            "a cloned repository may not alter user-defined custom guard rules",
+                        )?;
+                    }
+                    if !seen.insert(canonical_key.clone()) {
                         return Err(cx.invalid(
                             &raw_full_key,
                             format!(
-                                "duplicate configuration for guard rule {} ({}) in the same table",
-                                spec.code, spec.id
+                                "duplicate configuration for guard rule {code_label} ({id_label}) in the same table"
                             ),
                         ));
                     }
@@ -1521,32 +1661,29 @@ fn apply_guard(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotE
                             format!("'{raw}' is not a guard rule action (block, warn, ignore)"),
                         )
                     })?;
-                    let baseline = GuardConfig {
-                        enabled: true,
-                        ..pre_layer.clone()
-                    };
-                    let current = baseline.effective_rule(spec.config_key);
-                    if cx.layer == Layer::Project && parsed < current {
-                        return Err(BrotError::new(
-                            ErrorCode::ConfigInvalid,
-                            format!(
-                                "{raw_full_key} in {}: project config may not weaken guard rule {} ({}) from '{}' to '{}'",
-                                cx.origin,
-                                spec.code,
-                                spec.config_key,
-                                current.as_str(),
-                                parsed.as_str()
-                            ),
-                        )
-                        .with_hint(
-                            "choose a stricter or equal rule action in the project config, or set it in the user config instead",
-                        ));
+                    if !is_custom {
+                        let baseline = GuardConfig {
+                            enabled: true,
+                            ..pre_layer.clone()
+                        };
+                        let current = baseline.effective_rule(&canonical_key);
+                        if cx.layer == Layer::Project && parsed < current {
+                            return Err(BrotError::new(
+                                ErrorCode::ConfigInvalid,
+                                format!(
+                                    "{raw_full_key} in {}: project config may not weaken guard rule {code_label} ({canonical_key}) from '{}' to '{}'",
+                                    cx.origin,
+                                    current.as_str(),
+                                    parsed.as_str()
+                                ),
+                            )
+                            .with_hint(
+                                "choose a stricter or equal rule action in the project config, or set it in the user config instead",
+                            ));
+                        }
                     }
-                    let canonical_full = format!("{key}.{}", spec.config_key);
-                    config
-                        .guard
-                        .rules
-                        .insert(spec.config_key.to_owned(), parsed);
+                    let canonical_full = format!("{key}.{canonical_key}");
+                    config.guard.rules.insert(canonical_key, parsed);
                     set_origin(config, cx, &canonical_full);
                 }
                 continue;
@@ -1556,6 +1693,506 @@ fn apply_guard(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotE
         set_origin(config, cx, &key);
     }
     Ok(())
+}
+
+fn validate_custom_tokens(
+    cx: &Ctx<'_>,
+    key: &str,
+    tokens: &[String],
+    min_len: usize,
+    max_len: usize,
+    label: &str,
+) -> Result<(), BrotError> {
+    if tokens.len() < min_len || tokens.len() > max_len {
+        return Err(cx.invalid(
+            key,
+            format!("{label} must contain between {min_len} and {max_len} entries"),
+        ));
+    }
+    for tok in tokens {
+        if tok.is_empty()
+            || tok.len() > MAX_CUSTOM_TOKEN_BYTES
+            || tok.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(cx.invalid(
+                key,
+                format!(
+                    "{label} entries must be 1..={MAX_CUSTOM_TOKEN_BYTES} non-whitespace characters"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_custom_text(cx: &Ctx<'_>, key: &str, text: &str) -> Result<String, BrotError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_CUSTOM_TEXT_BYTES {
+        return Err(cx.invalid(key, format!("must be 1..={MAX_CUSTOM_TEXT_BYTES} bytes")));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(cx.invalid(key, "must not contain control characters"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn allocate_custom_code(
+    prefix: &str,
+    used: &mut std::collections::BTreeSet<String>,
+) -> Option<String> {
+    for n in 1..=999 {
+        let candidate = format!("{prefix}{n:03}");
+        if used.insert(candidate.clone()) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn parse_guard_custom_rules(
+    cx: &Ctx<'_>,
+    key: &str,
+    v: &Value,
+) -> Result<Vec<CustomGuardRule>, BrotError> {
+    let entries = v
+        .as_array()
+        .ok_or_else(|| cx.invalid(key, "expected an array of tables"))?;
+    if entries.len() > MAX_CUSTOM_RULES {
+        return Err(cx.invalid(
+            key,
+            format!("at most {MAX_CUSTOM_RULES} custom guard rules are allowed"),
+        ));
+    }
+
+    // First pass: parse fields and collect explicit codes so auto-assigned codes never collide.
+    struct RawGuard {
+        name: String,
+        explicit_code: Option<String>,
+        summary: Option<String>,
+        argv_prefix: Vec<String>,
+        require_any_flag: Vec<String>,
+        exclude_any_flag: Vec<String>,
+        target: CustomGuardTarget,
+        recursive: bool,
+        default_action: CustomGuardAction,
+        reason: Option<String>,
+    }
+
+    let mut raw_list = Vec::with_capacity(entries.len());
+    let mut seen_names = std::collections::BTreeSet::new();
+    let mut used_codes = std::collections::BTreeSet::new();
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let ekey = format!("{key}[{idx}]");
+        let tbl = cx.table(&ekey, entry)?;
+        let mut name: Option<String> = None;
+        let mut explicit_code: Option<String> = None;
+        let mut summary: Option<String> = None;
+        let mut argv_prefix: Option<Vec<String>> = None;
+        let mut require_any_flag = Vec::new();
+        let mut exclude_any_flag = Vec::new();
+        let mut target = CustomGuardTarget::Command;
+        let mut recursive = false;
+        let mut default_action = CustomGuardAction::Inherit;
+        let mut reason: Option<String> = None;
+
+        for (field, fv) in tbl {
+            let fkey = format!("{ekey}.{field}");
+            match field.as_str() {
+                "name" => {
+                    let s = cx.string(&fkey, fv)?;
+                    if !rules::is_valid_custom_name(s) {
+                        return Err(cx.invalid(
+                            &fkey,
+                            format!("'{s}' must be kebab-case ASCII (1..=64 chars, [a-z0-9-])"),
+                        ));
+                    }
+                    if rules::find_rule(s).is_some() {
+                        return Err(cx.invalid(
+                            &fkey,
+                            format!("custom rule name '{s}' collides with a built-in rule"),
+                        ));
+                    }
+                    if !seen_names.insert(s.to_owned()) {
+                        return Err(
+                            cx.invalid(&fkey, format!("duplicate custom guard rule name '{s}'"))
+                        );
+                    }
+                    name = Some(s.to_owned());
+                }
+                "code" => {
+                    let s = cx.string(&fkey, fv)?.to_ascii_uppercase();
+                    if !rules::is_valid_custom_code(RuleFamily::Guard, &s) {
+                        return Err(cx.invalid(&fkey, format!("'{s}' must match UG001..UG999")));
+                    }
+                    if !used_codes.insert(s.clone()) {
+                        return Err(
+                            cx.invalid(&fkey, format!("duplicate custom guard rule code '{s}'"))
+                        );
+                    }
+                    explicit_code = Some(s);
+                }
+                "summary" => {
+                    summary = Some(validate_custom_text(cx, &fkey, cx.string(&fkey, fv)?)?)
+                }
+                "argv-prefix" => {
+                    let toks = cx.strings(&fkey, fv)?;
+                    validate_custom_tokens(
+                        cx,
+                        &fkey,
+                        &toks,
+                        1,
+                        MAX_CUSTOM_PREFIX_TOKENS,
+                        "argv-prefix",
+                    )?;
+                    argv_prefix = Some(toks);
+                }
+                "require-any-flag" => {
+                    let flags = cx.strings(&fkey, fv)?;
+                    validate_custom_tokens(
+                        cx,
+                        &fkey,
+                        &flags,
+                        0,
+                        MAX_CUSTOM_FLAGS,
+                        "require-any-flag",
+                    )?;
+                    if flags.iter().any(|f| !f.starts_with('-') || f == "-") {
+                        return Err(cx.invalid(&fkey, "every flag entry must start with '-'"));
+                    }
+                    require_any_flag = flags;
+                }
+                "exclude-any-flag" => {
+                    let flags = cx.strings(&fkey, fv)?;
+                    validate_custom_tokens(
+                        cx,
+                        &fkey,
+                        &flags,
+                        0,
+                        MAX_CUSTOM_FLAGS,
+                        "exclude-any-flag",
+                    )?;
+                    if flags.iter().any(|f| !f.starts_with('-') || f == "-") {
+                        return Err(cx.invalid(&fkey, "every flag entry must start with '-'"));
+                    }
+                    exclude_any_flag = flags;
+                }
+                "target" => {
+                    let raw = cx.string(&fkey, fv)?;
+                    target = CustomGuardTarget::parse(raw).ok_or_else(|| {
+                        cx.invalid(
+                            &fkey,
+                            format!("'{raw}' is not a guard target (command, tracked-path)"),
+                        )
+                    })?;
+                }
+                "recursive" => recursive = cx.boolean(&fkey, fv)?,
+                "action" => {
+                    let raw = cx.string(&fkey, fv)?;
+                    default_action = CustomGuardAction::parse(raw).ok_or_else(|| {
+                        cx.invalid(
+                            &fkey,
+                            format!("'{raw}' is not a custom guard action (inherit, block, warn, ignore)"),
+                        )
+                    })?;
+                }
+                "reason" => reason = Some(validate_custom_text(cx, &fkey, cx.string(&fkey, fv)?)?),
+                _ => return Err(cx.invalid(&fkey, "unknown key")),
+            }
+        }
+
+        let name = name.ok_or_else(|| cx.invalid(&ekey, "missing required field 'name'"))?;
+        let argv_prefix =
+            argv_prefix.ok_or_else(|| cx.invalid(&ekey, "missing required field 'argv-prefix'"))?;
+        raw_list.push(RawGuard {
+            name,
+            explicit_code,
+            summary,
+            argv_prefix,
+            require_any_flag,
+            exclude_any_flag,
+            target,
+            recursive,
+            default_action,
+            reason,
+        });
+    }
+
+    let mut out = Vec::with_capacity(raw_list.len());
+    for item in raw_list {
+        let code = match item.explicit_code {
+            Some(c) => c,
+            None => allocate_custom_code("UG", &mut used_codes)
+                .ok_or_else(|| cx.invalid(key, "exhausted custom guard rule codes"))?,
+        };
+        let joined = item.argv_prefix.join(" ");
+        let summary = item
+            .summary
+            .unwrap_or_else(|| format!("Guard `{joined}` commands (user-defined rule)."));
+        let reason = item
+            .reason
+            .unwrap_or_else(|| format!("command '{joined}' matched custom guard rule"));
+        let id = format!("guard.custom.{}", item.name);
+        let config_key = format!("custom.{}", item.name);
+        out.push(CustomGuardRule {
+            code,
+            name: item.name,
+            id,
+            config_key,
+            summary,
+            argv_prefix: item.argv_prefix,
+            require_any_flag: item.require_any_flag,
+            exclude_any_flag: item.exclude_any_flag,
+            target: item.target,
+            recursive: item.recursive,
+            default_action: item.default_action,
+            reason,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_recognize_custom_rules(
+    cx: &Ctx<'_>,
+    key: &str,
+    v: &Value,
+) -> Result<Vec<CustomCaptureRule>, BrotError> {
+    let entries = v
+        .as_array()
+        .ok_or_else(|| cx.invalid(key, "expected an array of tables"))?;
+    if entries.len() > MAX_CUSTOM_RULES {
+        return Err(cx.invalid(
+            key,
+            format!("at most {MAX_CUSTOM_RULES} custom capture rules are allowed"),
+        ));
+    }
+
+    struct RawCapture {
+        name: String,
+        explicit_code: Option<String>,
+        summary: Option<String>,
+        argv_prefix: Vec<String>,
+        require_any_flag: Vec<String>,
+        exclude_any_flag: Vec<String>,
+        default_action: CaptureRuleAction,
+        object_type: String,
+        subtype: Option<String>,
+        locator_from: Option<CustomLocatorSource>,
+    }
+
+    let mut raw_list = Vec::with_capacity(entries.len());
+    let mut seen_names = std::collections::BTreeSet::new();
+    let mut used_codes = std::collections::BTreeSet::new();
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let ekey = format!("{key}[{idx}]");
+        let tbl = cx.table(&ekey, entry)?;
+        let mut name: Option<String> = None;
+        let mut explicit_code: Option<String> = None;
+        let mut summary: Option<String> = None;
+        let mut argv_prefix: Option<Vec<String>> = None;
+        let mut require_any_flag = Vec::new();
+        let mut exclude_any_flag = Vec::new();
+        let mut default_action = CaptureRuleAction::Hint;
+        let mut object_type: Option<String> = None;
+        let mut subtype: Option<String> = None;
+        let mut locator_from: Option<CustomLocatorSource> = None;
+
+        for (field, fv) in tbl {
+            let fkey = format!("{ekey}.{field}");
+            match field.as_str() {
+                "name" => {
+                    let s = cx.string(&fkey, fv)?;
+                    if !rules::is_valid_custom_name(s) {
+                        return Err(cx.invalid(
+                            &fkey,
+                            format!("'{s}' must be kebab-case ASCII (1..=64 chars, [a-z0-9-])"),
+                        ));
+                    }
+                    if rules::find_rule(s).is_some() {
+                        return Err(cx.invalid(
+                            &fkey,
+                            format!("custom rule name '{s}' collides with a built-in rule"),
+                        ));
+                    }
+                    if !seen_names.insert(s.to_owned()) {
+                        return Err(
+                            cx.invalid(&fkey, format!("duplicate custom capture rule name '{s}'"))
+                        );
+                    }
+                    name = Some(s.to_owned());
+                }
+                "code" => {
+                    let s = cx.string(&fkey, fv)?.to_ascii_uppercase();
+                    if !rules::is_valid_custom_code(RuleFamily::Capture, &s) {
+                        return Err(cx.invalid(&fkey, format!("'{s}' must match UC001..UC999")));
+                    }
+                    if !used_codes.insert(s.clone()) {
+                        return Err(
+                            cx.invalid(&fkey, format!("duplicate custom capture rule code '{s}'"))
+                        );
+                    }
+                    explicit_code = Some(s);
+                }
+                "summary" => {
+                    summary = Some(validate_custom_text(cx, &fkey, cx.string(&fkey, fv)?)?)
+                }
+                "argv-prefix" => {
+                    let toks = cx.strings(&fkey, fv)?;
+                    validate_custom_tokens(
+                        cx,
+                        &fkey,
+                        &toks,
+                        1,
+                        MAX_CUSTOM_PREFIX_TOKENS,
+                        "argv-prefix",
+                    )?;
+                    argv_prefix = Some(toks);
+                }
+                "require-any-flag" => {
+                    let flags = cx.strings(&fkey, fv)?;
+                    validate_custom_tokens(
+                        cx,
+                        &fkey,
+                        &flags,
+                        0,
+                        MAX_CUSTOM_FLAGS,
+                        "require-any-flag",
+                    )?;
+                    if flags.iter().any(|f| !f.starts_with('-') || f == "-") {
+                        return Err(cx.invalid(&fkey, "every flag entry must start with '-'"));
+                    }
+                    require_any_flag = flags;
+                }
+                "exclude-any-flag" => {
+                    let flags = cx.strings(&fkey, fv)?;
+                    validate_custom_tokens(
+                        cx,
+                        &fkey,
+                        &flags,
+                        0,
+                        MAX_CUSTOM_FLAGS,
+                        "exclude-any-flag",
+                    )?;
+                    if flags.iter().any(|f| !f.starts_with('-') || f == "-") {
+                        return Err(cx.invalid(&fkey, "every flag entry must start with '-'"));
+                    }
+                    exclude_any_flag = flags;
+                }
+                "action" => {
+                    let raw = cx.string(&fkey, fv)?;
+                    default_action = CaptureRuleAction::parse(raw).ok_or_else(|| {
+                        cx.invalid(
+                            &fkey,
+                            format!("'{raw}' is not a capture rule state (on, hint, off)"),
+                        )
+                    })?;
+                }
+                "object-type" => {
+                    let raw = cx.string(&fkey, fv)?;
+                    let Some(ty) = rules::static_object_type(raw) else {
+                        return Err(cx.invalid(
+                            &fkey,
+                            format!(
+                                "'{raw}' is not a valid object-type (file, directory, worktree, branch, pr, cloud, custom)"
+                            ),
+                        ));
+                    };
+                    object_type = Some(ty.to_owned());
+                }
+                "subtype" => {
+                    let raw = cx.string(&fkey, fv)?;
+                    if !rules::is_valid_custom_name(raw) {
+                        return Err(cx.invalid(
+                            &fkey,
+                            format!("'{raw}' must be kebab-case ASCII (1..=64 chars, [a-z0-9-])"),
+                        ));
+                    }
+                    subtype = Some(raw.to_owned());
+                }
+                "locator-from" => {
+                    let raw = cx.string(&fkey, fv)?;
+                    locator_from = Some(CustomLocatorSource::parse(raw).ok_or_else(|| {
+                        cx.invalid(
+                            &fkey,
+                            format!(
+                                "'{raw}' is not a valid locator-from (last-arg, arg:<n>, flag:<opt>, stdout-line)"
+                            ),
+                        )
+                    })?);
+                }
+                _ => return Err(cx.invalid(&fkey, "unknown key")),
+            }
+        }
+
+        let name = name.ok_or_else(|| cx.invalid(&ekey, "missing required field 'name'"))?;
+        let argv_prefix =
+            argv_prefix.ok_or_else(|| cx.invalid(&ekey, "missing required field 'argv-prefix'"))?;
+        let object_type = object_type.unwrap_or_else(|| "custom".to_owned());
+        if object_type == "cloud" && default_action == CaptureRuleAction::On {
+            return Err(cx.invalid(
+                &ekey,
+                "custom rules with object-type = 'cloud' only support action = 'hint' or 'off' (cloud objects require an explicit --delete-command)",
+            ));
+        }
+        if default_action == CaptureRuleAction::On && locator_from.is_none() {
+            return Err(cx.invalid(
+                &ekey,
+                "custom capture rules with action = 'on' require 'locator-from' (last-arg, arg:<n>, flag:<opt>, or stdout-line)",
+            ));
+        }
+        if default_action == CaptureRuleAction::On && object_type == "custom" && subtype.is_none() {
+            return Err(cx.invalid(
+                &ekey,
+                "custom capture rules with object-type = 'custom' and action = 'on' require 'subtype'",
+            ));
+        }
+        raw_list.push(RawCapture {
+            name,
+            explicit_code,
+            summary,
+            argv_prefix,
+            require_any_flag,
+            exclude_any_flag,
+            default_action,
+            object_type,
+            subtype,
+            locator_from,
+        });
+    }
+
+    let mut out = Vec::with_capacity(raw_list.len());
+    for item in raw_list {
+        let code = match item.explicit_code {
+            Some(c) => c,
+            None => allocate_custom_code("UC", &mut used_codes)
+                .ok_or_else(|| cx.invalid(key, "exhausted custom capture rule codes"))?,
+        };
+        let joined = item.argv_prefix.join(" ");
+        let summary = item.summary.unwrap_or_else(|| {
+            format!(
+                "Match `{joined}` commands as {} (user-defined rule).",
+                item.object_type
+            )
+        });
+        let id = format!("capture.custom.{}", item.name);
+        let config_key = format!("custom.{}", item.name);
+        out.push(CustomCaptureRule {
+            code,
+            name: item.name,
+            id,
+            config_key,
+            summary,
+            argv_prefix: item.argv_prefix,
+            require_any_flag: item.require_any_flag,
+            exclude_any_flag: item.exclude_any_flag,
+            default_action: item.default_action,
+            object_type: item.object_type,
+            subtype: item.subtype,
+            locator_from: item.locator_from,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2684,5 +3321,169 @@ mod tests {
             user(json!({ "guard": { "rules": { "G104": "block" } } })),
             project(json!({ "guard": { "rules": { "git-push-delete": "warn" } } })),
         ]);
+    }
+
+    #[test]
+    fn custom_rules_validation_auto_codes_overrides_and_project_refusal() {
+        // 1. Valid user custom guard + capture rules, including auto-assigned codes and `[*.rules]` overrides.
+        let c = resolve(&[user(json!({
+            "guard": {
+                "mode": "off",
+                "custom-rules": [
+                    {
+                        "name": "limactl-delete",
+                        "code": "UG101",
+                        "argv-prefix": ["limactl", "delete"],
+                        "exclude-any-flag": ["--dry-run"],
+                        "target": "command",
+                        "action": "block",
+                        "reason": "Clean Lima VMs via brot"
+                    },
+                    {
+                        "name": "rimraf",
+                        "argv-prefix": ["rimraf"],
+                        "target": "tracked-path",
+                        "recursive": true,
+                        "action": "block"
+                    }
+                ],
+                "rules": {
+                    "UG101": "warn"
+                }
+            },
+            "recognize": {
+                "custom-rules": [
+                    {
+                        "name": "cp-clone-dir",
+                        "code": "UC101",
+                        "argv-prefix": ["cp"],
+                        "require-any-flag": ["-R", "-r"],
+                        "action": "on",
+                        "object-type": "directory",
+                        "locator-from": "last-arg"
+                    },
+                    {
+                        "name": "wrangler-d1",
+                        "argv-prefix": ["wrangler", "d1", "create"],
+                        "object-type": "cloud"
+                    }
+                ],
+                "rules": {
+                    "UC101": "off"
+                }
+            }
+        }))])
+        .unwrap();
+
+        assert!(
+            c.guard.is_active(),
+            "explicit custom guard makes guard active even when guard.mode = off"
+        );
+        assert_eq!(c.guard.custom_rules.len(), 2);
+        assert_eq!(c.guard.custom_rules[0].code, "UG101");
+        assert_eq!(c.guard.custom_rules[1].code, "UG001");
+        assert_eq!(
+            c.guard.effective_custom_rule("UG101"),
+            crate::rules::GuardRuleAction::Warn
+        );
+        assert_eq!(
+            c.guard.effective_custom_rule("rimraf"),
+            crate::rules::GuardRuleAction::Block
+        );
+
+        assert_eq!(c.recognize.custom_rules.len(), 2);
+        assert_eq!(c.recognize.custom_rules[0].code, "UC101");
+        assert_eq!(c.recognize.custom_rules[1].code, "UC001");
+        assert_eq!(
+            c.recognize.effective_custom_rule("UC101"),
+            CaptureRuleAction::Off
+        );
+        assert_eq!(
+            c.recognize.effective_custom_rule("wrangler-d1"),
+            CaptureRuleAction::Hint
+        );
+
+        // 2. Master kill switches suppress custom rules too.
+        let off = resolve(&[user(json!({
+            "guard": {
+                "enabled": false,
+                "custom-rules": [{ "name": "limactl-delete", "argv-prefix": ["limactl", "delete"], "action": "block" }]
+            },
+            "recognize": {
+                "enabled": false,
+                "custom-rules": [{
+                    "name": "cp-clone",
+                    "argv-prefix": ["cp"],
+                    "action": "on",
+                    "object-type": "directory",
+                    "locator-from": "last-arg"
+                }]
+            }
+        }))])
+        .unwrap();
+        assert!(!off.guard.is_active());
+        assert_eq!(
+            off.guard.effective_custom_rule("limactl-delete"),
+            crate::rules::GuardRuleAction::Ignore
+        );
+        assert_eq!(
+            off.recognize.effective_custom_rule("cp-clone"),
+            CaptureRuleAction::Off
+        );
+
+        // 3. Layer::Project MUST refuse custom rules and overrides on user custom rules (BROT203).
+        invalid(&[project(json!({
+            "guard": { "custom-rules": [{ "name": "x", "argv-prefix": ["foo"] }] }
+        }))]);
+        invalid(&[project(json!({
+            "recognize": { "custom-rules": [{ "name": "x", "argv-prefix": ["foo"] }] }
+        }))]);
+        invalid(&[
+            user(json!({
+                "guard": { "custom-rules": [{ "name": "limactl-delete", "code": "UG101", "argv-prefix": ["limactl", "delete"], "action": "block" }] }
+            })),
+            project(json!({ "guard": { "rules": { "UG101": "block" } } })),
+        ]);
+
+        // 4. Invalid names, codes, built-in collisions, cloud action="on", missing locator-from/subtype, >64 cap.
+        invalid(&[user(json!({
+            "guard": { "custom-rules": [{ "name": "Bad_Name", "argv-prefix": ["x"] }] }
+        }))]);
+        invalid(&[user(json!({
+            "guard": { "custom-rules": [{ "name": "rm", "argv-prefix": ["x"] }] }
+        }))]);
+        invalid(&[user(json!({
+            "guard": { "custom-rules": [{ "name": "ok-one", "code": "G101", "argv-prefix": ["x"] }] }
+        }))]);
+        invalid(&[user(json!({
+            "recognize": { "custom-rules": [{
+                "name": "bad-cloud",
+                "argv-prefix": ["wrangler", "d1", "create"],
+                "object-type": "cloud",
+                "action": "on",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+        invalid(&[user(json!({
+            "recognize": { "custom-rules": [{
+                "name": "missing-loc",
+                "argv-prefix": ["cp"],
+                "object-type": "directory",
+                "action": "on"
+            }] }
+        }))]);
+        invalid(&[user(json!({
+            "recognize": { "custom-rules": [{
+                "name": "missing-subtype",
+                "argv-prefix": ["limactl", "create"],
+                "object-type": "custom",
+                "action": "on",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+        let too_many: Vec<Value> = (0..65)
+            .map(|i| json!({ "name": format!("rule-{i}"), "argv-prefix": ["tool", format!("sub-{i}")] }))
+            .collect();
+        invalid(&[user(json!({ "guard": { "custom-rules": too_many } }))]);
     }
 }

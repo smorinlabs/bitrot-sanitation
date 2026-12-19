@@ -52,7 +52,7 @@ use crate::model::{
 use crate::ports::{HarnessRecordsPort, LivenessPort, ProcessPort, RefreshPort};
 use crate::recognize::{
     Accepted, Candidate, Change, CommandCall, DeleteCall, DeleteRule, DeleteTarget, Exclusions,
-    Rule, filter_candidates, origin, recognize_command_with_config, recognize_deletes_with_vars,
+    Rule, filter_candidates, recognize_command_with_config, recognize_deletes_with_config,
     recognize_file_write,
 };
 use crate::rules::{CaptureRuleAction, GuardRuleAction};
@@ -287,14 +287,14 @@ impl HookHandler<'_> {
         if !config.guard.is_active() {
             return HookFacts::PreToolOff;
         }
-        let targets = recognize_deletes_with_vars(
+        let targets = recognize_deletes_with_config(
             &DeleteCall {
                 command,
                 cwd,
                 home: self.home,
                 git_env: self.git_env,
             },
-            config.recognize.parse.static_var_assign,
+            &config,
         );
         self.prepare_guard_targets(&targets, &config)
     }
@@ -364,6 +364,7 @@ impl HookHandler<'_> {
             && prepared.branches.is_empty()
             && prepared.prs.is_empty()
             && prepared.protected.is_empty()
+            && prepared.custom_commands.is_empty()
             && prepared.skipped.is_none()
         {
             return HookFacts::PreToolBenign;
@@ -457,6 +458,7 @@ impl HookHandler<'_> {
                             type_key: "worktree",
                             raw: RawLocator::with_cwd(p_str, cwd.clone()),
                             rule: Rule::HarnessWorktree,
+                            custom: None,
                         });
                     }
                     if let Some(br) = branch.as_deref().filter(|b| !b.is_empty()) {
@@ -471,6 +473,7 @@ impl HookHandler<'_> {
                             type_key: "branch",
                             raw,
                             rule: Rule::HarnessWorktree,
+                            custom: None,
                         });
                     }
                     out
@@ -484,6 +487,7 @@ impl HookHandler<'_> {
                         type_key: "pr",
                         raw: RawLocator::with_cwd(url.clone(), cwd.clone()),
                         rule: Rule::McpPrCreate,
+                        custom: None,
                     }]
                 }
             }
@@ -796,7 +800,7 @@ impl HookHandler<'_> {
         };
         let mut busy = 0;
         for a in accepted {
-            let origin = origin(self.event_name, a.candidate.rule);
+            let origin = a.candidate.origin(self.event_name);
             let prepared = Prepared {
                 loc: a.locator.clone(),
                 origin: &origin,
@@ -1103,6 +1107,7 @@ mod tests {
                 type_key: "file",
                 raw: RawLocator::with_cwd(path, None),
                 rule: Rule::FileWrite,
+                custom: None,
             },
             locator: Locator {
                 type_key: "file",

@@ -725,3 +725,29 @@ codex = "rejected"
 muse = "rejected"
 opencode = "rejected"
 antigravity = "rejected"
+
+# =============================================================================
+# 8. User-Defined Custom Rules (`[[recognize.custom-rules]]` & `[[guard.custom-rules]]`)
+# =============================================================================
+
+[[capability]]
+id = "CAP-CUSTOM-CAPTURE-RULES"
+category = "custom-rules"
+description = "User-defined `[[recognize.custom-rules]]` (`UC001`–`UC999`): `last-arg` / `flag:` / `stdout-line` capture, passive `hint`, per-rule override, and `recognize.enabled = false`"
+source = "crates/core/src/recognize/custom.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-CUSTOM-GUARD-RULES"
+category = "custom-rules"
+description = "User-defined `[[guard.custom-rules]]` (`UG001`–`UG999`): `command` and `tracked-path` guards, flag filters, `[guard.rules]` code overrides, and `guard.enabled = false`"
+source = "crates/core/src/service/guard.rs"
+claude_code = "blocked"
+codex = "blocked"
+muse = "blocked"
+opencode = "blocked"
+antigravity = "blocked"

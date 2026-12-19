@@ -14,19 +14,34 @@ use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::FsPort;
 use bitrot_sanitation_core::recognize::{
     CommandCall, DeleteCall, DeleteTarget, recognize_command_with_config,
-    recognize_deletes_with_vars,
+    recognize_deletes_with_config,
 };
 use bitrot_sanitation_core::rules::{
-    self, CaptureRuleAction, GuardRuleAction, HarnessSupportStatus, MatchingCriteria,
-    ProjectPolicy, RuleFamily, RuleSpec,
+    self, CaptureRuleAction, CustomCaptureRule, CustomGuardRule, CustomGuardTarget,
+    CustomLocatorSource, GuardRuleAction, HarnessMatrix, HarnessSupportStatus, ProjectPolicy,
+    RuleFamily, RuleSource, RuleSpec,
 };
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::commands::{RuleCmd, RuleFamilyArg, RuleHarnessArg, RulePhaseArg};
+use crate::commands::{RuleCmd, RuleFamilyArg, RuleHarnessArg, RulePhaseArg, RuleSourceArg};
 use crate::config::OriginInfo;
 use crate::render::{Rendered, json_line, row};
+
+/// Structured matching criteria rendered in `brot rule view <id>` (for both
+/// built-in and user-defined custom rules).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuleCriteriaView {
+    /// Command lines or harness tool calls recognized by this rule.
+    pub patterns: Vec<String>,
+    /// How shell wrappers, paths, and working directories are resolved.
+    pub resolution: String,
+    /// Explicit non-matching forms and safety exclusions.
+    pub exclusions: Vec<String>,
+    /// Local filesystem, git, or SQLite verification performed before acting.
+    pub verification: String,
+}
 
 /// One harness's support status for a rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -43,16 +58,18 @@ pub struct HarnessSupportView {
 /// Summary row for one rule in `brot rule list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleSummaryView {
-    /// Fixed Ruff-style rule code (for example `G104`, `C101`, `P102`).
-    pub code: &'static str,
-    /// Full rule ID (for example `guard.git-push-delete`).
-    pub id: &'static str,
+    /// Fixed Ruff-style rule code (for example `G104`, `C101`, `P102`, `UG101`, `UC101`).
+    pub code: String,
+    /// Full rule ID (for example `guard.git-push-delete` or `guard.custom.limactl-delete`).
+    pub id: String,
     /// Short key under `[recognize.rules]`, `[guard.rules]`, or `[recognize.parse]`.
-    pub config_key: &'static str,
+    pub config_key: String,
     /// Rule family (`capture`, `guard`, `parse`).
     pub family: RuleFamily,
-    /// Built-in default state label.
-    pub default: &'static str,
+    /// Origin of the rule definition (`builtin` or `custom`).
+    pub source: RuleSource,
+    /// Default state label.
+    pub default: String,
     /// Effective state under the active configuration.
     pub effective: &'static str,
     /// Whether a master switch (`guard.enabled = false` or `recognize.enabled = false`)
@@ -61,9 +78,9 @@ pub struct RuleSummaryView {
     /// Configuration layer/file that supplied the effective state.
     pub origin: OriginInfo,
     /// Concise one-line description.
-    pub summary: &'static str,
+    pub summary: String,
     /// Object types produced or protected.
-    pub object_types: &'static [&'static str],
+    pub object_types: Vec<String>,
     /// Wire-protocol support across harnesses.
     pub harnesses: Vec<HarnessSupportView>,
 }
@@ -87,22 +104,24 @@ pub struct RuleListView {
 /// Full detail payload for `brot rule view <id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RuleDetailView {
-    /// Fixed Ruff-style rule code (for example `G104`).
-    pub code: &'static str,
+    /// Fixed Ruff-style rule code (for example `G104` or `UG101`).
+    pub code: String,
     /// Full rule ID.
-    pub id: &'static str,
+    pub id: String,
     /// Short config key.
-    pub config_key: &'static str,
+    pub config_key: String,
     /// TOML table path (`recognize.rules`, `guard.rules`, `recognize.parse`).
     pub config_table: &'static str,
     /// Rule family.
     pub family: RuleFamily,
-    /// First version shipping this rule.
-    pub since: &'static str,
+    /// Rule source (`builtin` or `custom`).
+    pub source: RuleSource,
+    /// First version shipping this rule (or `"user-config"` for custom rules).
+    pub since: String,
     /// Concise description.
-    pub summary: &'static str,
-    /// Built-in default state label.
-    pub default: &'static str,
+    pub summary: String,
+    /// Default state label.
+    pub default: String,
     /// Effective state under active config.
     pub effective: &'static str,
     /// Whether suppressed by a master kill switch.
@@ -114,13 +133,13 @@ pub struct RuleDetailView {
     /// Human-readable project-config policy text.
     pub project_policy_text: &'static str,
     /// Object types produced or protected.
-    pub object_types: &'static [&'static str],
+    pub object_types: Vec<String>,
     /// Structured matching criteria.
-    pub criteria: MatchingCriteria,
+    pub criteria: RuleCriteriaView,
     /// Representative commands/calls that match.
-    pub examples_match: &'static [&'static str],
+    pub examples_match: Vec<String>,
     /// Representative commands/calls that are ignored.
-    pub examples_ignore: &'static [&'static str],
+    pub examples_ignore: Vec<String>,
     /// Per-harness support matrix.
     pub harnesses: Vec<HarnessSupportView>,
     /// Copy-paste TOML configuration snippet.
@@ -130,19 +149,21 @@ pub struct RuleDetailView {
 /// One capture match produced by `brot rule explain`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExplainCaptureHit {
-    /// Fixed Ruff-style rule code (`C101`..`C401`).
-    pub rule_code: &'static str,
-    /// Full rule ID (`capture.<key>`).
-    pub rule_id: &'static str,
+    /// Fixed Ruff-style rule code (`C101`..`C401`, `UC001`..`UC999`).
+    pub rule_code: String,
+    /// Full rule ID (`capture.<key>` or `capture.custom.<name>`).
+    pub rule_id: String,
+    /// Rule source (`builtin` or `custom`).
+    pub source: RuleSource,
     /// Effective state under active config (`on`, `hint`, `off`).
     pub effective: &'static str,
-    /// Whether this match would actually auto-register under active config.
+    /// Whether this match would actually auto-register (or emit hint) under active config.
     pub active: bool,
-    /// Why it would not auto-register when `active == false`.
+    /// Why it would not fire when `active == false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suppressed_reason: Option<String>,
-    /// `brot` object type (`worktree`, `branch`, `pr`, `file`, `directory`).
-    pub object_type: &'static str,
+    /// `brot` object type (`worktree`, `branch`, `pr`, `file`, `directory`, `cloud`, `custom`).
+    pub object_type: String,
     /// Raw locator input parsed from the command.
     pub target: String,
     /// Optional git remote (for `capture.git-push-remote-branch`).
@@ -156,10 +177,12 @@ pub struct ExplainCaptureHit {
 /// One guard match produced by `brot rule explain`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ExplainGuardHit {
-    /// Fixed Ruff-style rule code (`G101`..`G304`).
-    pub rule_code: &'static str,
-    /// Full rule ID (`guard.<key>`).
-    pub rule_id: &'static str,
+    /// Fixed Ruff-style rule code (`G101`..`G306`, `UG001`..`UG999`).
+    pub rule_code: String,
+    /// Full rule ID (`guard.<key>` or `guard.custom.<name>`).
+    pub rule_id: String,
+    /// Rule source (`builtin` or `custom`).
+    pub source: RuleSource,
     /// Effective action under active config (`block`, `warn`, `ignore`).
     pub effective: &'static str,
     /// Whether this guard rule can fire (`block` or `warn`) under active config.
@@ -167,7 +190,7 @@ pub struct ExplainGuardHit {
     /// Why it is suppressed when `active == false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suppressed_reason: Option<String>,
-    /// Target kind (`path`, `worktree`, `worktree-prune`, `branch`, `remote-branch`, `pr`, `api-remote-ref`).
+    /// Target kind (`path`, `worktree`, `worktree-prune`, `branch`, `remote-branch`, `pr`, `api-remote-ref`, `custom-path`, `custom-command`).
     pub target_kind: &'static str,
     /// Human-readable parsed target.
     pub target: String,
@@ -213,22 +236,37 @@ pub(crate) fn run(
     match cmd {
         RuleCmd::List {
             family,
+            source,
             harness,
             state,
             show_origin,
         } => Ok(Rendered::RuleList(Box::new(build_list(
             config,
             family.map(RuleFamilyArg::into_family),
+            source.map(RuleSourceArg::into_source),
             harness.map(RuleHarnessArg::into_harness),
             state.as_deref(),
             *show_origin,
         )?))),
         RuleCmd::View { id } => {
-            let spec = rules::find_rule(id).ok_or_else(|| {
-                BrotError::new(ErrorCode::NotFound, format!("unknown rule '{id}'"))
-                    .with_hint("run 'brot rule list' to see every built-in rule code, ID, and key")
-            })?;
-            Ok(Rendered::RuleDetail(Box::new(build_detail(spec, config))))
+            if let Some(spec) = rules::find_rule(id) {
+                return Ok(Rendered::RuleDetail(Box::new(build_detail(spec, config))));
+            }
+            if let Some(cg) = config.guard.find_custom_rule(id) {
+                return Ok(Rendered::RuleDetail(Box::new(build_custom_guard_detail(
+                    cg, config,
+                ))));
+            }
+            if let Some(cc) = config.recognize.find_custom_rule(id) {
+                return Ok(Rendered::RuleDetail(Box::new(build_custom_capture_detail(
+                    cc, config,
+                ))));
+            }
+            Err(
+                BrotError::new(ErrorCode::NotFound, format!("unknown rule '{id}'")).with_hint(
+                    "run 'brot rule list' to see every built-in and custom rule code, ID, and key",
+                ),
+            )
         }
         RuleCmd::Explain {
             command,
@@ -265,8 +303,8 @@ pub(crate) fn run(
     }
 }
 
-fn harness_views(spec: &RuleSpec) -> Vec<HarnessSupportView> {
-    spec.harnesses
+fn harness_views_matrix(matrix: HarnessMatrix) -> Vec<HarnessSupportView> {
+    matrix
         .entries()
         .into_iter()
         .map(|(h, st)| HarnessSupportView {
@@ -275,6 +313,63 @@ fn harness_views(spec: &RuleSpec) -> Vec<HarnessSupportView> {
             reason: st.reason(),
         })
         .collect()
+}
+
+fn harness_views(spec: &RuleSpec) -> Vec<HarnessSupportView> {
+    harness_views_matrix(spec.harnesses)
+}
+
+fn custom_capture_harnesses(rule: &CustomCaptureRule) -> HarnessMatrix {
+    if matches!(rule.locator_from, Some(CustomLocatorSource::StdoutLine)) {
+        HarnessMatrix {
+            antigravity: HarnessSupportStatus::Unsupported(
+                "Antigravity PostToolUse payload does not include command stdout",
+            ),
+            ..HarnessMatrix::ALL
+        }
+    } else {
+        HarnessMatrix::ALL
+    }
+}
+
+fn custom_guard_effective(
+    rule: &CustomGuardRule,
+    config: &Config,
+) -> (&'static str, bool, OriginInfo) {
+    let state = config
+        .guard
+        .effective_custom_rule(&rule.config_key)
+        .as_str();
+    let suppressed = !config.guard.enabled;
+    let override_key = format!("guard.rules.{}", rule.config_key);
+    let origin = if suppressed {
+        OriginInfo::for_key(config, "guard.enabled")
+    } else if config.origin_layers.contains_key(&override_key) {
+        OriginInfo::for_key(config, &override_key)
+    } else {
+        OriginInfo::for_key(config, "guard.custom-rules")
+    };
+    (state, suppressed, origin)
+}
+
+fn custom_capture_effective(
+    rule: &CustomCaptureRule,
+    config: &Config,
+) -> (&'static str, bool, OriginInfo) {
+    let state = config
+        .recognize
+        .effective_custom_rule(&rule.config_key)
+        .as_str();
+    let suppressed = !config.recognize.enabled;
+    let override_key = format!("recognize.rules.{}", rule.config_key);
+    let origin = if suppressed {
+        OriginInfo::for_key(config, "recognize.enabled")
+    } else if config.origin_layers.contains_key(&override_key) {
+        OriginInfo::for_key(config, &override_key)
+    } else {
+        OriginInfo::for_key(config, "recognize.custom-rules")
+    };
+    (state, suppressed, origin)
 }
 
 fn effective_state(spec: &RuleSpec, config: &Config) -> (&'static str, bool, OriginInfo) {
@@ -327,6 +422,7 @@ fn effective_state(spec: &RuleSpec, config: &Config) -> (&'static str, bool, Ori
 fn build_list(
     config: &Config,
     family: Option<RuleFamily>,
+    source_filter: Option<RuleSource>,
     harness: Option<Harness>,
     state_filter: Option<&str>,
     show_origin: bool,
@@ -344,41 +440,110 @@ fn build_list(
         }
     }
     let mut rows = Vec::new();
-    for spec in rules::all_rules() {
-        if let Some(f) = family
-            && spec.family != f
-        {
-            continue;
+    if source_filter.is_none() || source_filter == Some(RuleSource::Builtin) {
+        for spec in rules::all_rules() {
+            if let Some(f) = family
+                && spec.family != f
+            {
+                continue;
+            }
+            if let Some(h) = harness
+                && matches!(
+                    spec.harnesses.for_harness(h),
+                    HarnessSupportStatus::Unsupported(_)
+                )
+            {
+                continue;
+            }
+            let (effective, suppressed, origin) = effective_state(spec, config);
+            if let Some(want) = state_filter
+                && effective != want
+            {
+                continue;
+            }
+            rows.push(RuleSummaryView {
+                code: spec.code.to_owned(),
+                id: spec.id.to_owned(),
+                config_key: spec.config_key.to_owned(),
+                family: spec.family,
+                source: RuleSource::Builtin,
+                default: spec.default_state.label().to_owned(),
+                effective,
+                suppressed_by_master: suppressed,
+                origin,
+                summary: spec.summary.to_owned(),
+                object_types: spec.object_types.iter().map(|s| (*s).to_owned()).collect(),
+                harnesses: harness_views(spec),
+            });
         }
-        if let Some(h) = harness
-            && matches!(
-                spec.harnesses.for_harness(h),
-                HarnessSupportStatus::Unsupported(_)
-            )
-        {
-            continue;
-        }
-        let (effective, suppressed, origin) = effective_state(spec, config);
-        if let Some(want) = state_filter
-            && effective != want
-        {
-            continue;
-        }
-        rows.push(RuleSummaryView {
-            code: spec.code,
-            id: spec.id,
-            config_key: spec.config_key,
-            family: spec.family,
-            default: spec.default_state.label(),
-            effective,
-            suppressed_by_master: suppressed,
-            origin,
-            summary: spec.summary,
-            object_types: spec.object_types,
-            harnesses: harness_views(spec),
-        });
     }
-    rows.sort_by_key(|r| r.code);
+    if source_filter.is_none() || source_filter == Some(RuleSource::Custom) {
+        if family.is_none() || family == Some(RuleFamily::Capture) {
+            for r in &config.recognize.custom_rules {
+                let matrix = custom_capture_harnesses(r);
+                if let Some(h) = harness
+                    && matches!(matrix.for_harness(h), HarnessSupportStatus::Unsupported(_))
+                {
+                    continue;
+                }
+                let (effective, suppressed, origin) = custom_capture_effective(r, config);
+                if let Some(want) = state_filter
+                    && effective != want
+                {
+                    continue;
+                }
+                rows.push(RuleSummaryView {
+                    code: r.code.clone(),
+                    id: r.id.clone(),
+                    config_key: r.config_key.clone(),
+                    family: RuleFamily::Capture,
+                    source: RuleSource::Custom,
+                    default: r.default_action.as_str().to_owned(),
+                    effective,
+                    suppressed_by_master: suppressed,
+                    origin,
+                    summary: r.summary.clone(),
+                    object_types: vec![r.object_type.clone()],
+                    harnesses: harness_views_matrix(matrix),
+                });
+            }
+        }
+        if family.is_none() || family == Some(RuleFamily::Guard) {
+            for r in &config.guard.custom_rules {
+                let (effective, suppressed, origin) = custom_guard_effective(r, config);
+                if let Some(want) = state_filter
+                    && effective != want
+                {
+                    continue;
+                }
+                let object_types = match r.target {
+                    CustomGuardTarget::Command => vec!["command".to_owned()],
+                    CustomGuardTarget::TrackedPath => {
+                        vec![
+                            "file".to_owned(),
+                            "directory".to_owned(),
+                            "worktree".to_owned(),
+                        ]
+                    }
+                };
+                rows.push(RuleSummaryView {
+                    code: r.code.clone(),
+                    id: r.id.clone(),
+                    config_key: r.config_key.clone(),
+                    family: RuleFamily::Guard,
+                    source: RuleSource::Custom,
+                    default: r.default_action.as_str().to_owned(),
+                    effective,
+                    suppressed_by_master: suppressed,
+                    origin,
+                    summary: r.summary.clone(),
+                    object_types,
+                    harnesses: harness_views_matrix(HarnessMatrix::ALL),
+                });
+            }
+        }
+    }
+    rows.sort_by(|a, b| a.code.cmp(&b.code));
     Ok(RuleListView {
         guard_enabled: config.guard.enabled,
         guard_mode: config.guard.mode.as_str(),
@@ -409,24 +574,216 @@ fn build_detail(spec: &RuleSpec, config: &Config) -> RuleDetailView {
         ),
     };
     RuleDetailView {
-        code: spec.code,
-        id: spec.id,
-        config_key: spec.config_key,
+        code: spec.code.to_owned(),
+        id: spec.id.to_owned(),
+        config_key: spec.config_key.to_owned(),
         config_table: spec.family.config_table(),
         family: spec.family,
-        since: spec.since,
-        summary: spec.summary,
-        default: spec.default_state.label(),
+        source: RuleSource::Builtin,
+        since: spec.since.to_owned(),
+        summary: spec.summary.to_owned(),
+        default: spec.default_state.label().to_owned(),
         effective,
         suppressed_by_master: suppressed,
         origin,
         project_policy: spec.project_policy,
         project_policy_text: spec.project_policy.describe(),
-        object_types: spec.object_types,
-        criteria: spec.criteria,
-        examples_match: spec.examples_match,
-        examples_ignore: spec.examples_ignore,
+        object_types: spec.object_types.iter().map(|s| (*s).to_owned()).collect(),
+        criteria: RuleCriteriaView {
+            patterns: spec
+                .criteria
+                .patterns
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            resolution: spec.criteria.resolution.to_owned(),
+            exclusions: spec
+                .criteria
+                .exclusions
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            verification: spec.criteria.verification.to_owned(),
+        },
+        examples_match: spec
+            .examples_match
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        examples_ignore: spec
+            .examples_ignore
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
         harnesses: harness_views(spec),
+        config_snippet,
+    }
+}
+
+fn build_custom_guard_detail(rule: &CustomGuardRule, config: &Config) -> RuleDetailView {
+    let (effective, suppressed, origin) = custom_guard_effective(rule, config);
+    let prefix = rule.argv_prefix.join(" ");
+    let mut patterns = vec![format!("{prefix} ...")];
+    if !rule.require_any_flag.is_empty() {
+        patterns.push(format!(
+            "requires at least one flag: {}",
+            rule.require_any_flag.join(", ")
+        ));
+    }
+    let mut exclusions =
+        vec!["Quoted strings, comments, heredoc bodies, and `command -v`".to_owned()];
+    if !rule.exclude_any_flag.is_empty() {
+        exclusions.push(format!(
+            "Excluded when any of these flags is present: {}",
+            rule.exclude_any_flag.join(", ")
+        ));
+    }
+    let (object_types, verification) = match rule.target {
+        CustomGuardTarget::Command => (
+            vec!["command".to_owned()],
+            format!(
+                "Matches unconditionally as a command-level guard (reason: {}).",
+                rule.reason
+            ),
+        ),
+        CustomGuardTarget::TrackedPath => (
+            vec![
+                "file".to_owned(),
+                "directory".to_owned(),
+                "worktree".to_owned(),
+            ],
+            format!(
+                "Matches resolved path operands{} against outstanding tracked objects and [deny].",
+                if rule.recursive { " recursively" } else { "" }
+            ),
+        ),
+    };
+    let ex_match = if let Some(req) = rule.require_any_flag.first() {
+        format!("{prefix} {req} /tmp/target")
+    } else {
+        format!("{prefix} /tmp/target")
+    };
+    let ex_ignore = if let Some(excl) = rule.exclude_any_flag.first() {
+        format!("{prefix} {excl} /tmp/target")
+    } else {
+        format!("echo \"{prefix} /tmp/target\"")
+    };
+    let config_snippet = format!(
+        "[[guard.custom-rules]]\nname = {:?}\ncode = {:?}\nargv-prefix = {:?}\ntarget = {:?}\naction = {:?}\nreason = {:?}\n\n# Override per rule:\n# [guard.rules]\n# {} = \"warn\"",
+        rule.name,
+        rule.code,
+        rule.argv_prefix,
+        rule.target.as_str(),
+        rule.default_action.as_str(),
+        rule.reason,
+        rule.code
+    );
+    RuleDetailView {
+        code: rule.code.clone(),
+        id: rule.id.clone(),
+        config_key: rule.config_key.clone(),
+        config_table: "guard.rules",
+        family: RuleFamily::Guard,
+        source: RuleSource::Custom,
+        since: "user-config".to_owned(),
+        summary: rule.summary.clone(),
+        default: rule.default_action.as_str().to_owned(),
+        effective,
+        suppressed_by_master: suppressed,
+        origin,
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        project_policy_text: ProjectPolicy::UserOrSystemOnly.describe(),
+        object_types,
+        criteria: RuleCriteriaView {
+            patterns,
+            resolution: "Strips transparent wrappers (`env`, `sudo`, `command`, `nohup`, `nice`, `timeout`), unwraps `sh -c` and subshells, and honors `P105` static variables.".to_owned(),
+            exclusions,
+            verification,
+        },
+        examples_match: vec![ex_match],
+        examples_ignore: vec![ex_ignore],
+        harnesses: harness_views_matrix(HarnessMatrix::ALL),
+        config_snippet,
+    }
+}
+
+fn build_custom_capture_detail(rule: &CustomCaptureRule, config: &Config) -> RuleDetailView {
+    let (effective, suppressed, origin) = custom_capture_effective(rule, config);
+    let prefix = rule.argv_prefix.join(" ");
+    let mut patterns = vec![format!("{prefix} ...")];
+    if !rule.require_any_flag.is_empty() {
+        patterns.push(format!(
+            "requires at least one flag: {}",
+            rule.require_any_flag.join(", ")
+        ));
+    }
+    if let Some(src) = &rule.locator_from {
+        patterns.push(format!("locator extracted via: {}", src.as_toml_string()));
+    }
+    let mut exclusions = vec!["Failed commands or `||` lists".to_owned()];
+    if !rule.exclude_any_flag.is_empty() {
+        exclusions.push(format!(
+            "Excluded when any of these flags is present: {}",
+            rule.exclude_any_flag.join(", ")
+        ));
+    }
+    let verification = if rule.object_type == "cloud" {
+        "Passive hint only; never auto-registers into SQLite.".to_owned()
+    } else {
+        format!(
+            "Canonicalizes extracted '{}' target via brot's type registry and filter_candidates before registering.",
+            rule.object_type
+        )
+    };
+    let ex_match = if let Some(req) = rule.require_any_flag.first() {
+        format!("{prefix} {req} /tmp/target")
+    } else {
+        format!("{prefix} /tmp/target")
+    };
+    let ex_ignore = if let Some(excl) = rule.exclude_any_flag.first() {
+        format!("{prefix} {excl} /tmp/target")
+    } else {
+        format!("{prefix} /tmp/target || true")
+    };
+    let loc_line = rule
+        .locator_from
+        .as_ref()
+        .map(|s| format!("\nlocator-from = {:?}", s.as_toml_string()))
+        .unwrap_or_default();
+    let config_snippet = format!(
+        "[[recognize.custom-rules]]\nname = {:?}\ncode = {:?}\nargv-prefix = {:?}\nobject-type = {:?}\naction = {:?}{loc_line}\n\n# Override per rule:\n# [recognize.rules]\n# {} = \"off\"",
+        rule.name,
+        rule.code,
+        rule.argv_prefix,
+        rule.object_type,
+        rule.default_action.as_str(),
+        rule.code
+    );
+    RuleDetailView {
+        code: rule.code.clone(),
+        id: rule.id.clone(),
+        config_key: rule.config_key.clone(),
+        config_table: "recognize.rules",
+        family: RuleFamily::Capture,
+        source: RuleSource::Custom,
+        since: "user-config".to_owned(),
+        summary: rule.summary.clone(),
+        default: rule.default_action.as_str().to_owned(),
+        effective,
+        suppressed_by_master: suppressed,
+        origin,
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        project_policy_text: ProjectPolicy::UserOrSystemOnly.describe(),
+        object_types: vec![rule.object_type.clone()],
+        criteria: RuleCriteriaView {
+            patterns,
+            resolution: "Matches static argv after stripping wrappers (`P107`), honoring `cd` (`P104`/`P106`) and same-command literal vars (`P105`).".to_owned(),
+            exclusions,
+            verification,
+        },
+        examples_match: vec![ex_match],
+        examples_ignore: vec![ex_ignore],
+        harnesses: harness_views_matrix(custom_capture_harnesses(rule)),
         config_snippet,
     }
 }
@@ -452,6 +809,7 @@ fn build_explain(
             file_exclude_prefixes: config.recognize.file_exclude_prefixes.clone(),
             cloud: config.recognize.cloud.clone(),
             rules: config.recognize.rules.clone(),
+            custom_rules: config.recognize.custom_rules.clone(),
             parse: config.recognize.parse,
         };
         for spec in rules::rules_in_family(RuleFamily::Capture) {
@@ -464,6 +822,14 @@ fn build_explain(
                 .rules
                 .insert(spec.config_key.to_owned(), probe_act);
         }
+        for cr in &config.recognize.custom_rules {
+            let probe_act = if cr.object_type == "cloud" || cr.locator_from.is_none() {
+                CaptureRuleAction::Hint
+            } else {
+                CaptureRuleAction::On
+            };
+            probe_cfg.rules.insert(cr.config_key.clone(), probe_act);
+        }
         let call = CommandCall {
             command,
             cwd,
@@ -474,27 +840,76 @@ fn build_explain(
         };
         let recognized = recognize_command_with_config(&call, &probe_cfg);
         for c in recognized.candidates {
-            let key = c.rule.as_str();
-            let eff = config.recognize.effective_rule(key);
-            let active = config.recognize.enabled && eff == CaptureRuleAction::On;
+            if let Some(cr) = c.custom {
+                let eff = config.recognize.effective_custom_rule(&cr.config_key);
+                let active = config.recognize.enabled && eff == CaptureRuleAction::On;
+                let suppressed_reason = if !config.recognize.enabled {
+                    Some("recognize.enabled = false".to_owned())
+                } else if !active {
+                    Some(format!("{} is '{}'", cr.id, eff.as_str()))
+                } else {
+                    None
+                };
+                capture_hits.push(ExplainCaptureHit {
+                    rule_code: cr.code,
+                    rule_id: cr.id,
+                    source: RuleSource::Custom,
+                    effective: eff.as_str(),
+                    active,
+                    suppressed_reason,
+                    object_type: c.type_key.to_owned(),
+                    target: c.raw.input,
+                    remote: c.raw.remote,
+                    cwd: c.raw.repo.or(c.raw.cwd).map(|p| p.display().to_string()),
+                });
+            } else {
+                let key = c.rule.as_str();
+                let eff = config.recognize.effective_rule(key);
+                let active = config.recognize.enabled && eff == CaptureRuleAction::On;
+                let suppressed_reason = if !config.recognize.enabled {
+                    Some("recognize.enabled = false".to_owned())
+                } else if !active {
+                    Some(format!("{} is '{}'", c.rule.rule_id(), eff.as_str()))
+                } else {
+                    None
+                };
+                let rule_code = rules::find_rule(c.rule.rule_id())
+                    .map_or_else(String::new, |s| s.code.to_owned());
+                capture_hits.push(ExplainCaptureHit {
+                    rule_code,
+                    rule_id: c.rule.rule_id().to_owned(),
+                    source: RuleSource::Builtin,
+                    effective: eff.as_str(),
+                    active,
+                    suppressed_reason,
+                    object_type: c.type_key.to_owned(),
+                    target: c.raw.input,
+                    remote: c.raw.remote,
+                    cwd: c.raw.repo.or(c.raw.cwd).map(|p| p.display().to_string()),
+                });
+            }
+        }
+        for hint in recognized.custom_hints {
+            let eff = config.recognize.effective_custom_rule(&hint.id);
+            let active = config.recognize.enabled && eff != CaptureRuleAction::Off;
             let suppressed_reason = if !config.recognize.enabled {
                 Some("recognize.enabled = false".to_owned())
             } else if !active {
-                Some(format!("{} is '{}'", c.rule.rule_id(), eff.as_str()))
+                Some(format!("{} is '{}'", hint.id, eff.as_str()))
             } else {
                 None
             };
-            let rule_code = rules::find_rule(c.rule.rule_id()).map_or("", |s| s.code);
             capture_hits.push(ExplainCaptureHit {
-                rule_code,
-                rule_id: c.rule.rule_id(),
+                rule_code: hint.code,
+                rule_id: hint.id,
+                source: RuleSource::Custom,
                 effective: eff.as_str(),
                 active,
                 suppressed_reason,
-                object_type: c.type_key,
-                target: c.raw.input,
-                remote: c.raw.remote,
-                cwd: c.raw.repo.or(c.raw.cwd).map(|p| p.display().to_string()),
+                object_type: hint.object_type,
+                target: hint.argv.join(" "),
+                remote: None,
+                cwd: cwd.map(|p| p.display().to_string()),
             });
         }
         for cm in recognized.cloud {
@@ -508,12 +923,13 @@ fn build_explain(
                 None
             };
             capture_hits.push(ExplainCaptureHit {
-                rule_code: "C401",
-                rule_id: "capture.cloud-cli",
+                rule_code: "C401".to_owned(),
+                rule_id: "capture.cloud-cli".to_owned(),
+                source: RuleSource::Builtin,
                 effective: eff.as_str(),
                 active,
                 suppressed_reason,
-                object_type: "cloud",
+                object_type: "cloud".to_owned(),
                 target: format!("{} ({})", cm.resource_type, cm.argv.join(" ")),
                 remote: None,
                 cwd: cwd.map(|p| p.display().to_string()),
@@ -522,49 +938,93 @@ fn build_explain(
     }
 
     if matches!(phase, RulePhaseArg::Guard | RulePhaseArg::Both) {
-        let targets = recognize_deletes_with_vars(
+        let targets = recognize_deletes_with_config(
             &DeleteCall {
                 command,
                 cwd,
                 home,
                 git_env: false,
             },
-            config.recognize.parse.static_var_assign,
+            config,
         );
         let deny_list = clean_env.and_then(|env| DenyList::build(env, config).ok());
         let deny_eff = config.guard.effective_rule("deny-list");
         for t in targets {
-            let rule = t.rule();
-            let eff = config.guard.effective_rule(rule.as_str());
-            let active = eff != GuardRuleAction::Ignore;
-            let suppressed_reason = if !config.guard.enabled {
-                Some("guard.enabled = false (master kill switch)".to_owned())
-            } else if !active {
-                Some(format!(
-                    "{} is 'ignore' (guard.mode = '{}')",
-                    rule.rule_id(),
-                    config.guard.mode.as_str()
-                ))
-            } else {
-                None
-            };
             let (target_kind, target_desc) = describe_delete_target(&t);
-            let rule_code = rules::find_rule(rule.rule_id()).map_or("", |s| s.code);
-            guard_hits.push(ExplainGuardHit {
-                rule_code,
-                rule_id: rule.rule_id(),
-                effective: eff.as_str(),
-                active,
-                suppressed_reason,
-                target_kind,
-                target: target_desc,
-            });
+            match &t {
+                DeleteTarget::CustomPath {
+                    rule_code,
+                    rule_id,
+                    config_key,
+                    ..
+                }
+                | DeleteTarget::CustomCommand {
+                    rule_code,
+                    rule_id,
+                    config_key,
+                    ..
+                } => {
+                    let eff = config.guard.effective_custom_rule(config_key);
+                    let active = eff != GuardRuleAction::Ignore;
+                    let suppressed_reason = if !config.guard.enabled {
+                        Some("guard.enabled = false (master kill switch)".to_owned())
+                    } else if !active {
+                        Some(format!(
+                            "{rule_id} is 'ignore' (guard.mode = '{}')",
+                            config.guard.mode.as_str()
+                        ))
+                    } else {
+                        None
+                    };
+                    guard_hits.push(ExplainGuardHit {
+                        rule_code: rule_code.clone(),
+                        rule_id: rule_id.clone(),
+                        source: RuleSource::Custom,
+                        effective: eff.as_str(),
+                        active,
+                        suppressed_reason,
+                        target_kind,
+                        target: target_desc,
+                    });
+                }
+                _ => {
+                    let rule = t.rule();
+                    let eff = config.guard.effective_rule(rule.as_str());
+                    let active = eff != GuardRuleAction::Ignore;
+                    let suppressed_reason = if !config.guard.enabled {
+                        Some("guard.enabled = false (master kill switch)".to_owned())
+                    } else if !active {
+                        Some(format!(
+                            "{} is 'ignore' (guard.mode = '{}')",
+                            rule.rule_id(),
+                            config.guard.mode.as_str()
+                        ))
+                    } else {
+                        None
+                    };
+                    let rule_code = rules::find_rule(rule.rule_id())
+                        .map_or_else(String::new, |s| s.code.to_owned());
+                    guard_hits.push(ExplainGuardHit {
+                        rule_code,
+                        rule_id: rule.rule_id().to_owned(),
+                        source: RuleSource::Builtin,
+                        effective: eff.as_str(),
+                        active,
+                        suppressed_reason,
+                        target_kind,
+                        target: target_desc,
+                    });
+                }
+            }
 
             // Independent deny-list (`G304`) check mirroring `guard::prepare`:
             // fires even if the path's own delete rule (e.g. `G301`) is `ignore`.
             if let (Some(dl), Some(fs_port)) = (&deny_list, fs) {
                 let check_path = match &t {
                     DeleteTarget::Path {
+                        path, recursive, ..
+                    }
+                    | DeleteTarget::CustomPath {
                         path, recursive, ..
                     } if path.is_absolute() => Some((path.as_path(), *recursive)),
                     DeleteTarget::Worktree { path, .. } if path.is_absolute() => {
@@ -587,8 +1047,9 @@ fn build_explain(
                         None
                     };
                     guard_hits.push(ExplainGuardHit {
-                        rule_code: "G304",
-                        rule_id: "guard.deny-list",
+                        rule_code: "G304".to_owned(),
+                        rule_id: "guard.deny-list".to_owned(),
+                        source: RuleSource::Builtin,
                         effective: deny_eff.as_str(),
                         active: deny_active,
                         suppressed_reason: deny_suppressed,
@@ -668,6 +1129,13 @@ fn describe_delete_target(target: &DeleteTarget) -> (&'static str, String) {
             ref_name,
             ..
         } => ("api-remote-ref", format!("{owner_repo}:{ref_name}")),
+        DeleteTarget::CustomPath {
+            path, recursive, ..
+        } => {
+            let suffix = if *recursive { " (recursive)" } else { "" };
+            ("custom-path", format!("{}{suffix}", path.display()))
+        }
+        DeleteTarget::CustomCommand { argv, .. } => ("custom-command", argv.join(" ")),
     }
 }
 
@@ -786,6 +1254,7 @@ pub(crate) fn detail_table(v: &RuleDetailView, out: &mut dyn Write) -> io::Resul
     row!(out, "code: {}", v.code)?;
     row!(out, "rule: {}", v.id)?;
     row!(out, "family: {}", v.family.as_str())?;
+    row!(out, "source: {}", v.source.as_str())?;
     row!(
         out,
         "config: [{}] {}  (or {})",
@@ -817,21 +1286,21 @@ pub(crate) fn detail_table(v: &RuleDetailView, out: &mut dyn Write) -> io::Resul
     row!(out, "object types: {}", v.object_types.join(", "))?;
     row!(out, "")?;
     row!(out, "matching criteria:")?;
-    for p in v.criteria.patterns {
+    for p in &v.criteria.patterns {
         row!(out, "  pattern: {p}")?;
     }
     row!(out, "  resolution: {}", v.criteria.resolution)?;
-    for ex in v.criteria.exclusions {
+    for ex in &v.criteria.exclusions {
         row!(out, "  exclusion: {ex}")?;
     }
     row!(out, "  verification: {}", v.criteria.verification)?;
     row!(out, "")?;
     row!(out, "examples (matches):")?;
-    for ex in v.examples_match {
+    for ex in &v.examples_match {
         row!(out, "  + {ex}")?;
     }
     row!(out, "examples (ignored):")?;
-    for ex in v.examples_ignore {
+    for ex in &v.examples_ignore {
         row!(out, "  - {ex}")?;
     }
     row!(out, "")?;
@@ -922,13 +1391,13 @@ pub(crate) fn explain_table(v: &RuleExplainView, out: &mut dyn Write) -> io::Res
 pub(crate) fn explain_names(v: &RuleExplainView) -> Vec<String> {
     let mut ids = Vec::new();
     for c in &v.capture {
-        if !ids.iter().any(|x| x == c.rule_id) {
-            ids.push(c.rule_id.to_owned());
+        if !ids.iter().any(|x| x == &c.rule_id) {
+            ids.push(c.rule_id.clone());
         }
     }
     for g in &v.guard {
-        if !ids.iter().any(|x| x == g.rule_id) {
-            ids.push(g.rule_id.to_owned());
+        if !ids.iter().any(|x| x == &g.rule_id) {
+            ids.push(g.rule_id.clone());
         }
     }
     ids
@@ -1183,5 +1652,119 @@ mod tests {
             "expected active G304 in {guards:?}"
         );
         assert_eq!(h.opens.get(), 0, "rule explain must never open the store");
+    }
+
+    #[test]
+    fn custom_rules_appear_in_rule_list_view_and_explain() {
+        let mut h = Harness::new();
+        h.config = resolve(&[LayerTable {
+            layer: Layer::User,
+            origin: "/Users/dev/.config/brot/brot_config.toml".to_owned(),
+            table: json!({
+                "guard": {
+                    "mode": "off",
+                    "custom-rules": [
+                        {
+                            "name": "limactl-delete",
+                            "code": "UG101",
+                            "argv-prefix": ["limactl", "delete"],
+                            "exclude-any-flag": ["--dry-run"],
+                            "target": "command",
+                            "action": "block",
+                            "reason": "Clean Lima VMs through brot"
+                        },
+                        {
+                            "name": "rimraf",
+                            "code": "UG102",
+                            "argv-prefix": ["rimraf"],
+                            "target": "tracked-path",
+                            "recursive": true,
+                            "action": "block"
+                        }
+                    ]
+                },
+                "recognize": {
+                    "custom-rules": [
+                        {
+                            "name": "cp-clone-dir",
+                            "code": "UC101",
+                            "argv-prefix": ["cp"],
+                            "require-any-flag": ["-R"],
+                            "action": "on",
+                            "object-type": "directory",
+                            "locator-from": "last-arg"
+                        },
+                        {
+                            "name": "wrangler-d1",
+                            "code": "UC102",
+                            "argv-prefix": ["wrangler", "d1", "create"],
+                            "object-type": "cloud"
+                        }
+                    ]
+                }
+            }),
+        }])
+        .unwrap();
+
+        // `--source custom` lists only user-defined rules.
+        let custom_names = h.ok(&["brot", "rule", "list", "--source", "custom", "-o", "name"]);
+        let listed: Vec<&str> = custom_names.lines().collect();
+        assert_eq!(
+            listed,
+            vec![
+                "capture.custom.cp-clone-dir",
+                "capture.custom.wrangler-d1",
+                "guard.custom.limactl-delete",
+                "guard.custom.rimraf",
+            ]
+        );
+        // `--source builtin` excludes user-defined rules.
+        let builtin_names = h.ok(&["brot", "rule", "list", "--source", "builtin", "-o", "name"]);
+        assert_eq!(builtin_names.lines().count(), rules::all_rules().len());
+
+        // `brot rule view` resolves custom rules by code, full ID, and short name.
+        for alias in [
+            "UG101",
+            "ug101",
+            "guard.custom.limactl-delete",
+            "limactl-delete",
+        ] {
+            let v: serde_json::Value =
+                serde_json::from_str(&h.ok(&["brot", "rule", "view", alias, "-o", "json"]))
+                    .unwrap();
+            assert_eq!(v["rule"]["code"], "UG101");
+            assert_eq!(v["rule"]["source"], "custom");
+            assert_eq!(v["rule"]["effective"], "block");
+        }
+        let view_cap = h.ok(&["brot", "rule", "view", "UC101"]);
+        assert!(view_cap.contains("source: custom"), "{view_cap}");
+        assert!(view_cap.contains("last-arg"), "{view_cap}");
+
+        // `brot rule explain` reports custom capture (on & hint) and custom guard hits.
+        let exp: serde_json::Value = serde_json::from_str(&h.ok(&[
+            "brot",
+            "rule",
+            "explain",
+            "cp -cR /r/src /tmp/out && wrangler d1 create db1 && limactl delete vm1 && rimraf /tmp/out",
+            "--cwd",
+            "/r",
+            "-o",
+            "json",
+        ]))
+        .unwrap();
+        let caps = exp["explain"]["capture"].as_array().unwrap();
+        assert_eq!(caps.len(), 2, "{caps:?}");
+        assert_eq!(caps[0]["rule_code"], "UC101");
+        assert_eq!(caps[0]["source"], "custom");
+        assert_eq!(caps[0]["active"], true);
+        assert_eq!(caps[1]["rule_code"], "UC102");
+        assert_eq!(caps[1]["effective"], "hint");
+        let guards = exp["explain"]["guard"].as_array().unwrap();
+        assert_eq!(guards.len(), 2, "{guards:?}");
+        assert_eq!(guards[0]["rule_code"], "UG101");
+        assert_eq!(guards[0]["target_kind"], "custom-command");
+        assert_eq!(guards[1]["rule_code"], "UG102");
+        assert_eq!(guards[1]["target_kind"], "custom-path");
+        assert_eq!(h.opens.get(), 0, "custom rule commands never open SQLite");
     }
 }

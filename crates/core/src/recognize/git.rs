@@ -120,6 +120,7 @@ fn branch_candidate(name: &str, dir: Option<&Path>, rule: Rule) -> Option<Candid
         type_key: "branch",
         raw: RawLocator::with_cwd(full_ref(name), Some(dir?.to_path_buf())),
         rule,
+        custom: None,
     })
 }
 
@@ -267,6 +268,7 @@ fn worktree_add(args: &[Option<String>], dir: Option<&Path>) -> Vec<Candidate> {
         type_key: "worktree",
         raw: RawLocator::with_cwd(path, dir.map(Path::to_path_buf)),
         rule: Rule::GitWorktreeAdd,
+        custom: None,
     }];
     if let Some(name) = new_branch.filter(|n| !n.is_empty()) {
         // The new worktree shares its repository's refs, so it names the
@@ -277,6 +279,7 @@ fn worktree_add(args: &[Option<String>], dir: Option<&Path>) -> Vec<Candidate> {
             type_key: "branch",
             raw,
             rule: Rule::GitWorktreeAddBranch,
+            custom: None,
         });
     }
     out
@@ -525,6 +528,7 @@ fn push_remote(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
             type_key: "branch",
             raw,
             rule: Rule::GitPushRemoteBranch,
+            custom: None,
         });
     }
     out
@@ -617,6 +621,7 @@ fn clone_dir(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
         type_key: "directory",
         raw: RawLocator::with_cwd(target, dir.map(Path::to_path_buf)),
         rule: Rule::GitClone,
+        custom: None,
     }]
 }
 
@@ -681,5 +686,6 @@ pub(super) fn gh_repo_clone(args: &[Option<String>], dir: Option<&Path>) -> Vec<
         type_key: "directory",
         raw: RawLocator::with_cwd(target, dir.map(Path::to_path_buf)),
         rule: Rule::GitClone,
+        custom: None,
     }]
 }

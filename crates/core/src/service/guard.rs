@@ -11,6 +11,7 @@
 //!    a bounded, sanitized warning or block reason naming the matched object
 //!    IDs (`brot object clean <ids>`) and/or protected paths.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::clean::CleanEnv;
@@ -42,8 +43,23 @@ pub struct PreparedPath {
     pub recursive: bool,
     /// Effective guard severity for this target's rule.
     pub action: GuardRuleAction,
-    /// Central registry rule ID (e.g. `"guard.rm"`).
-    pub rule_id: &'static str,
+    /// Central registry rule ID (e.g. `"guard.rm"` or `"guard.custom.rimraf"`).
+    pub rule_id: String,
+    /// Optional fixed code for user-defined custom rules (e.g. `"UG102"`).
+    pub custom_code: Option<String>,
+}
+
+/// A matched user-defined command-level guard rule (`target = "command"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedCustomCommand {
+    /// Fixed user rule code (e.g. `"UG101"`).
+    pub rule_code: String,
+    /// Full custom rule ID (e.g. `"guard.custom.limactl-delete"`).
+    pub rule_id: String,
+    /// Effective guard severity (`Warn` or `Block`).
+    pub action: GuardRuleAction,
+    /// User-supplied reason message.
+    pub reason: String,
 }
 
 /// A resolved worktree target from `git worktree remove` or stale `git worktree prune`.
@@ -96,21 +112,27 @@ pub struct PreparedGuard {
     pub prs: Vec<PreparedKey>,
     /// Deny-listed / brot-managed paths matched during `gather`.
     pub protected: Vec<PreparedProtected>,
+    /// Matched user-defined command-level guards (`[[guard.custom-rules]]`, `target = "command"`).
+    pub custom_commands: Vec<PreparedCustomCommand>,
     /// Code-only warning for `hook.log` if an auxiliary check (such as building
     /// the deny list) failed fail-open.
     pub skipped: Option<String>,
 }
 
-/// Matches found against tracked objects and the deny list.
+/// Matches found against tracked objects, the deny list, and user custom guards.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GuardMatch {
     /// Outstanding tracked objects threatened by the command, sorted by ID.
     pub objects: Vec<ObjectRow>,
     /// Protected / deny-listed paths threatened by the command (`path`, `why`).
     pub protected: Vec<(PathBuf, String)>,
-    /// Deduplicated central registry rule IDs that matched.
-    pub rules: Vec<&'static str>,
-    /// Strictest effective action across all matched objects and protected paths.
+    /// Matched user-defined command-level guards (`(rule_code, rule_id, reason)`).
+    pub custom_commands: Vec<(String, String, String)>,
+    /// Deduplicated rule IDs that matched (built-in or `guard.custom.<name>`).
+    pub rules: Vec<String>,
+    /// Fixed codes for any matched user-defined custom rules (`rule_id -> code`).
+    pub custom_codes: BTreeMap<String, String>,
+    /// Strictest effective action across all matched objects, protected paths, and custom commands.
     pub effective_action: GuardRuleAction,
 }
 
@@ -118,7 +140,7 @@ impl GuardMatch {
     /// Whether nothing matched or every matched rule resolved to `ignore`.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        (self.objects.is_empty() && self.protected.is_empty())
+        (self.objects.is_empty() && self.protected.is_empty() && self.custom_commands.is_empty())
             || self.effective_action == GuardRuleAction::Ignore
     }
 }
@@ -140,9 +162,14 @@ pub fn prepare(
 
     let deny_action = config.guard.effective_rule("deny-list");
     let needs_deny = deny_action != GuardRuleAction::Ignore
-        && targets
-            .iter()
-            .any(|t| matches!(t, DeleteTarget::Path { .. } | DeleteTarget::Worktree { .. }));
+        && targets.iter().any(|t| {
+            matches!(
+                t,
+                DeleteTarget::Path { .. }
+                    | DeleteTarget::Worktree { .. }
+                    | DeleteTarget::CustomPath { .. }
+            )
+        });
     let resolved_deny = if needs_deny {
         match clean_env {
             Some(env) => match DenyList::build(env, config).and_then(|d| d.resolve(ports.fs)) {
@@ -218,7 +245,8 @@ pub fn prepare(
                         forms,
                         recursive: *recursive,
                         action,
-                        rule_id,
+                        rule_id: rule_id.to_owned(),
+                        custom_code: None,
                     });
                 }
             }
@@ -361,6 +389,70 @@ pub fn prepare(
                     push_prepared_key(&mut out.branches, key, action, rule_id);
                 }
             }
+            DeleteTarget::CustomPath {
+                path,
+                cwd,
+                recursive,
+                rule_code,
+                rule_id,
+                config_key,
+            } => {
+                if !path.is_absolute() {
+                    continue;
+                }
+                let custom_action = config.guard.effective_custom_rule(config_key);
+                let written = deny::normalize(path);
+                if deny_action != GuardRuleAction::Ignore
+                    && let Some(ref deny_list) = resolved_deny
+                    && let Ok(Some(denial)) =
+                        deny_list.matches_target(&written, *recursive, ports.fs)
+                {
+                    out.protected.push(PreparedProtected {
+                        path: written.clone(),
+                        why: denial.why,
+                        action: deny_action,
+                        rule_id: "guard.deny-list",
+                    });
+                }
+                if custom_action != GuardRuleAction::Ignore {
+                    let forms = path_forms(&written, cwd.as_deref(), types, ports);
+                    out.paths.push(PreparedPath {
+                        forms,
+                        recursive: *recursive,
+                        action: custom_action,
+                        rule_id: rule_id.clone(),
+                        custom_code: Some(rule_code.clone()),
+                    });
+                }
+            }
+            DeleteTarget::CustomCommand {
+                rule_code,
+                rule_id,
+                config_key,
+                reason,
+                ..
+            } => {
+                let custom_action = config.guard.effective_custom_rule(config_key);
+                if custom_action == GuardRuleAction::Ignore {
+                    continue;
+                }
+                if let Some(existing) = out
+                    .custom_commands
+                    .iter_mut()
+                    .find(|c| c.rule_id == *rule_id)
+                {
+                    if custom_action > existing.action {
+                        existing.action = custom_action;
+                    }
+                } else {
+                    out.custom_commands.push(PreparedCustomCommand {
+                        rule_code: rule_code.clone(),
+                        rule_id: rule_id.clone(),
+                        action: custom_action,
+                        reason: reason.clone(),
+                    });
+                }
+            }
         }
     }
 
@@ -419,15 +511,19 @@ fn missing_linked_worktrees(repo: &Path, ports: &Ports<'_>) -> Vec<Vec<PathBuf>>
 /// Storage read failure.
 pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<GuardMatch> {
     let mut objects: Vec<ObjectRow> = Vec::new();
-    let mut rules: Vec<&'static str> = Vec::new();
+    let mut rules: Vec<String> = Vec::new();
+    let mut custom_codes: BTreeMap<String, String> = BTreeMap::new();
     let mut effective_action = GuardRuleAction::Ignore;
 
-    let mut record_hit = |action: GuardRuleAction, rule_id: &'static str| {
+    let mut record_hit = |action: GuardRuleAction, rule_id: &str, code: Option<&str>| {
         if action > effective_action {
             effective_action = action;
         }
-        if !rules.contains(&rule_id) {
-            rules.push(rule_id);
+        if !rules.iter().any(|existing| existing == rule_id) {
+            rules.push(rule_id.to_owned());
+        }
+        if let Some(c) = code {
+            custom_codes.insert(rule_id.to_owned(), c.to_owned());
         }
     };
 
@@ -446,7 +542,7 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
                     .iter()
                     .any(|f| f == obj_path || (t.recursive && obj_path.starts_with(f)))
                 {
-                    record_hit(t.action, t.rule_id);
+                    record_hit(t.action, &t.rule_id, t.custom_code.as_deref());
                     matched = true;
                 }
             }
@@ -459,7 +555,7 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
                         (None, _) => true,
                     };
                     if repo_ok && w.forms.iter().any(|f| f == obj_path) {
-                        record_hit(w.action, w.rule_id);
+                        record_hit(w.action, w.rule_id, None);
                         matched = true;
                     }
                 }
@@ -475,7 +571,7 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
             && obj.status.is_outstanding()
         {
             for &rid in &entry.rule_ids {
-                record_hit(entry.action, rid);
+                record_hit(entry.action, rid, None);
             }
             objects.push(obj);
         }
@@ -486,7 +582,7 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
             && obj.status.is_outstanding()
         {
             for &rid in &entry.rule_ids {
-                record_hit(entry.action, rid);
+                record_hit(entry.action, rid, None);
             }
             objects.push(obj);
         }
@@ -498,16 +594,24 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
     let mut protected: Vec<(PathBuf, String)> = Vec::new();
     for p in &prepared.protected {
         if !protected.iter().any(|(existing, _)| existing == &p.path) {
-            record_hit(p.action, p.rule_id);
+            record_hit(p.action, p.rule_id, None);
             protected.push((p.path.clone(), p.why.clone()));
         }
+    }
+
+    let mut custom_commands: Vec<(String, String, String)> = Vec::new();
+    for cc in &prepared.custom_commands {
+        record_hit(cc.action, &cc.rule_id, Some(&cc.rule_code));
+        custom_commands.push((cc.rule_code.clone(), cc.rule_id.clone(), cc.reason.clone()));
     }
     rules.sort_unstable();
 
     Ok(GuardMatch {
         objects,
         protected,
+        custom_commands,
         rules,
+        custom_codes,
         effective_action,
     })
 }
@@ -528,7 +632,11 @@ pub fn render_match(found: &GuardMatch) -> Option<(GuardRuleAction, String)> {
 /// Returns `None` when `mode == GuardMode::Off` or nothing matched.
 #[must_use]
 pub fn render_message(mode: GuardMode, found: &GuardMatch) -> Option<String> {
-    if mode == GuardMode::Off || (found.objects.is_empty() && found.protected.is_empty()) {
+    if mode == GuardMode::Off
+        || (found.objects.is_empty()
+            && found.protected.is_empty()
+            && found.custom_commands.is_empty())
+    {
         return None;
     }
     let tag = match mode {
@@ -600,6 +708,19 @@ pub fn render_message(mode: GuardMode, found: &GuardMatch) -> Option<String> {
         ));
     }
 
+    if !found.custom_commands.is_empty() {
+        for (_, _, reason) in found.custom_commands.iter().take(MAX_SHOWN_PROTECTED) {
+            clauses.push(cut_middle(&clean_text(reason), 160));
+        }
+        let extra = found
+            .custom_commands
+            .len()
+            .saturating_sub(MAX_SHOWN_PROTECTED);
+        if extra > 0 {
+            clauses.push(format!("and {extra} more custom rule(s)"));
+        }
+    }
+
     let suffix = if found.rules.is_empty() {
         String::new()
     } else {
@@ -608,7 +729,10 @@ pub fn render_message(mode: GuardMode, found: &GuardMatch) -> Option<String> {
             .iter()
             .map(|id| match crate::rules::find_rule(id) {
                 Some(spec) => format!("{} ({})", spec.code, spec.id),
-                None => (*id).to_owned(),
+                None => match found.custom_codes.get(id) {
+                    Some(code) => format!("{code} ({id})"),
+                    None => id.clone(),
+                },
             })
             .collect();
         format!(" [rules: {}]", labeled.join(", "))
@@ -881,7 +1005,9 @@ mod tests {
                     "protected reason".to_owned(),
                 ),
             ],
-            rules: vec!["guard.deny-list"],
+            custom_commands: Vec::new(),
+            rules: vec!["guard.deny-list".to_owned()],
+            custom_codes: BTreeMap::new(),
             effective_action: GuardRuleAction::Block,
         };
         let msg = render_message(GuardMode::Block, &found).unwrap();

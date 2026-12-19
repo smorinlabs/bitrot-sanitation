@@ -17,8 +17,11 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
+use super::custom;
 use super::lex::{self, MAX_STATIC_VARS, Op, SimpleCommand, Word};
 use super::{MAX_COMMAND_BYTES, MAX_SIMPLE_COMMANDS};
+use crate::config::Config;
+use crate::rules::{CustomGuardRule, CustomGuardTarget};
 use crate::types::canonical_pr_url;
 
 /// Maximum nesting depth when descending into subshells `( … )` or `sh -c '…'`.
@@ -106,6 +109,8 @@ pub enum DeleteRule {
     ScriptDelete,
     /// Codex `apply_patch` deleting files (`*** Delete File:`).
     PatchDelete,
+    /// User-defined `[[guard.custom-rules]]` match.
+    Custom,
 }
 
 impl DeleteRule {
@@ -129,6 +134,7 @@ impl DeleteRule {
             DeleteRule::McpPrClose => "mcp-pr-close",
             DeleteRule::ScriptDelete => "script-delete",
             DeleteRule::PatchDelete => "patch-delete",
+            DeleteRule::Custom => "custom",
         }
     }
 
@@ -152,6 +158,7 @@ impl DeleteRule {
             DeleteRule::McpPrClose => "guard.mcp-pr-close",
             DeleteRule::ScriptDelete => "guard.script-delete",
             DeleteRule::PatchDelete => "guard.patch-delete",
+            DeleteRule::Custom => "guard.custom",
         }
     }
 }
@@ -231,6 +238,34 @@ pub enum DeleteTarget {
         /// Effective working directory when `gh` runs.
         cwd: Option<PathBuf>,
     },
+    /// A tracked/denied filesystem path matched by `[[guard.custom-rules]]` (`target = "tracked-path"`).
+    CustomPath {
+        /// Lexically normalized path.
+        path: PathBuf,
+        /// Effective working directory when the command runs.
+        cwd: Option<PathBuf>,
+        /// Whether recursive descendant matching applies.
+        recursive: bool,
+        /// User rule fixed code (`UG001`..`UG999`).
+        rule_code: String,
+        /// Full custom rule ID (`guard.custom.<name>`).
+        rule_id: String,
+        /// Config key inside `[guard.rules]` (`custom.<name>`).
+        config_key: String,
+    },
+    /// A command matched unconditionally by `[[guard.custom-rules]]` (`target = "command"`).
+    CustomCommand {
+        /// User rule fixed code (`UG001`..`UG999`).
+        rule_code: String,
+        /// Full custom rule ID (`guard.custom.<name>`).
+        rule_id: String,
+        /// Config key inside `[guard.rules]` (`custom.<name>`).
+        config_key: String,
+        /// User-supplied reason text.
+        reason: String,
+        /// Matched static command tokens.
+        argv: Vec<String>,
+    },
 }
 
 impl DeleteTarget {
@@ -245,6 +280,9 @@ impl DeleteTarget {
             DeleteTarget::WorktreePrune { .. } => DeleteRule::GitWorktreePrune,
             DeleteTarget::RemoteBranch { .. } => DeleteRule::GitPushDelete,
             DeleteTarget::ApiRemoteRef { .. } => DeleteRule::GhApiDeleteRef,
+            DeleteTarget::CustomPath { .. } | DeleteTarget::CustomCommand { .. } => {
+                DeleteRule::Custom
+            }
         }
     }
 }
@@ -276,6 +314,25 @@ pub fn recognize_deletes(call: &DeleteCall<'_>) -> Vec<DeleteTarget> {
 /// (`parse.static-var-assign`) literal variable & static `for`-loop propagation.
 #[must_use]
 pub fn recognize_deletes_with_vars(call: &DeleteCall<'_>, enable_vars: bool) -> Vec<DeleteTarget> {
+    recognize_deletes_internal(call, enable_vars, &[])
+}
+
+/// Recognize raw destructive targets honoring `[recognize.parse].static-var-assign`
+/// and user-defined `[[guard.custom-rules]]`.
+#[must_use]
+pub fn recognize_deletes_with_config(call: &DeleteCall<'_>, config: &Config) -> Vec<DeleteTarget> {
+    recognize_deletes_internal(
+        call,
+        config.recognize.parse.static_var_assign,
+        &config.guard.custom_rules,
+    )
+}
+
+fn recognize_deletes_internal(
+    call: &DeleteCall<'_>,
+    enable_vars: bool,
+    custom_rules: &[CustomGuardRule],
+) -> Vec<DeleteTarget> {
     let mut out = Vec::new();
     let mut st = DeleteState {
         cwd: call.cwd.filter(|p| p.is_absolute()).map(Path::to_path_buf),
@@ -283,6 +340,7 @@ pub fn recognize_deletes_with_vars(call: &DeleteCall<'_>, enable_vars: bool) -> 
         git_env: call.git_env,
         vars: BTreeMap::new(),
         enable_vars,
+        custom_rules,
         budget: MAX_SIMPLE_COMMANDS,
     };
     st.scan_script(call.command, 0, &mut out);
@@ -295,6 +353,7 @@ struct DeleteState<'a> {
     git_env: bool,
     vars: BTreeMap<String, String>,
     enable_vars: bool,
+    custom_rules: &'a [CustomGuardRule],
     budget: usize,
 }
 
@@ -444,6 +503,7 @@ impl DeleteState<'_> {
                     git_env: self.git_env,
                     vars: self.vars.clone(),
                     enable_vars: self.enable_vars,
+                    custom_rules: self.custom_rules,
                     budget: self.budget,
                 };
                 child.scan_script(sub, depth + 1, out);
@@ -674,7 +734,7 @@ impl DeleteState<'_> {
         let name = basename(&cmd_name);
         match name {
             "cd" | "pushd" => {
-                let next = self.apply_cd(local_cwd, name, &args);
+                let next = self.apply_cd(local_cwd.clone(), name, &args);
                 if matches!(op, Some(Op::And | Op::Seq) | None) {
                     self.cwd = next;
                 } else {
@@ -698,11 +758,12 @@ impl DeleteState<'_> {
             "sh" | "bash" | "zsh" | "dash" => {
                 if let Some(script_arg) = shell_c_script(&args) {
                     let mut child = DeleteState {
-                        cwd: local_cwd,
+                        cwd: local_cwd.clone(),
                         home: self.home,
                         git_env: local_git_env,
                         vars: cmd_vars,
                         enable_vars: self.enable_vars,
+                        custom_rules: self.custom_rules,
                         budget: self.budget,
                     };
                     child.scan_script(script_arg, depth + 1, out);
@@ -723,6 +784,52 @@ impl DeleteState<'_> {
                 parse_node_delete(&args, &cmd.heredoc_bodies, local_cwd.as_deref(), out);
             }
             _ => {}
+        }
+
+        // Evaluate user-defined `[[guard.custom-rules]]` after stripping wrappers
+        // and expanding `P105` static variables.
+        if !self.custom_rules.is_empty() {
+            let mut full_argv: Vec<Option<String>> = Vec::with_capacity(args.len() + 1);
+            full_argv.push(Some(cmd_name));
+            full_argv.extend(args);
+            for rule in self.custom_rules {
+                if !custom::matches_argv(
+                    &full_argv,
+                    &rule.argv_prefix,
+                    &rule.require_any_flag,
+                    &rule.exclude_any_flag,
+                    true,
+                ) {
+                    continue;
+                }
+                match rule.target {
+                    CustomGuardTarget::Command => {
+                        let resolved: Vec<String> = full_argv.iter().flatten().cloned().collect();
+                        out.push(DeleteTarget::CustomCommand {
+                            rule_code: rule.code.clone(),
+                            rule_id: rule.id.clone(),
+                            config_key: rule.config_key.clone(),
+                            reason: rule.reason.clone(),
+                            argv: resolved,
+                        });
+                    }
+                    CustomGuardTarget::TrackedPath => {
+                        let rest = &full_argv[rule.argv_prefix.len()..];
+                        for raw in custom::extract_operands(rest) {
+                            if let Some(path) = resolve_path(local_cwd.as_deref(), &raw) {
+                                out.push(DeleteTarget::CustomPath {
+                                    path,
+                                    cwd: local_cwd.clone(),
+                                    recursive: rule.recursive,
+                                    rule_code: rule.code.clone(),
+                                    rule_id: rule.id.clone(),
+                                    config_key: rule.config_key.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

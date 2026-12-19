@@ -15,6 +15,7 @@
 //! recognizer registers nothing rather than guess. Hooks are an aid, not a
 //! guarantee (FR-OBJ-5d).
 
+pub mod custom;
 mod delete;
 mod filter;
 mod git;
@@ -27,12 +28,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::config::{CloudRecognizer, ParseConfig, RecognizeConfig};
-use crate::rules::CaptureRuleAction;
+use crate::rules::{self, CaptureRuleAction};
 use crate::types::RawLocator;
 use lex::{MAX_STATIC_VARS, Op};
 
 pub use delete::{
-    DeleteCall, DeleteRule, DeleteTarget, recognize_deletes, recognize_deletes_with_vars,
+    DeleteCall, DeleteRule, DeleteTarget, recognize_deletes, recognize_deletes_with_config,
+    recognize_deletes_with_vars,
 };
 pub use filter::{Accepted, Exclusions, Filtered, Rejected, filter_candidates};
 
@@ -68,6 +70,8 @@ pub enum Rule {
     GhApiPrCreate,
     /// MCP PR creation (Codex `mcp__codex_apps__github_create_pull_request`).
     McpPrCreate,
+    /// User-defined `[[recognize.custom-rules]]` capture rule.
+    Custom,
 }
 
 impl Rule {
@@ -89,6 +93,7 @@ impl Rule {
             Rule::HarnessWorktree => "harness-worktree",
             Rule::GhApiPrCreate => "gh-api-pr-create",
             Rule::McpPrCreate => "mcp-pr-create",
+            Rule::Custom => "custom",
         }
     }
 
@@ -110,8 +115,39 @@ impl Rule {
             Rule::HarnessWorktree => "capture.harness-worktree",
             Rule::GhApiPrCreate => "capture.gh-api-pr-create",
             Rule::McpPrCreate => "capture.mcp-pr-create",
+            Rule::Custom => "capture.custom",
         }
     }
+}
+
+/// Metadata linking a [`Candidate`] produced by `[[recognize.custom-rules]]`
+/// back to its user-defined rule code, ID, and config key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomRuleRef {
+    /// Fixed user rule code (e.g. `UC101`).
+    pub code: String,
+    /// Full rule ID (e.g. `capture.custom.cp-clone-dir`).
+    pub id: String,
+    /// Kebab-case rule name (e.g. `cp-clone-dir`).
+    pub name: String,
+    /// Config key inside `[recognize.rules]` (`custom.<name>`).
+    pub config_key: String,
+}
+
+/// A passive hint emitted by a `[[recognize.custom-rules]]` entry whose
+/// effective action is `hint` (never auto-registers into SQLite).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomHintMatch {
+    /// Fixed user rule code (`UC001`..`UC999`).
+    pub code: String,
+    /// Full rule ID (`capture.custom.<name>`).
+    pub id: String,
+    /// Target `brot` object type (`cloud`, `custom`, `directory`, ...).
+    pub object_type: String,
+    /// Optional subtype label.
+    pub subtype: Option<String>,
+    /// Matched command tokens.
+    pub argv: Vec<String>,
 }
 
 /// A registration's `origin` (design §10.3): `<event>:<rule>`.
@@ -124,7 +160,7 @@ pub fn origin(event: &str, rule: Rule) -> String {
 /// type's `canonicalize`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
-    /// The object type key: `worktree`, `branch`, `pr`, or `file`.
+    /// The object type key: `worktree`, `branch`, `pr`, `file`, `directory`, or `custom`.
     pub type_key: &'static str,
     /// The raw locator, with the working directory the command resolved it
     /// against (and, for a branch made by `git worktree add -b`, the new
@@ -132,6 +168,19 @@ pub struct Candidate {
     pub raw: RawLocator,
     /// The rule that matched.
     pub rule: Rule,
+    /// Present when `rule == Rule::Custom`.
+    pub custom: Option<CustomRuleRef>,
+}
+
+impl Candidate {
+    /// Registration `origin` string (`<event>:<rule>` or `<event>:custom.<name>`).
+    #[must_use]
+    pub fn origin(&self, event: &str) -> String {
+        match &self.custom {
+            Some(c) => format!("{event}:custom.{}", c.name),
+            None => origin(event, self.rule),
+        }
+    }
 }
 
 /// A `recognize.cloud` pattern match. It is not a [`Candidate`]: a pattern
@@ -177,6 +226,8 @@ pub struct Recognized {
     pub candidates: Vec<Candidate>,
     /// `recognize.cloud` matches, in command order.
     pub cloud: Vec<CloudMatch>,
+    /// Passive hints emitted by `[[recognize.custom-rules]]` with `action = "hint"`.
+    pub custom_hints: Vec<CustomHintMatch>,
 }
 
 /// Recognize the objects a shell command created using strict v0.4 parser
@@ -288,13 +339,16 @@ fn recognize_counted_with(
                     type_key: "pr",
                     raw: RawLocator::with_cwd(url, cwd),
                     rule: st.pr_rule,
+                    custom: None,
                 },
             );
         }
     }
     // Enforce per-rule capture enablement for every emitted candidate.
-    out.candidates
-        .retain(|c| config.effective_rule(c.rule.as_str()) == CaptureRuleAction::On);
+    out.candidates.retain(|c| match &c.custom {
+        Some(cr) => config.effective_custom_rule(&cr.config_key) == CaptureRuleAction::On,
+        None => config.effective_rule(c.rule.as_str()) == CaptureRuleAction::On,
+    });
     if config.effective_rule("cloud-cli") == CaptureRuleAction::Off {
         out.cloud.clear();
     }
@@ -703,6 +757,7 @@ impl State<'_> {
                         type_key: "file",
                         raw: RawLocator::with_cwd(target, cwd.map(Path::to_path_buf)),
                         rule: Rule::ShellFileCreate,
+                        custom: None,
                     });
                 }
             }
@@ -894,19 +949,90 @@ impl State<'_> {
         };
         let static_argv: Option<Vec<String>> = argv.iter().cloned().collect();
         if self.config.effective_rule(Rule::Cloud.as_str()) != CaptureRuleAction::Off
-            && let Some(argv) = static_argv.as_ref().filter(|_| !quiet)
+            && let Some(argv_s) = static_argv.as_ref().filter(|_| !quiet)
         {
             for r in self
                 .config
                 .cloud
                 .iter()
-                .filter(|r| argv.starts_with(&r.pattern))
+                .filter(|r| argv_s.starts_with(&r.pattern))
             {
                 out.cloud.push(CloudMatch {
                     pattern: r.pattern.clone(),
                     resource_type: r.type_.clone(),
-                    argv: argv.clone(),
+                    argv: argv_s.clone(),
                 });
+            }
+        }
+        // User-defined `[[recognize.custom-rules]]` (bounded linear scan).
+        if !quiet && !self.config.custom_rules.is_empty() {
+            for r in &self.config.custom_rules {
+                let eff = self.config.effective_custom_rule(&r.config_key);
+                if eff == CaptureRuleAction::Off {
+                    continue;
+                }
+                if !custom::matches_argv(
+                    &argv,
+                    &r.argv_prefix,
+                    &r.require_any_flag,
+                    &r.exclude_any_flag,
+                    self.config.parse.abs_bin_path,
+                ) {
+                    continue;
+                }
+                match eff {
+                    CaptureRuleAction::Off => {}
+                    CaptureRuleAction::Hint => {
+                        let resolved_words: Vec<String> = argv.iter().flatten().cloned().collect();
+                        out.custom_hints.push(CustomHintMatch {
+                            code: r.code.clone(),
+                            id: r.id.clone(),
+                            object_type: r.object_type.clone(),
+                            subtype: r.subtype.clone(),
+                            argv: resolved_words,
+                        });
+                    }
+                    CaptureRuleAction::On => {
+                        let Some(loc_src) = r.locator_from.as_ref() else {
+                            continue;
+                        };
+                        let Some(type_key) = rules::static_object_type(&r.object_type) else {
+                            continue;
+                        };
+                        if type_key == "cloud" {
+                            continue;
+                        }
+                        let rest = &argv[r.argv_prefix.len()..];
+                        let Some(raw_input) = custom::extract_locator(
+                            loc_src,
+                            rest,
+                            self.stdout,
+                            self.last_for_stdout,
+                            cmd.stdout_redirected,
+                        ) else {
+                            continue;
+                        };
+                        let input = if type_key == "branch" && !raw_input.starts_with("refs/heads/")
+                        {
+                            format!("refs/heads/{raw_input}")
+                        } else {
+                            raw_input
+                        };
+                        let mut raw = RawLocator::with_cwd(input, eff_cwd.map(Path::to_path_buf));
+                        raw.subtype.clone_from(&r.subtype);
+                        out.candidates.push(Candidate {
+                            type_key,
+                            raw,
+                            rule: Rule::Custom,
+                            custom: Some(CustomRuleRef {
+                                code: r.code.clone(),
+                                id: r.id.clone(),
+                                name: r.name.clone(),
+                                config_key: r.config_key.clone(),
+                            }),
+                        });
+                    }
+                }
             }
         }
         match name {
@@ -955,6 +1081,7 @@ impl State<'_> {
                     self.steps += steps;
                     out.candidates.extend(sub.candidates);
                     out.cloud.extend(sub.cloud);
+                    out.custom_hints.extend(sub.custom_hints);
                 }
                 Effect::Neutral
             }
@@ -1036,6 +1163,7 @@ impl State<'_> {
                                 eff_cwd.map(Path::to_path_buf),
                             ),
                             rule: Rule::ShellFileCreate,
+                            custom: None,
                         });
                     }
                 }
@@ -1101,6 +1229,7 @@ impl State<'_> {
                             type_key,
                             raw: RawLocator::with_cwd(a.to_owned(), eff_cwd.map(Path::to_path_buf)),
                             rule: Rule::ShellFileCreate,
+                            custom: None,
                         });
                     }
                 }
@@ -1241,6 +1370,7 @@ pub fn recognize_file_write(path: &Path, cwd: Option<&Path>, change: Change) -> 
         type_key: "file",
         raw: RawLocator::with_cwd(path.to_str()?, cwd.map(Path::to_path_buf)),
         rule: Rule::FileWrite,
+        custom: None,
     })
 }
 

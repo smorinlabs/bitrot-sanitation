@@ -286,11 +286,12 @@ brot object mark-cleaned "$cloud_id"
 
 ### Inspect & Explain Hook Rules (`brot rule`)
 
-Every deterministic hook rule lives in a central registry (`38` built-in rules) with both a **Ruff-style fixed code** (`C101`–`C401` capture, `G101`–`G306` guard, `P101`–`P107` parse) and a descriptive name (`guard.git-push-delete` / `git-push-delete`). You can reference any rule interchangeably by fixed code or name in both CLI commands and `brot_config.toml`—and `brot rule` never opens or creates SQLite:
+Every deterministic hook rule lives in a central registry (`38` built-in rules plus user-defined `[[recognize.custom-rules]]` `UC001`–`UC999` and `[[guard.custom-rules]]` `UG001`–`UG999`) with both a **Ruff-style fixed code** (`C101`–`C401` capture, `G101`–`G306` guard, `P101`–`P107` parse, `UC001`–`UC999` custom capture, `UG001`–`UG999` custom guard) and a descriptive name (`guard.git-push-delete` / `git-push-delete`, or `guard.custom.<name>` / `custom.<name>`). You can reference any rule interchangeably by fixed code or name in both CLI commands and `brot_config.toml`—and `brot rule` never opens or creates SQLite:
 
 ```sh
-brot rule list                                  # every rule with code, family, default, effective state
+brot rule list                                  # every built-in & custom rule with code, family, default, state
 brot rule list --family guard --show-origin     # filter by family, harness, or state
+brot rule list --source custom                  # list only user-defined custom rules (UG/UC)
 brot rule view G104                             # full description, matching criteria, examples & config
 brot rule view guard.git-push-delete            # same rule by full ID (or short key: git-push-delete)
 brot rule explain "git push origin --delete x"  # preview capture & guard matches under active config
@@ -367,6 +368,26 @@ git-clone = "on"                  # same as C107 = "on"
 [recognize.parse]
 # Shell command normalizers used during capture (true | false):
 P102 = true                       # unwrap `bash -lc '...'` / `sh -c '...'`
+
+# User-defined custom rules (user/system config ONLY; refused in project `.brot/brot_config.toml` with BROT203):
+# Codes auto-assign UG001..UG999 / UC001..UC999 if omitted and work in `[guard.rules]` / `[recognize.rules]` and `brot rule`.
+[[guard.custom-rules]]
+name = "limactl-delete"
+code = "UG101"
+argv-prefix = ["limactl", "delete"]
+exclude-any-flag = ["--dry-run"]
+target = "command"                # "command" | "tracked-path"
+action = "block"                  # "inherit" | "ignore" | "warn" | "block"
+reason = "Clean Lima VMs through brot instead of raw limactl delete"
+
+[[recognize.custom-rules]]
+name = "cp-clone-dir"
+code = "UC101"
+argv-prefix = ["cp"]
+require-any-flag = ["-R", "-r", "-a"]
+action = "on"                     # "on" | "hint" | "off" (cloud rules must use "hint" or "off")
+object-type = "directory"         # file | directory | worktree | branch | remote-branch | pr | cloud | custom
+locator-from = "last-arg"         # last-arg | arg:<n> | flag:<name> | stdout-line
 ```
 
 Inspect the effective merged settings and verify layer rules anytime:

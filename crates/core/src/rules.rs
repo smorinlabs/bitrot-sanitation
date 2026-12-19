@@ -12,6 +12,272 @@ use serde::Serialize;
 
 use crate::model::Harness;
 
+/// Maximum user-defined custom rules allowed per family (`[[guard.custom-rules]]`
+/// and `[[recognize.custom-rules]]`) so hook evaluation stays strictly bounded.
+pub const MAX_CUSTOM_RULES: usize = 64;
+
+/// Maximum tokens in a custom rule's `argv-prefix`.
+pub const MAX_CUSTOM_PREFIX_TOKENS: usize = 8;
+
+/// Maximum bytes in one custom rule prefix token or flag string.
+pub const MAX_CUSTOM_TOKEN_BYTES: usize = 128;
+
+/// Maximum entries in `require-any-flag` or `exclude-any-flag`.
+pub const MAX_CUSTOM_FLAGS: usize = 16;
+
+/// Maximum bytes in a custom rule `summary` or `reason`.
+pub const MAX_CUSTOM_TEXT_BYTES: usize = 256;
+
+/// Where a rule in `brot rule` originates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuleSource {
+    /// Compiled into `brot`'s central [`RULES`] registry.
+    Builtin,
+    /// Declared by the user in `[[guard.custom-rules]]` or `[[recognize.custom-rules]]`.
+    Custom,
+}
+
+impl RuleSource {
+    /// Canonical lowercase spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RuleSource::Builtin => "builtin",
+            RuleSource::Custom => "custom",
+        }
+    }
+}
+
+/// What a user-defined `[[guard.custom-rules]]` entry guards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CustomGuardTarget {
+    /// Guard the command itself unconditionally when matched (e.g. `limactl delete`, `gh release delete`).
+    #[default]
+    Command,
+    /// Extract non-flag path operands and guard only when targeting a tracked object or `[deny]` path.
+    TrackedPath,
+}
+
+impl CustomGuardTarget {
+    /// Parse from TOML string.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "command" => Some(Self::Command),
+            "tracked-path" => Some(Self::TrackedPath),
+            _ => None,
+        }
+    }
+
+    /// Canonical spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::TrackedPath => "tracked-path",
+        }
+    }
+}
+
+/// Default action on a `[[guard.custom-rules]]` entry before `[guard.rules]` overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CustomGuardAction {
+    /// Inherit `[guard].mode` (`off -> ignore`, `warn -> warn`, `block -> block`).
+    #[default]
+    Inherit,
+    /// Pass-through unless overridden in `[guard.rules]`.
+    Ignore,
+    /// Emit an advisory warning when `[guard].enabled = true`.
+    Warn,
+    /// Block execution when `[guard].enabled = true`.
+    Block,
+}
+
+impl CustomGuardAction {
+    /// Parse from TOML string.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "inherit" => Some(Self::Inherit),
+            "ignore" | "off" => Some(Self::Ignore),
+            "warn" => Some(Self::Warn),
+            "block" => Some(Self::Block),
+            _ => None,
+        }
+    }
+
+    /// Canonical label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Ignore => "ignore",
+            Self::Warn => "warn",
+            Self::Block => "block",
+        }
+    }
+}
+
+/// One user-defined pre-tool guard rule from `[[guard.custom-rules]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CustomGuardRule {
+    /// Fixed user rule code (`UG001`..`UG999`).
+    pub code: String,
+    /// Unique kebab-case rule name (`[a-z0-9][a-z0-9-]{0,63}`).
+    pub name: String,
+    /// Full rule ID (`guard.custom.<name>`).
+    pub id: String,
+    /// Short key inside `[guard.rules]` (`custom.<name>`).
+    pub config_key: String,
+    /// Concise one-line description shown in `brot rule list`.
+    pub summary: String,
+    /// Required leading argv tokens (`argv[0]` also matches basename).
+    pub argv_prefix: Vec<String>,
+    /// If non-empty, at least one listed flag must be present in remaining args.
+    pub require_any_flag: Vec<String>,
+    /// If any listed flag is present in remaining args, the rule does not fire.
+    pub exclude_any_flag: Vec<String>,
+    /// Whether to guard the command unconditionally or only tracked/denied paths.
+    pub target: CustomGuardTarget,
+    /// For `TrackedPath`, whether to match descendants recursively.
+    pub recursive: bool,
+    /// Default action before `[guard.rules]` overrides.
+    pub default_action: CustomGuardAction,
+    /// Human-readable reason shown in block/warn messages.
+    pub reason: String,
+}
+
+/// Where a `[[recognize.custom-rules]]` rule extracts its object locator from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CustomLocatorSource {
+    /// Last non-flag positional argument after `argv-prefix`.
+    LastArg,
+    /// Zero-based positional argument index after `argv-prefix`.
+    Arg(usize),
+    /// Value of a named option (`--name <val>`, `--name=<val>`, or `-n <val>`).
+    Flag(String),
+    /// Single non-empty trimmed line emitted on unredirected command stdout.
+    StdoutLine,
+}
+
+impl CustomLocatorSource {
+    /// Parse from TOML string (`"last-arg"`, `"arg:<n>"`, `"flag:<opt>"`, `"stdout-line"`).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        if s == "last-arg" {
+            return Some(Self::LastArg);
+        }
+        if s == "stdout-line" {
+            return Some(Self::StdoutLine);
+        }
+        if let Some(rest) = s.strip_prefix("arg:") {
+            let idx = rest.parse::<usize>().ok()?;
+            return (idx < 32).then_some(Self::Arg(idx));
+        }
+        if let Some(flag) = s.strip_prefix("flag:")
+            && flag.starts_with('-')
+            && flag.len() >= 2
+            && flag.len() <= MAX_CUSTOM_TOKEN_BYTES
+            && !flag.chars().any(char::is_whitespace)
+        {
+            return Some(Self::Flag(flag.to_owned()));
+        }
+        None
+    }
+
+    /// Canonical TOML spelling.
+    #[must_use]
+    pub fn as_toml_string(&self) -> String {
+        match self {
+            Self::LastArg => "last-arg".to_owned(),
+            Self::Arg(n) => format!("arg:{n}"),
+            Self::Flag(f) => format!("flag:{f}"),
+            Self::StdoutLine => "stdout-line".to_owned(),
+        }
+    }
+}
+
+/// One user-defined post-tool capture or hint rule from `[[recognize.custom-rules]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CustomCaptureRule {
+    /// Fixed user rule code (`UC001`..`UC999`).
+    pub code: String,
+    /// Unique kebab-case rule name (`[a-z0-9][a-z0-9-]{0,63}`).
+    pub name: String,
+    /// Full rule ID (`capture.custom.<name>`).
+    pub id: String,
+    /// Short key inside `[recognize.rules]` (`custom.<name>`).
+    pub config_key: String,
+    /// Concise one-line description shown in `brot rule list`.
+    pub summary: String,
+    /// Required leading argv tokens (`argv[0]` also matches basename when `P101` is on).
+    pub argv_prefix: Vec<String>,
+    /// If non-empty, at least one listed flag must be present in remaining args.
+    pub require_any_flag: Vec<String>,
+    /// If any listed flag is present in remaining args, the rule does not fire.
+    pub exclude_any_flag: Vec<String>,
+    /// Default capture state (`hint`, `on`, or `off`) before `[recognize.rules]` overrides.
+    pub default_action: CaptureRuleAction,
+    /// Target `brot` object type (`file`, `directory`, `worktree`, `branch`, `pr`, `cloud`, `custom`).
+    pub object_type: String,
+    /// Optional subtype (required when `object_type == "custom"` and `action == "on"`).
+    pub subtype: Option<String>,
+    /// Locator extraction strategy (required when `action == "on"`).
+    pub locator_from: Option<CustomLocatorSource>,
+}
+
+/// Validate a custom rule name (`[a-z0-9][a-z0-9-]{0,63}`, no trailing `-` or `--`).
+#[must_use]
+pub fn is_valid_custom_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    if bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    !name.contains("--")
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Validate a custom rule fixed code: `UG` + 3 digits for guards, `UC` + 3 digits for captures.
+#[must_use]
+pub fn is_valid_custom_code(family: RuleFamily, code: &str) -> bool {
+    let prefix = match family {
+        RuleFamily::Guard => "UG",
+        RuleFamily::Capture => "UC",
+        RuleFamily::Parse => return false,
+    };
+    let Some(rest) = code.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.len() == 3 && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Map a validated `brot` object type name to its static type key.
+#[must_use]
+pub fn static_object_type(raw: &str) -> Option<&'static str> {
+    match raw {
+        "file" => Some("file"),
+        "directory" => Some("directory"),
+        "worktree" => Some("worktree"),
+        "branch" => Some("branch"),
+        "pr" => Some("pr"),
+        "cloud" => Some("cloud"),
+        "custom" => Some("custom"),
+        _ => None,
+    }
+}
+
 /// Which hook phase a rule belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
