@@ -75,23 +75,58 @@ const MOVES_CWD: &[&str] = &["popd", "source", ".", "eval"];
 pub enum DeleteRule {
     /// `rm`, `rmdir`, or `unlink`.
     Rm,
+    /// macOS `trash <path>` or `mv <path> ~/.Trash`.
+    Trash,
+    /// `find <path> ... -delete`.
+    FindDelete,
     /// `git worktree remove`.
     GitWorktreeRemove,
+    /// `git worktree prune`.
+    GitWorktreePrune,
     /// `git branch -d` / `-D` / `--delete`.
     GitBranchDelete,
+    /// `git push <remote> --delete <branch>` or `:<branch>`.
+    GitPushDelete,
     /// `gh pr close`.
     GhPrClose,
+    /// `gh pr merge ... --delete-branch`.
+    GhPrMergeDeleteBranch,
+    /// `gh api -X DELETE repos/<o>/<r>/git/refs/heads/<branch>`.
+    GhApiDeleteRef,
 }
 
 impl DeleteRule {
-    /// Stable rule name.
+    /// Stable rule config key (`[guard.rules]`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             DeleteRule::Rm => "rm",
+            DeleteRule::Trash => "trash",
+            DeleteRule::FindDelete => "find-delete",
             DeleteRule::GitWorktreeRemove => "git-worktree-remove",
+            DeleteRule::GitWorktreePrune => "git-worktree-prune",
             DeleteRule::GitBranchDelete => "git-branch-delete",
+            DeleteRule::GitPushDelete => "git-push-delete",
             DeleteRule::GhPrClose => "gh-pr-close",
+            DeleteRule::GhPrMergeDeleteBranch => "gh-pr-merge-delete-branch",
+            DeleteRule::GhApiDeleteRef => "gh-api-delete-ref",
+        }
+    }
+
+    /// Full central registry ID (`guard.<config-key>`).
+    #[must_use]
+    pub const fn rule_id(self) -> &'static str {
+        match self {
+            DeleteRule::Rm => "guard.rm",
+            DeleteRule::Trash => "guard.trash",
+            DeleteRule::FindDelete => "guard.find-delete",
+            DeleteRule::GitWorktreeRemove => "guard.git-worktree-remove",
+            DeleteRule::GitWorktreePrune => "guard.git-worktree-prune",
+            DeleteRule::GitBranchDelete => "guard.git-branch-delete",
+            DeleteRule::GitPushDelete => "guard.git-push-delete",
+            DeleteRule::GhPrClose => "guard.gh-pr-close",
+            DeleteRule::GhPrMergeDeleteBranch => "guard.gh-pr-merge-delete-branch",
+            DeleteRule::GhApiDeleteRef => "guard.gh-api-delete-ref",
         }
     }
 }
@@ -99,16 +134,16 @@ impl DeleteRule {
 /// One destructive target parsed purely from a shell command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeleteTarget {
-    /// A filesystem path targeted by `rm`, `rmdir`, or `unlink`.
+    /// A filesystem path targeted by `rm`, `rmdir`, `unlink`, `trash`, `mv ... ~/.Trash`, or `find ... -delete`.
     Path {
         /// Lexically normalized path (absolute when `cwd` was known or the
         /// operand was absolute).
         path: PathBuf,
         /// Effective working directory when the command runs.
         cwd: Option<PathBuf>,
-        /// Whether recursive flags (`-r`, `-R`, `--recursive`) were passed.
+        /// Whether recursive deletion applies (`-r`/`-R`/`--recursive`, `trash`, `find -delete`).
         recursive: bool,
-        /// Always [`DeleteRule::Rm`].
+        /// Which rule matched (`Rm`, `Trash`, or `FindDelete`).
         rule: DeleteRule,
     },
     /// A linked worktree targeted by `git worktree remove <path>`.
@@ -117,6 +152,11 @@ pub enum DeleteTarget {
         path: PathBuf,
         /// Effective git working directory (after any `git -C`).
         cwd: Option<PathBuf>,
+    },
+    /// A `git worktree prune` targeting stale worktree metadata in a repo.
+    WorktreePrune {
+        /// Effective git repository directory (after any `git -C`).
+        repo_dir: Option<PathBuf>,
     },
     /// A local branch targeted by `git branch -d/-D/--delete <name>`.
     Branch {
@@ -127,7 +167,18 @@ pub enum DeleteTarget {
         /// Effective repository directory (after any `git -C`).
         repo_dir: Option<PathBuf>,
     },
-    /// A pull request targeted by `gh pr close <target>`.
+    /// A remote branch targeted by `git push <remote> --delete <name>` or `:<name>`.
+    RemoteBranch {
+        /// Remote name (e.g. `origin`).
+        remote: String,
+        /// Full ref (`refs/heads/<name>`).
+        ref_name: String,
+        /// Short branch name as written on the command line.
+        short_name: String,
+        /// Effective repository directory (after any `git -C`).
+        repo_dir: Option<PathBuf>,
+    },
+    /// A pull request targeted by `gh pr close` or `gh pr merge --delete-branch`.
     Pr {
         /// Canonical PR URL when a full URL was given.
         url: Option<String>,
@@ -137,7 +188,33 @@ pub enum DeleteTarget {
         repo: Option<String>,
         /// Effective working directory when `gh` runs.
         cwd: Option<PathBuf>,
+        /// Which PR rule matched (`GhPrClose` or `GhPrMergeDeleteBranch`).
+        rule: DeleteRule,
     },
+    /// A remote branch ref targeted by `gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>`.
+    ApiRemoteRef {
+        /// Canonical lowercase `owner/repo` pair.
+        owner_repo: String,
+        /// Full ref (`refs/heads/<branch>`).
+        ref_name: String,
+        /// Effective working directory when `gh` runs.
+        cwd: Option<PathBuf>,
+    },
+}
+
+impl DeleteTarget {
+    /// The guard rule that produced this target.
+    #[must_use]
+    pub const fn rule(&self) -> DeleteRule {
+        match self {
+            DeleteTarget::Path { rule, .. } | DeleteTarget::Pr { rule, .. } => *rule,
+            DeleteTarget::Worktree { .. } => DeleteRule::GitWorktreeRemove,
+            DeleteTarget::WorktreePrune { .. } => DeleteRule::GitWorktreePrune,
+            DeleteTarget::Branch { .. } => DeleteRule::GitBranchDelete,
+            DeleteTarget::RemoteBranch { .. } => DeleteRule::GitPushDelete,
+            DeleteTarget::ApiRemoteRef { .. } => DeleteRule::GhApiDeleteRef,
+        }
+    }
 }
 
 /// Inputs for [`recognize_deletes`].
@@ -443,6 +520,9 @@ impl DeleteState<'_> {
             }
             "rm" => parse_rm(&args, local_cwd.as_deref(), true, out),
             "rmdir" | "unlink" => parse_rm(&args, local_cwd.as_deref(), false, out),
+            "trash" => parse_trash(&args, local_cwd.as_deref(), out),
+            "mv" => parse_mv_to_trash(&args, local_cwd.as_deref(), self.home, out),
+            "find" => parse_find_delete(&args, local_cwd.as_deref(), out),
             "git" => parse_git(&args, local_cwd.as_deref(), local_git_env, out),
             "gh" => parse_gh(&args, local_cwd.as_deref(), out),
             _ => {}
@@ -519,7 +599,7 @@ fn resolve_path(cwd: Option<&Path>, operand: &str) -> Option<PathBuf> {
 }
 
 /// Extract the `<script>` argument from `sh -c <script>` / `bash -lc <script>`.
-fn shell_c_script(args: &[Option<String>]) -> Option<&str> {
+pub(super) fn shell_c_script(args: &[Option<String>]) -> Option<&str> {
     let mut i = 0;
     let mut saw_c = false;
     while let Some(a) = args.get(i) {
@@ -589,6 +669,122 @@ fn parse_rm(
     }
 }
 
+fn parse_trash(args: &[Option<String>], cwd: Option<&Path>, out: &mut Vec<DeleteTarget>) {
+    let mut options = true;
+    for a in args {
+        let Some(a) = a.as_deref() else {
+            continue;
+        };
+        if options && a == "--" {
+            options = false;
+            continue;
+        }
+        if options && a.starts_with('-') && a != "-" {
+            continue;
+        }
+        let path = resolve_path(cwd, a).unwrap_or_else(|| PathBuf::from(a));
+        out.push(DeleteTarget::Path {
+            path,
+            cwd: cwd.map(Path::to_path_buf),
+            recursive: true,
+            rule: DeleteRule::Trash,
+        });
+    }
+}
+
+fn parse_mv_to_trash(
+    args: &[Option<String>],
+    cwd: Option<&Path>,
+    home: Option<&Path>,
+    out: &mut Vec<DeleteTarget>,
+) {
+    let mut options = true;
+    let mut positional: Vec<&str> = Vec::new();
+    for a in args {
+        let Some(a) = a.as_deref() else {
+            continue;
+        };
+        if options && a == "--" {
+            options = false;
+            continue;
+        }
+        if options && a.starts_with('-') && a != "-" {
+            continue;
+        }
+        positional.push(a);
+    }
+    if positional.len() < 2 {
+        return;
+    }
+    let dest = positional[positional.len() - 1];
+    let dest_path = resolve_path(cwd, dest).unwrap_or_else(|| PathBuf::from(dest));
+    let is_trash_dest = home.is_some_and(|h| dest_path.starts_with(h.join(".Trash")))
+        || dest_path
+            .components()
+            .any(|c| c.as_os_str() == ".Trash" || c.as_os_str() == "Trash");
+    if !is_trash_dest {
+        return;
+    }
+    for src in &positional[..positional.len() - 1] {
+        let path = resolve_path(cwd, src).unwrap_or_else(|| PathBuf::from(src));
+        out.push(DeleteTarget::Path {
+            path,
+            cwd: cwd.map(Path::to_path_buf),
+            recursive: true,
+            rule: DeleteRule::Trash,
+        });
+    }
+}
+
+fn parse_find_delete(args: &[Option<String>], cwd: Option<&Path>, out: &mut Vec<DeleteTarget>) {
+    let has_delete = args.iter().any(|a| a.as_deref() == Some("-delete"));
+    if !has_delete {
+        return;
+    }
+    let mut i = 0;
+    // Skip leading find flags (`-H`, `-L`, `-P`, `-E`, `-O...`, `-f <path>`).
+    while let Some(word) = args.get(i) {
+        let Some(a) = word.as_deref() else {
+            break;
+        };
+        if matches!(a, "-H" | "-L" | "-P" | "-E" | "-X" | "-d" | "-s" | "-x") || a.starts_with("-O")
+        {
+            i += 1;
+        } else if a == "-f" {
+            if let Some(p) = args.get(i + 1).and_then(Option::as_deref) {
+                let path = resolve_path(cwd, p).unwrap_or_else(|| PathBuf::from(p));
+                out.push(DeleteTarget::Path {
+                    path,
+                    cwd: cwd.map(Path::to_path_buf),
+                    recursive: true,
+                    rule: DeleteRule::FindDelete,
+                });
+            }
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    // Collect starting path operands before the first expression (`-...`, `!`, `(`, `,`).
+    while let Some(word) = args.get(i) {
+        let Some(a) = word.as_deref() else {
+            i += 1;
+            continue;
+        };
+        if a.starts_with('-') || matches!(a, "!" | "(" | ")") {
+            break;
+        }
+        let path = resolve_path(cwd, a).unwrap_or_else(|| PathBuf::from(a));
+        out.push(DeleteTarget::Path {
+            path,
+            cwd: cwd.map(Path::to_path_buf),
+            recursive: true,
+            rule: DeleteRule::FindDelete,
+        });
+        i += 1;
+    }
+}
+
 fn parse_git(
     args: &[Option<String>],
     cwd: Option<&Path>,
@@ -638,13 +834,91 @@ fn parse_git(
     let sub = args.get(i).and_then(Option::as_deref);
     let rest = args.get(i + 1..).unwrap_or_default();
     match sub {
-        Some("worktree") => {
-            if rest.first().and_then(Option::as_deref) == Some("remove") {
-                parse_git_worktree_remove(&rest[1..], dir.as_deref(), out);
-            }
-        }
+        Some("worktree") => match rest.first().and_then(Option::as_deref) {
+            Some("remove") => parse_git_worktree_remove(&rest[1..], dir.as_deref(), out),
+            Some("prune") if !git_env => parse_git_worktree_prune(&rest[1..], dir.as_deref(), out),
+            _ => {}
+        },
         Some("branch") if !git_env => parse_git_branch_delete(rest, dir.as_deref(), out),
+        Some("push") if !git_env => parse_git_push_delete(rest, dir.as_deref(), out),
         _ => {}
+    }
+}
+
+fn parse_git_worktree_prune(
+    args: &[Option<String>],
+    dir: Option<&Path>,
+    out: &mut Vec<DeleteTarget>,
+) {
+    let dry_run = args
+        .iter()
+        .flatten()
+        .any(|a| matches!(a.as_str(), "-n" | "--dry-run"));
+    if dry_run {
+        return;
+    }
+    out.push(DeleteTarget::WorktreePrune {
+        repo_dir: dir.map(Path::to_path_buf),
+    });
+}
+
+fn parse_git_push_delete(args: &[Option<String>], dir: Option<&Path>, out: &mut Vec<DeleteTarget>) {
+    let mut delete_flag = false;
+    let mut options = true;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while let Some(word) = args.get(i) {
+        let Some(a) = word.as_deref() else {
+            i += 1;
+            continue;
+        };
+        if options && a == "--" {
+            options = false;
+            i += 1;
+            continue;
+        }
+        if options && a.starts_with('-') && a != "-" {
+            if matches!(a, "-n" | "--dry-run") {
+                return;
+            }
+            if matches!(a, "-d" | "--delete") {
+                delete_flag = true;
+                i += 1;
+            } else if matches!(a, "-o" | "--push-option" | "--repo") {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        positional.push(a);
+        i += 1;
+    }
+    if positional.len() < 2 {
+        return;
+    }
+    let remote = positional[0];
+    if remote.is_empty() {
+        return;
+    }
+    for spec in &positional[1..] {
+        let branch = if delete_flag {
+            *spec
+        } else if let Some(rest) = spec.strip_prefix(':') {
+            rest
+        } else {
+            continue;
+        };
+        let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+        if short.is_empty() || short.starts_with("refs/") {
+            continue;
+        }
+        out.push(DeleteTarget::RemoteBranch {
+            remote: remote.to_owned(),
+            ref_name: format!("refs/heads/{short}"),
+            short_name: short.to_owned(),
+            repo_dir: dir.map(Path::to_path_buf),
+        });
     }
 }
 
@@ -729,13 +1003,36 @@ fn parse_git_branch_delete(
 }
 
 fn parse_gh(args: &[Option<String>], cwd: Option<&Path>, out: &mut Vec<DeleteTarget>) {
-    if args.first().and_then(Option::as_deref) != Some("pr")
-        || args.get(1).and_then(Option::as_deref) != Some("close")
-    {
-        return;
+    match (
+        args.first().and_then(Option::as_deref),
+        args.get(1).and_then(Option::as_deref),
+    ) {
+        (Some("pr"), Some("close")) => {
+            parse_gh_pr_target(&args[2..], cwd, DeleteRule::GhPrClose, false, out);
+        }
+        (Some("pr"), Some("merge")) => {
+            parse_gh_pr_target(
+                &args[2..],
+                cwd,
+                DeleteRule::GhPrMergeDeleteBranch,
+                true,
+                out,
+            );
+        }
+        (Some("api"), _) => parse_gh_api_delete_ref(&args[1..], cwd, out),
+        _ => {}
     }
-    let rest = &args[2..];
+}
+
+fn parse_gh_pr_target(
+    rest: &[Option<String>],
+    cwd: Option<&Path>,
+    rule: DeleteRule,
+    require_delete_branch: bool,
+    out: &mut Vec<DeleteTarget>,
+) {
     let mut repo: Option<String> = None;
+    let mut delete_branch = !require_delete_branch;
     let mut positional: Vec<&str> = Vec::new();
     let mut options = true;
     let mut i = 0;
@@ -758,8 +1055,25 @@ fn parse_gh(args: &[Option<String>], cwd: Option<&Path>, out: &mut Vec<DeleteTar
                         .map(str::to_owned);
                     i += 2;
                 }
-                "-c" | "--comment" => {
+                "-c"
+                | "--comment"
+                | "-t"
+                | "--subject"
+                | "-b"
+                | "--body"
+                | "-F"
+                | "--body-file"
+                | "--match-head-commit"
+                | "--author-email" => {
                     i += 2;
+                }
+                "-d" | "--delete-branch" | "--delete-branch=true" => {
+                    delete_branch = true;
+                    i += 1;
+                }
+                "--delete-branch=false" => {
+                    delete_branch = false;
+                    i += 1;
                 }
                 _ if a.starts_with("--repo=") => {
                     repo = Some(a["--repo=".len()..].to_owned());
@@ -772,6 +1086,9 @@ fn parse_gh(args: &[Option<String>], cwd: Option<&Path>, out: &mut Vec<DeleteTar
         positional.push(a);
         i += 1;
     }
+    if !delete_branch {
+        return;
+    }
     let Some(target) = positional.first().copied() else {
         return;
     };
@@ -782,6 +1099,7 @@ fn parse_gh(args: &[Option<String>], cwd: Option<&Path>, out: &mut Vec<DeleteTar
             number,
             repo,
             cwd: cwd.map(Path::to_path_buf),
+            rule,
         });
     } else if let Ok(number) = target.trim_start_matches('#').parse::<u64>()
         && number > 0
@@ -791,6 +1109,78 @@ fn parse_gh(args: &[Option<String>], cwd: Option<&Path>, out: &mut Vec<DeleteTar
             number: Some(number),
             repo,
             cwd: cwd.map(Path::to_path_buf),
+            rule,
         });
     }
+}
+
+fn parse_gh_api_delete_ref(
+    rest: &[Option<String>],
+    cwd: Option<&Path>,
+    out: &mut Vec<DeleteTarget>,
+) {
+    let mut is_delete = false;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut options = true;
+    let mut i = 0;
+    while let Some(word) = rest.get(i) {
+        let Some(a) = word.as_deref() else {
+            i += 1;
+            continue;
+        };
+        if options && a == "--" {
+            options = false;
+            i += 1;
+            continue;
+        }
+        if options && a.starts_with('-') && a != "-" {
+            match a {
+                "-X" | "--method" => {
+                    if rest
+                        .get(i + 1)
+                        .and_then(Option::as_deref)
+                        .is_some_and(|m| m.eq_ignore_ascii_case("DELETE"))
+                    {
+                        is_delete = true;
+                    }
+                    i += 2;
+                }
+                "-H" | "--header" | "-f" | "--raw-field" | "-F" | "--field" | "-q" | "--jq"
+                | "-t" | "--template" | "--input" | "--hostname" => {
+                    i += 2;
+                }
+                _ if a.starts_with("--method=") => {
+                    if a["--method=".len()..].eq_ignore_ascii_case("DELETE") {
+                        is_delete = true;
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        positional.push(a);
+        i += 1;
+    }
+    if !is_delete {
+        return;
+    }
+    let Some(endpoint) = positional.first().copied() else {
+        return;
+    };
+    let trimmed = endpoint.trim_start_matches('/');
+    let Some(after_repos) = trimmed.strip_prefix("repos/") else {
+        return;
+    };
+    let Some((owner_repo, branch)) = after_repos.split_once("/git/refs/heads/") else {
+        return;
+    };
+    if owner_repo.matches('/').count() != 1 || branch.is_empty() {
+        return;
+    }
+    out.push(DeleteTarget::ApiRemoteRef {
+        owner_repo: owner_repo.to_ascii_lowercase(),
+        ref_name: format!("refs/heads/{branch}"),
+        cwd: cwd.map(Path::to_path_buf),
+    });
 }

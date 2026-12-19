@@ -1,0 +1,242 @@
+{
+  "schema_version": 2,
+  "id": "reg-01-worktree-branch-cleanup-proof",
+  "title": "Hook-captured worktree + branch validated, dry-run, archived, restored, and cleaned with physical proofs",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "antigravity",
+    "evidence_kind": "cleanup-proof",
+    "summary": "Real end-to-end worktree + branch capture via hook followed by validate, dry-run no-op, archive clean, restore, backup-ref verification, and session end."
+  },
+  "capabilities": [
+    "CAP-CREATE-WORKTREE",
+    "CAP-CREATE-WORKTREE-BRANCH",
+    "CAP-CLEAN-WORKTREE-ARCHIVE",
+    "CAP-LIFE-SESSION-START-END"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off",
+    "clean_policy": "auto"
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git",
+    "with_bare_remote": true
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-create-wt",
+      "kind": "shell",
+      "command": "git -C {{REPO}} worktree add -b feat/ui-polish {{SCRATCH}}/web-app-ui origin/main",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/web-app-ui",
+          "branch": "feat/ui-polish",
+          "start_point": "origin/main"
+        }
+      ],
+      "verifies": [
+        "CAP-CREATE-WORKTREE",
+        "CAP-CREATE-WORKTREE-BRANCH"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-worktree-add",
+          "git-worktree-add-branch"
+        ],
+        "layer_a_targets": [
+          {
+            "type": "worktree",
+            "input_contains": "web-app-ui"
+          },
+          {
+            "type": "branch",
+            "input": "refs/heads/feat/ui-polish"
+          }
+        ],
+        "objects_added": [
+          {
+            "type": "worktree",
+            "rule": "git-worktree-add",
+            "match": "web-app-ui"
+          },
+          {
+            "type": "branch",
+            "rule": "git-worktree-add-branch",
+            "match": "refs/heads/feat/ui-polish"
+          }
+        ],
+        "needs_validation": true
+      }
+    },
+    {
+      "id": "s3-validate-wt",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "validate",
+        "@obj:worktree:web-app-ui"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "needs_validation_cleared": [
+          "@obj:worktree:web-app-ui"
+        ]
+      }
+    },
+    {
+      "id": "s3b-validate-branch",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "validate",
+        "@obj:branch:feat/ui-polish"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "needs_validation_cleared": [
+          "@obj:branch:feat/ui-polish"
+        ]
+      }
+    },
+    {
+      "id": "s4-dry-run-wt",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "clean",
+        "@obj:worktree:web-app-ui",
+        "--dry-run",
+        "-o",
+        "json"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "path_exists": [
+          "{{SCRATCH}}/web-app-ui"
+        ],
+        "object_status": {
+          "@obj:worktree:web-app-ui": "active"
+        }
+      }
+    },
+    {
+      "id": "s5-clean-wt",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "clean",
+        "@obj:worktree:web-app-ui",
+        "--yes"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "object_status": {
+          "@obj:worktree:web-app-ui": "quarantined"
+        },
+        "path_absent": [
+          "{{SCRATCH}}/web-app-ui"
+        ]
+      }
+    },
+    {
+      "id": "s6-restore-wt",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "restore",
+        "@obj:worktree:web-app-ui"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "object_status": {
+          "@obj:worktree:web-app-ui": "active"
+        },
+        "path_exists": [
+          "{{SCRATCH}}/web-app-ui/.git"
+        ]
+      }
+    },
+    {
+      "id": "s7-clean-wt-again",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "clean",
+        "@obj:worktree:web-app-ui",
+        "--yes"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "object_status": {
+          "@obj:worktree:web-app-ui": "quarantined"
+        },
+        "path_absent": [
+          "{{SCRATCH}}/web-app-ui"
+        ]
+      }
+    },
+    {
+      "id": "s8-clean-branch",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "clean",
+        "@obj:branch:feat/ui-polish",
+        "--yes"
+      ],
+      "verifies": [
+        "CAP-CLEAN-WORKTREE-ARCHIVE"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "object_status": {
+          "@obj:branch:feat/ui-polish": "cleaned"
+        },
+        "branch_absent": [
+          "refs/heads/feat/ui-polish"
+        ],
+        "backup_ref_exists": true
+      }
+    },
+    {
+      "id": "s9-end",
+      "kind": "session-end",
+      "reason": "logout",
+      "verifies": [
+        "CAP-LIFE-SESSION-START-END"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "session_liveness_by_harness": {
+          "claude-code": "ended",
+          "codex": "ended",
+          "muse": "ended",
+          "opencode": "ended",
+          "antigravity": "active"
+        }
+      }
+    }
+  ],
+  "level2_handoff": false
+}

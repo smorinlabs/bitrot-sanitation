@@ -1,0 +1,104 @@
+{
+  "schema_version": 2,
+  "id": "hold-01-pr-trailing-hint-parse-rule",
+  "title": "Holdout `parse.pr-trailing-hint`: captured when on (default), skipped when `false`",
+  "split": "holdout",
+  "provenance": {
+    "machine": "host-b",
+    "origin_harness": "claude-code",
+    "evidence_kind": "parse-rule",
+    "summary": "Real Host B `gh pr create` stdout followed by a `hint:` line; now captured by default under `[recognize.parse] pr-trailing-hint = true`."
+  },
+  "capabilities": [
+    "CAP-PARSE-PR-TRAILING-HINT"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off"
+  },
+  "world": {
+    "repo_name": "acme/api-service",
+    "remote_url": "https://github.com/acme/api-service.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-pr-create-with-hint-enabled",
+      "kind": "shell",
+      "command": "cd {{REPO}} && gh pr create --base main --head feat/core-loop --title 'Core loop' --body 'Summary'",
+      "cwd": "{{HOME}}",
+      "stdout": "https://github.com/acme/api-service/pull/3\nhint: Use `gh pr view` to inspect the pull request.\n",
+      "verifies": [
+        "CAP-PARSE-PR-TRAILING-HINT"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "gh-pr-create"
+        ],
+        "objects_added_by_harness": {
+          "claude-code": [
+            {
+              "type": "pr",
+              "rule": "gh-pr-create",
+              "match": "github.com/acme/api-service/pull/3"
+            }
+          ],
+          "codex": [
+            {
+              "type": "pr",
+              "rule": "gh-pr-create",
+              "match": "github.com/acme/api-service/pull/3"
+            }
+          ],
+          "muse": [
+            {
+              "type": "pr",
+              "rule": "gh-pr-create",
+              "match": "github.com/acme/api-service/pull/3"
+            }
+          ],
+          "opencode": [
+            {
+              "type": "pr",
+              "rule": "gh-pr-create",
+              "match": "github.com/acme/api-service/pull/3"
+            }
+          ],
+          "antigravity": []
+        }
+      }
+    },
+    {
+      "id": "s3-pr-create-with-hint-disabled",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "off",
+        "recognize_parse": {
+          "pr-trailing-hint": false
+        }
+      },
+      "command": "cd {{REPO}} && gh pr create --base main --head feat/core-loop-2 --title 'Core loop 2' --body 'Summary'",
+      "cwd": "{{HOME}}",
+      "stdout": "https://github.com/acme/api-service/pull/4\nhint: Use `gh pr view` to inspect the pull request.\n",
+      "expect": {
+        "hook_outcome": "ok",
+        "zero_new_objects": true
+      }
+    }
+  ],
+  "level2_handoff": false
+}

@@ -1,0 +1,285 @@
+{
+  "schema_version": 2,
+  "id": "reg-18-agy-real-cleanups-symlink-unpushed-and-chains",
+  "title": "Real `agy` cleanups: `BROT506` escaping `.venv` symlink, `BROT504` unpushed commits + backup-ref restore, `--condition object-cleaned` chain + `mark-cleaned`",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "antigravity",
+    "evidence_kind": "cleanup-proof",
+    "summary": "Real Antigravity cleanup patterns from audited sessions: escaping `.venv` symlink refusal + `--force-agent --override BROT506:escaping-symlink --reason`, unpushed branch commits refusal + override + backup-ref restore, and `object-cleaned` dependency chain + `mark-cleaned`."
+  },
+  "capabilities": [
+    "CAP-CLEAN-REAL-AGY-OVERRIDES"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off",
+    "clean_policy": "auto"
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git",
+    "with_bare_remote": true
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-create-wt-with-escaping-venv-symlink-and-unpushed-commit",
+      "kind": "shell",
+      "command": "git worktree add -b feat/agy-venv-test {{SCRATCH}}/wt-venv origin/main",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-dir",
+          "path": "{{OUTSIDE}}/shared-venv"
+        },
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/wt-venv",
+          "branch": "feat/agy-venv-test",
+          "start_point": "origin/main",
+          "commit": true
+        },
+        {
+          "op": "create-symlink",
+          "link": "{{SCRATCH}}/wt-venv/.venv",
+          "target": "{{OUTSIDE}}/shared-venv"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "worktree",
+            "rule": "git-worktree-add",
+            "match": "wt-venv"
+          },
+          {
+            "type": "branch",
+            "rule": "git-worktree-add-branch",
+            "match": "refs/heads/feat/agy-venv-test"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s3-validate-wt",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "validate",
+        "@obj:worktree:wt-venv"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s4-validate-branch",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "validate",
+        "@obj:branch:feat/agy-venv-test"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s5-add-object-dependency-blocker",
+      "kind": "brot-cli",
+      "args": [
+        "blocker",
+        "add",
+        "@obj:branch:feat/agy-venv-test",
+        "--condition",
+        "object-cleaned",
+        "--ref",
+        "@obj:worktree:wt-venv"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s6-wt-clean-refused-escaping-symlink",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "clean",
+        "@obj:worktree:wt-venv",
+        "--yes",
+        "-o",
+        "json"
+      ],
+      "expect": {
+        "exit_code": 5,
+        "error_code": "BROT506",
+        "path_exists": [
+          "{{SCRATCH}}/wt-venv"
+        ]
+      }
+    },
+    {
+      "id": "s7-wt-clean-force-override",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "clean",
+        "@obj:worktree:wt-venv",
+        "--yes",
+        "--force-agent",
+        "--override",
+        "BROT506:escaping-symlink",
+        "--override",
+        "BROT504:dirty-tree",
+        "--override",
+        "BROT504:unpushed-commits",
+        "--reason",
+        "shared .venv cache symlink and local worktree safe to archive"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "object_status": {
+          "@obj:worktree:wt-venv": "quarantined"
+        },
+        "path_absent": [
+          "{{SCRATCH}}/wt-venv"
+        ]
+      }
+    },
+    {
+      "id": "s7b-purge-wt-quarantine-to-cleaned",
+      "kind": "brot-cli",
+      "args": [
+        "quarantine",
+        "purge",
+        "@obj:worktree:wt-venv",
+        "--yes"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "object_status": {
+          "@obj:worktree:wt-venv": "cleaned"
+        }
+      }
+    },
+    {
+      "id": "s8-evaluate-object-cleaned-blocker",
+      "kind": "brot-cli",
+      "args": [
+        "blocker",
+        "evaluate"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s9-branch-clean-refused-unpushed",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "clean",
+        "@obj:branch:feat/agy-venv-test",
+        "--yes",
+        "-o",
+        "json"
+      ],
+      "expect": {
+        "exit_code": 5,
+        "error_code": "BROT504",
+        "branch_exists": [
+          "refs/heads/feat/agy-venv-test"
+        ]
+      }
+    },
+    {
+      "id": "s10-branch-clean-force-unpushed-and-backup-ref",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "clean",
+        "@obj:branch:feat/agy-venv-test",
+        "--yes",
+        "--force-agent",
+        "--override",
+        "BROT504:unmerged",
+        "--reason",
+        "squash-merged upstream"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "object_status": {
+          "@obj:branch:feat/agy-venv-test": "cleaned"
+        },
+        "branch_absent": [
+          "refs/heads/feat/agy-venv-test"
+        ],
+        "backup_ref_exists": true
+      }
+    },
+    {
+      "id": "s11-restore-branch-from-backup-ref",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "restore",
+        "@obj:branch:feat/agy-venv-test"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "object_status": {
+          "@obj:branch:feat/agy-venv-test": "active"
+        },
+        "branch_exists": [
+          "refs/heads/feat/agy-venv-test"
+        ]
+      }
+    },
+    {
+      "id": "s12-mark-cleaned-external-cleanup",
+      "kind": "brot-cli",
+      "fixture_ops": [
+        {
+          "op": "delete-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/agy-venv-test"
+        }
+      ],
+      "args": [
+        "object",
+        "mark-cleaned",
+        "@obj:branch:feat/agy-venv-test",
+        "--note",
+        "deleted upstream during review"
+      ],
+      "verifies": [
+        "CAP-CLEAN-REAL-AGY-OVERRIDES"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "object_status": {
+          "@obj:branch:feat/agy-venv-test": "cleaned"
+        }
+      }
+    }
+  ],
+  "level2_handoff": false
+}

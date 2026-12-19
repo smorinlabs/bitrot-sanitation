@@ -1,0 +1,99 @@
+{
+  "schema_version": 2,
+  "id": "hold-03-chained-checkout-and-switch",
+  "title": "Holdout: chained `cd && git checkout main && git checkout -b` and `git switch -c`",
+  "split": "holdout",
+  "provenance": {
+    "machine": "host-b",
+    "origin_harness": "antigravity",
+    "evidence_kind": "creation",
+    "summary": "Real Host B Antigravity sessions chaining `git checkout main && git checkout -b` and `git switch -c`."
+  },
+  "capabilities": [
+    "CAP-CREATE-CHECKOUT-B",
+    "CAP-CREATE-SWITCH-C"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off"
+  },
+  "world": {
+    "repo_name": "northwind/mobile-app",
+    "remote_url": "https://github.com/northwind/mobile-app.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-chained-checkout-b",
+      "kind": "shell",
+      "command": "cd {{REPO}} && git checkout main && git checkout -b chore/promote-docs && ls",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "chore/promote-docs"
+        }
+      ],
+      "verifies": [
+        "CAP-CREATE-CHECKOUT-B"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-checkout-b"
+        ],
+        "objects_added": [
+          {
+            "type": "branch",
+            "rule": "git-checkout-b",
+            "match": "refs/heads/chore/promote-docs"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s3-chained-switch-c",
+      "kind": "shell",
+      "command": "cd {{REPO}} && git switch -c docs/wave-three && git status -sb",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "docs/wave-three"
+        }
+      ],
+      "verifies": [
+        "CAP-CREATE-SWITCH-C"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-switch-c"
+        ],
+        "objects_added": [
+          {
+            "type": "branch",
+            "rule": "git-switch-c",
+            "match": "refs/heads/docs/wave-three"
+          }
+        ]
+      }
+    }
+  ],
+  "level2_handoff": false
+}

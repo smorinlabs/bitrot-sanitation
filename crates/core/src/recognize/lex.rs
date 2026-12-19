@@ -53,6 +53,8 @@ pub(crate) struct SimpleCommand {
     /// One of its redirections sends standard output elsewhere (`>`,
     /// `>>`, `>|`, `&>`, `>&`, or any of them on fd 1).
     pub(crate) stdout_redirected: bool,
+    /// Target words of file-writing redirections (`>`, `>>`, `>|`, `&>`, `&>>`).
+    pub(crate) write_redirects: Vec<Word>,
 }
 
 /// A whole command line: each simple command with the operator after it.
@@ -74,6 +76,7 @@ pub(crate) fn scan(input: &str) -> Option<Script> {
         cmd: SimpleCommand::default(),
         word: RawWord::default(),
         redirect_target: false,
+        write_redirect_target: false,
         heredocs: Vec::new(),
     }
     .run()
@@ -96,6 +99,8 @@ struct Scanner {
     word: RawWord,
     /// The next word is a redirection's target, not an argument.
     redirect_target: bool,
+    /// Whether the current redirection target is a file-write (`>`, `>>`, `>|`, `&>`).
+    write_redirect_target: bool,
     /// Heredocs waiting for the end of the line.
     heredocs: Vec<Heredoc>,
 }
@@ -139,7 +144,21 @@ impl Scanner {
             return Some(());
         }
         let w = std::mem::take(&mut self.word);
+        let is_write_redir = std::mem::take(&mut self.write_redirect_target);
         if std::mem::take(&mut self.redirect_target) {
+            if is_write_redir
+                && let Ok(mut v) = shell_words::split(&w.raw)
+                && v.len() == 1
+                && let Some(text) = v.pop()
+            {
+                self.cmd.write_redirects.push(Word {
+                    text,
+                    unresolvable: w.unresolvable,
+                    tilde: w.tilde,
+                    assigns: None,
+                    quoted: w.quoted,
+                });
+            }
             return Some(());
         }
         let text = match shell_words::split(&w.raw) {
@@ -289,6 +308,7 @@ impl Scanner {
                         if self.peek(0) == Some('>') {
                             self.i += 1;
                         }
+                        self.write_redirect_target = true;
                         self.begin_redirect()?;
                     }
                     _ => {
@@ -406,8 +426,11 @@ impl Scanner {
         {
             self.cmd.stdout_redirected = true;
         }
-        self.end_word()?;
         let next = self.peek(1);
+        if c == '>' && next != Some('&') {
+            self.write_redirect_target = true;
+        }
+        self.end_word()?;
         if next == Some('(') {
             // Process substitution: an argument that is not static.
             let end = self.paren_end(self.i + 1)?;

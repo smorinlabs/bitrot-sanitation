@@ -1,0 +1,571 @@
+# Finite Capability Matrix for `brot` Deterministic Hooks (Level 1 Evals)
+#
+# Single authoritative mapping from `crates/core/src/rules.rs` (`RuleRegistry`)
+# plus lifecycle, cleanup, and boundary behaviors to per-harness behavioral
+# expectations across all five supported harnesses.
+#
+# Invariants enforced by `tests/integration/hook_evals.rs`:
+#   1. Every rule in `bitrot_sanitation_core::rules::all_rules()` (all 26 rules)
+#      MUST appear here with `rule_id = "<spec.id>"` and matching `rule_code = "<spec.code>"`.
+#   2. Every `source` file cited here MUST exist on disk.
+#   3. Every capability cell `(id, harness)` MUST be proven by at least one
+#      executed assertion in Layer B whose observed behavior matches the
+#      declared verdict (never credited merely by scenario metadata!).
+#
+# Per-harness verdict vocabulary:
+#   - "captured"              : auto-registered into SQLite (`needs_validation = 1`)
+#   - "hint"                  : recognized as passive hint (never auto-registers)
+#   - "blocked"               : pre-tool guard blocks via harness-native deny envelope
+#   - "warned"                : pre-tool guard warns via harness-native advisory envelope
+#   - "allowed"               : pre-tool guard evaluates cleanly and passes through
+#   - "suppressed"            : disabled by master kill switch (`guard.enabled = false` or `recognize.enabled = false`) or rule override
+#   - "rejected"              : cleanly rejected / ignored by hook with `outcome = ok` or `ignored`
+#   - "verified"              : lifecycle / cleanup / physical postcondition proven
+#   - "unsupported-by-harness": harness wire protocol cannot deliver this event/field
+#   - "active-only-stop"      : Antigravity `Stop` maps to `ExecutionEnded` and keeps session active
+#   - "cli-cleanup-only"      : object registered via CLI (harness lacks file-create hook), cleanup/quarantine proven
+#   - "registers-without-exit": Codex plain-string `tool_response: ""` carries no exit code so existing objects register
+
+schema_version = 2
+
+# =============================================================================
+# 1. Auto-Capture Rules (`RuleFamily::Capture` — all 11 rules in RuleRegistry)
+# =============================================================================
+
+[[capability]]
+id = "CAP-CREATE-WORKTREE"
+rule_code = "C101"
+rule_id = "capture.git-worktree-add"
+category = "capture"
+description = "Auto-register linked worktree created via `git worktree add`"
+source = "crates/core/src/recognize/git.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-CREATE-WORKTREE-BRANCH"
+rule_code = "C102"
+rule_id = "capture.git-worktree-add-branch"
+category = "capture"
+description = "Auto-register local branch created via `git worktree add -b <branch>`"
+source = "crates/core/src/recognize/git.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-CREATE-BRANCH"
+rule_code = "C103"
+rule_id = "capture.git-branch"
+category = "capture"
+description = "Auto-register local branch created via `git branch <name>`"
+source = "crates/core/src/recognize/git.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-CREATE-CHECKOUT-B"
+rule_code = "C104"
+rule_id = "capture.git-checkout-b"
+category = "capture"
+description = "Auto-register local branch created via `git checkout -b <name>`"
+source = "crates/core/src/recognize/git.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-CREATE-SWITCH-C"
+rule_code = "C105"
+rule_id = "capture.git-switch-c"
+category = "capture"
+description = "Auto-register local branch created via `git switch -c` / `--create`"
+source = "crates/core/src/recognize/git.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-CREATE-PR"
+rule_code = "C201"
+rule_id = "capture.gh-pr-create"
+category = "capture"
+description = "Auto-register PR URL emitted by `gh pr create` stdout"
+source = "crates/core/src/recognize/mod.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "unsupported-by-harness"
+
+[[capability]]
+id = "CAP-CREATE-FILE-WRITE"
+rule_code = "C301"
+rule_id = "capture.file-write"
+category = "capture"
+description = "Auto-register newly created out-of-repo file via harness Write tool (`write_file` / `write_to_file`)"
+source = "crates/core/src/recognize/filter.rs"
+claude_code = "captured"
+codex = "unsupported-by-harness"
+muse = "unsupported-by-harness"
+opencode = "unsupported-by-harness"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-CAPTURE-REMOTE-BRANCH"
+rule_code = "C106"
+rule_id = "capture.git-push-remote-branch"
+category = "capture"
+description = "Opt-in capture of pushed remote branch via `git push [-u] <remote> <branch>`"
+source = "crates/core/src/recognize/git.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-CAPTURE-GIT-CLONE"
+rule_code = "C107"
+rule_id = "capture.git-clone"
+category = "capture"
+description = "Opt-in capture of out-of-repo directory created via `git clone`"
+source = "crates/core/src/recognize/git.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-CAPTURE-SHELL-FILE"
+rule_code = "C302"
+rule_id = "capture.shell-file-create"
+category = "capture"
+description = "Opt-in capture of out-of-repo file created via shell redirect (`>`, `touch`, `tee`, `mkdir`)"
+source = "crates/core/src/recognize/mod.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-CAPTURE-CLOUD-CLI"
+rule_code = "C401"
+rule_id = "capture.cloud-cli"
+category = "capture"
+description = "Passive cloud-CLI matcher (`[recognize.cloud]`); never auto-registers into SQLite"
+source = "crates/core/src/recognize/mod.rs"
+claude_code = "hint"
+codex = "hint"
+muse = "hint"
+opencode = "hint"
+antigravity = "hint"
+
+# =============================================================================
+# 2. Pre-Tool Auto-Guard Rules (`RuleFamily::Guard` — all 11 rules in RuleRegistry)
+# =============================================================================
+
+[[capability]]
+id = "CAP-GUARD-RM"
+rule_code = "G301"
+rule_id = "guard.rm"
+category = "guard"
+description = "Guard raw `rm` / `rmdir` / `unlink` targeting a tracked object (direct, wrapped, and subshell)"
+source = "crates/core/src/recognize/delete.rs"
+claude_code = "blocked"
+codex = "blocked"
+muse = "blocked"
+opencode = "blocked"
+antigravity = "blocked"
+
+[[capability]]
+id = "CAP-GUARD-TRASH"
+rule_code = "G302"
+rule_id = "guard.trash"
+category = "guard"
+description = "Guard raw `trash <path>` and `mv <path> ~/.Trash` targeting a tracked object"
+source = "crates/core/src/recognize/delete.rs"
+claude_code = "blocked"
+codex = "blocked"
+muse = "blocked"
+opencode = "blocked"
+antigravity = "blocked"
+
+[[capability]]
+id = "CAP-GUARD-FIND-DELETE"
+rule_code = "G303"
+rule_id = "guard.find-delete"
+category = "guard"
+description = "Guard `find <path> ... -delete` targeting a tracked path or ancestor"
+source = "crates/core/src/recognize/delete.rs"
+claude_code = "blocked"
+codex = "blocked"
+muse = "blocked"
+opencode = "blocked"
+antigravity = "blocked"
+
+[[capability]]
+id = "CAP-GUARD-WORKTREE-REMOVE"
+rule_code = "G101"
+rule_id = "guard.git-worktree-remove"
+category = "guard"
+description = "Guard raw `git worktree remove` targeting a tracked worktree"
+source = "crates/core/src/service/guard.rs"
+claude_code = "blocked"
+codex = "blocked"
+muse = "blocked"
+opencode = "blocked"
+antigravity = "blocked"
+
+[[capability]]
+id = "CAP-GUARD-WORKTREE-PRUNE"
+rule_code = "G102"
+rule_id = "guard.git-worktree-prune"
+category = "guard"
+description = "Guard `git worktree prune` when a tracked worktree in that repo is missing on disk"
+source = "crates/core/src/service/guard.rs"
+claude_code = "warned"
+codex = "warned"
+muse = "warned"
+opencode = "warned"
+antigravity = "warned"
+
+[[capability]]
+id = "CAP-GUARD-BRANCH-DELETE"
+rule_code = "G103"
+rule_id = "guard.git-branch-delete"
+category = "guard"
+description = "Guard raw `git branch -d` / `-D` / `--delete` targeting a tracked local branch"
+source = "crates/core/src/service/guard.rs"
+claude_code = "blocked"
+codex = "blocked"
+muse = "blocked"
+opencode = "blocked"
+antigravity = "blocked"
+
+[[capability]]
+id = "CAP-GUARD-PUSH-DELETE"
+rule_code = "G104"
+rule_id = "guard.git-push-delete"
+category = "guard"
+description = "Guard raw `git push <remote> --delete <branch>` and `:<branch>` targeting a tracked remote branch"
+source = "crates/core/src/service/guard.rs"
+claude_code = "blocked"
+codex = "blocked"
+muse = "blocked"
+opencode = "blocked"
+antigravity = "blocked"
+
+[[capability]]
+id = "CAP-GUARD-PR-CLOSE"
+rule_code = "G201"
+rule_id = "guard.gh-pr-close"
+category = "guard"
+description = "Guard raw `gh pr close` targeting a tracked pull request"
+source = "crates/core/src/service/guard.rs"
+claude_code = "blocked"
+codex = "blocked"
+muse = "blocked"
+opencode = "blocked"
+antigravity = "blocked"
+
+[[capability]]
+id = "CAP-GUARD-PR-MERGE-DELETE-BRANCH"
+rule_code = "G202"
+rule_id = "guard.gh-pr-merge-delete-branch"
+category = "guard"
+description = "Opt-in guard for `gh pr merge ... --delete-branch` on a tracked PR (default ignore when active)"
+source = "crates/core/src/recognize/delete.rs"
+claude_code = "warned"
+codex = "warned"
+muse = "warned"
+opencode = "warned"
+antigravity = "warned"
+
+[[capability]]
+id = "CAP-GUARD-API-DELETE-REF"
+rule_code = "G203"
+rule_id = "guard.gh-api-delete-ref"
+category = "guard"
+description = "Guard `gh api -X DELETE repos/<o>/<r>/git/refs/heads/<branch>` on a tracked remote branch"
+source = "crates/core/src/service/guard.rs"
+claude_code = "warned"
+codex = "warned"
+muse = "warned"
+opencode = "warned"
+antigravity = "warned"
+
+[[capability]]
+id = "CAP-GUARD-DENY-LIST"
+rule_code = "G304"
+rule_id = "guard.deny-list"
+category = "guard"
+description = "Guard raw delete targeting `[deny]` prefixes/paths or brot-managed directories"
+source = "crates/core/src/clean/deny.rs"
+claude_code = "blocked"
+codex = "blocked"
+muse = "blocked"
+opencode = "blocked"
+antigravity = "blocked"
+
+# =============================================================================
+# 3. Parse Normalizer Rules (`RuleFamily::Parse` — all 4 rules in RuleRegistry)
+# =============================================================================
+
+[[capability]]
+id = "CAP-PARSE-ABS-BIN-PATH"
+rule_code = "P101"
+rule_id = "parse.abs-bin-path"
+category = "parse"
+description = "Recognize absolute-path `/usr/bin/git` when `parse.abs-bin-path = true` (and skip when `false`)"
+source = "crates/core/src/recognize/mod.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-PARSE-SHELL-WRAPPER"
+rule_code = "P102"
+rule_id = "parse.shell-wrapper"
+category = "parse"
+description = "Unwrap `bash -lc '...'` / `sh -c '...'` when `parse.shell-wrapper = true` (and skip when `false`)"
+source = "crates/core/src/recognize/mod.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+[[capability]]
+id = "CAP-PARSE-PR-TRAILING-HINT"
+rule_code = "P103"
+rule_id = "parse.pr-trailing-hint"
+category = "parse"
+description = "Allow trailing `hint:` lines after PR URL when `parse.pr-trailing-hint = true` (and skip when `false`)"
+source = "crates/core/src/recognize/mod.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "unsupported-by-harness"
+
+[[capability]]
+id = "CAP-PARSE-MULTILINE-ERREXIT-CD"
+rule_code = "P104"
+rule_id = "parse.multiline-errexit-cd"
+category = "parse"
+description = "Carry `cd <dir>` across newlines under `set -e` when `parse.multiline-errexit-cd = true` (and skip when `false`)"
+source = "crates/core/src/recognize/mod.rs"
+claude_code = "captured"
+codex = "captured"
+muse = "captured"
+opencode = "captured"
+antigravity = "captured"
+
+# =============================================================================
+# 4. Guard Modes, Master Kill Switches & Pass-Through
+# =============================================================================
+
+[[capability]]
+id = "CAP-GUARD-MODE-OFF-WARN-BLOCK"
+category = "guard-config"
+description = "Exercise `guard.mode = off` (pass-through), `warn` (advisory envelope), and `block` (deny envelope)"
+source = "crates/core/src/hook/output.rs"
+claude_code = "warned"
+codex = "warned"
+muse = "warned"
+opencode = "warned"
+antigravity = "warned"
+
+[[capability]]
+id = "CAP-GUARD-KILL-SWITCH-AND-PER-RULE"
+category = "guard-config"
+description = "Master kill switch `guard.enabled = false` turns off ALL guards even when `mode = block` and `[guard.rules]` set; `recognize.enabled = false` turns off all auto-capture"
+source = "crates/core/src/config.rs"
+claude_code = "suppressed"
+codex = "suppressed"
+muse = "suppressed"
+opencode = "suppressed"
+antigravity = "suppressed"
+
+[[capability]]
+id = "CAP-GUARD-UNTRACKED-ALLOW"
+category = "guard"
+description = "Allow raw delete of untracked, non-denied paths with `hook_events.outcome = ok`"
+source = "crates/core/src/service/guard.rs"
+claude_code = "allowed"
+codex = "allowed"
+muse = "allowed"
+opencode = "allowed"
+antigravity = "allowed"
+
+# =============================================================================
+# 5. Session Lifecycle, Subagents, Context & Harness Wire Fidelity
+# =============================================================================
+
+[[capability]]
+id = "CAP-LIFE-SESSION-START-END"
+category = "lifecycle"
+description = "Session start + SessionEnd lifecycle (`Stop` leaves session active on Antigravity; unstarted SessionEnd ignored)"
+source = "crates/core/src/service/hook.rs"
+claude_code = "verified"
+codex = "verified"
+muse = "verified"
+opencode = "verified"
+antigravity = "active-only-stop"
+
+[[capability]]
+id = "CAP-LIFE-SUBAGENT"
+category = "lifecycle"
+description = "SubagentStart/Stop `spawned` link + exact child registration ownership (`registrations.session_id == child`), Muse reminder filtering, distinct Muse IDs"
+source = "crates/core/src/service/hook.rs"
+claude_code = "verified"
+codex = "verified"
+muse = "verified"
+opencode = "verified"
+antigravity = "unsupported-by-harness"
+
+[[capability]]
+id = "CAP-LIFE-POST-COMPACT"
+category = "lifecycle"
+description = "Post-compaction FYI context re-injection with tracked objects and blockers"
+source = "crates/core/src/service/fyi.rs"
+claude_code = "verified"
+codex = "verified"
+muse = "verified"
+opencode = "verified"
+antigravity = "unsupported-by-harness"
+
+[[capability]]
+id = "CAP-LIFE-SESSION-FYI-CLEAR-FORK"
+category = "lifecycle"
+description = "SessionStart FYI context (including Antigravity `injectSteps`), `/clear` continuation, `resume`/`compact` start sources, and OpenCode `session-forked`"
+source = "crates/core/src/service/fyi.rs"
+claude_code = "verified"
+codex = "verified"
+muse = "verified"
+opencode = "verified"
+antigravity = "verified"
+
+[[capability]]
+id = "CAP-LIFE-OVERSIZED-PAYLOAD"
+category = "lifecycle"
+description = "Exact 1,048,576-byte accepted vs 1,048,577-byte rejected with full stdin drain (`write_all` Ok), `hook.log` size diagnostic, and recovery"
+source = "src/hook.rs"
+claude_code = "verified"
+codex = "verified"
+muse = "verified"
+opencode = "verified"
+antigravity = "verified"
+
+[[capability]]
+id = "CAP-HARNESS-WIRE-VARIANTS"
+category = "lifecycle"
+description = "Authentic wire variants: Antigravity `write_to_file` + absent `Cwd`/`Overwrite`, Muse relative `workdir`/`path`, OpenCode `session.execution.succeeded`"
+source = "crates/core/src/hook/antigravity.rs"
+claude_code = "verified"
+codex = "verified"
+muse = "verified"
+opencode = "verified"
+antigravity = "verified"
+
+# =============================================================================
+# 6. Physical Cleanup & Restore Proofs
+# =============================================================================
+
+[[capability]]
+id = "CAP-CLEAN-WORKTREE-ARCHIVE"
+category = "cleanup"
+description = "Worktree validate -> dry-run (no-op) -> archive clean -> restore (bytes/git intact) -> branch clean (backup-ref preserved)"
+source = "crates/core/src/clean/effects/worktree_archive.rs"
+claude_code = "verified"
+codex = "verified"
+muse = "verified"
+opencode = "verified"
+antigravity = "verified"
+
+[[capability]]
+id = "CAP-CLEAN-BLOCKER-AND-FILE-QUARANTINE"
+category = "cleanup"
+description = "Blocker refusal (`BROT503` exit 5) -> blocker resolve -> file quarantine (original removed, bytes preserved) -> restore (bytes match)"
+source = "crates/core/src/clean/effects/quarantine.rs"
+claude_code = "verified"
+codex = "cli-cleanup-only"
+muse = "cli-cleanup-only"
+opencode = "cli-cleanup-only"
+antigravity = "verified"
+
+[[capability]]
+id = "CAP-CLEAN-REAL-AGY-OVERRIDES"
+category = "cleanup"
+description = "Real `agy` cleanup proofs: `BROT506` escaping symlink `.venv`, `BROT504` unpushed-commits + backup-ref restore, `--blocked-by-object` chain + `mark-cleaned`"
+source = "crates/core/src/clean/git/branch.rs"
+claude_code = "verified"
+codex = "verified"
+muse = "verified"
+opencode = "verified"
+antigravity = "verified"
+
+# =============================================================================
+# 7. Intentional Boundaries & Hard Negatives
+# =============================================================================
+
+[[capability]]
+id = "CAP-BOUNDARY-RESET-AND-OR-FLAGS"
+category = "boundary"
+description = "Intentional negatives: `git checkout -B`, `git branch -f`, `||` lists do not auto-register"
+source = "crates/core/src/recognize/git.rs"
+claude_code = "rejected"
+codex = "rejected"
+muse = "rejected"
+opencode = "rejected"
+antigravity = "rejected"
+
+[[capability]]
+id = "CAP-BOUNDARY-FILE-EXCLUSIONS"
+category = "boundary"
+description = "Intentional negatives: in-repo writes, overwrites, and configured `[recognize] file-exclude-prefixes` on materialized files are excluded"
+source = "crates/core/src/recognize/filter.rs"
+claude_code = "rejected"
+codex = "unsupported-by-harness"
+muse = "unsupported-by-harness"
+opencode = "unsupported-by-harness"
+antigravity = "rejected"
+
+[[capability]]
+id = "CAP-BOUNDARY-FAILED-CMD"
+category = "boundary"
+description = "Materialized failed command rejected on harnesses with failure signals; Codex plain-string `tool_response: \"\"` registers needing validation"
+source = "crates/core/src/hook/codex.rs"
+claude_code = "rejected"
+codex = "registers-without-exit"
+muse = "rejected"
+opencode = "rejected"
+antigravity = "rejected"
+
+[[capability]]
+id = "CAP-BOUNDARY-DYNAMIC-VARS-AND-LOOPS"
+category = "boundary"
+description = "Shell `$VAR` expansion, `for` loops, and opaque wrapper scripts intentionally excluded from deterministic capture (Level 2 skill handoff)"
+source = "crates/core/src/recognize/lex.rs"
+claude_code = "rejected"
+codex = "rejected"
+muse = "rejected"
+opencode = "rejected"
+antigravity = "rejected"

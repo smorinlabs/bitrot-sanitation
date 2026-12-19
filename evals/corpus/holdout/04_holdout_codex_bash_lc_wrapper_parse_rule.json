@@ -1,0 +1,100 @@
+{
+  "schema_version": 2,
+  "id": "hold-04-codex-bash-lc-wrapper-parse-rule",
+  "title": "Holdout `parse.shell-wrapper`: `bash -lc 'git worktree add ...'` captured when on (default), skipped when `false`",
+  "split": "holdout",
+  "provenance": {
+    "machine": "host-b",
+    "origin_harness": "codex",
+    "evidence_kind": "parse-rule",
+    "summary": "Real Host B Codex `bash -lc '...'` shell wrapper now unwrapped by default under `[recognize.parse] shell-wrapper = true`."
+  },
+  "capabilities": [
+    "CAP-PARSE-SHELL-WRAPPER"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off"
+  },
+  "world": {
+    "repo_name": "acme/ops-tools",
+    "remote_url": "https://github.com/acme/ops-tools.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-bash-lc-worktree-enabled",
+      "kind": "shell",
+      "command": "bash -lc 'git worktree add -b feat/wrapped {{SCRATCH}}/wt-wrapped main'",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/wt-wrapped",
+          "branch": "feat/wrapped",
+          "start_point": "main"
+        }
+      ],
+      "verifies": [
+        "CAP-PARSE-SHELL-WRAPPER"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-worktree-add",
+          "git-worktree-add-branch"
+        ],
+        "objects_added": [
+          {
+            "type": "worktree",
+            "rule": "git-worktree-add",
+            "match": "wt-wrapped"
+          },
+          {
+            "type": "branch",
+            "rule": "git-worktree-add-branch",
+            "match": "refs/heads/feat/wrapped"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s3-bash-lc-branch-disabled",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "off",
+        "recognize_parse": {
+          "shell-wrapper": false
+        }
+      },
+      "command": "bash -lc 'git branch feat/wrapped-disabled'",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/wrapped-disabled"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "zero_new_objects": true
+      }
+    }
+  ],
+  "level2_handoff": false
+}

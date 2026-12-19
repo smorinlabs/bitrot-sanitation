@@ -32,7 +32,9 @@ expression: value
       ]
     },
     "guard": {
-      "mode": "off"
+      "enabled": true,
+      "mode": "off",
+      "rules": {}
     },
     "liveness": {
       "stale_after": "6h"
@@ -86,6 +88,10 @@ expression: value
         "layer": "default",
         "path": null
       },
+      "guard.enabled": {
+        "layer": "default",
+        "path": null
+      },
       "guard.mode": {
         "layer": "default",
         "path": null
@@ -98,14 +104,42 @@ expression: value
         "layer": "default",
         "path": null
       },
+      "recognize.enabled": {
+        "layer": "default",
+        "path": null
+      },
       "recognize.file-exclude-prefixes": {
+        "layer": "default",
+        "path": null
+      },
+      "recognize.parse.abs-bin-path": {
+        "layer": "default",
+        "path": null
+      },
+      "recognize.parse.multiline-errexit-cd": {
+        "layer": "default",
+        "path": null
+      },
+      "recognize.parse.pr-trailing-hint": {
+        "layer": "default",
+        "path": null
+      },
+      "recognize.parse.shell-wrapper": {
         "layer": "default",
         "path": null
       }
     },
     "recognize": {
       "cloud": [],
-      "file_exclude_prefixes": []
+      "enabled": true,
+      "file_exclude_prefixes": [],
+      "parse": {
+        "abs_bin_path": true,
+        "multiline_errexit_cd": true,
+        "pr_trailing_hint": true,
+        "shell_wrapper": true
+      },
+      "rules": {}
     }
   }
 }

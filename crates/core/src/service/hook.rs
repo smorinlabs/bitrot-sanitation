@@ -38,7 +38,7 @@
 use std::path::Path;
 
 use crate::clean::CleanEnv;
-use crate::config::{Config, GuardMode, RecognizeConfig};
+use crate::config::{Config, RecognizeConfig};
 use crate::error::{BrotError, ErrorCode};
 use crate::hook::dispatch::{Applied, HookDispatcher};
 use crate::hook::output::HookOutput;
@@ -50,8 +50,9 @@ use crate::model::{
 use crate::ports::{HarnessRecordsPort, LivenessPort, ProcessPort, RefreshPort};
 use crate::recognize::{
     Accepted, Change, CommandCall, DeleteCall, Exclusions, filter_candidates, origin,
-    recognize_command, recognize_deletes, recognize_file_write,
+    recognize_command_with_config, recognize_deletes, recognize_file_write,
 };
+use crate::rules::{CaptureRuleAction, GuardRuleAction};
 use crate::store::{StoreResult, StoreTx};
 
 use super::guard::PreparedGuard;
@@ -154,8 +155,6 @@ pub enum HookFacts {
     PreToolBenign,
     /// A `pre-tool` event in `warn`/`block` mode with resolved destructive targets.
     PreTool {
-        /// Effective guard mode (`Warn` or `Block`).
-        mode: GuardMode,
         /// Targets resolved outside the database transaction.
         prepared: PreparedGuard,
     },
@@ -282,7 +281,7 @@ impl HookHandler<'_> {
                 ));
             }
         };
-        if config.guard.mode == GuardMode::Off {
+        if !config.guard.is_active() {
             return HookFacts::PreToolOff;
         }
         let targets = recognize_deletes(&DeleteCall {
@@ -302,17 +301,39 @@ impl HookHandler<'_> {
             self.svc.types,
             &self.svc.ports,
         );
-        HookFacts::PreTool {
-            mode: config.guard.mode,
-            prepared,
+        if prepared.paths.is_empty()
+            && prepared.worktrees.is_empty()
+            && prepared.branches.is_empty()
+            && prepared.prs.is_empty()
+            && prepared.protected.is_empty()
+            && prepared.skipped.is_none()
+        {
+            return HookFacts::PreToolBenign;
         }
+        HookFacts::PreTool { prepared }
     }
 
     /// The candidates a tool use names, canonicalized and filtered through
-    /// the ports (design §10.3). Only a file candidate reads `[recognize]`:
-    /// `recognize.cloud` matches register nothing until P06, so a shell
-    /// command is recognized without them.
+    /// the ports (design §10.3 + central rule registry).
     fn tool_facts(&self, event: &HookEvent, tool: &ToolUse) -> HookFacts {
+        let rec_cfg = match (self.recognize)(event.cwd.as_deref()) {
+            Ok(c) => c,
+            Err(e) => {
+                return HookFacts::Failed(BrotError::new(
+                    e.code,
+                    format!(
+                        "{}: the configuration could not be read, so recognition was skipped",
+                        e.code
+                    ),
+                ));
+            }
+        };
+        if !rec_cfg.enabled {
+            return HookFacts::Tool {
+                accepted: Vec::new(),
+                contradicted: 0,
+            };
+        }
         let candidates = match tool {
             ToolUse::Shell {
                 command,
@@ -328,20 +349,24 @@ impl HookHandler<'_> {
                     home: self.home,
                     git_env: self.git_env,
                 };
-                recognize_command(&call, &[]).candidates
+                recognize_command_with_config(&call, &rec_cfg).candidates
             }
             ToolUse::FileWrite { path, change } => {
-                let change = match change {
-                    FileChange::Created => Change::Created,
-                    FileChange::Modified => Change::Modified,
-                    FileChange::Unknown => Change::Unknown,
-                };
-                let path = match path {
-                    WritePath::Absolute(p) | WritePath::Relative(p) => p,
-                };
-                recognize_file_write(path, None, change)
-                    .into_iter()
-                    .collect()
+                if rec_cfg.effective_rule("file-write") != CaptureRuleAction::On {
+                    Vec::new()
+                } else {
+                    let change = match change {
+                        FileChange::Created => Change::Created,
+                        FileChange::Modified => Change::Modified,
+                        FileChange::Unknown => Change::Unknown,
+                    };
+                    let path = match path {
+                        WritePath::Absolute(p) | WritePath::Relative(p) => p,
+                    };
+                    recognize_file_write(path, None, change)
+                        .into_iter()
+                        .collect()
+                }
             }
         };
         if candidates.is_empty() {
@@ -350,25 +375,7 @@ impl HookHandler<'_> {
                 contradicted: 0,
             };
         }
-        let configured = if candidates.iter().any(|c| c.type_key == "file") {
-            match (self.recognize)(event.cwd.as_deref()) {
-                Ok(c) => c.file_exclude_prefixes,
-                // The message names the file, and a project file's path
-                // comes from the payload's directory: keep only the code.
-                Err(e) => {
-                    return HookFacts::Failed(BrotError::new(
-                        e.code,
-                        format!(
-                            "{}: the configuration could not be read, so no file is registered",
-                            e.code
-                        ),
-                    ));
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        let exclusions = Exclusions::new(self.home, &configured);
+        let exclusions = Exclusions::new(self.home, &rec_cfg.file_exclude_prefixes);
         let filtered = filter_candidates(candidates, self.svc.types, &self.svc.ports, &exclusions);
         match type_checked(filtered.accepted, &self.svc.ports) {
             Ok((accepted, contradicted)) => HookFacts::Tool {
@@ -832,7 +839,7 @@ impl HookDispatcher for HookHandler<'_> {
                     };
                     actor.id
                 }
-                HookFacts::PreTool { mode, prepared } => {
+                HookFacts::PreTool { prepared } => {
                     let actor = match event.subagent.as_ref().filter(|c| **c != event.session) {
                         Some(child) => self.spawned(tx, h, &event.session, child, false, now)?.1,
                         None => {
@@ -840,11 +847,11 @@ impl HookDispatcher for HookHandler<'_> {
                         }
                     };
                     let found = super::guard::match_store(tx, prepared)?;
-                    if let Some(msg) = super::guard::render_message(*mode, &found) {
-                        output = match mode {
-                            GuardMode::Warn => HookOutput::PreToolWarn(msg),
-                            GuardMode::Block => HookOutput::PreToolBlock(msg),
-                            GuardMode::Off => HookOutput::Nothing,
+                    if let Some((action, msg)) = super::guard::render_match(&found) {
+                        output = match action {
+                            GuardRuleAction::Warn => HookOutput::PreToolWarn(msg),
+                            GuardRuleAction::Block => HookOutput::PreToolBlock(msg),
+                            GuardRuleAction::Ignore => HookOutput::Nothing,
                         };
                     }
                     skipped.clone_from(&prepared.skipped);

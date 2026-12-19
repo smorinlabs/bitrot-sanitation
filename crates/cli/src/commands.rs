@@ -7,8 +7,9 @@ use bitrot_sanitation_core::clean::RefusalKey;
 use bitrot_sanitation_core::cloud::{CommandsUpdate, parse_argv, parse_timeout};
 use bitrot_sanitation_core::config::{DeleteMode, Trigger};
 use bitrot_sanitation_core::context::{Caller, SessionRef};
-use bitrot_sanitation_core::model::{BlockerId, ConditionKind, ObjectId, Status};
+use bitrot_sanitation_core::model::{BlockerId, ConditionKind, Harness, ObjectId, Status};
 use bitrot_sanitation_core::ports::LivenessPort;
+use bitrot_sanitation_core::rules::RuleFamily;
 use bitrot_sanitation_core::service::{
     BlockerSpec, Checks, LinkKind, ListQuery, REFRESH_SKIPS_CHECKS, RegisterRequest, Scope,
     Services, SortBy,
@@ -186,6 +187,9 @@ pub enum Command {
     /// Inspect and validate the effective configuration
     #[command(subcommand)]
     Config(ConfigCmd),
+    /// Inspect built-in auto-capture, guard, and parser rules
+    #[command(subcommand)]
+    Rule(RuleCmd),
     /// Harness hook entry point (hidden; see `brot help hook`)
     #[command(hide = true, long_about = HOOK_ABOUT)]
     Hook(HookArgs),
@@ -202,6 +206,118 @@ pub enum ConfigCmd {
     },
     /// Validate configuration files and layer safety rules
     Validate,
+}
+
+/// Filter by rule family (`brot rule list --family`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RuleFamilyArg {
+    /// Post-tool auto-capture rules (`[recognize.rules]`).
+    Capture,
+    /// Pre-tool raw-delete guard rules (`[guard.rules]`).
+    Guard,
+    /// Shell-command normalization options (`[recognize.parse]`).
+    Parse,
+}
+
+impl RuleFamilyArg {
+    /// Convert into core [`RuleFamily`].
+    #[must_use]
+    pub const fn into_family(self) -> RuleFamily {
+        match self {
+            RuleFamilyArg::Capture => RuleFamily::Capture,
+            RuleFamilyArg::Guard => RuleFamily::Guard,
+            RuleFamilyArg::Parse => RuleFamily::Parse,
+        }
+    }
+}
+
+/// Filter by harness (`brot rule list --harness`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RuleHarnessArg {
+    /// Claude Code.
+    ClaudeCode,
+    /// Codex.
+    Codex,
+    /// Muse.
+    Muse,
+    /// OpenCode.
+    OpenCode,
+    /// Antigravity (`agy`).
+    Antigravity,
+}
+
+impl RuleHarnessArg {
+    /// Convert into core [`Harness`].
+    #[must_use]
+    pub const fn into_harness(self) -> Harness {
+        match self {
+            RuleHarnessArg::ClaudeCode => Harness::ClaudeCode,
+            RuleHarnessArg::Codex => Harness::Codex,
+            RuleHarnessArg::Muse => Harness::Muse,
+            RuleHarnessArg::OpenCode => Harness::OpenCode,
+            RuleHarnessArg::Antigravity => Harness::Antigravity,
+        }
+    }
+}
+
+/// Phase selector for `brot rule explain --phase`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum RulePhaseArg {
+    /// Auto-capture (`PostToolUse`) rules only.
+    Capture,
+    /// Pre-tool guard (`PreToolUse`) rules only.
+    Guard,
+    /// Both capture and guard rules.
+    #[default]
+    Both,
+}
+
+impl RulePhaseArg {
+    /// Canonical lowercase label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RulePhaseArg::Capture => "capture",
+            RulePhaseArg::Guard => "guard",
+            RulePhaseArg::Both => "both",
+        }
+    }
+}
+
+/// `brot rule …`: inspect built-in hook rules and explain how a shell command matches.
+#[derive(Debug, Subcommand)]
+pub enum RuleCmd {
+    /// List every built-in capture, guard, and parse rule with its effective state
+    List {
+        /// Restrict to one rule family (`capture`, `guard`, or `parse`)
+        #[arg(long, value_enum)]
+        family: Option<RuleFamilyArg>,
+        /// Restrict to rules supported on a specific harness
+        #[arg(long, value_enum)]
+        harness: Option<RuleHarnessArg>,
+        /// Restrict to rules with a specific effective state (`on`, `hint`, `off`, `block`, `warn`, `ignore`)
+        #[arg(long)]
+        state: Option<String>,
+        /// Show which config layer and file supplied each rule's effective state
+        #[arg(long)]
+        show_origin: bool,
+    },
+    /// Show full description, matching criteria, examples, and harness support for one rule
+    View {
+        /// Fixed code (e.g. `G104`), full ID (`guard.git-push-delete`), or unique short key (`git-push-delete`)
+        id: String,
+    },
+    /// Show which capture and guard rules match a shell command under the active configuration
+    Explain {
+        /// Shell command string to evaluate
+        command: String,
+        /// Working directory for resolving relative paths (defaults to current directory)
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Limit evaluation to `capture`, `guard`, or `both`
+        #[arg(long, value_enum, default_value_t = RulePhaseArg::Both)]
+        phase: RulePhaseArg,
+    },
 }
 
 const HOOK_ABOUT: &str = "Harness hook entry point (design §10). A harness plugin runs \
@@ -945,6 +1061,12 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             return Err(BrotError::new(
                 bitrot_sanitation_core::ErrorCode::Unexpected,
                 "config is dispatched before the store is opened",
+            ));
+        }
+        Command::Rule(_) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Unexpected,
+                "rule is dispatched before the store is opened",
             ));
         }
         Command::Hook(_) => {

@@ -146,19 +146,41 @@ fn judge(
     match c.type_key {
         // The chain's exit status is not each command's: `git branch x;
         // true` exits 0 even when the branch was not made.
-        "branch" => match ports.git.ref_exists(Path::new(field("repo")), field("ref")) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(format!(
-                    "{} does not exist in {}",
-                    field("ref"),
-                    field("repo")
-                ));
+        "branch" => {
+            let ref_to_check = match loc.fields.get("remote").map(String::as_str) {
+                Some(remote) if !remote.is_empty() => {
+                    let short = field("ref")
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or(field("ref"));
+                    format!("refs/remotes/{remote}/{short}")
+                }
+                _ => field("ref").to_owned(),
+            };
+            match ports
+                .git
+                .ref_exists(Path::new(field("repo")), &ref_to_check)
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(format!(
+                        "{ref_to_check} does not exist in {}",
+                        field("repo")
+                    ));
+                }
+                Err(e) => return Err(format!("checking {ref_to_check}: {e}")),
             }
-            Err(e) => return Err(format!("checking {}: {e}", field("ref"))),
-        },
+        }
         "worktree" => linked_root(c, Path::new(field("path")), ports)?,
         "file" => file_rules(c, Path::new(field("path")), ports, exclusions)?,
+        "directory" => {
+            let p = Path::new(field("path"));
+            match ports.fs.lstat(p) {
+                Ok(Some(FileKind::Dir)) => {}
+                Ok(_) => return Err(format!("{} is not a directory", p.display())),
+                Err(e) => return Err(format!("checking {}: {e}", p.display())),
+            }
+            file_rules(c, p, ports, exclusions)?;
+        }
         _ => {}
     }
     Ok(loc)

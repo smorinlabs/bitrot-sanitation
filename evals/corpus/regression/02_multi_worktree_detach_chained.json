@@ -1,0 +1,84 @@
+{
+  "schema_version": 2,
+  "id": "reg-02-multi-worktree-detach-chained",
+  "title": "Two detached review worktrees created in one chained `git -C` command",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "claude-code",
+    "evidence_kind": "creation",
+    "summary": "Real Claude Code review workflow creating two detached worktrees with `git -C` chained by `&&`."
+  },
+  "capabilities": [
+    "CAP-CREATE-WORKTREE"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off"
+  },
+  "world": {
+    "repo_name": "acme/cli-kit",
+    "remote_url": "https://github.com/acme/cli-kit.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-create-two-detached",
+      "kind": "shell",
+      "command": "git -C {{REPO}} worktree add -q --detach {{SCRATCH}}/review-1 HEAD && git -C {{REPO}} worktree add -q --detach {{SCRATCH}}/review-2 HEAD",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/review-1",
+          "detach": true,
+          "start_point": "HEAD"
+        },
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/review-2",
+          "detach": true,
+          "start_point": "HEAD"
+        }
+      ],
+      "verifies": [
+        "CAP-CREATE-WORKTREE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-worktree-add",
+          "git-worktree-add"
+        ],
+        "objects_added": [
+          {
+            "type": "worktree",
+            "rule": "git-worktree-add",
+            "match": "review-1"
+          },
+          {
+            "type": "worktree",
+            "rule": "git-worktree-add",
+            "match": "review-2"
+          }
+        ]
+      }
+    }
+  ],
+  "level2_handoff": false
+}

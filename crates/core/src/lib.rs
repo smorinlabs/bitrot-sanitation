@@ -16,6 +16,7 @@ pub mod hook;
 pub mod model;
 pub mod ports;
 pub mod recognize;
+pub mod rules;
 pub mod service;
 pub mod status;
 pub mod store;

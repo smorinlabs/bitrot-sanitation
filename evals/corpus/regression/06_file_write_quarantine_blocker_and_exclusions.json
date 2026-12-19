@@ -1,0 +1,305 @@
+{
+  "schema_version": 2,
+  "id": "reg-06-file-write-quarantine-blocker-and-exclusions",
+  "title": "Out-of-repo file write capture, materialized exclusion negatives, BROT503 blocker gate, quarantine, and byte-exact restore",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "claude-code",
+    "evidence_kind": "cleanup-proof",
+    "summary": "Real out-of-repo file creation vs materialized in-repo/overwrite/configured-prefix exclusions, plus BROT503 blocker refusal, quarantine, and byte-exact restore."
+  },
+  "capabilities": [
+    "CAP-CREATE-FILE-WRITE",
+    "CAP-BOUNDARY-FILE-EXCLUSIONS",
+    "CAP-CLEAN-BLOCKER-AND-FILE-QUARANTINE"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off",
+    "clean_policy": "auto",
+    "recognize_file_exclude_prefixes": [
+      "{{EXCLUDED}}"
+    ]
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-write-outside-created",
+      "kind": "file-write",
+      "path": "{{OUTSIDE}}/audit-notes.md",
+      "cwd": "{{REPO}}",
+      "change": "created",
+      "tool_variant": "default",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/audit-notes.md",
+          "content": "audit-notes-v1\nline-2\n"
+        }
+      ],
+      "verifies": [
+        "CAP-CREATE-FILE-WRITE"
+      ],
+      "expect": {
+        "hook_outcome_by_harness": {
+          "claude-code": "ok",
+          "codex": "ignored",
+          "muse": "ok",
+          "opencode": "ok",
+          "antigravity": "ok"
+        },
+        "objects_added_by_harness": {
+          "claude-code": [
+            {
+              "type": "file",
+              "rule": "file-write",
+              "match": "audit-notes.md"
+            }
+          ],
+          "antigravity": [
+            {
+              "type": "file",
+              "rule": "file-write",
+              "match": "audit-notes.md"
+            }
+          ],
+          "codex": [],
+          "muse": [],
+          "opencode": []
+        }
+      }
+    },
+    {
+      "id": "s3-neg-in-repo-write",
+      "kind": "file-write",
+      "path": "{{REPO}}/notes-in-repo.md",
+      "cwd": "{{REPO}}",
+      "change": "created",
+      "tool_variant": "default",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{REPO}}/notes-in-repo.md",
+          "content": "in-repo\n"
+        }
+      ],
+      "verifies": [
+        "CAP-BOUNDARY-FILE-EXCLUSIONS"
+      ],
+      "expect": {
+        "hook_outcome_by_harness": {
+          "claude-code": "ok",
+          "codex": "ignored",
+          "muse": "ok",
+          "opencode": "ok",
+          "antigravity": "ok"
+        },
+        "zero_new_objects": true
+      }
+    },
+    {
+      "id": "s4-neg-overwrite-flag",
+      "kind": "file-write",
+      "path": "{{OUTSIDE}}/existing-report.md",
+      "cwd": "{{REPO}}",
+      "change": "modified",
+      "tool_variant": "overwrite",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/existing-report.md",
+          "content": "overwritten\n"
+        }
+      ],
+      "verifies": [
+        "CAP-BOUNDARY-FILE-EXCLUSIONS"
+      ],
+      "expect": {
+        "hook_outcome_by_harness": {
+          "claude-code": "ok",
+          "codex": "ignored",
+          "muse": "ok",
+          "opencode": "ok",
+          "antigravity": "ok"
+        },
+        "zero_new_objects": true
+      }
+    },
+    {
+      "id": "s5-neg-excluded-prefix-materialized",
+      "kind": "file-write",
+      "path": "{{EXCLUDED}}/plan.md",
+      "cwd": "{{REPO}}",
+      "change": "created",
+      "tool_variant": "default",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{EXCLUDED}}/plan.md",
+          "content": "excluded-scratch\n"
+        }
+      ],
+      "verifies": [
+        "CAP-BOUNDARY-FILE-EXCLUSIONS"
+      ],
+      "expect": {
+        "hook_outcome_by_harness": {
+          "claude-code": "ok",
+          "codex": "ignored",
+          "muse": "ok",
+          "opencode": "ok",
+          "antigravity": "ok"
+        },
+        "zero_new_objects": true
+      }
+    },
+    {
+      "id": "s6-register-on-no-create-harnesses",
+      "kind": "brot-cli",
+      "only_harnesses": [
+        "codex",
+        "muse",
+        "opencode"
+      ],
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "file",
+        "{{OUTSIDE}}/audit-notes.md"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s6b-validate-hook-file",
+      "kind": "brot-cli",
+      "only_harnesses": [
+        "claude-code",
+        "antigravity"
+      ],
+      "args": [
+        "object",
+        "validate",
+        "@obj:file:audit-notes.md"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "needs_validation_cleared": [
+          "@obj:file:audit-notes.md"
+        ]
+      }
+    },
+    {
+      "id": "s7-add-blocker",
+      "kind": "brot-cli",
+      "args": [
+        "blocker",
+        "add",
+        "@obj:file:audit-notes.md",
+        "--text",
+        "Wait for reviewer confirmation"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s8-clean-refused-while-blocked",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "clean",
+        "@obj:file:audit-notes.md",
+        "--yes",
+        "-o",
+        "json"
+      ],
+      "expect": {
+        "exit_code": 5,
+        "error_code": "BROT503",
+        "path_exists": [
+          "{{OUTSIDE}}/audit-notes.md"
+        ]
+      }
+    },
+    {
+      "id": "s9-resolve-blocker",
+      "kind": "brot-cli",
+      "args": [
+        "blocker",
+        "resolve",
+        "@blk:1",
+        "--note",
+        "Reviewed"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s10-quarantine-file",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "clean",
+        "@obj:file:audit-notes.md",
+        "--yes"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "object_status": {
+          "@obj:file:audit-notes.md": "quarantined"
+        },
+        "path_absent": [
+          "{{OUTSIDE}}/audit-notes.md"
+        ]
+      }
+    },
+    {
+      "id": "s11-restore-file",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "restore",
+        "@obj:file:audit-notes.md"
+      ],
+      "verifies": [
+        "CAP-CLEAN-BLOCKER-AND-FILE-QUARANTINE"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "object_status": {
+          "@obj:file:audit-notes.md": "active"
+        },
+        "path_exists": [
+          "{{OUTSIDE}}/audit-notes.md"
+        ],
+        "file_content_equals": {
+          "{{OUTSIDE}}/audit-notes.md": "audit-notes-v1\nline-2\n"
+        }
+      }
+    }
+  ],
+  "level2_handoff": true,
+  "level2_note": "Codex, Muse, and OpenCode omit file-create vs modify distinction, so the skill registers out-of-repo files there."
+}
