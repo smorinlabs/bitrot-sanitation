@@ -304,6 +304,22 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             let s = &d.summary;
             row!(out, "{}", object_line(s, true))?;
             row!(out, "  reason: {}", s.status_reason)?;
+            if !s.close.is_empty() {
+                let mut parts = Vec::new();
+                if let Some(rule) = &s.close.rule {
+                    parts.push(format!("rule={rule}"));
+                }
+                if let Some(v) = s.close.verified {
+                    parts.push(format!("verified={}", v.as_str()));
+                }
+                if let Some(prior) = s.close.prior_status {
+                    parts.push(format!("prior={}", prior.as_str()));
+                }
+                if s.close.bypass {
+                    parts.push("bypass=true".to_owned());
+                }
+                row!(out, "  close: {}", parts.join("  "))?;
+            }
             if let Some(sub) = &s.subtype {
                 row!(out, "  subtype: {sub}")?;
             }

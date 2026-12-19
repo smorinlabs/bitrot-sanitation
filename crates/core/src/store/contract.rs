@@ -1285,7 +1285,7 @@ fn only_intent_actions_widen_the_scope(store: &dyn Store) {
         let want = if excluded { vec![] } else { vec![y_obj] };
         assert_eq!(related_ids(store, x), want, "{action}");
     }
-    assert_eq!(super::NON_SCOPING_ACTIONS.len(), 6);
+    assert_eq!(super::NON_SCOPING_ACTIONS.len(), 9);
 }
 /// P03-T05 (FR-STAT-8): `record_evaluation` stores the result, the time,
 /// and the state, and refuses a missing blocker or an invalid result.

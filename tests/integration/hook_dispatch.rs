@@ -2572,6 +2572,7 @@ fn p24_guard_message_sanitizes_control_and_bidi_chars_and_bounds_length() {
             created_at: "t".to_owned(),
             updated_at: "t".to_owned(),
             commands: ObjectCommands::default(),
+            close: bitrot_sanitation_core::model::CloseMetadata::NONE,
         });
     }
     let found = GuardMatch {

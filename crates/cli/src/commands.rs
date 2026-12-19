@@ -213,6 +213,8 @@ pub enum ConfigCmd {
 pub enum RuleFamilyArg {
     /// Post-tool auto-capture rules (`[recognize.rules]`).
     Capture,
+    /// Post-tool non-blocking auto-close capture rules (`[close.rules]`).
+    Close,
     /// Pre-tool raw-delete guard rules (`[guard.rules]`).
     Guard,
     /// Shell-command normalization options (`[recognize.parse]`).
@@ -225,6 +227,7 @@ impl RuleFamilyArg {
     pub const fn into_family(self) -> RuleFamily {
         match self {
             RuleFamilyArg::Capture => RuleFamily::Capture,
+            RuleFamilyArg::Close => RuleFamily::Close,
             RuleFamilyArg::Guard => RuleFamily::Guard,
             RuleFamilyArg::Parse => RuleFamily::Parse,
         }
@@ -285,11 +288,15 @@ impl RuleHarnessArg {
 pub enum RulePhaseArg {
     /// Auto-capture (`PostToolUse`) rules only.
     Capture,
+    /// Auto-close capture (`PostToolUse`) rules only.
+    Close,
     /// Pre-tool guard (`PreToolUse`) rules only.
     Guard,
-    /// Both capture and guard rules.
-    #[default]
+    /// Capture and guard rules (legacy alias; prefer `all` to include close).
     Both,
+    /// All phases: capture, close, and guard rules.
+    #[default]
+    All,
 }
 
 impl RulePhaseArg {
@@ -298,8 +305,10 @@ impl RulePhaseArg {
     pub const fn as_str(self) -> &'static str {
         match self {
             RulePhaseArg::Capture => "capture",
+            RulePhaseArg::Close => "close",
             RulePhaseArg::Guard => "guard",
             RulePhaseArg::Both => "both",
+            RulePhaseArg::All => "all",
         }
     }
 }
@@ -307,9 +316,9 @@ impl RulePhaseArg {
 /// `brot rule …`: inspect built-in hook rules and explain how a shell command matches.
 #[derive(Debug, Subcommand)]
 pub enum RuleCmd {
-    /// List every built-in and user-defined capture, guard, and parse rule with its effective state
+    /// List every built-in and user-defined capture, close, guard, and parse rule with its effective state
     List {
-        /// Restrict to one rule family (`capture`, `guard`, or `parse`)
+        /// Restrict to one rule family (`capture`, `close`, `guard`, or `parse`)
         #[arg(long, value_enum)]
         family: Option<RuleFamilyArg>,
         /// Restrict to built-in or user-defined custom rules (`builtin` or `custom`)
@@ -327,18 +336,18 @@ pub enum RuleCmd {
     },
     /// Show full description, matching criteria, examples, and harness support for one rule
     View {
-        /// Fixed code (e.g. `G104`, `UG101`), full ID (`guard.git-push-delete`), or unique short key (`git-push-delete`)
+        /// Fixed code (e.g. `G104`, `X202`, `UG101`), full ID (`close.gh-pr-merge`), or unique short key (`gh-pr-merge`)
         id: String,
     },
-    /// Show which capture and guard rules match a shell command under the active configuration
+    /// Show which capture, close, and guard rules match a shell command under the active configuration
     Explain {
         /// Shell command string to evaluate
         command: String,
         /// Working directory for resolving relative paths (defaults to current directory)
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Limit evaluation to `capture`, `guard`, or `both`
-        #[arg(long, value_enum, default_value_t = RulePhaseArg::Both)]
+        /// Limit evaluation to `capture`, `close`, `guard`, `both`, or `all`
+        #[arg(long, value_enum, default_value_t = RulePhaseArg::All)]
         phase: RulePhaseArg,
     },
 }
@@ -721,6 +730,12 @@ pub struct ListArgs {
     /// Every object on the machine, not just the calling session's
     #[arg(long)]
     pub all: bool,
+    /// Only objects whose out-of-band close bypassed `keep`, open blockers, `cleaning`, or `quarantined`
+    #[arg(long)]
+    pub bypassed: bool,
+    /// Only auto-closed objects awaiting one-shot close verification
+    #[arg(long)]
+    pub unverified_close: bool,
     /// Order
     #[arg(long, value_enum, default_value_t)]
     pub sort_by: SortArg,
@@ -954,6 +969,8 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                     scope,
                     statuses: a.status.into_iter().map(Into::into).collect(),
                     types: a.type_.iter().map(|t| t.key().to_owned()).collect(),
+                    bypassed_only: a.bypassed,
+                    unverified_close_only: a.unverified_close,
                     sort: match a.sort_by {
                         SortArg::Id => SortBy::Id,
                         SortArg::Status => SortBy::Status,

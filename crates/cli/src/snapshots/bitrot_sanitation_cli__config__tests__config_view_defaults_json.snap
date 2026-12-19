@@ -8,6 +8,10 @@ expression: value
       "check_pr_merge": "auto",
       "policy": "auto"
     },
+    "close": {
+      "enabled": true,
+      "rules": {}
+    },
     "delete": {
       "auto_purge": "background",
       "mode": "quarantine",
@@ -41,6 +45,10 @@ expression: value
         "path": null
       },
       "clean.policy": {
+        "layer": "default",
+        "path": null
+      },
+      "close.enabled": {
         "layer": "default",
         "path": null
       },

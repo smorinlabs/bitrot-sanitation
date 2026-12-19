@@ -38,8 +38,9 @@ Coding Agents (Hooks · Skill · Manual CLI)
 Hooks (`brot hook <harness> <event>` across Claude Code, Codex, Muse, OpenCode, and Antigravity) are thin, deterministic, zero-token callbacks wired into your harness. Their purpose is to handle the mechanical tracking, continuity, and guardrails that agents forget under context pressure:
 
 1. **Auto-capture (`capture.*` / `C101`–`C401`):** Watch completed tool calls (`PostToolUse` / `tool.execute.after`) and automatically register newly created git worktrees (including Claude Code `EnterWorktree` `C108`), local branches, pull requests (`gh pr create` `C201`, REST `gh api` `C202`, Codex MCP `C203`), and out-of-repo files (`C301` on Claude Code, Codex `apply_patch`, OpenCode pre-stat, and Antigravity; plus opt-in remote branches `C106`, `git`/`gh repo` clones `C107`, and shell-created files/dirs `C302`) in SQLite as `needs_validation`—normalized by `[recognize.parse]` (`P101`–`P107`).
-2. **Pre-tool auto-guard (`guard.*` / `G101`–`G306`, opt-in):** Inspect destructive shell and native tool calls *before* they execute (`PreToolUse` / `tool.execute.before`) and warn or block when a raw delete (`rm`, `trash`, `find -delete`/`-exec rm`, inline Python/Node deletes `G305`, Codex `apply_patch` deletes `G306`, `git worktree remove/prune`, Claude `ExitWorktree` `G106`, `git branch -d/-D`, `git update-ref -d` `G105`, `git push --delete`, `gh pr close`, `gh pr merge --delete-branch`, `gh api` ref-delete/PR-close `G203`/`G204`, Codex MCP PR close `G205`, or any path under `[deny]` `G304`) targets a tracked object or protected path. Every rule is individually configurable like a linter (`block`, `warn`, or `ignore`), and `[guard] enabled = false` turns off **all** guards in one line.
-3. **Session & compaction continuity:** Maintain session lifecycle, `/clear` continuations, workspace shutdown (`location-shutdown`), and subagent ownership; remind agents on `SessionStart` (including Claude Code `SessionStart(compact)`) and `PostCompact` so owned artifacts survive crashes and context resets.
+2. **Post-tool auto-close (`close.*` / `X101`–`X305`, enabled by default):** When an agent deletes, prunes, closes, or merges an already-tracked object directly (independent of `[guard]`, so you can run non-blocking `[guard] mode = "off"` while still keeping the registry accurate), `brot` records the item as `cleaned` with explicit provenance (`clean-hook`, matched `X###`/`UX###` code, `close_verified = verified|unverified`) and bypass eval telemetry (`close_prior_status`, `close_bypass = true` when `keep`, open blockers, `cleaning`, or tampered `quarantined` artifacts were bypassed). Local targets are verified absent on disk/git (`verified`); remote/PR closes stay zero-network (`unverified`, with a Codex error-output guard).
+3. **Pre-tool auto-guard (`guard.*` / `G101`–`G306`, opt-in):** Inspect destructive shell and native tool calls *before* they execute (`PreToolUse` / `tool.execute.before`) and warn or block when a raw delete (`rm`, `trash`, `find -delete`/`-exec rm`, inline Python/Node deletes `G305`, Codex `apply_patch` deletes `G306`, `git worktree remove/prune`, Claude `ExitWorktree` `G106`, `git branch -d/-D`, `git update-ref -d` `G105`, `git push --delete`, `gh pr close`, `gh pr merge --delete-branch`, `gh api` ref-delete/PR-close `G203`/`G204`, Codex MCP PR close `G205`, or any path under `[deny]` `G304`) targets a tracked object or protected path. Every rule is individually configurable like a linter (`block`, `warn`, or `ignore`), and `[guard] enabled = false` turns off **all** guards in one line.
+4. **Session & compaction continuity:** Maintain session lifecycle, `/clear` continuations, workspace shutdown (`location-shutdown`), and subagent ownership; remind agents on `SessionStart` (including Claude Code `SessionStart(compact)`) and `PostCompact` so owned artifacts survive crashes and context resets.
 
 **What hooks intentionally do *not* do:** Hooks never delete anything, never call the network on tool paths, always fail open (`exit 0`, empty stderr, `<100 ms` budget), and never guess at dynamic command substitutions (`$(...)`), unknown env `$VAR` expansions, dynamic loops, custom wrapper scripts, cloud-resource lifecycles, or fields a given harness does not emit.
 
@@ -286,15 +287,17 @@ brot object mark-cleaned "$cloud_id"
 
 ### Inspect & Explain Hook Rules (`brot rule`)
 
-Every deterministic hook rule lives in a central registry (`38` built-in rules plus user-defined `[[recognize.custom-rules]]` `UC001`–`UC999` and `[[guard.custom-rules]]` `UG001`–`UG999`) with both a **Ruff-style fixed code** (`C101`–`C401` capture, `G101`–`G306` guard, `P101`–`P107` parse, `UC001`–`UC999` custom capture, `UG001`–`UG999` custom guard) and a descriptive name (`guard.git-push-delete` / `git-push-delete`, or `guard.custom.<name>` / `custom.<name>`). You can reference any rule interchangeably by fixed code or name in both CLI commands and `brot_config.toml`—and `brot rule` never opens or creates SQLite:
+Every deterministic hook rule lives in a central registry (`54` built-in rules plus user-defined `[[recognize.custom-rules]]` `UC001`–`UC999`, `[[close.custom-rules]]` `UX001`–`UX999`, and `[[guard.custom-rules]]` `UG001`–`UG999`) with both a **Ruff-style fixed code** (`C101`–`C401` capture, `X101`–`X305` auto-close, `G101`–`G306` guard, `P101`–`P107` parse, `UC`/`UX`/`UG` custom) and a descriptive name (`guard.git-push-delete`, `close.gh-pr-merge`, or `close.custom.<name>`). You can reference any rule interchangeably by fixed code or full ID in both CLI commands and `brot_config.toml`—and `brot rule` never opens or creates SQLite:
 
 ```sh
 brot rule list                                  # every built-in & custom rule with code, family, default, state
-brot rule list --family guard --show-origin     # filter by family, harness, or state
-brot rule list --source custom                  # list only user-defined custom rules (UG/UC)
-brot rule view G104                             # full description, matching criteria, examples & config
-brot rule view guard.git-push-delete            # same rule by full ID (or short key: git-push-delete)
-brot rule explain "git push origin --delete x"  # preview capture & guard matches under active config
+brot rule list --family close --show-origin     # filter by family (capture|close|guard|parse), harness, or state
+brot rule list --source custom                  # list only user-defined custom rules (UC/UX/UG)
+brot rule view X202                             # full description, matching criteria, examples & config
+brot rule view close.gh-pr-merge                # same rule by full ID (unique short keys also work)
+brot rule explain "gh pr merge 42 --squash"     # preview capture, close & guard matches under active config
+brot object list --all --bypassed               # audit out-of-band closes that bypassed keep/blockers/cleaning/quarantine
+brot object list --all --unverified-close       # list remote/PR auto-closes awaiting verification
 ```
 
 ### Health, Discovery, Orphans & Database Maintenance
@@ -357,6 +360,13 @@ git-push-delete = "warn"          # same as G104 = "warn"
 G202 = "warn"                     # opt-in guard for `gh pr merge --delete-branch`
 G302 = "ignore"                   # silence `trash` / `mv ... ~/.Trash` guard
 
+[close]
+enabled = true                    # post-tool auto-close capture (user/system config only)
+
+[close.rules]
+# Disable individual auto-close rules by short name or fixed code (on | off):
+X202 = "on"                       # record `gh pr merge` (with or without `--delete-branch`)
+
 [recognize]
 enabled = true                    # set false to turn off all auto-capture rules
 
@@ -370,7 +380,7 @@ git-clone = "on"                  # same as C107 = "on"
 P102 = true                       # unwrap `bash -lc '...'` / `sh -c '...'`
 
 # User-defined custom rules (user/system config ONLY; refused in project `.brot/brot_config.toml` with BROT203):
-# Codes auto-assign UG001..UG999 / UC001..UC999 if omitted and work in `[guard.rules]` / `[recognize.rules]` and `brot rule`.
+# Codes auto-assign UG001..UG999 / UX001..UX999 / UC001..UC999 if omitted and work in `[*.rules]` and `brot rule`.
 [[guard.custom-rules]]
 name = "limactl-delete"
 code = "UG101"
@@ -379,6 +389,16 @@ exclude-any-flag = ["--dry-run"]
 target = "command"                # "command" | "tracked-path"
 action = "block"                  # "inherit" | "ignore" | "warn" | "block"
 reason = "Clean Lima VMs through brot instead of raw limactl delete"
+
+[[close.custom-rules]]
+name = "limactl-delete"
+code = "UX101"
+argv-prefix = ["limactl", "delete"]
+exclude-any-flag = ["--dry-run"]
+action = "on"                     # "on" | "off"
+object-type = "custom"
+subtype = "lima-vm"
+locator-from = "last-arg"
 
 [[recognize.custom-rules]]
 name = "cp-clone-dir"

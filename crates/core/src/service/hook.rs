@@ -56,13 +56,14 @@ use crate::model::{
 use crate::ports::{HarnessRecordsPort, LivenessPort, ProcessPort, RefreshPort};
 use crate::recognize::{
     Accepted, Candidate, Change, CommandCall, DeleteCall, DeleteRule, DeleteTarget, Exclusions,
-    Rule, filter_candidates, recognize_command_with_config, recognize_deletes_with_config,
-    recognize_file_write,
+    Rule, filter_candidates, recognize_closes_with_config, recognize_command_with_config,
+    recognize_deletes_with_config, recognize_file_write,
 };
 use crate::rules::{CaptureRuleAction, GuardRuleAction};
 use crate::store::{StoreResult, StoreTx};
 use crate::types::RawLocator;
 
+use super::close::PreparedClose;
 use super::guard::PreparedGuard;
 use super::{Actor, Prepared, Services};
 
@@ -147,14 +148,16 @@ pub enum HookFacts {
         /// Whether `session-start` is in `evaluate.triggers`.
         refresh_enabled: bool,
     },
-    /// A tool use: the candidates to register.
+    /// A tool use: the creation candidates to register and/or close targets to record.
     Tool {
-        /// The accepted candidates, in command order.
+        /// The accepted creation candidates, in command order.
         accepted: Vec<Accepted>,
         /// How many candidates the registration type check dropped (a
         /// directory written as a file, design §9.4): only those are lost;
         /// the others are recorded.
         contradicted: usize,
+        /// Prepared post-tool auto-close targets (already locally verified where local).
+        closes: PreparedClose,
     },
     /// A `pre-tool` event while `[guard] mode = "off"` (default pass-through).
     PreToolOff,
@@ -266,6 +269,39 @@ fn type_checked(
     Ok((accepted, contradicted))
 }
 
+/// Convert structured [`PreToolTarget`]s into [`DeleteTarget`]s (shared by
+/// `PreToolTargets` guards and `PostToolUse` structured auto-close).
+fn pre_targets_to_delete_targets(items: &[PreToolTarget]) -> Vec<DeleteTarget> {
+    items
+        .iter()
+        .map(|t| match t {
+            PreToolTarget::HarnessWorktreeRemove { path, cwd } => DeleteTarget::Worktree {
+                path: path.clone(),
+                cwd: cwd.clone(),
+                rule: DeleteRule::HarnessWorktreeRemove,
+            },
+            PreToolTarget::McpPrClose {
+                url,
+                number,
+                repo,
+                cwd,
+            } => DeleteTarget::Pr {
+                url: url.clone(),
+                number: *number,
+                repo: repo.clone(),
+                cwd: cwd.clone(),
+                rule: DeleteRule::McpPrClose,
+            },
+            PreToolTarget::PatchDelete { path, cwd } => DeleteTarget::Path {
+                path: path.clone(),
+                cwd: cwd.clone(),
+                recursive: false,
+                rule: DeleteRule::PatchDelete,
+            },
+        })
+        .collect()
+}
+
 /// The end reason a subagent stop writes on the child.
 const SUBAGENT_STOP: &str = "subagent-stop";
 
@@ -375,6 +411,78 @@ impl HookHandler<'_> {
         HookFacts::PreTool { prepared }
     }
 
+    /// Gather post-tool auto-close targets for shell commands and structured
+    /// close/delete tools (orthogonal to `[guard]`; zero network calls).
+    fn prepare_post_tool_closes(&self, event: &HookEvent, tool: &ToolUse) -> PreparedClose {
+        if !matches!(
+            tool,
+            ToolUse::Shell { failed: false, .. }
+                | ToolUse::Patch { .. }
+                | ToolUse::CloseTargets { .. }
+        ) {
+            return PreparedClose::default();
+        }
+        let config_dir = match tool {
+            ToolUse::Shell { cwd, .. } => event.cwd.as_deref().or(cwd.as_deref()),
+            _ => event.cwd.as_deref(),
+        };
+        let Ok(config) = (self.guard_config)(config_dir) else {
+            return PreparedClose::default();
+        };
+        if !config.close.is_active() {
+            return PreparedClose::default();
+        }
+        let (targets, exit_known, pending, output): (Vec<DeleteTarget>, bool, bool, Option<&str>) =
+            match tool {
+                ToolUse::Shell {
+                    command,
+                    cwd,
+                    failed,
+                    exit_known,
+                    pending,
+                    output,
+                } => {
+                    if *failed {
+                        return PreparedClose::default();
+                    }
+                    let t = recognize_closes_with_config(
+                        &DeleteCall {
+                            command,
+                            // Preserve the adapter's deliberate `cwd = None` for relative tool workdirs.
+                            cwd: cwd.as_deref(),
+                            home: self.home,
+                            git_env: self.git_env,
+                        },
+                        &config,
+                    );
+                    (t, *exit_known, *pending, output.as_deref())
+                }
+                ToolUse::Patch { deletes, .. } => {
+                    (pre_targets_to_delete_targets(deletes), true, false, None)
+                }
+                ToolUse::CloseTargets { targets, output } => (
+                    pre_targets_to_delete_targets(targets),
+                    // Codex MCP responses carry error text rather than a shell exit code.
+                    event.harness != Harness::Codex,
+                    false,
+                    output.as_deref(),
+                ),
+                _ => return PreparedClose::default(),
+            };
+        if targets.is_empty() {
+            return PreparedClose::default();
+        }
+        super::close::prepare(
+            &targets,
+            &config,
+            exit_known,
+            pending,
+            output,
+            self.svc.types,
+            &self.svc.ports,
+        )
+    }
+
     /// The candidates a tool use names, canonicalized and filtered through
     /// the ports (design §10.3 + central rule registry).
     fn tool_facts(&self, event: &HookEvent, tool: &ToolUse) -> HookFacts {
@@ -382,8 +490,10 @@ impl HookHandler<'_> {
             return HookFacts::Tool {
                 accepted: Vec::new(),
                 contradicted: 0,
+                closes: PreparedClose::default(),
             };
         }
+        let closes = self.prepare_post_tool_closes(event, tool);
         let rec_cfg = match (self.recognize)(event.cwd.as_deref()) {
             Ok(c) => c,
             Err(e) => {
@@ -400,6 +510,7 @@ impl HookHandler<'_> {
             return HookFacts::Tool {
                 accepted: Vec::new(),
                 contradicted: 0,
+                closes,
             };
         }
         let candidates = match tool {
@@ -408,6 +519,7 @@ impl HookHandler<'_> {
                 cwd,
                 failed,
                 output,
+                ..
             } => {
                 let call = CommandCall {
                     command,
@@ -436,7 +548,7 @@ impl HookHandler<'_> {
                         .collect()
                 }
             }
-            ToolUse::FileWrites { writes } => {
+            ToolUse::FileWrites { writes } | ToolUse::Patch { writes, .. } => {
                 if rec_cfg.effective_rule("file-write") != CaptureRuleAction::On {
                     Vec::new()
                 } else {
@@ -494,11 +606,13 @@ impl HookHandler<'_> {
                     }]
                 }
             }
+            ToolUse::CloseTargets { .. } => Vec::new(),
         };
         if candidates.is_empty() {
             return HookFacts::Tool {
                 accepted: Vec::new(),
                 contradicted: 0,
+                closes,
             };
         }
         let exclusions = Exclusions::new(self.home, &rec_cfg.file_exclude_prefixes);
@@ -507,6 +621,7 @@ impl HookHandler<'_> {
             Ok((accepted, contradicted)) => HookFacts::Tool {
                 accepted,
                 contradicted,
+                closes,
             },
             Err(e) => HookFacts::Failed(e),
         }
@@ -881,6 +996,7 @@ impl HookHandler<'_> {
         let HookFacts::Tool {
             accepted,
             contradicted,
+            closes,
         } = facts
         else {
             return Ok((actor_id, None));
@@ -908,6 +1024,9 @@ impl HookHandler<'_> {
                 Err(e) if e.code == ErrorCode::CleanClaimRefused => busy += 1,
                 Err(e) => return Err(e),
             }
+        }
+        if !closes.is_empty() {
+            super::close::apply_closes(&self.svc, tx, who, closes, self.event_name, now)?;
         }
         // An error code and fixed text, never payload-derived (`hook.log`).
         let note = [
@@ -1239,6 +1358,116 @@ mod tests {
         ] {
             let e = type_checked(order.iter().map(|p| file(p)).collect(), &ports).unwrap_err();
             assert_eq!(e.code, ErrorCode::Io, "{order:?}: {e:?}");
+        }
+    }
+
+    /// Regression (PR #70 T23): an explicit relative tool workdir produces
+    /// `ToolUse::Shell { cwd: None }` across OpenCode, Antigravity, and Muse;
+    /// post-tool auto-close must NOT fall back to `event.cwd` and close an
+    /// unrelated PR in the outer repo.
+    #[test]
+    fn post_tool_close_preserves_unknown_relative_workdir_across_adapters() {
+        use crate::fakes::{
+            FakeHarnessRecords, FakeLiveness, FakeProcesses, FakeRefresh, FakeRepo,
+        };
+        use crate::hook::{self, EventKind, HookEnv};
+        use crate::model::Harness;
+        use crate::service::HostFacts;
+        use crate::store::InMemoryStore;
+        use crate::types::builtin_registry;
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let payloads: [(Harness, &str, &[u8]); 3] = [
+            (
+                Harness::OpenCode,
+                "tool-after",
+                br#"{"sessionID":"s-oc","directory":"/w/outer","tool":"shell","status":"completed","input":{"command":"gh pr close 7","workdir":"proj"},"result":{"output":{"exitCode":0,"output":""}}}"#,
+            ),
+            (
+                Harness::Antigravity,
+                "post-tool-use",
+                br#"{"conversationId":"s-ag","cwd":"/w/outer","toolCall":{"name":"run_command","args":{"CommandLine":"gh pr close 7","Cwd":"proj"}}}"#,
+            ),
+            (
+                Harness::Muse,
+                "post-tool-use",
+                br#"{"session_id":"s-mu","cwd":"/w/outer","tool_name":"bash","tool_input":{"command":"gh pr close 7","workdir":"proj"},"tool_response":{"exit_code":0,"output":""}}"#,
+            ),
+        ];
+
+        for (harness, event_name, raw) in payloads {
+            let store = InMemoryStore::new();
+            let fs = FakeFs::new();
+            let git = FakeGit::new();
+            let mut remotes = BTreeMap::new();
+            remotes.insert(
+                "origin".to_owned(),
+                "https://github.com/acme/outer.git".to_owned(),
+            );
+            git.repo(FakeRepo {
+                common_dir: PathBuf::from("/w/outer/.git"),
+                worktrees: vec![PathBuf::from("/w/outer")],
+                remotes,
+                ..FakeRepo::default()
+            });
+            let now = "2026-12-19T00:00:00Z";
+            let clock = crate::fakes::FixedClock::new(now.parse().unwrap());
+            let host = HostFacts {
+                hostname: "host-a".to_owned(),
+                os_user: "dev".to_owned(),
+                brot_version: "0.11.0".to_owned(),
+            };
+            let types = builtin_registry();
+            let ports = crate::ports::Ports { fs: &fs, git: &git };
+            let svc = crate::service::Services {
+                store: &store,
+                types: &types,
+                ports,
+                clock: &clock,
+                host: &host,
+            };
+            let procs = FakeProcesses::default();
+            let live = FakeLiveness::default();
+            let recs = FakeHarnessRecords::default();
+            let no_ref = FakeRefresh::default();
+            let rec_loader = |_: Option<&Path>| Ok(crate::config::RecognizeConfig::default());
+            let guard_loader = |_: Option<&Path>| Ok(crate::config::Config::default());
+            let clean_env_loader = || None;
+            let trigger_loader = |_: Option<&Path>| false;
+            let handler = super::HookHandler {
+                svc,
+                ports: super::HookPorts {
+                    processes: &procs,
+                    liveness: &live,
+                    records: &recs,
+                },
+                event_name,
+                home: Some(Path::new("/Users/dev")),
+                git_env: false,
+                recognize: &rec_loader,
+                guard_config: &guard_loader,
+                clean_env: &clean_env_loader,
+                session_start_trigger: &trigger_loader,
+                refresh: &no_ref,
+            };
+
+            let parsed = hook::parse(harness, event_name, raw, &HookEnv::default()).unwrap();
+            let hook::Parsed::Event(ev) = parsed else {
+                panic!("expected event for {harness:?}");
+            };
+            let EventKind::ToolUsed { ref tool } = ev.kind else {
+                panic!("expected ToolUsed for {harness:?}");
+            };
+            assert!(
+                matches!(tool, crate::hook::ToolUse::Shell { cwd: None, .. }),
+                "{harness:?} must leave relative workdir as None"
+            );
+            let prepared = handler.prepare_post_tool_closes(&ev, tool);
+            assert!(
+                prepared.is_empty(),
+                "{harness:?} must not resolve outer-repo PR when tool workdir was relative: {prepared:?}"
+            );
         }
     }
 }

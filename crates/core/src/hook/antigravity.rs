@@ -218,6 +218,8 @@ fn tool(v: &Value, cwd: Option<&Path>) -> Result<Result<ToolUse, IgnoreReason>, 
                     None => cwd.map(Path::to_path_buf),
                 },
                 failed: failed || result_failed,
+                exit_known: true,
+                pending: false,
                 output,
             })
         }
@@ -352,6 +354,8 @@ mod tests {
                         command: "git branch feat".to_owned(),
                         cwd: Some(PathBuf::from("/w/sub")),
                         failed: false,
+                        exit_known: true,
+                        pending: false,
                         output: None,
                     },
                 },
@@ -373,6 +377,8 @@ mod tests {
                     command: "git branch feat".to_owned(),
                     cwd: Some(PathBuf::from("/w/ws")),
                     failed: true,
+                    exit_known: true,
+                    pending: false,
                     output: None,
                 },
             }

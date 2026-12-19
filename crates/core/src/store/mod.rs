@@ -17,11 +17,11 @@ use crate::dbio::{Snapshot, Tables};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, ActionId, ActionRow, BackupRefId, BackupRefRow, BackupRefState, BlockerId, BlockerRow,
-    BlockerState, ClaimRow, Harness, HookEventRow, Liveness, NewBackupRef, NewBlocker, NewObject,
-    NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow, ObjectRow,
-    QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, QuarantineSummary,
-    RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess,
-    SessionRow, Source, StartSource, StatusUpdate,
+    BlockerState, ClaimRow, CloseMetadata, Harness, HookEventRow, Liveness, NewBackupRef,
+    NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow,
+    ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState,
+    QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow,
+    SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
 };
 
 /// Action kinds that do not relate a session to an object by intent, so
@@ -31,6 +31,9 @@ pub const NON_SCOPING_ACTIONS: &[Action] = &[
     Action::BlockerEvaluate,
     Action::Doctor,
     Action::DoctorFix,
+    Action::Reconcile,
+    Action::ReconcileVerify,
+    Action::ReconcileReopen,
     Action::CheckRun,
     Action::Import,
     Action::Prune,
@@ -310,6 +313,12 @@ pub trait StoreRead {
         cutoff: &str,
         max_size_bytes: Option<u64>,
     ) -> StoreResult<QuarantineSummary>;
+
+    /// Read one key from the `meta` key-value table, if present.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn meta_get(&self, key: &str) -> StoreResult<Option<String>>;
 }
 
 /// Writes, inside one write transaction. No primitive changes an
@@ -327,6 +336,18 @@ pub trait StoreTx: StoreRead {
     /// # Errors
     /// Storage failure, or the object does not exist.
     fn set_status(&mut self, id: ObjectId, update: &StatusUpdate) -> StoreResult<()>;
+
+    /// Write auto-close provenance and bypass metadata for an object (schema v10).
+    ///
+    /// # Errors
+    /// Storage failure, or the object does not exist.
+    fn set_close_metadata(&mut self, id: ObjectId, close: &CloseMetadata) -> StoreResult<()>;
+
+    /// Upsert one key in the `meta` key-value table.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn meta_set(&mut self, key: &str, value: &str) -> StoreResult<()>;
 
     /// Append a registration.
     ///

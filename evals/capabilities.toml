@@ -5,7 +5,7 @@
 # expectations across all five supported harnesses.
 #
 # Invariants enforced by `tests/integration/hook_evals.rs`:
-#   1. Every rule in `bitrot_sanitation_core::rules::all_rules()` (all 38 rules)
+#   1. Every rule in `bitrot_sanitation_core::rules::all_rules()` (all 54 rules)
 #      MUST appear here with `rule_id = "<spec.id>"` and matching `rule_code = "<spec.code>"`.
 #   2. Every `source` file cited here MUST exist on disk.
 #   3. Every capability cell `(id, harness)` MUST be proven by at least one
@@ -14,11 +14,12 @@
 #
 # Per-harness verdict vocabulary:
 #   - "captured"              : auto-registered into SQLite (`needs_validation = 1`)
+#   - "closed"                : post-tool auto-close transitioned tracked object to `cleaned` with `close_*` metadata & `clean-hook` action_log
 #   - "hint"                  : recognized as passive hint (never auto-registers)
 #   - "blocked"               : pre-tool guard blocks via harness-native deny envelope
 #   - "warned"                : pre-tool guard warns via harness-native advisory envelope
 #   - "allowed"               : pre-tool guard evaluates cleanly and passes through
-#   - "suppressed"            : disabled by master kill switch (`guard.enabled = false` or `recognize.enabled = false`) or rule override
+#   - "suppressed"            : disabled by master kill switch (`guard.enabled = false`, `recognize.enabled = false`, or `close.enabled = false`) or rule override
 #   - "rejected"              : cleanly rejected / ignored by hook with `outcome = ok` or `ignored`
 #   - "verified"              : lifecycle / cleanup / physical postcondition proven
 #   - "unsupported-by-harness": harness wire protocol cannot deliver this event/field
@@ -440,6 +441,229 @@ opencode = "blocked"
 antigravity = "blocked"
 
 # =============================================================================
+# 2b. Post-Tool Auto-Close Rules (`RuleFamily::Close` — all 16 rules in RuleRegistry)
+# =============================================================================
+
+[[capability]]
+id = "CAP-CLOSE-WORKTREE-REMOVE"
+rule_code = "X101"
+rule_id = "close.git-worktree-remove"
+category = "close"
+description = "Auto-close tracked worktree after `git worktree remove` removes it locally (`verified`)"
+source = "crates/core/src/service/close.rs"
+claude_code = "closed"
+codex = "closed"
+muse = "closed"
+opencode = "closed"
+antigravity = "closed"
+
+[[capability]]
+id = "CAP-CLOSE-BRANCH-DELETE"
+rule_code = "X102"
+rule_id = "close.git-branch-delete"
+category = "close"
+description = "Auto-close tracked local branch after `git branch -d/-D/--delete` removes ref locally (`verified`)"
+source = "crates/core/src/service/close.rs"
+claude_code = "closed"
+codex = "closed"
+muse = "closed"
+opencode = "closed"
+antigravity = "closed"
+
+[[capability]]
+id = "CAP-CLOSE-WORKTREE-PRUNE"
+rule_code = "X103"
+rule_id = "close.git-worktree-prune"
+category = "close"
+description = "Auto-close tracked missing worktree after `git worktree prune` unregisters it (`verified`)"
+source = "crates/core/src/service/close.rs"
+claude_code = "closed"
+codex = "closed"
+muse = "closed"
+opencode = "closed"
+antigravity = "closed"
+
+[[capability]]
+id = "CAP-CLOSE-PUSH-DELETE"
+rule_code = "X104"
+rule_id = "close.git-push-delete"
+category = "close"
+description = "Auto-close tracked remote branch after `git push <remote> --delete` or `:<branch>` (`unverified`, zero network)"
+source = "crates/core/src/service/close.rs"
+claude_code = "closed"
+codex = "closed"
+muse = "closed"
+opencode = "closed"
+antigravity = "closed"
+
+[[capability]]
+id = "CAP-CLOSE-GIT-UPDATE-REF-DELETE"
+rule_code = "X105"
+rule_id = "close.git-update-ref-delete"
+category = "close"
+description = "Auto-close tracked local branch after `git update-ref -d refs/heads/<branch>` removes ref (`verified`)"
+source = "crates/core/src/service/close.rs"
+claude_code = "closed"
+codex = "closed"
+muse = "closed"
+opencode = "closed"
+antigravity = "closed"
+
+[[capability]]
+id = "CAP-CLOSE-HARNESS-WORKTREE-REMOVE"
+rule_code = "X106"
+rule_id = "close.harness-worktree-remove"
+category = "close"
+description = "Auto-close tracked worktree after Claude Code `ExitWorktree` (`action: \"remove\"`) removes it (`verified`)"
+source = "crates/core/src/hook/claude_code.rs"
+claude_code = "closed"
+codex = "unsupported-by-harness"
+muse = "unsupported-by-harness"
+opencode = "unsupported-by-harness"
+antigravity = "unsupported-by-harness"
+
+[[capability]]
+id = "CAP-CLOSE-PR-CLOSE"
+rule_code = "X201"
+rule_id = "close.gh-pr-close"
+category = "close"
+description = "Auto-close tracked PR after `gh pr close` (`unverified`, zero network)"
+source = "crates/core/src/service/close.rs"
+claude_code = "closed"
+codex = "closed"
+muse = "closed"
+opencode = "closed"
+antigravity = "closed"
+
+[[capability]]
+id = "CAP-CLOSE-PR-MERGE"
+rule_code = "X202"
+rule_id = "close.gh-pr-merge"
+category = "close"
+description = "Auto-close tracked PR after `gh pr merge` (with or without `--delete-branch`; skips `--auto`; `unverified`)"
+source = "crates/core/src/recognize/delete.rs"
+claude_code = "closed"
+codex = "closed"
+muse = "closed"
+opencode = "closed"
+antigravity = "closed"
+
+[[capability]]
+id = "CAP-CLOSE-API-DELETE-REF"
+rule_code = "X203"
+rule_id = "close.gh-api-delete-ref"
+category = "close"
+description = "Auto-close tracked remote branch after `gh api -X DELETE repos/<o>/<r>/git/refs/heads/<branch>` (`unverified`)"
+source = "crates/core/src/service/close.rs"
+claude_code = "closed"
+codex = "closed"
+muse = "closed"
+opencode = "closed"
+antigravity = "closed"
+
+[[capability]]
+id = "CAP-CLOSE-GH-API-PR-CLOSE"
+rule_code = "X204"
+rule_id = "close.gh-api-pr-close"
+category = "close"
+description = "Auto-close tracked PR after `gh api -X PATCH repos/<o>/<r>/pulls/<n> -f state=closed` (`unverified`)"
+source = "crates/core/src/service/close.rs"
+claude_code = "closed"
+codex = "closed"
+muse = "closed"
+opencode = "closed"
+antigravity = "closed"
+
+[[capability]]
+id = "CAP-CLOSE-MCP-PR-CLOSE"
+rule_code = "X205"
+rule_id = "close.mcp-pr-close"
+category = "close"
+description = "Auto-close tracked PR after Codex `mcp__codex_apps__github_update_pull_request` (`state: \"closed\"`; `unverified`)"
+source = "crates/core/src/hook/codex.rs"
+claude_code = "unsupported-by-harness"
+codex = "closed"
+muse = "unsupported-by-harness"
+opencode = "unsupported-by-harness"
+antigravity = "unsupported-by-harness"
+
+[[capability]]
+id = "CAP-CLOSE-RM"
+rule_code = "X301"
+rule_id = "close.rm"
+category = "close"
+description = "Auto-close tracked file/dir/worktree after `rm`/`rmdir`/`unlink` removes path locally (`verified`)"
+source = "crates/core/src/service/close.rs"
+claude_code = "closed"
+codex = "closed"
+muse = "closed"
+opencode = "closed"
+antigravity = "closed"
+
+[[capability]]
+id = "CAP-CLOSE-TRASH"
+rule_code = "X302"
+rule_id = "close.trash"
+category = "close"
+description = "Auto-close tracked file/dir/worktree after `trash` or `mv ... ~/.Trash` removes path locally (`verified`)"
+source = "crates/core/src/service/close.rs"
+claude_code = "closed"
+codex = "closed"
+muse = "closed"
+opencode = "closed"
+antigravity = "closed"
+
+[[capability]]
+id = "CAP-CLOSE-FIND-DELETE"
+rule_code = "X303"
+rule_id = "close.find-delete"
+category = "close"
+description = "Auto-close deleted tracked descendants after `find ... -delete` while leaving surviving siblings active (`verified`)"
+source = "crates/core/src/service/close.rs"
+claude_code = "closed"
+codex = "closed"
+muse = "closed"
+opencode = "closed"
+antigravity = "closed"
+
+[[capability]]
+id = "CAP-CLOSE-SCRIPT-DELETE"
+rule_code = "X304"
+rule_id = "close.script-delete"
+category = "close"
+description = "Auto-close tracked paths after inline Python/Node delete scripts remove them (`verified`)"
+source = "crates/core/src/service/close.rs"
+claude_code = "closed"
+codex = "closed"
+muse = "closed"
+opencode = "closed"
+antigravity = "closed"
+
+[[capability]]
+id = "CAP-CLOSE-PATCH-DELETE"
+rule_code = "X305"
+rule_id = "close.patch-delete"
+category = "close"
+description = "Auto-close tracked file after Codex `apply_patch` `*** Delete File:` removes it (`verified`)"
+source = "crates/core/src/hook/codex.rs"
+claude_code = "unsupported-by-harness"
+codex = "closed"
+muse = "unsupported-by-harness"
+opencode = "unsupported-by-harness"
+antigravity = "unsupported-by-harness"
+
+[[capability]]
+id = "CAP-CLOSE-BYPASS-EVAL"
+category = "close"
+description = "Out-of-band auto-close records `close_bypass = true` and `close_prior_status` on `keep`/`blocked` items, enforces local absence and Codex error guards, honors `close.enabled = false`, and surfaces via `--bypassed` / `--unverified-close`"
+source = "crates/core/src/service/close.rs"
+claude_code = "verified"
+codex = "verified"
+muse = "verified"
+opencode = "verified"
+antigravity = "verified"
+
+# =============================================================================
 # 3. Parse Normalizer Rules (`RuleFamily::Parse` — all 7 rules in RuleRegistry)
 # =============================================================================
 
@@ -727,7 +951,7 @@ opencode = "rejected"
 antigravity = "rejected"
 
 # =============================================================================
-# 8. User-Defined Custom Rules (`[[recognize.custom-rules]]` & `[[guard.custom-rules]]`)
+# 8. User-Defined Custom Rules (`[[recognize.custom-rules]]`, `[[guard.custom-rules]]`, `[[close.custom-rules]]`)
 # =============================================================================
 
 [[capability]]
@@ -751,3 +975,14 @@ codex = "blocked"
 muse = "blocked"
 opencode = "blocked"
 antigravity = "blocked"
+
+[[capability]]
+id = "CAP-CUSTOM-CLOSE-RULES"
+category = "custom-rules"
+description = "User-defined `[[close.custom-rules]]` (`UX001`–`UX999`): custom path/object auto-close capture, flag filters, `[close.rules]` code overrides, and `close.enabled = false`"
+source = "crates/core/src/service/close.rs"
+claude_code = "closed"
+codex = "closed"
+muse = "closed"
+opencode = "closed"
+antigravity = "closed"

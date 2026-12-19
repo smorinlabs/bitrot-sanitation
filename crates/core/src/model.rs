@@ -320,6 +320,8 @@ text_enum!(
         Clean => "clean",
         /// Clean recorded with `mark-cleaned` (FR-OBJ-12).
         CleanManual => "clean-manual",
+        /// Clean observed and recorded automatically by a `PostToolUse` close hook.
+        CleanHook => "clean-hook",
         /// Restore from quarantine (P05).
         Restore => "restore",
         /// Quarantine purge (P05).
@@ -334,12 +336,64 @@ text_enum!(
         Doctor => "doctor",
         /// `doctor --fix` run (P03).
         DoctorFix => "doctor-fix",
+        /// Stale-open reconciliation (`brot reconcile`).
+        Reconcile => "reconcile",
+        /// One-shot confirmation of an unverified hook auto-close.
+        ReconcileVerify => "reconcile-verify",
+        /// False-close reopen when an unverified hook auto-close was still open.
+        ReconcileReopen => "reconcile-reopen",
         /// Database import (P03).
         Import => "import",
         /// Database prune (P03).
         Prune => "prune",
     }
 );
+
+text_enum!(
+    /// Verification state of an auto-closed object.
+    CloseVerification {
+        /// Confirmed absent/closed locally at hook time or by reconcile verification.
+        Verified => "verified",
+        /// Closed on a succeeded hook without network/local confirmation yet; due for one-shot verification.
+        Unverified => "unverified",
+    }
+);
+
+/// Auto-close provenance and out-of-band bypass metadata stored on `objects`
+/// (schema v10).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CloseMetadata {
+    /// Whether the close has been confirmed against reality (`verified` vs `unverified`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<CloseVerification>,
+    /// Rule code that recorded the close (for example `"X202"` or `"UX101"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+    /// Object status immediately prior to out-of-band close (for bypass evals and false-close reopens).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prior_status: Option<Status>,
+    /// True when an out-of-band close bypassed `keep`, open blockers (`blocked`), `cleaning`, or tampered `quarantined`.
+    pub bypass: bool,
+}
+
+impl CloseMetadata {
+    /// Empty close metadata (for active objects and objects closed via `brot object clean`).
+    pub const NONE: CloseMetadata = CloseMetadata {
+        verified: None,
+        rule: None,
+        prior_status: None,
+        bypass: false,
+    };
+
+    /// Whether any close metadata field is populated.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.verified.is_none()
+            && self.rule.is_none()
+            && self.prior_status.is_none()
+            && !self.bypass
+    }
+}
 
 /// A stored object row (design §3.2 `objects`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,6 +424,8 @@ pub struct ObjectRow {
     pub updated_at: String,
     /// The cloud commands (design §11); empty for every other type.
     pub commands: ObjectCommands,
+    /// Auto-close provenance and bypass eval metadata (schema v10).
+    pub close: CloseMetadata,
 }
 
 /// An object's stored commands (design §3.2 `objects.delete_command`,
@@ -966,7 +1022,10 @@ mod tests {
         for a in Action::ALL {
             assert_eq!(a.as_str().parse::<Action>(), Ok(*a));
         }
-        assert_eq!(Action::ALL.len(), 19);
+        assert_eq!(Action::ALL.len(), 23);
+        for c in CloseVerification::ALL {
+            assert_eq!(c.as_str().parse::<CloseVerification>(), Ok(*c));
+        }
         for q in QuarantineState::ALL {
             assert_eq!(q.as_str().parse::<QuarantineState>(), Ok(*q));
         }

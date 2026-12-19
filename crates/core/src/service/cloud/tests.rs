@@ -1010,9 +1010,7 @@ fn an_imported_object_reads_imported_by_its_importer() {
             &agent(),
             &crate::service::ListQuery {
                 scope: Scope::All,
-                statuses: Vec::new(),
-                types: Vec::new(),
-                sort: crate::service::SortBy::default(),
+                ..crate::service::ListQuery::default()
             },
         )
         .unwrap();

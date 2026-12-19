@@ -1,9 +1,9 @@
 //! Central Hook Rule Registry: single source of truth for every finite
-//! auto-capture (`capture.*`), pre-tool auto-guard (`guard.*`), and shell
-//! parser (`parse.*`) rule in `brot`.
+//! auto-capture (`capture.*`), auto-close capture (`close.*`), pre-tool
+//! auto-guard (`guard.*`), and shell parser (`parse.*`) rule in `brot`.
 //!
 //! Configuration validation (`crates/core/src/config.rs`), hook execution
-//! (`crates/core/src/recognize/`, `crates/core/src/service/{hook,guard}.rs`),
+//! (`crates/core/src/recognize/`, `crates/core/src/service/{hook,guard,close}.rs`),
 //! CLI inspection (`brot rule list|view|explain`), and the Level 1 evaluation
 //! suite (`tests/integration/hook_evals.rs`) all derive from this registry so
 //! rule IDs, matching criteria, defaults, and harness support cannot drift.
@@ -230,6 +230,69 @@ pub struct CustomCaptureRule {
     pub locator_from: Option<CustomLocatorSource>,
 }
 
+/// Configured or effective state for a post-tool auto-close capture rule (`[close.rules]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CloseRuleAction {
+    /// Disabled: rule never records closes.
+    Off,
+    /// Active: matching succeeded commands/tools close already-tracked objects.
+    #[default]
+    On,
+}
+
+impl CloseRuleAction {
+    /// Parse a close rule state string.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "off" | "ignore" => Some(CloseRuleAction::Off),
+            "on" => Some(CloseRuleAction::On),
+            _ => None,
+        }
+    }
+
+    /// Canonical spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CloseRuleAction::Off => "off",
+            CloseRuleAction::On => "on",
+        }
+    }
+}
+
+/// One user-defined post-tool auto-close rule from `[[close.custom-rules]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CustomCloseRule {
+    /// Fixed user rule code (`UX001`..`UX999`).
+    pub code: String,
+    /// Unique kebab-case rule name (`[a-z0-9][a-z0-9-]{0,63}`).
+    pub name: String,
+    /// Full rule ID (`close.custom.<name>`).
+    pub id: String,
+    /// Short key inside `[close.rules]` (`custom.<name>`).
+    pub config_key: String,
+    /// Concise one-line description shown in `brot rule list`.
+    pub summary: String,
+    /// Required leading argv tokens (`argv[0]` also matches basename).
+    pub argv_prefix: Vec<String>,
+    /// If non-empty, at least one listed flag must be present in remaining args.
+    pub require_any_flag: Vec<String>,
+    /// If any listed flag is present in remaining args, the rule does not fire.
+    pub exclude_any_flag: Vec<String>,
+    /// Default close state (`on` or `off`) before `[close.rules]` overrides.
+    pub default_action: CloseRuleAction,
+    /// Target `brot` object type (`file`, `directory`, `worktree`, `branch`, `pr`, `cloud`, `custom`).
+    pub object_type: String,
+    /// Optional subtype (for `object_type == "custom"`).
+    pub subtype: Option<String>,
+    /// Locator extraction strategy (`last-arg`, `arg:<n>`, `flag:<opt>`).
+    pub locator_from: CustomLocatorSource,
+    /// For `file`/`directory`, whether to close tracked descendants recursively.
+    pub recursive: bool,
+}
+
 /// Validate a custom rule name (`[a-z0-9][a-z0-9-]{0,63}`, no trailing `-` or `--`).
 #[must_use]
 pub fn is_valid_custom_name(name: &str) -> bool {
@@ -249,18 +312,20 @@ pub fn is_valid_custom_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-/// Validate a custom rule fixed code: `UG` + 3 digits for guards, `UC` + 3 digits for captures.
+/// Validate a custom rule fixed code: `UG` + 3 digits for guards, `UC` + 3 digits for captures,
+/// and `UX` + 3 digits for auto-close rules.
 #[must_use]
 pub fn is_valid_custom_code(family: RuleFamily, code: &str) -> bool {
     let prefix = match family {
         RuleFamily::Guard => "UG",
         RuleFamily::Capture => "UC",
+        RuleFamily::Close => "UX",
         RuleFamily::Parse => return false,
     };
     let Some(rest) = code.strip_prefix(prefix) else {
         return false;
     };
-    rest.len() == 3 && rest.bytes().all(|b| b.is_ascii_digit())
+    rest.len() == 3 && rest != "000" && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Map a validated `brot` object type name to its static type key.
@@ -284,6 +349,8 @@ pub fn static_object_type(raw: &str) -> Option<&'static str> {
 pub enum RuleFamily {
     /// `PostToolUse` / `tool-after` auto-capture rules (`[recognize.rules]`).
     Capture,
+    /// `PostToolUse` / `tool-after` non-blocking auto-close rules (`[close.rules]`).
+    Close,
     /// `PreToolUse` / `pre-tool` raw-delete guard rules (`[guard.rules]`).
     Guard,
     /// Shell-command normalization options for capture parsing (`[recognize.parse]`).
@@ -296,6 +363,7 @@ impl RuleFamily {
     pub const fn as_str(self) -> &'static str {
         match self {
             RuleFamily::Capture => "capture",
+            RuleFamily::Close => "close",
             RuleFamily::Guard => "guard",
             RuleFamily::Parse => "parse",
         }
@@ -306,6 +374,7 @@ impl RuleFamily {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "capture" => Some(RuleFamily::Capture),
+            "close" => Some(RuleFamily::Close),
             "guard" => Some(RuleFamily::Guard),
             "parse" => Some(RuleFamily::Parse),
             _ => None,
@@ -317,16 +386,18 @@ impl RuleFamily {
     pub const fn config_table(self) -> &'static str {
         match self {
             RuleFamily::Capture => "recognize.rules",
+            RuleFamily::Close => "close.rules",
             RuleFamily::Guard => "guard.rules",
             RuleFamily::Parse => "recognize.parse",
         }
     }
 
-    /// Single-letter fixed code prefix (`C` capture, `G` guard, `P` parse).
+    /// Single-letter fixed code prefix (`C` capture, `X` close, `G` guard, `P` parse).
     #[must_use]
     pub const fn code_prefix(self) -> char {
         match self {
             RuleFamily::Capture => 'C',
+            RuleFamily::Close => 'X',
             RuleFamily::Guard => 'G',
             RuleFamily::Parse => 'P',
         }
@@ -413,6 +484,8 @@ impl GuardRuleAction {
 pub enum RuleDefault {
     /// Default capture state (`on`, `hint`, or `off`).
     Capture(CaptureRuleAction),
+    /// Default auto-close state (`on` or `off`).
+    Close(CloseRuleAction),
     /// Guard rule inherits `[guard].mode` (`off -> ignore`, `warn -> warn`, `block -> block`).
     GuardInherit,
     /// Guard rule uses a fixed ceiling when `[guard].mode != off` (e.g. `warn` or `ignore`),
@@ -428,6 +501,7 @@ impl RuleDefault {
     pub const fn label(self) -> &'static str {
         match self {
             RuleDefault::Capture(a) => a.as_str(),
+            RuleDefault::Close(a) => a.as_str(),
             RuleDefault::GuardInherit => "inherit",
             RuleDefault::GuardWhenActive(GuardRuleAction::Ignore) => "ignore",
             RuleDefault::GuardWhenActive(GuardRuleAction::Warn) => "warn (when active)",
@@ -1548,6 +1622,476 @@ pub const RULES: &[RuleSpec] = &[
         since: "0.9.0",
     },
     // =========================================================================
+    // Auto-Close Capture Rules (`PostToolUse` / `[close.rules]`)
+    // =========================================================================
+    RuleSpec {
+        code: "X101",
+        id: "close.git-worktree-remove",
+        config_key: "git-worktree-remove",
+        family: RuleFamily::Close,
+        summary: "Record a tracked linked worktree as `cleaned` after `git worktree remove` succeeds.",
+        criteria: MatchingCriteria {
+            patterns: &["git [-C <dir>] worktree remove [-f|--force] <path>"],
+            resolution: "Resolves relative paths against `cwd`/`cd`/`git -C` and matches normalized/canonical worktree roots.",
+            exclusions: &[
+                "Failed commands",
+                "Untracked worktrees",
+                "Worktrees still present on disk or in `git worktree list`",
+            ],
+            verification: "Locally verifies the checkout path is absent and no longer listed by `git worktree list` (`close_verified = verified`).",
+        },
+        examples_match: &[
+            "git worktree remove ../wt-feature",
+            "git -C /repo worktree remove --force /tmp/wt",
+        ],
+        examples_ignore: &["git worktree list", "git worktree add ../wt-feature main"],
+        object_types: &["worktree"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X102",
+        id: "close.git-branch-delete",
+        config_key: "git-branch-delete",
+        family: RuleFamily::Close,
+        summary: "Record a tracked local branch as `cleaned` after `git branch -d/-D/--delete` succeeds.",
+        criteria: MatchingCriteria {
+            patterns: &["git [-C <dir>] branch (-d|-D|--delete) <branch>..."],
+            resolution: "Resolves `common_dir` from `cwd`/`git -C` and matches `branch:<common_dir>#refs/heads/<branch>`.",
+            exclusions: &[
+                "Failed commands",
+                "Remote-tracking flags (`-r`/`--remotes`/`-a`/`--all`)",
+                "Untracked branches",
+                "Branches still present in `refs/heads/`",
+            ],
+            verification: "Locally verifies `refs/heads/<branch>` no longer exists in git (`close_verified = verified`).",
+        },
+        examples_match: &["git branch -d feat/done", "git branch -D tmp/a tmp/b"],
+        examples_ignore: &["git branch -a", "git branch -dr origin/feat/done"],
+        object_types: &["branch"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X103",
+        id: "close.git-worktree-prune",
+        config_key: "git-worktree-prune",
+        family: RuleFamily::Close,
+        summary: "Record tracked missing worktrees in a repo as `cleaned` after `git worktree prune` succeeds.",
+        criteria: MatchingCriteria {
+            patterns: &["git [-C <dir>] worktree prune [--expire ...]"],
+            resolution: "Resolves `common_dir` from `cwd`/`git -C` and checks tracked `worktree` objects in that repository.",
+            exclusions: &[
+                "`git worktree prune --dry-run` / `-n`",
+                "Failed commands",
+                "Worktrees still present on disk or in `git worktree list`",
+            ],
+            verification: "Locally verifies each candidate worktree path is absent and absent from `git worktree list` (`close_verified = verified`).",
+        },
+        examples_match: &[
+            "git worktree prune",
+            "git -C /repo worktree prune --verbose",
+        ],
+        examples_ignore: &["git worktree prune --dry-run", "git worktree prune -n"],
+        object_types: &["worktree"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X104",
+        id: "close.git-push-delete",
+        config_key: "git-push-delete",
+        family: RuleFamily::Close,
+        summary: "Record a tracked remote branch as `cleaned` after `git push <remote> --delete <branch>` or `:<branch>` succeeds.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "git [-C <dir>] push <remote> (-d|--delete) <branch>...",
+                "git [-C <dir>] push <remote> :<branch>",
+            ],
+            resolution: "Resolves `common_dir` and matches `branch:<common_dir>#refs/heads/<branch>@<remote>=<url>`.",
+            exclusions: &[
+                "`--dry-run` / `-n`",
+                "Failed commands",
+                "Codex responses showing git push errors",
+                "Untracked remote branches",
+            ],
+            verification: "Zero network in hooks (`NFR-2`): marks `close_verified = unverified` for one-shot reconcile verification.",
+        },
+        examples_match: &[
+            "git push origin --delete feat/merged",
+            "git push origin :feat/merged",
+        ],
+        examples_ignore: &[
+            "git push origin --delete --dry-run feat/merged",
+            "git push origin feat/new",
+        ],
+        object_types: &["branch"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X105",
+        id: "close.git-update-ref-delete",
+        config_key: "git-update-ref-delete",
+        family: RuleFamily::Close,
+        summary: "Record a tracked local branch as `cleaned` after `git update-ref -d refs/heads/<branch>` succeeds.",
+        criteria: MatchingCriteria {
+            patterns: &["git [-C <dir>] update-ref -d refs/heads/<branch> [<oldvalue>]"],
+            resolution: "Resolves `common_dir` from `cwd`/`git -C` and matches `branch:<common_dir>#refs/heads/<branch>`.",
+            exclusions: &[
+                "Non-`refs/heads/` refs",
+                "Failed commands",
+                "Ref still present in git",
+            ],
+            verification: "Locally verifies `refs/heads/<branch>` no longer exists in git (`close_verified = verified`).",
+        },
+        examples_match: &["git update-ref -d refs/heads/feat/old"],
+        examples_ignore: &[
+            "git update-ref -d refs/tags/v0.1.0",
+            "git update-ref refs/heads/feat/x HEAD",
+        ],
+        object_types: &["branch"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X106",
+        id: "close.harness-worktree-remove",
+        config_key: "harness-worktree-remove",
+        family: RuleFamily::Close,
+        summary: "Record a tracked worktree as `cleaned` after Claude Code's `ExitWorktree` (`action: \"remove\"`) succeeds.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "Claude Code `PostToolUse` for `ExitWorktree` with `tool_input.action == \"remove\"`",
+            ],
+            resolution: "Resolves target worktree path from `tool_input.worktreePath`, `tool_response.worktreePath`, or session `cwd`.",
+            exclusions: &[
+                "`ExitWorktree` with `action: \"keep\"`",
+                "Failed calls",
+                "Worktree still present on disk or in git",
+            ],
+            verification: "Locally verifies the worktree path is absent and not listed by `git worktree list` (`close_verified = verified`).",
+        },
+        examples_match: &["ExitWorktree { action: \"remove\" } inside tracked worktree"],
+        examples_ignore: &["ExitWorktree { action: \"keep\" }"],
+        object_types: &["worktree"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix {
+            claude_code: HarnessSupportStatus::Supported,
+            codex: HarnessSupportStatus::Unsupported("ExitWorktree is specific to Claude Code"),
+            muse: HarnessSupportStatus::Unsupported("ExitWorktree is specific to Claude Code"),
+            opencode: HarnessSupportStatus::Unsupported("ExitWorktree is specific to Claude Code"),
+            antigravity: HarnessSupportStatus::Unsupported(
+                "ExitWorktree is specific to Claude Code",
+            ),
+        },
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X201",
+        id: "close.gh-pr-close",
+        config_key: "gh-pr-close",
+        family: RuleFamily::Close,
+        summary: "Record a tracked PR as `cleaned` after `gh pr close` succeeds.",
+        criteria: MatchingCriteria {
+            patterns: &["gh pr close [-R|--repo <owner/repo>] <pr-url-or-number>"],
+            resolution: "Resolves canonical PR URL from the argument, `-R/--repo`, or local git `origin` remote.",
+            exclusions: &[
+                "Failed commands",
+                "Codex responses showing gh/GitHub errors",
+                "Untracked PRs",
+            ],
+            verification: "Zero network in hooks (`NFR-2`): marks `close_verified = unverified` for one-shot reconcile verification.",
+        },
+        examples_match: &[
+            "gh pr close 42",
+            "gh pr close https://github.com/acme/app/pull/42",
+        ],
+        examples_ignore: &["gh pr view 42", "gh pr list"],
+        object_types: &["pr"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X202",
+        id: "close.gh-pr-merge",
+        config_key: "gh-pr-merge",
+        family: RuleFamily::Close,
+        summary: "Record a tracked PR as `cleaned` after `gh pr merge` succeeds (with or without `--delete-branch`).",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "gh pr merge [-R|--repo <owner/repo>] [--squash|--merge|--rebase] [-d|--delete-branch] <pr-url-or-number>",
+            ],
+            resolution: "Resolves canonical PR URL from the argument, `-R/--repo`, or local git `origin` remote.",
+            exclusions: &[
+                "Failed commands",
+                "`--auto` / `--disable-auto` queue toggles",
+                "Codex responses showing merge errors",
+                "Untracked PRs",
+            ],
+            verification: "Zero network in hooks (`NFR-2`): marks `close_verified = unverified` for one-shot reconcile verification.",
+        },
+        examples_match: &[
+            "gh pr merge 42 --squash",
+            "gh pr merge https://github.com/acme/app/pull/42 --merge --delete-branch",
+        ],
+        examples_ignore: &["gh pr merge 42 --auto", "gh pr status"],
+        object_types: &["pr"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X203",
+        id: "close.gh-api-delete-ref",
+        config_key: "gh-api-delete-ref",
+        family: RuleFamily::Close,
+        summary: "Record a tracked remote branch as `cleaned` after `gh api -X DELETE repos/<o>/<r>/git/refs/heads/<branch>` succeeds.",
+        criteria: MatchingCriteria {
+            patterns: &["gh api (-X|--method) DELETE repos/<owner>/<repo>/git/refs/heads/<branch>"],
+            resolution: "Matches `<owner>/<repo>` against the local `origin` remote and resolves `branch:<common_dir>#refs/heads/<branch>@origin=<url>`.",
+            exclusions: &[
+                "Non-DELETE calls",
+                "Non-`heads/` refs",
+                "Failed commands",
+                "Untracked remote branches",
+            ],
+            verification: "Zero network in hooks (`NFR-2`): marks `close_verified = unverified` for one-shot reconcile verification.",
+        },
+        examples_match: &["gh api -X DELETE repos/acme/app/git/refs/heads/feat/merged"],
+        examples_ignore: &["gh api repos/acme/app/git/refs/heads/feat/merged"],
+        object_types: &["branch"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X204",
+        id: "close.gh-api-pr-close",
+        config_key: "gh-api-pr-close",
+        family: RuleFamily::Close,
+        summary: "Record a tracked PR as `cleaned` after `gh api -X PATCH repos/<o>/<r>/pulls/<n> -f state=closed` succeeds.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "gh api (-X|--method) PATCH repos/<owner>/<repo>/pulls/<number> (-f|-F|--field|--raw-field) state=closed",
+            ],
+            resolution: "Constructs canonical PR URL `https://github.com/<owner>/<repo>/pull/<number>` locally with zero network calls.",
+            exclusions: &[
+                "Non-PATCH calls",
+                "PATCH calls without `state=closed`",
+                "Failed commands",
+                "Untracked PRs",
+            ],
+            verification: "Zero network in hooks (`NFR-2`): marks `close_verified = unverified` for one-shot reconcile verification.",
+        },
+        examples_match: &["gh api -X PATCH repos/acme/app/pulls/42 -f state=closed"],
+        examples_ignore: &["gh api -X PATCH repos/acme/app/pulls/42 -f title=updated"],
+        object_types: &["pr"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X205",
+        id: "close.mcp-pr-close",
+        config_key: "mcp-pr-close",
+        family: RuleFamily::Close,
+        summary: "Record a tracked PR as `cleaned` after Codex `mcp__codex_apps__github_update_pull_request` (`state: \"closed\"`) succeeds.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "Codex `PostToolUse` for `mcp__codex_apps__github_update_pull_request` with `state == \"closed\"`",
+            ],
+            resolution: "Constructs canonical PR URL from `tool_input.owner`/`repo`/`pull_number` (or `url`) locally.",
+            exclusions: &[
+                "Updates without `state: \"closed\"`",
+                "Failed calls or error responses",
+                "Untracked PRs",
+            ],
+            verification: "Zero network in hooks (`NFR-2`): marks `close_verified = unverified` for one-shot reconcile verification.",
+        },
+        examples_match: &[
+            "mcp__codex_apps__github_update_pull_request { owner: \"acme\", repo: \"web-app\", pull_number: 42, state: \"closed\" }",
+        ],
+        examples_ignore: &["mcp__codex_apps__github_update_pull_request { state: \"open\" }"],
+        object_types: &["pr"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix {
+            codex: HarnessSupportStatus::Supported,
+            claude_code: HarnessSupportStatus::Unsupported(
+                "Codex GitHub MCP tool is specific to Codex",
+            ),
+            muse: HarnessSupportStatus::Unsupported("Codex GitHub MCP tool is specific to Codex"),
+            opencode: HarnessSupportStatus::Unsupported(
+                "Codex GitHub MCP tool is specific to Codex",
+            ),
+            antigravity: HarnessSupportStatus::Unsupported(
+                "Codex GitHub MCP tool is specific to Codex",
+            ),
+        },
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X301",
+        id: "close.rm",
+        config_key: "rm",
+        family: RuleFamily::Close,
+        summary: "Record tracked files, directories, or worktrees as `cleaned` after `rm`, `rmdir`, or `unlink` removes them.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "rm [flags] <path>...",
+                "rmdir [flags] <path>...",
+                "unlink <path>",
+            ],
+            resolution: "Resolves paths against `cwd`/`cd`/`~` and matches tracked `file`, `directory`, and `worktree` locators (including descendants under `-r`/`-R`/`--recursive`).",
+            exclusions: &[
+                "Failed commands",
+                "Untracked paths",
+                "Paths still present on disk (`lstat` exists)",
+            ],
+            verification: "Locally verifies each matched path is absent on disk (`lstat == None`) before marking `cleaned` (`close_verified = verified`).",
+        },
+        examples_match: &["rm scratch.txt", "rm -rf /tmp/staging-dir"],
+        examples_ignore: &["echo rm scratch.txt", "ls scratch.txt"],
+        object_types: &["file", "directory", "worktree"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X302",
+        id: "close.trash",
+        config_key: "trash",
+        family: RuleFamily::Close,
+        summary: "Record tracked files, directories, or worktrees as `cleaned` after `trash` or `mv ... ~/.Trash` removes them.",
+        criteria: MatchingCriteria {
+            patterns: &["trash [flags] <path>...", "mv [flags] <path>... ~/.Trash"],
+            resolution: "Resolves source paths against `cwd`/`cd`/`~` recursively against tracked paths.",
+            exclusions: &[
+                "Failed commands",
+                "Regular `mv` not targeting Trash",
+                "Paths still present on disk",
+            ],
+            verification: "Locally verifies each matched path is absent on disk (`close_verified = verified`).",
+        },
+        examples_match: &["trash scratch.txt", "mv old-dir ~/.Trash/"],
+        examples_ignore: &["mv scratch.txt renamed.txt"],
+        object_types: &["file", "directory", "worktree"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X303",
+        id: "close.find-delete",
+        config_key: "find-delete",
+        family: RuleFamily::Close,
+        summary: "Record tracked files or directories as `cleaned` after `find ... -delete` or `-exec rm` removes them.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "find <path>... [predicates] -delete",
+                "find <path>... [predicates] -exec rm ... ;",
+            ],
+            resolution: "Resolves starting search paths and checks tracked descendants under those roots.",
+            exclusions: &[
+                "`find` without `-delete` / `-exec rm`",
+                "Failed commands",
+                "Paths still present on disk",
+            ],
+            verification: "Locally verifies each matched tracked descendant is absent on disk (`close_verified = verified`).",
+        },
+        examples_match: &[
+            "find /tmp/work -name '*.tmp' -delete",
+            "find /tmp/work -exec rm -f {} +",
+        ],
+        examples_ignore: &["find /tmp/work -name '-delete' -print"],
+        object_types: &["file", "directory", "worktree"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X304",
+        id: "close.script-delete",
+        config_key: "script-delete",
+        family: RuleFamily::Close,
+        summary: "Record tracked paths as `cleaned` after inline Python/Node delete scripts remove them.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "python3 -c \"... os.remove/os.unlink/shutil.rmtree/Path(...).unlink('<path>') ...\"",
+                "node -e \"... fs.rmSync/fs.unlinkSync('<path>') ...\"",
+            ],
+            resolution: "Extracts static literal path arguments from inline script snippets and resolves against `cwd`.",
+            exclusions: &[
+                "Dynamic variables/expressions",
+                "Failed commands",
+                "Paths still present on disk",
+            ],
+            verification: "Locally verifies each matched path is absent on disk (`close_verified = verified`).",
+        },
+        examples_match: &[
+            "python3 -c \"import shutil; shutil.rmtree('/tmp/scratch')\"",
+            "node -e \"require('fs').unlinkSync('scratch.txt')\"",
+        ],
+        examples_ignore: &["python3 -c \"print('hello')\""],
+        object_types: &["file", "directory", "worktree"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "X305",
+        id: "close.patch-delete",
+        config_key: "patch-delete",
+        family: RuleFamily::Close,
+        summary: "Record tracked files as `cleaned` after Codex `apply_patch` removes them (`*** Delete File:`).",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "Codex `PostToolUse` for `apply_patch` containing `*** Delete File: <path>` headers",
+            ],
+            resolution: "Resolves patch paths against session `cwd` and matches tracked `file` objects.",
+            exclusions: &[
+                "`apply_patch` with only Add/Update headers",
+                "Failed calls",
+                "Files still present on disk",
+            ],
+            verification: "Locally verifies each deleted file path is absent on disk (`close_verified = verified`).",
+        },
+        examples_match: &["apply_patch with `*** Delete File: scratch/old.txt`"],
+        examples_ignore: &["apply_patch with `*** Update File: src/main.rs`"],
+        object_types: &["file"],
+        default_state: RuleDefault::Close(CloseRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix {
+            codex: HarnessSupportStatus::Supported,
+            claude_code: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
+            muse: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
+            opencode: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
+            antigravity: HarnessSupportStatus::Unsupported("apply_patch is specific to Codex"),
+        },
+        since: "0.11.0",
+    },
+    // =========================================================================
     // Parser Normalization Rules (`[recognize.parse]`)
     // =========================================================================
     RuleSpec {
@@ -1770,6 +2314,32 @@ pub fn find_by_family_key(family: RuleFamily, key_or_code: &str) -> Option<&'sta
     })
 }
 
+/// All built-in rules whose short `config_key` equals `key` (used to detect
+/// cross-family ambiguity such as `"rm"` matching both `G301` and `X301`).
+#[must_use]
+pub fn find_rules_by_key(key: &str) -> Vec<&'static RuleSpec> {
+    RULES.iter().filter(|r| r.config_key == key).collect()
+}
+
+/// Whether `name` collides with any built-in rule code or full ID globally,
+/// or with a built-in short `config_key` in `family`.
+#[must_use]
+pub fn collides_with_builtin_in_family(family: RuleFamily, name: &str) -> bool {
+    RULES.iter().any(|r| {
+        r.code.eq_ignore_ascii_case(name)
+            || r.id == name
+            || (r.family == family && r.config_key == name)
+    })
+}
+
+/// Whether `name` collides with any built-in rule code, full ID, or short config key.
+#[must_use]
+pub fn collides_with_builtin(name: &str) -> bool {
+    RULES
+        .iter()
+        .any(|r| r.code.eq_ignore_ascii_case(name) || r.id == name || r.config_key == name)
+}
+
 /// Iterate all rules belonging to `family`.
 pub fn rules_in_family(family: RuleFamily) -> impl Iterator<Item = &'static RuleSpec> {
     RULES.iter().filter(move |r| r.family == family)
@@ -1839,15 +2409,15 @@ mod tests {
                     "guard rule {} must be tighten-only in project config",
                     r.id
                 ),
-                RuleFamily::Capture | RuleFamily::Parse => assert_eq!(
+                RuleFamily::Capture | RuleFamily::Close | RuleFamily::Parse => assert_eq!(
                     r.project_policy,
                     ProjectPolicy::UserOrSystemOnly,
-                    "capture/parse rule {} must be user/system-only",
+                    "capture/close/parse rule {} must be user/system-only",
                     r.id
                 ),
             }
         }
-        assert_eq!(RULES.len(), 38);
+        assert_eq!(RULES.len(), 54);
     }
 
     #[test]
@@ -1857,10 +2427,23 @@ mod tests {
         assert_eq!(r.config_key, "git-push-delete");
         assert_eq!(find_rule("G104"), Some(r));
         assert_eq!(find_rule("g104"), Some(r));
-        assert_eq!(find_rule("git-push-delete"), Some(r));
+        // Shared short key (`guard.git-push-delete` + `close.git-push-delete`) is
+        // intentionally ambiguous in unqualified `find_rule` and unambiguous per family.
+        assert_eq!(find_rule("git-push-delete"), None);
+        assert_eq!(find_rules_by_key("git-push-delete").len(), 2);
+        assert!(collides_with_builtin("git-push-delete"));
+        // Unique short keys resolve directly.
+        let merge = find_rule("gh-pr-merge").expect("unique close short key");
+        assert_eq!(merge.code, "X202");
+        assert_eq!(find_rule("X202"), Some(merge));
+        assert_eq!(find_rule("x202"), Some(merge));
         assert_eq!(
             find_by_family_key(RuleFamily::Guard, "git-push-delete"),
             Some(r)
+        );
+        assert_eq!(
+            find_by_family_key(RuleFamily::Close, "git-push-delete").map(|s| s.code),
+            Some("X104")
         );
         assert_eq!(find_by_family_key(RuleFamily::Guard, "G104"), Some(r));
         assert_eq!(find_by_family_key(RuleFamily::Guard, "g104"), Some(r));
@@ -1870,6 +2453,7 @@ mod tests {
         );
         // Cross-family lookup must reject a code from another family.
         assert!(find_by_family_key(RuleFamily::Capture, "G104").is_none());
+        assert!(find_by_family_key(RuleFamily::Close, "G104").is_none());
         assert!(find_rule("nonexistent").is_none());
     }
 }

@@ -307,6 +307,7 @@ fn muse_fixtures() {
             failed,
             output,
             cwd,
+            ..
         } => {
             assert_eq!(command, "git worktree add wt/x-fix -b x-fix");
             assert!(!failed);
@@ -538,6 +539,7 @@ fn codex_fixtures() {
             failed,
             output,
             cwd,
+            ..
         } => {
             assert_eq!(command, "git worktree add wt/x-fix -b x-fix");
             assert!(!failed);
@@ -640,6 +642,7 @@ fn antigravity_fixtures() {
             failed,
             output,
             cwd,
+            ..
         } => {
             assert_eq!(command, "git worktree add wt/x-fix -b x-fix");
             assert!(!failed);

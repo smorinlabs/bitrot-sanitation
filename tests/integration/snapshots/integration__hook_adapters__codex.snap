@@ -1,5 +1,6 @@
 ---
 source: tests/integration/hook_adapters.rs
+assertion_line: 550
 expression: snapshot(&c)
 ---
 {
@@ -26,6 +27,7 @@ expression: snapshot(&c)
         "tool": {
           "command": "mkdir -p sub && cd sub && pwd",
           "cwd": "/Users/USER/src/demo",
+          "exit_known": false,
           "failed": false,
           "output": "/Users/USER/src/demo/sub\n",
           "tool": "shell"
@@ -47,6 +49,7 @@ expression: snapshot(&c)
         "tool": {
           "command": "env | grep -i codex | cut -d= -f1",
           "cwd": "/Users/USER/src/demo",
+          "exit_known": false,
           "failed": false,
           "output": "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS\nCODEX_CI\nCODEX_MANAGED_BY_NPM\nCODEX_MANAGED_PACKAGE_ROOT\nCODEX_SANDBOX\nCODEX_SANDBOX_NETWORK_DISABLED\nCODEX_SESSION_ID\nCODEX_THREAD_ID\nCODEX_TOOL_CALL_ID\nCODEX_VERSION\nOLDPWD\nPATH\nPWD\n__MISE_ORIG_PATH\n__MISE_ZSH_ACTIVATE_PATH\n",
           "tool": "shell"
@@ -68,6 +71,7 @@ expression: snapshot(&c)
         "tool": {
           "command": "false",
           "cwd": "/Users/USER/src/demo",
+          "exit_known": false,
           "failed": false,
           "output": "",
           "tool": "shell"
@@ -89,6 +93,7 @@ expression: snapshot(&c)
         "tool": {
           "command": "git worktree add wt/x-fix -b x-fix",
           "cwd": "/Users/USER/src/demo",
+          "exit_known": false,
           "failed": false,
           "output": "Preparing worktree (new branch 'x-fix')\nHEAD is now at 56f00b6 seed\n",
           "tool": "shell"
@@ -110,6 +115,7 @@ expression: snapshot(&c)
         "tool": {
           "command": "printf '%s\\n' hi > notes.txt",
           "cwd": "/Users/USER/src/demo",
+          "exit_known": false,
           "failed": false,
           "output": "",
           "tool": "shell"
@@ -131,6 +137,7 @@ expression: snapshot(&c)
         "tool": {
           "command": "printf '%s\\n' changed > existing.txt",
           "cwd": "/Users/USER/src/demo",
+          "exit_known": false,
           "failed": false,
           "output": "",
           "tool": "shell"
