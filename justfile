@@ -43,7 +43,141 @@ no-tokio:
     @if cargo tree --workspace -i tokio -e normal --locked >/dev/null 2>&1; then echo "tokio found in the normal tree (R05)"; exit 1; fi
 
 msrv:
-    rustup run 1.96 cargo check --workspace --all-targets --locked
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v rustc >/dev/null 2>&1 && rustc --version | grep -qE '^rustc 1\.96(\.| )'; then
+        cargo check --workspace --all-targets --locked
+    else
+        command -v rustup >/dev/null 2>&1 || { echo "Missing prerequisite: rustup (https://rustup.rs)" >&2; exit 1; }
+        tc=$(rustup toolchain list | awk '/^1\.96(\.0)?(-|$)/ {print $1; exit}')
+        if [ -z "$tc" ]; then
+            echo "Missing Rust 1.96 toolchain; run: rustup toolchain install 1.96" >&2
+            exit 1
+        fi
+        rustup run "$tc" cargo check --workspace --all-targets --locked
+    fi
+
+# Run the OS-appropriate CI nextest + doctest suite (optional shard: integration|p05 on macOS)
+test-ci shard="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1 || { echo "Missing prerequisite: cargo-nextest 0.9.146 (cargo install cargo-nextest --locked)" >&2; exit 1; }
+    shard="{{shard}}"
+    case "$(uname -s)" in
+        Linux)
+            cargo nextest run --workspace --locked --profile ci --run-ignored all --no-tests=fail \
+                -E 'not test(/(^|::)(slow|live)::/) | (test(/(^|::)slow::/) & binary(=p05))'
+            cargo test --workspace --doc --locked
+            ;;
+        Darwin)
+            if [ "$shard" = "integration" ]; then
+                cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --test integration
+                cargo test --workspace --doc --locked
+            elif [ "$shard" = "p05" ]; then
+                cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --lib --bins --test p05
+            elif [ -z "$shard" ]; then
+                cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --test integration
+                cargo test --workspace --doc --locked
+                cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --lib --bins --test p05
+            else
+                echo "Unknown macOS test shard: $shard (expected integration or p05)" >&2
+                exit 2
+            fi
+            ;;
+        *)
+            echo "Unsupported OS for test-ci: $(uname -s)" >&2
+            exit 1
+            ;;
+    esac
+
+# V7: verify binary links no system libsqlite3.
+check-no-sqlite bin="target/debug/brot":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin_path="{{bin}}"
+    if [ ! -x "$bin_path" ]; then
+        echo "Missing binary: $bin_path (run 'just test' or 'cargo build --locked --bin brot' first)" >&2
+        exit 1
+    fi
+    case "$(uname -s)" in
+        Darwin)
+            command -v otool >/dev/null 2>&1 || { echo "Missing prerequisite: otool" >&2; exit 1; }
+            links=$(otool -L "$bin_path")
+            ;;
+        Linux)
+            command -v ldd >/dev/null 2>&1 || { echo "Missing prerequisite: ldd" >&2; exit 1; }
+            links=$(ldd "$bin_path")
+            ;;
+        *)
+            echo "Unsupported OS for check-no-sqlite: $(uname -s)" >&2
+            exit 1
+            ;;
+    esac
+    echo "$links"
+    if grep -q libsqlite3 <<< "$links"; then
+        echo "brot links a system libsqlite3 (V7)" >&2
+        exit 1
+    fi
+    "$bin_path" --version
+
+# Run local CI parity checks for the current OS (override via LOCAL_CI_OS_OVERRIDE=Linux|Darwin; pass --dry-run to preview)
+[group('workflow')]
+[positional-arguments]
+ci-local *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dry_run=0
+    for arg in "$@"; do
+        case "$arg" in
+            --dry-run) dry_run=1 ;;
+            *) echo "Unknown option for ci-local: $arg (supported: --dry-run)" >&2; exit 2 ;;
+        esac
+    done
+    raw_os="${LOCAL_CI_OS_OVERRIDE:-$(uname -s)}"
+    case "$raw_os" in
+        Darwin|darwin|macOS|macos) target_os="macos" ;;
+        Linux|linux)               target_os="linux" ;;
+        *) echo "Unsupported OS for ci-local: ${raw_os}" >&2; exit 1 ;;
+    esac
+    if [ "$dry_run" -eq 0 ]; then
+        command -v cargo >/dev/null 2>&1 || { echo "Missing prerequisite: cargo (https://rustup.rs)" >&2; exit 1; }
+        cargo nextest --version >/dev/null 2>&1 || { echo "Missing prerequisite: cargo-nextest 0.9.146 (cargo install cargo-nextest --locked)" >&2; exit 1; }
+        if [ "$target_os" = "linux" ]; then
+            cargo deny --version >/dev/null 2>&1 || { echo "Missing prerequisite: cargo-deny (cargo install cargo-deny --locked)" >&2; exit 1; }
+            if ! (command -v rustc >/dev/null 2>&1 && rustc --version | grep -qE '^rustc 1\.96(\.| )'); then
+                command -v rustup >/dev/null 2>&1 || { echo "Missing prerequisite: rustup (https://rustup.rs)" >&2; exit 1; }
+                rustup toolchain list | grep -qE '^1\.96(\.0)?(-|$)' || { echo "Missing Rust 1.96 toolchain; run: rustup toolchain install 1.96" >&2; exit 1; }
+            fi
+        fi
+    fi
+    echo "[ci-local] target_os=${target_os}"
+    if [ "$target_os" = "macos" ]; then
+        echo "[ci-local] SKIP (Linux-only): fmt-check, deny, msrv (1.96)"
+        steps=(
+            "just lint"
+            "just no-tokio"
+            "just test-ci"
+            "just check-no-sqlite"
+        )
+    else
+        steps=(
+            "just fmt-check"
+            "just lint"
+            "just deny"
+            "just no-tokio"
+            "just test-ci"
+            "just check-no-sqlite"
+            "just msrv"
+        )
+    fi
+    for cmd in "${steps[@]}"; do
+        if [ "$dry_run" -eq 1 ]; then
+            echo "[dry-run] $cmd"
+        else
+            echo "==> $cmd"
+            $cmd
+        fi
+    done
 
 release:
     cargo build --release --locked --bin brot
