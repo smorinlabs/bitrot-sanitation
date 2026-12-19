@@ -133,17 +133,11 @@ jobs:
               cargo nextest run --workspace --locked --profile ci -E "$FILTER"
             fi
           else
-            cargo nextest run --workspace --locked --profile ci --run-ignored all --no-tests=fail \
-              -E 'not test(/(^|::)(slow|live)::/) | (test(/(^|::)slow::/) & binary(=p05))'
-            cargo test --workspace --doc --locked
+            just test-ci
           fi
       - name: binary links no system SQLite (V7)
         if: github.event_name != 'workflow_dispatch' || inputs.filter == ''
-        run: |
-          links=$(ldd target/debug/brot)
-          echo "$links"
-          if grep -q libsqlite3 <<< "$links"; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
-          ./target/debug/brot --version
+        run: just check-no-sqlite
 
   test-macos:
     name: test (macos-latest, ${{ matrix.shard }})${{ github.event_name == 'workflow_dispatch' && inputs.filter != '' && ' (diagnostic)' || '' }}
@@ -177,19 +171,12 @@ jobs:
             else
               cargo nextest run --workspace --locked --profile ci -E "$FILTER"
             fi
-          elif [ "$SHARD" = "integration" ]; then
-            cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --test integration
-            cargo test --workspace --doc --locked
           else
-            cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --lib --bins --test p05
+            just test-ci "$SHARD"
           fi
       - name: binary links no system SQLite (V7)
         if: matrix.shard == 'integration' && (github.event_name != 'workflow_dispatch' || inputs.filter == '')
-        run: |
-          links=$(otool -L target/debug/brot)
-          echo "$links"
-          if grep -q libsqlite3 <<< "$links"; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
-          ./target/debug/brot --version
+        run: just check-no-sqlite
 
   lints:
     name: lints (${{ matrix.os }})
@@ -231,7 +218,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.filter == '') }}
-      - run: cargo check --workspace --all-targets --locked
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - run: just msrv
 
   # Full optimized release builds run only on v* release tags or explicit
   # workflow_dispatch with release=true.
