@@ -1693,6 +1693,370 @@ fn antigravity_stop_stamps_last_event_without_ending_the_session() {
     assert_ne!(after.last_event_at, before.last_event_at);
 }
 
+#[test]
+fn antigravity_post_tool_use_result_registers_pr_and_rejects_nonzero_exit() {
+    let w = World::new().with_repo();
+    // Non-zero exit code in `result` with empty `error` marks failed and registers nothing.
+    let r = w.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.run-command-exit-nonzero.json",
+    );
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    assert!(
+        w.objects().is_empty(),
+        "non-zero exit in result registers nothing"
+    );
+    assert!(
+        w.links().is_empty(),
+        "rootConversationId == conversationId creates no self-link"
+    );
+
+    // Exit 0 `gh pr create` with wrapped `result` registers the PR object.
+    let r = w.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.run-command-pr.json",
+    );
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    let objects = w.objects();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].type_key, "pr");
+    assert_eq!(
+        objects[0].locator_key,
+        "pr:https://github.com/acme/demo/pull/42"
+    );
+    assert!(objects[0].needs_validation);
+    let regs = w.registrations(&objects[0]);
+    assert_eq!(regs[0].source, Source::Hook);
+    assert_eq!(regs[0].origin, "post-tool-use:gh-pr-create");
+    assert!(w.links().is_empty(), "still no self-link");
+}
+
+#[test]
+fn antigravity_root_conversation_id_links_subagent_across_events() {
+    const AGY_CHILD: &str = "00000000-0000-4000-8000-000000000010";
+    const PARENT_TRANSCRIPT: &str = "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl";
+    const CHILD_TRANSCRIPT: &str = "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000010/.system_generated/logs/transcript.jsonl";
+
+    let mut w = World::new().with_repo();
+    w.config.guard.mode = GuardMode::Warn;
+
+    // 1. Parent starts, then subagent starts -> `parent spawned child` link created right on SessionStart.
+    w.fixture(
+        Harness::Antigravity,
+        "session-start",
+        "antigravity/SessionStart.json",
+    );
+    let sub_start = w.fixture(
+        Harness::Antigravity,
+        "session-start",
+        "antigravity/SessionStart.subagent.json",
+    );
+    assert_eq!(sub_start.outcome, HookOutcome::Ok);
+    assert_eq!(sub_start.output, HookOutput::Nothing);
+
+    let parent = w.session(Harness::Antigravity, CC_ID);
+    let child = w.session(Harness::Antigravity, AGY_CHILD);
+    assert_eq!(parent.start_source, Some(StartSource::Startup));
+    assert_eq!(parent.transcript_path.as_deref(), Some(PARENT_TRANSCRIPT));
+    assert_eq!(child.start_source, Some(StartSource::Subagent));
+    assert_eq!(child.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(child.transcript_path.as_deref(), Some(CHILD_TRANSCRIPT));
+
+    let links: Vec<_> = w.links().iter().map(|l| link_tuple(&w, l)).collect();
+    assert_eq!(
+        links,
+        [tuple(
+            CC_ID,
+            "spawned",
+            AGY_CHILD,
+            "hook",
+            "payload.rootConversationId"
+        )]
+    );
+    let events = read(&w.store, |r| r.hook_events()).unwrap();
+    assert_eq!(events[1].session_id, Some(child.id));
+
+    // 2. Subagent PreToolUse and PostToolUse attribute work to child, visible in parent's scope.
+    w.fixture(
+        Harness::Antigravity,
+        "pre-tool",
+        "antigravity/PreToolUse.subagent-run-command.json",
+    );
+    w.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.subagent-worktree.json",
+    );
+    assert_eq!(w.objects().len(), 2);
+    for o in w.objects() {
+        assert_eq!(
+            w.registrations(&o)[0].session_id,
+            Some(child.id),
+            "{}",
+            o.locator_key
+        );
+    }
+    let parent_scope = read(&w.store, |r| r.related_objects(parent.id)).unwrap();
+    assert_eq!(
+        parent_scope.len(),
+        2,
+        "child's objects are visible in parent's D-21 scope"
+    );
+
+    // 3. Subagent Stop stamps child and keeps it active without duplicating the link.
+    let before_stop = w.session(Harness::Antigravity, AGY_CHILD).last_event_at;
+    w.fixture(
+        Harness::Antigravity,
+        "stop",
+        "antigravity/Stop.subagent.json",
+    );
+    let after_stop = w.session(Harness::Antigravity, AGY_CHILD);
+    assert_eq!(after_stop.liveness, Liveness::Active);
+    assert_ne!(after_stop.last_event_at, before_stop);
+    assert_eq!(w.links().len(), 1, "spawned link stays idempotent");
+
+    // 4. Cold subagent Stop (missed SessionStart for both parent and child):
+    //    creates link, backfills child's transcript/cwd, and does NOT put child's transcript on parent.
+    let cold = World::new();
+    cold.fixture(
+        Harness::Antigravity,
+        "stop",
+        "antigravity/Stop.subagent.json",
+    );
+    let cold_parent = cold.session(Harness::Antigravity, CC_ID);
+    let cold_child = cold.session(Harness::Antigravity, AGY_CHILD);
+    assert_eq!(cold_parent.start_source, Some(StartSource::Unknown));
+    assert_eq!(
+        cold_parent.transcript_path, None,
+        "child transcript must not leak onto parent"
+    );
+    assert_eq!(cold_child.start_source, Some(StartSource::Subagent));
+    assert_eq!(cold_child.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(
+        cold_child.transcript_path.as_deref(),
+        Some(CHILD_TRANSCRIPT)
+    );
+    let cold_links: Vec<_> = cold.links().iter().map(|l| link_tuple(&cold, l)).collect();
+    assert_eq!(
+        cold_links,
+        [tuple(
+            CC_ID,
+            "spawned",
+            AGY_CHILD,
+            "hook",
+            "payload.rootConversationId"
+        )]
+    );
+}
+
+#[test]
+fn missed_session_start_backfills_transcript_and_start_cwd_without_overwriting() {
+    const AGY_TRANSCRIPT: &str = "/Users/USER/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl";
+
+    // 1. Cold PostToolUse (no prior SessionStart) backfills start_cwd and transcript_path,
+    //    allowing transcript-mtime liveness to mark the session presumed-dead once stale.
+    let w = World::new().with_repo();
+    w.fixture(
+        Harness::Antigravity,
+        "post-tool-use",
+        "antigravity/PostToolUse.run-command-worktree.json",
+    );
+    let s = w.session(Harness::Antigravity, CC_ID);
+    assert_eq!(s.start_source, Some(StartSource::Unknown));
+    assert_eq!(s.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(s.transcript_path.as_deref(), Some(AGY_TRANSCRIPT));
+    assert_eq!(
+        (s.harness_pid, s.harness_pid_started.as_deref()),
+        (None, None)
+    );
+
+    // Verify liveness can now detect staleness on this missed-SessionStart session.
+    let stale_time = jiff::Timestamp::from_second(1_794_474_000)
+        .unwrap()
+        .checked_sub(jiff::SignedDuration::from_hours(7))
+        .unwrap();
+    w.live.modified_at(AGY_TRANSCRIPT, stale_time);
+    let svc = Services {
+        store: &w.store,
+        types: &w.types,
+        ports: Ports {
+            fs: &w.fs,
+            git: &w.git,
+        },
+        clock: &w.clock,
+        host: &w.host,
+    };
+    svc.liveness_apply(
+        &w.live,
+        bitrot_sanitation_core::service::DEFAULT_STALE_AFTER,
+    )
+    .unwrap();
+    assert_eq!(
+        w.session(Harness::Antigravity, CC_ID).liveness,
+        Liveness::PresumedDead
+    );
+
+    // 2. Cold Stop (no prior SessionStart) backfills start_cwd and transcript_path.
+    let w_stop = World::new();
+    w_stop.fixture(Harness::Antigravity, "stop", "antigravity/Stop.json");
+    let s_stop = w_stop.session(Harness::Antigravity, CC_ID);
+    assert_eq!(s_stop.start_source, Some(StartSource::Unknown));
+    assert_eq!(s_stop.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(s_stop.transcript_path.as_deref(), Some(AGY_TRANSCRIPT));
+
+    // 3. Pre-existing DB session row with NULL start_cwd and NULL transcript_path gets backfilled.
+    let w_pre = World::new();
+    write(&w_pre.store, |tx| {
+        tx.insert_session(
+            Harness::Antigravity,
+            CC_ID,
+            StartSource::Unknown,
+            "2026-11-14T08:00:00.000Z",
+        )
+    })
+    .unwrap();
+    let before = w_pre.session(Harness::Antigravity, CC_ID);
+    assert_eq!((before.start_cwd, before.transcript_path), (None, None));
+    w_pre.fixture(Harness::Antigravity, "stop", "antigravity/Stop.json");
+    let after = w_pre.session(Harness::Antigravity, CC_ID);
+    assert_eq!(after.start_source, Some(StartSource::Unknown));
+    assert_eq!(after.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(after.transcript_path.as_deref(), Some(AGY_TRANSCRIPT));
+
+    // 4. Existing non-null start_cwd, transcript_path, start_source, and harness_pid are NEVER overwritten.
+    let w_keep = World::new().under_claude();
+    let start_payload = serde_json::json!({
+        "session_id": CC_ID,
+        "source": "startup",
+        "cwd": "/w/original",
+        "transcript_path": "/t/original.jsonl",
+        "hook_event_name": "SessionStart",
+    });
+    w_keep.hook(
+        Harness::ClaudeCode,
+        "session-start",
+        start_payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    let tool_payload = serde_json::json!({
+        "session_id": CC_ID,
+        "cwd": "/w/later",
+        "transcript_path": "/t/later.jsonl",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "true"},
+        "tool_response": {"stdout": ""},
+    });
+    w_keep.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        tool_payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    let kept = w_keep.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(kept.start_source, Some(StartSource::Startup));
+    assert_eq!(kept.start_cwd.as_deref(), Some("/w/original"));
+    assert_eq!(kept.transcript_path.as_deref(), Some("/t/original.jsonl"));
+    assert_eq!(kept.harness_pid, Some(21008));
+    assert_eq!(kept.harness_pid_started.as_deref(), Some(STARTED));
+
+    // 5. Backfilling transcript_path on a session with an existing harness_pid preserves harness_pid.
+    let w_pid = World::new().under_claude();
+    let start_no_transcript = serde_json::json!({
+        "session_id": CC_ID,
+        "source": "startup",
+        "cwd": "/w/original",
+        "hook_event_name": "SessionStart",
+    });
+    w_pid.hook(
+        Harness::ClaudeCode,
+        "session-start",
+        start_no_transcript.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(
+        w_pid.session(Harness::ClaudeCode, CC_ID).transcript_path,
+        None
+    );
+    w_pid.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        tool_payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    let with_pid = w_pid.session(Harness::ClaudeCode, CC_ID);
+    assert_eq!(with_pid.start_cwd.as_deref(), Some("/w/original"));
+    assert_eq!(with_pid.transcript_path.as_deref(), Some("/t/later.jsonl"));
+    assert_eq!(with_pid.harness_pid, Some(21008));
+    assert_eq!(with_pid.harness_pid_started.as_deref(), Some(STARTED));
+
+    // 6. Claude Code subagent PostToolUse carries the parent's transcript_path, never the child's.
+    let w_cc_sub = World::new();
+    w_cc_sub.fixture(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        "claude-code/PostToolUse.bash-ls.json",
+    );
+    let cc_parent = w_cc_sub.session(Harness::ClaudeCode, CC_ID);
+    let cc_child = w_cc_sub.session(Harness::ClaudeCode, CC_AGENT);
+    assert_eq!(
+        cc_parent.transcript_path.as_deref(),
+        Some(
+            "/Users/USER/.claude/projects/-Users-USER-src-demo/00000000-0000-4000-8000-000000000001.jsonl"
+        )
+    );
+    assert_eq!(
+        cc_child.transcript_path, None,
+        "Claude Code parent transcript must not be backfilled onto child"
+    );
+}
+
+#[test]
+fn antigravity_promoted_subagent_keeps_subagent_source_when_backfilling_cwd() {
+    let w = World::new();
+    // 1. Child first seen via Stop without rootConversationId and without cwd:
+    //    stored with StartSource::Unknown and start_cwd = None.
+    let cold_child = serde_json::json!({
+        "conversationId": "00000000-0000-4000-8000-000000000099",
+        "hookEventName": "Stop",
+    });
+    let r1 = w.hook(
+        Harness::Antigravity,
+        "stop",
+        cold_child.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r1.outcome, HookOutcome::Ok);
+    let before = w.session(Harness::Antigravity, "00000000-0000-4000-8000-000000000099");
+    assert_eq!(before.start_source, Some(StartSource::Unknown));
+    assert_eq!(before.start_cwd, None);
+
+    // 2. Later Stop supplies rootConversationId and cwd: spawned() promotes
+    //    Unknown -> Subagent and backfill_session_meta must keep Subagent.
+    let promoted = serde_json::json!({
+        "conversationId": "00000000-0000-4000-8000-000000000099",
+        "rootConversationId": "00000000-0000-4000-8000-000000000001",
+        "hookEventName": "Stop",
+        "cwd": DEMO,
+    });
+    let r2 = w.hook(
+        Harness::Antigravity,
+        "stop",
+        promoted.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r2.outcome, HookOutcome::Ok);
+    let after = w.session(Harness::Antigravity, "00000000-0000-4000-8000-000000000099");
+    assert_eq!(
+        after.start_source,
+        Some(StartSource::Subagent),
+        "backfilling start_cwd must not revert promoted Subagent back to Unknown"
+    );
+    assert_eq!(after.start_cwd.as_deref(), Some(DEMO));
+}
+
 // ---- P18: /clear continuation links beyond Claude Code ---------------------
 
 impl World {
