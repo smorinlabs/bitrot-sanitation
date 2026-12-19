@@ -63,53 +63,12 @@ fn pre_tool_codex(v: &Value) -> Result<EventKind, IgnoreReason> {
                 Ok(EventKind::PreToolTargets { targets })
             }
         }
-        "mcp__codex_apps__github_update_pull_request" => {
-            let is_close =
-                str_at(v, "/tool_input/state").is_some_and(|s| s.eq_ignore_ascii_case("closed"));
-            if !is_close {
-                return Err(IgnoreReason::UntrackedTool(name));
-            }
-            let owner = str_at(v, "/tool_input/owner");
-            let repo_name = str_at(v, "/tool_input/repo");
-            let number = v
-                .pointer("/tool_input/pull_number")
-                .or_else(|| v.pointer("/tool_input/pullNumber"))
-                .or_else(|| v.pointer("/tool_input/number"))
-                .and_then(|n| {
-                    n.as_u64()
-                        .or_else(|| n.as_str().and_then(|s| s.parse::<u64>().ok()))
-                });
-            let (url, repo) = match (
-                str_at(v, "/tool_input/url").and_then(|u| crate::types::canonical_pr_url(u).ok()),
-                owner,
-                repo_name,
-                number,
-            ) {
-                (Some(u), _, _, _) => (Some(u), None),
-                (None, Some(o), Some(r), Some(n)) if !o.is_empty() && !r.is_empty() && n > 0 => {
-                    let slug = format!("{o}/{r}").to_ascii_lowercase();
-                    (
-                        Some(format!("https://github.com/{slug}/pull/{n}")),
-                        Some(slug),
-                    )
-                }
-                (None, Some(o), Some(r), _) if !o.is_empty() && !r.is_empty() => {
-                    (None, Some(format!("{o}/{r}").to_ascii_lowercase()))
-                }
-                _ => (None, None),
-            };
-            if url.is_none() && number.is_none() {
-                return Err(IgnoreReason::UntrackedTool(name));
-            }
-            Ok(EventKind::PreToolTargets {
-                targets: vec![PreToolTarget::McpPrClose {
-                    url,
-                    number,
-                    repo,
-                    cwd,
-                }],
-            })
-        }
+        "mcp__codex_apps__github_update_pull_request" => match parse_mcp_pr_close_target(v, cwd) {
+            Some(target) => Ok(EventKind::PreToolTargets {
+                targets: vec![target],
+            }),
+            None => Err(IgnoreReason::UntrackedTool(name)),
+        },
         _ => Err(IgnoreReason::UntrackedTool(name)),
     }
 }
@@ -142,6 +101,7 @@ fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotEr
                 command,
                 cwd,
                 failed: failed || exit.is_some_and(|e| e != 0),
+                exit_known: failed || exit.is_some(),
                 output,
             }))
         }
@@ -150,17 +110,28 @@ fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotEr
                 return Ok(Err(IgnoreReason::FailedFileWrite));
             }
             let mut added: Vec<String> = Vec::new();
+            let mut deleted: Vec<String> = Vec::new();
             if let Some(patch) = patch_text(v) {
                 for p in patch_headers(patch, "*** Add File:") {
                     if !added.iter().any(|x| x == p) {
                         added.push(p.to_owned());
                     }
                 }
+                for p in patch_headers(patch, "*** Delete File:") {
+                    if !deleted.iter().any(|x| x == p) {
+                        deleted.push(p.to_owned());
+                    }
+                }
             }
             if let Some(resp_str) = response.and_then(Value::as_str) {
-                for p in parse_apply_patch_response_added(resp_str) {
+                for p in parse_apply_patch_response_status(resp_str, "A ") {
                     if !added.iter().any(|x| x == p) {
                         added.push(p.to_owned());
+                    }
+                }
+                for p in parse_apply_patch_response_status(resp_str, "D ") {
+                    if !deleted.iter().any(|x| x == p) {
+                        deleted.push(p.to_owned());
                     }
                 }
             }
@@ -168,10 +139,22 @@ fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotEr
                 .into_iter()
                 .map(|p| json::write_path(&p, cwd.as_deref()))
                 .collect();
-            if writes.is_empty() {
-                Ok(Err(IgnoreReason::UntrackedTool(name)))
-            } else {
-                Ok(Ok(ToolUse::FileWrites { writes }))
+            let deletes: Vec<PreToolTarget> = deleted
+                .into_iter()
+                .filter_map(|raw| resolve_patch_path(&raw, cwd.as_deref()))
+                .map(|path| PreToolTarget::PatchDelete {
+                    path,
+                    cwd: cwd.clone(),
+                })
+                .collect();
+            match (writes.is_empty(), deletes.is_empty()) {
+                (true, true) => Ok(Err(IgnoreReason::UntrackedTool(name))),
+                (false, true) => Ok(Ok(ToolUse::FileWrites { writes })),
+                (true, false) => Ok(Ok(ToolUse::CloseTargets {
+                    targets: deletes,
+                    output: response.and_then(Value::as_str).map(str::to_owned),
+                })),
+                (false, false) => Ok(Ok(ToolUse::Patch { writes, deletes })),
             }
         }
         "mcp__codex_apps__github_create_pull_request" => {
@@ -183,6 +166,22 @@ fn tool(v: &Value, failed: bool) -> Result<Result<ToolUse, IgnoreReason>, BrotEr
             } else {
                 Ok(Err(IgnoreReason::UntrackedTool(name)))
             }
+        }
+        "mcp__codex_apps__github_update_pull_request" => {
+            if failed {
+                return Ok(Err(IgnoreReason::UntrackedTool(name)));
+            }
+            let Some(target) = parse_mcp_pr_close_target(v, cwd) else {
+                return Ok(Err(IgnoreReason::UntrackedTool(name)));
+            };
+            let output = response.map(|r| match r {
+                Value::String(s) => s.clone(),
+                _ => r.to_string(),
+            });
+            Ok(Ok(ToolUse::CloseTargets {
+                targets: vec![target],
+                output,
+            }))
         }
         _ => Ok(Err(IgnoreReason::UntrackedTool(name))),
     }
@@ -219,7 +218,57 @@ fn patch_headers<'a>(patch: &'a str, prefix: &str) -> Vec<&'a str> {
         .collect()
 }
 
-fn parse_apply_patch_response_added(resp: &str) -> Vec<&str> {
+fn parse_mcp_pr_close_target(v: &Value, cwd: Option<PathBuf>) -> Option<PreToolTarget> {
+    let is_close = str_at(v, "/tool_input/state").is_some_and(|s| s.eq_ignore_ascii_case("closed"));
+    if !is_close {
+        return None;
+    }
+    let full_name_pair = str_at(v, "/tool_input/repository_full_name")
+        .or_else(|| str_at(v, "/tool_input/repository"))
+        .and_then(|s| s.split_once('/'))
+        .filter(|(o, r)| !o.is_empty() && !r.is_empty() && !r.contains('/'));
+    let owner = str_at(v, "/tool_input/owner").or_else(|| full_name_pair.map(|(o, _)| o));
+    let repo_name = str_at(v, "/tool_input/repo").or_else(|| full_name_pair.map(|(_, r)| r));
+    let number = v
+        .pointer("/tool_input/pr_number")
+        .or_else(|| v.pointer("/tool_input/pull_number"))
+        .or_else(|| v.pointer("/tool_input/pullNumber"))
+        .or_else(|| v.pointer("/tool_input/number"))
+        .and_then(|n| {
+            n.as_u64()
+                .or_else(|| n.as_str().and_then(|s| s.parse::<u64>().ok()))
+        });
+    let (url, repo) = match (
+        str_at(v, "/tool_input/url").and_then(|u| crate::types::canonical_pr_url(u).ok()),
+        owner,
+        repo_name,
+        number,
+    ) {
+        (Some(u), _, _, _) => (Some(u), None),
+        (None, Some(o), Some(r), Some(n)) if !o.is_empty() && !r.is_empty() && n > 0 => {
+            let slug = format!("{o}/{r}").to_ascii_lowercase();
+            (
+                Some(format!("https://github.com/{slug}/pull/{n}")),
+                Some(slug),
+            )
+        }
+        (None, Some(o), Some(r), _) if !o.is_empty() && !r.is_empty() => {
+            (None, Some(format!("{o}/{r}").to_ascii_lowercase()))
+        }
+        _ => (None, None),
+    };
+    if url.is_none() && number.is_none() {
+        return None;
+    }
+    Some(PreToolTarget::McpPrClose {
+        url,
+        number,
+        repo,
+        cwd,
+    })
+}
+
+fn parse_apply_patch_response_status<'a>(resp: &'a str, prefix: &str) -> Vec<&'a str> {
     let mut in_list = false;
     let mut out = Vec::new();
     for line in resp.lines() {
@@ -228,7 +277,7 @@ fn parse_apply_patch_response_added(resp: &str) -> Vec<&str> {
             in_list = true;
             continue;
         }
-        if in_list && let Some(path) = trimmed.strip_prefix("A ") {
+        if in_list && let Some(path) = trimmed.strip_prefix(prefix) {
             let p = path.trim();
             if !p.is_empty() {
                 out.push(p);
@@ -264,17 +313,20 @@ fn extract_mcp_pr_url(response: Option<&Value>, payload: &Value) -> Option<Strin
                 return Some(u.to_owned());
             }
         }
-        // Fallback: owner + repo + number from response or input.
+        // Fallback: owner + repo (or repository_full_name) + number from response or input.
         let number = val
             .get("number")
             .or_else(|| val.pointer("/pull_request/number"))
             .and_then(Value::as_u64);
+        let full_pair = str_at(payload, "/tool_input/repository_full_name")
+            .or_else(|| str_at(payload, "/tool_input/repository"))
+            .and_then(|s| s.split_once('/'))
+            .filter(|(o, r)| !o.is_empty() && !r.is_empty() && !r.contains('/'));
+        let owner = str_at(payload, "/tool_input/owner").or_else(|| full_pair.map(|(o, _)| o));
+        let repo = str_at(payload, "/tool_input/repo").or_else(|| full_pair.map(|(_, r)| r));
         if let Some(n) = number
             && n > 0
-            && let (Some(o), Some(r)) = (
-                str_at(payload, "/tool_input/owner"),
-                str_at(payload, "/tool_input/repo"),
-            )
+            && let (Some(o), Some(r)) = (owner, repo)
             && !o.is_empty()
             && !r.is_empty()
         {
@@ -296,4 +348,64 @@ fn extract_mcp_pr_url(response: Option<&Value>, payload: &Value) -> Option<Strin
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_pr_update_supports_real_codex_connector_and_legacy_schemas() {
+        let real_payload = serde_json::json!({
+            "session_id": "cx-1",
+            "cwd": "/tmp",
+            "tool_name": "mcp__codex_apps__github_update_pull_request",
+            "tool_input": {
+                "repository_full_name": "acme/ops-tools",
+                "pr_number": 91,
+                "state": "closed"
+            },
+            "tool_response": "{\"state\":\"closed\"}"
+        });
+        let post = parse("post-tool-use", real_payload.to_string().as_bytes()).unwrap();
+        match post {
+            Parsed::Event(ev) => match ev.kind {
+                EventKind::ToolUsed {
+                    tool: ToolUse::CloseTargets { targets, .. },
+                } => {
+                    assert_eq!(targets.len(), 1);
+                    match &targets[0] {
+                        PreToolTarget::McpPrClose {
+                            url, number, repo, ..
+                        } => {
+                            assert_eq!(
+                                url.as_deref(),
+                                Some("https://github.com/acme/ops-tools/pull/91")
+                            );
+                            assert_eq!(*number, Some(91));
+                            assert_eq!(repo.as_deref(), Some("acme/ops-tools"));
+                        }
+                        other => panic!("unexpected target: {other:?}"),
+                    }
+                }
+                other => panic!("expected CloseTargets, got {other:?}"),
+            },
+            other => panic!("expected Parsed::Event, got {other:?}"),
+        }
+
+        let pre = parse("pre-tool", real_payload.to_string().as_bytes()).unwrap();
+        assert!(matches!(
+            pre,
+            Parsed::Event(ref ev)
+                if matches!(
+                    &ev.kind,
+                    EventKind::PreToolTargets { targets }
+                        if matches!(
+                            targets.as_slice(),
+                            [PreToolTarget::McpPrClose { url: Some(u), .. }]
+                                if u == "https://github.com/acme/ops-tools/pull/91"
+                        )
+                )
+        ));
+    }
 }

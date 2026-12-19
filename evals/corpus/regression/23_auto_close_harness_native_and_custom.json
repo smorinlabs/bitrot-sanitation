@@ -1,0 +1,478 @@
+{
+  "schema_version": 2,
+  "id": "reg-23-auto-close-harness-native-and-custom",
+  "title": "Harness-native auto-close (`X106` `ExitWorktree`, `X205` Codex MCP PR close, `X305` Codex `apply_patch` delete) and `[[close.custom-rules]]` (`UX101`–`UX102`)",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-b",
+    "origin_harness": "codex",
+    "evidence_kind": "auto-close-capture",
+    "summary": "Proves harness-specific PostToolUse auto-close rules (`X106`, `X205`, `X305`) plus user-defined `[[close.custom-rules]]` (`UX101` custom Lima VM delete, `UX102` recursive rimraf), per-code overrides, and independence from `recognize.enabled = false`."
+  },
+  "capabilities": [
+    "CAP-CLOSE-HARNESS-WORKTREE-REMOVE",
+    "CAP-CLOSE-MCP-PR-CLOSE",
+    "CAP-CLOSE-PATCH-DELETE",
+    "CAP-CUSTOM-CLOSE-RULES"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off",
+    "clean_policy": "auto",
+    "close_enabled": true,
+    "recognize_custom_rules": [
+      {
+        "name": "limactl-create",
+        "code": "UC102",
+        "argv-prefix": [
+          "limactl",
+          "create"
+        ],
+        "action": "on",
+        "object-type": "custom",
+        "subtype": "lima-vm",
+        "locator-from": "flag:--name"
+      }
+    ],
+    "close_custom_rules": [
+      {
+        "name": "limactl-delete",
+        "code": "UX101",
+        "argv-prefix": [
+          "limactl",
+          "delete"
+        ],
+        "exclude-any-flag": [
+          "--dry-run"
+        ],
+        "action": "on",
+        "object-type": "custom",
+        "subtype": "lima-vm",
+        "locator-from": "last-arg"
+      },
+      {
+        "name": "rimraf",
+        "code": "UX102",
+        "argv-prefix": [
+          "rimraf"
+        ],
+        "action": "on",
+        "object-type": "directory",
+        "locator-from": "last-arg",
+        "recursive": true
+      }
+    ]
+  },
+  "world": {
+    "repo_name": "acme/ops-tools",
+    "remote_url": "https://github.com/acme/ops-tools.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2a-claude-enter-worktree",
+      "kind": "enter-worktree",
+      "only_harnesses": [
+        "claude-code"
+      ],
+      "worktree_path": "{{SCRATCH}}/claude-close-wt",
+      "worktree_branch": "worktree-claude-close",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/claude-close-wt",
+          "branch": "worktree-claude-close",
+          "start_point": "main"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "worktree",
+            "rule": "harness-worktree",
+            "match": "claude-close-wt"
+          },
+          {
+            "type": "branch",
+            "rule": "harness-worktree",
+            "match": "refs/heads/worktree-claude-close"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s2b-claude-post-exit-worktree-keep-ignored",
+      "kind": "post-exit-worktree",
+      "only_harnesses": [
+        "claude-code"
+      ],
+      "action": "keep",
+      "worktree_path": "{{SCRATCH}}/claude-close-wt",
+      "cwd": "{{REPO}}",
+      "expect": {
+        "hook_outcome": "ignored",
+        "objects_still_status": {
+          "@obj:worktree:claude-close-wt": "active"
+        }
+      }
+    },
+    {
+      "id": "s2c-claude-post-exit-worktree-remove-closes",
+      "kind": "post-exit-worktree",
+      "only_harnesses": [
+        "claude-code"
+      ],
+      "action": "remove",
+      "worktree_path": "{{SCRATCH}}/claude-close-wt",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "remove-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/claude-close-wt"
+        }
+      ],
+      "verifies": [
+        "CAP-CLOSE-HARNESS-WORKTREE-REMOVE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_closed": [
+          {
+            "spec": "@obj:worktree:claude-close-wt",
+            "rule_code": "X106",
+            "verified": "verified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s3a-codex-mcp-pr-create",
+      "kind": "mcp-pr-create",
+      "only_harnesses": [
+        "codex"
+      ],
+      "owner": "acme",
+      "repo": "ops-tools",
+      "number": 91,
+      "url": "https://github.com/acme/ops-tools/pull/91",
+      "cwd": "{{REPO}}",
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "pr",
+            "rule": "mcp-pr-create",
+            "match": "acme/ops-tools/pull/91"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s3b-codex-post-mcp-pr-close-error-guarded",
+      "kind": "post-mcp-pr-close",
+      "only_harnesses": [
+        "codex"
+      ],
+      "owner": "acme",
+      "repo": "ops-tools",
+      "number": 91,
+      "state": "closed",
+      "cwd": "{{REPO}}",
+      "tool_response": {
+        "isError": true,
+        "message": "permission denied"
+      },
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_still_status": {
+          "@obj:pr:pull/91": "active"
+        }
+      }
+    },
+    {
+      "id": "s3c-codex-post-mcp-pr-close-closes",
+      "kind": "post-mcp-pr-close",
+      "only_harnesses": [
+        "codex"
+      ],
+      "owner": "acme",
+      "repo": "ops-tools",
+      "number": 91,
+      "state": "closed",
+      "cwd": "{{REPO}}",
+      "verifies": [
+        "CAP-CLOSE-MCP-PR-CLOSE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_closed": [
+          {
+            "spec": "@obj:pr:pull/91",
+            "rule_code": "X205",
+            "verified": "unverified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s4a-codex-add-patch-file",
+      "kind": "file-write",
+      "only_harnesses": [
+        "codex"
+      ],
+      "path": "{{OUTSIDE}}/codex-remove.md",
+      "cwd": "{{REPO}}",
+      "change": "created",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/codex-remove.md",
+          "content": "remove me\n"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "file",
+            "rule": "file-write",
+            "match": "codex-remove.md"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s4b-codex-post-patch-delete-closes",
+      "kind": "post-patch-delete",
+      "only_harnesses": [
+        "codex"
+      ],
+      "path": "{{OUTSIDE}}/codex-remove.md",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "remove-path",
+          "path": "{{OUTSIDE}}/codex-remove.md"
+        }
+      ],
+      "verifies": [
+        "CAP-CLOSE-PATCH-DELETE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_closed": [
+          {
+            "spec": "@obj:file:codex-remove.md",
+            "rule_code": "X305",
+            "verified": "verified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s5a-custom-capture-lima",
+      "kind": "shell",
+      "command": "limactl create --name sandbox-close ubuntu",
+      "cwd": "{{REPO}}",
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "custom",
+            "rule": "custom.limactl-create",
+            "match": "custom:lima-vm/sandbox-close"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s5b-custom-close-lima-dry-run-excluded",
+      "kind": "shell",
+      "command": "limactl delete --dry-run sandbox-close",
+      "cwd": "{{REPO}}",
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [],
+        "objects_still_status": {
+          "@obj:custom:sandbox-close": "active"
+        }
+      }
+    },
+    {
+      "id": "s5c-custom-close-lima-runs-even-with-recognize-disabled",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "off",
+        "recognize_enabled": false,
+        "close_enabled": true,
+        "close_custom_rules": [
+          {
+            "name": "limactl-delete",
+            "code": "UX101",
+            "argv-prefix": [
+              "limactl",
+              "delete"
+            ],
+            "exclude-any-flag": [
+              "--dry-run"
+            ],
+            "action": "on",
+            "object-type": "custom",
+            "subtype": "lima-vm",
+            "locator-from": "last-arg"
+          }
+        ]
+      },
+      "command": "limactl delete sandbox-close",
+      "cwd": "{{REPO}}",
+      "verifies": [
+        "CAP-CUSTOM-CLOSE-RULES"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "custom.limactl-delete"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:custom:sandbox-close",
+            "rule_code": "UX101",
+            "verified": "unverified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s6a-register-rimraf-dirs",
+      "kind": "brot-cli",
+      "fixture_ops": [
+        {
+          "op": "create-dir",
+          "path": "{{OUTSIDE}}/rimraf-dir"
+        },
+        {
+          "op": "create-dir",
+          "path": "{{OUTSIDE}}/rimraf-off-dir"
+        }
+      ],
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "directory",
+        "{{OUTSIDE}}/rimraf-dir"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s6b-register-rimraf-off-dir",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "directory",
+        "{{OUTSIDE}}/rimraf-off-dir"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s6c-custom-close-rimraf-dir",
+      "kind": "shell",
+      "command": "rimraf {{OUTSIDE}}/rimraf-dir",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "remove-path",
+          "path": "{{OUTSIDE}}/rimraf-dir"
+        }
+      ],
+      "verifies": [
+        "CAP-CUSTOM-CLOSE-RULES"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "custom.rimraf"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:directory:rimraf-dir",
+            "rule_code": "UX102",
+            "verified": "verified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s6d-custom-close-override-off-by-code",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "off",
+        "close_enabled": true,
+        "close_custom_rules": [
+          {
+            "name": "rimraf",
+            "code": "UX102",
+            "argv-prefix": [
+              "rimraf"
+            ],
+            "action": "on",
+            "object-type": "directory",
+            "locator-from": "last-arg",
+            "recursive": true
+          }
+        ],
+        "close_rules": {
+          "UX102": "off"
+        }
+      },
+      "command": "rimraf {{OUTSIDE}}/rimraf-off-dir",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "remove-path",
+          "path": "{{OUTSIDE}}/rimraf-off-dir"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_still_status": {
+          "@obj:directory:rimraf-off-dir": "active"
+        }
+      }
+    }
+  ],
+  "level2_handoff": false
+}

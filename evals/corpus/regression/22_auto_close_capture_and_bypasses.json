@@ -1,0 +1,885 @@
+{
+  "schema_version": 2,
+  "id": "reg-22-auto-close-capture-and-bypasses",
+  "title": "Post-tool auto-close capture (`X101`–`X105`, `X201`–`X204`, `X301`–`X304`), local verification, Codex error guard, kill switch, and bypass eval telemetry",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "claude-code",
+    "evidence_kind": "auto-close-capture",
+    "summary": "Non-blocking tracking mode (`guard.mode = off`, `close.enabled = true`): auto-closing tracked worktrees, local/remote branches, PRs, and files across all five harnesses with local verification, zero-network unverified remote closes, bypass eval telemetry (`keep`/`blocked`), and `--bypassed` / `--unverified-close` queries."
+  },
+  "capabilities": [
+    "CAP-CLOSE-WORKTREE-REMOVE",
+    "CAP-CLOSE-BRANCH-DELETE",
+    "CAP-CLOSE-WORKTREE-PRUNE",
+    "CAP-CLOSE-PUSH-DELETE",
+    "CAP-CLOSE-GIT-UPDATE-REF-DELETE",
+    "CAP-CLOSE-PR-CLOSE",
+    "CAP-CLOSE-PR-MERGE",
+    "CAP-CLOSE-API-DELETE-REF",
+    "CAP-CLOSE-GH-API-PR-CLOSE",
+    "CAP-CLOSE-RM",
+    "CAP-CLOSE-TRASH",
+    "CAP-CLOSE-FIND-DELETE",
+    "CAP-CLOSE-SCRIPT-DELETE",
+    "CAP-CLOSE-BYPASS-EVAL"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off",
+    "clean_policy": "auto",
+    "close_enabled": true
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-create-wt-and-branch",
+      "kind": "shell",
+      "command": "git worktree add -b feat/wt-close {{SCRATCH}}/wt-close main",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/wt-close",
+          "branch": "feat/wt-close",
+          "start_point": "main"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "worktree",
+            "rule": "git-worktree-add",
+            "match": "wt-close"
+          },
+          {
+            "type": "branch",
+            "rule": "git-worktree-add-branch",
+            "match": "refs/heads/feat/wt-close"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s3-close-worktree-remove",
+      "kind": "shell",
+      "command": "git worktree remove {{SCRATCH}}/wt-close",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "remove-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/wt-close"
+        }
+      ],
+      "verifies": [
+        "CAP-CLOSE-WORKTREE-REMOVE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "git-worktree-remove"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:worktree:wt-close",
+            "rule_code": "X101",
+            "verified": "verified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s4-close-branch-delete",
+      "kind": "shell",
+      "command": "git branch -D feat/wt-close",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "delete-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/wt-close"
+        }
+      ],
+      "verifies": [
+        "CAP-CLOSE-BRANCH-DELETE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "git-branch-delete"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:branch:refs/heads/feat/wt-close",
+            "rule_code": "X102",
+            "verified": "verified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s5-create-prune-wt",
+      "kind": "shell",
+      "command": "git worktree add --detach {{SCRATCH}}/wt-prune main",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/wt-prune",
+          "detach": true,
+          "start_point": "main"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "worktree",
+            "rule": "git-worktree-add",
+            "match": "wt-prune"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s6-close-worktree-prune",
+      "kind": "shell",
+      "command": "git worktree prune",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "remove-path",
+          "path": "{{SCRATCH}}/wt-prune"
+        },
+        {
+          "op": "prune-worktree",
+          "repo": "{{REPO}}"
+        }
+      ],
+      "verifies": [
+        "CAP-CLOSE-WORKTREE-PRUNE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "git-worktree-prune"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:worktree:wt-prune",
+            "rule_code": "X103",
+            "verified": "verified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s7-create-update-ref-branch",
+      "kind": "shell",
+      "command": "git branch feat/ref-del",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/ref-del"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "branch",
+            "rule": "git-branch",
+            "match": "refs/heads/feat/ref-del"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s8-close-update-ref-delete",
+      "kind": "shell",
+      "command": "git update-ref -d refs/heads/feat/ref-del",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "delete-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/ref-del"
+        }
+      ],
+      "verifies": [
+        "CAP-CLOSE-GIT-UPDATE-REF-DELETE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "git-update-ref-delete"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:branch:refs/heads/feat/ref-del",
+            "rule_code": "X105",
+            "verified": "verified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s9a-register-remote-push-branch",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "branch",
+        "feat/push-del",
+        "--remote",
+        "origin"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s9b-register-remote-api-branch",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "branch",
+        "feat/api-del",
+        "--remote",
+        "origin"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s10-close-git-push-delete",
+      "kind": "shell",
+      "command": "git push origin --delete feat/push-del",
+      "cwd": "{{REPO}}",
+      "verifies": [
+        "CAP-CLOSE-PUSH-DELETE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "git-push-delete"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:branch:refs/heads/feat/push-del@origin=",
+            "rule_code": "X104",
+            "verified": "unverified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s11-close-gh-api-delete-ref",
+      "kind": "shell",
+      "command": "gh api -X DELETE repos/acme/web-app/git/refs/heads/feat/api-del",
+      "cwd": "{{REPO}}",
+      "verifies": [
+        "CAP-CLOSE-API-DELETE-REF"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "gh-api-delete-ref"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:branch:refs/heads/feat/api-del@origin=",
+            "rule_code": "X203",
+            "verified": "unverified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s12a-register-pr-71",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "pr",
+        "https://github.com/acme/web-app/pull/71"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s12b-register-pr-72",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "pr",
+        "https://github.com/acme/web-app/pull/72"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s12c-register-pr-73",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "pr",
+        "https://github.com/acme/web-app/pull/73"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s12d-register-pr-74",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "pr",
+        "https://github.com/acme/web-app/pull/74"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s12e-register-pr-75",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "pr",
+        "https://github.com/acme/web-app/pull/75"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s13-close-gh-pr-close",
+      "kind": "shell",
+      "command": "gh pr close 71 -R acme/web-app",
+      "cwd": "{{REPO}}",
+      "verifies": [
+        "CAP-CLOSE-PR-CLOSE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "gh-pr-close"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:pr:pull/71",
+            "rule_code": "X201",
+            "verified": "unverified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s14-close-gh-pr-merge-plain",
+      "kind": "shell",
+      "command": "gh pr merge 72 --squash -R acme/web-app",
+      "cwd": "{{REPO}}",
+      "verifies": [
+        "CAP-CLOSE-PR-MERGE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "gh-pr-merge"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:pr:pull/72",
+            "rule_code": "X202",
+            "verified": "unverified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s14b-gh-pr-merge-auto-not-closed",
+      "kind": "shell",
+      "command": "gh pr merge 73 --auto --squash -R acme/web-app",
+      "cwd": "{{REPO}}",
+      "verifies": [
+        "CAP-CLOSE-BYPASS-EVAL"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [],
+        "objects_still_status": {
+          "@obj:pr:pull/73": "active"
+        }
+      }
+    },
+    {
+      "id": "s15-close-gh-api-pr-close",
+      "kind": "shell",
+      "command": "gh api -X PATCH repos/acme/web-app/pulls/74 -f state=closed",
+      "cwd": "{{REPO}}",
+      "verifies": [
+        "CAP-CLOSE-GH-API-PR-CLOSE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "gh-api-pr-close"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:pr:pull/74",
+            "rule_code": "X204",
+            "verified": "unverified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s15b-codex-remote-error-not-closed",
+      "kind": "shell",
+      "only_harnesses": [
+        "codex"
+      ],
+      "command": "gh pr close 75 -R acme/web-app",
+      "cwd": "{{REPO}}",
+      "codex_plain_response": "error: pull request #75 could not be closed (HTTP 403)\n",
+      "verifies": [
+        "CAP-CLOSE-BYPASS-EVAL"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_still_status": {
+          "@obj:pr:pull/75": "active"
+        }
+      }
+    },
+    {
+      "id": "s16a-register-rm-file",
+      "kind": "brot-cli",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/rm-me.txt",
+          "content": "keep note\n"
+        }
+      ],
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "file",
+        "{{OUTSIDE}}/rm-me.txt"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s16b-register-trash-file",
+      "kind": "brot-cli",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/trash-me.txt",
+          "content": "blocked note\n"
+        }
+      ],
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "file",
+        "{{OUTSIDE}}/trash-me.txt"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s16c-register-find-dead-file",
+      "kind": "brot-cli",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/find-dir/dead.tmp",
+          "content": "temp\n"
+        },
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/find-dir/alive.txt",
+          "content": "keep\n"
+        }
+      ],
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "file",
+        "{{OUTSIDE}}/find-dir/dead.tmp"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s16d-register-find-alive-file",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "file",
+        "{{OUTSIDE}}/find-dir/alive.txt"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s16e-register-script-file",
+      "kind": "brot-cli",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/script-me.txt",
+          "content": "script\n"
+        }
+      ],
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "file",
+        "{{OUTSIDE}}/script-me.txt"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s16f-register-still-here-file",
+      "kind": "brot-cli",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/still-here.txt",
+          "content": "still present\n"
+        }
+      ],
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "file",
+        "{{OUTSIDE}}/still-here.txt"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s17a-mark-keep",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "update",
+        "@obj:file:rm-me.txt",
+        "--status",
+        "keep"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s17b-add-blocker",
+      "kind": "brot-cli",
+      "args": [
+        "blocker",
+        "add",
+        "@obj:file:trash-me.txt",
+        "--text",
+        "Awaiting export before cleanup"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s18-close-rm-bypasses-keep",
+      "kind": "shell",
+      "command": "rm {{OUTSIDE}}/rm-me.txt",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "remove-path",
+          "path": "{{OUTSIDE}}/rm-me.txt"
+        }
+      ],
+      "verifies": [
+        "CAP-CLOSE-RM",
+        "CAP-CLOSE-BYPASS-EVAL"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "rm"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:file:rm-me.txt",
+            "rule_code": "X301",
+            "verified": "verified",
+            "prior_status": "keep",
+            "bypass": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "s19-close-trash-bypasses-blocked",
+      "kind": "shell",
+      "command": "trash {{OUTSIDE}}/trash-me.txt",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "remove-path",
+          "path": "{{OUTSIDE}}/trash-me.txt"
+        }
+      ],
+      "verifies": [
+        "CAP-CLOSE-TRASH",
+        "CAP-CLOSE-BYPASS-EVAL"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "trash"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:file:trash-me.txt",
+            "rule_code": "X302",
+            "verified": "verified",
+            "prior_status": "blocked",
+            "bypass": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "s20-close-find-delete-selective",
+      "kind": "shell",
+      "command": "find {{OUTSIDE}}/find-dir -name '*.tmp' -delete",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "remove-path",
+          "path": "{{OUTSIDE}}/find-dir/dead.tmp"
+        }
+      ],
+      "verifies": [
+        "CAP-CLOSE-FIND-DELETE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "find-delete"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:file:dead.tmp",
+            "rule_code": "X303",
+            "verified": "verified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ],
+        "objects_still_status": {
+          "@obj:file:alive.txt": "active"
+        }
+      }
+    },
+    {
+      "id": "s21-close-script-delete",
+      "kind": "shell",
+      "command": "python3 -c \"import os; os.unlink('{{OUTSIDE}}/script-me.txt')\"",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "remove-path",
+          "path": "{{OUTSIDE}}/script-me.txt"
+        }
+      ],
+      "verifies": [
+        "CAP-CLOSE-SCRIPT-DELETE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_close_rules": [
+          "script-delete"
+        ],
+        "objects_closed": [
+          {
+            "spec": "@obj:file:script-me.txt",
+            "rule_code": "X304",
+            "verified": "verified",
+            "prior_status": "active",
+            "bypass": false
+          }
+        ]
+      }
+    },
+    {
+      "id": "s22-local-still-present-not-closed",
+      "kind": "shell",
+      "command": "rm {{OUTSIDE}}/still-here.txt",
+      "cwd": "{{REPO}}",
+      "verifies": [
+        "CAP-CLOSE-BYPASS-EVAL"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_still_status": {
+          "@obj:file:still-here.txt": "active"
+        }
+      }
+    },
+    {
+      "id": "s23-close-disabled-kill-switch",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "off",
+        "close_enabled": false
+      },
+      "command": "rm {{OUTSIDE}}/still-here.txt",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "remove-path",
+          "path": "{{OUTSIDE}}/still-here.txt"
+        }
+      ],
+      "verifies": [
+        "CAP-CLOSE-BYPASS-EVAL"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_still_status": {
+          "@obj:file:still-here.txt": "active"
+        }
+      }
+    },
+    {
+      "id": "s24-cli-list-bypassed",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "list",
+        "--all",
+        "--bypassed",
+        "-o",
+        "json"
+      ],
+      "verifies": [
+        "CAP-CLOSE-BYPASS-EVAL"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "stdout_contains": [
+          "rm-me.txt",
+          "trash-me.txt"
+        ],
+        "stdout_not_contains": [
+          "script-me.txt"
+        ]
+      }
+    },
+    {
+      "id": "s25-cli-list-unverified-close",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "list",
+        "--all",
+        "--unverified-close",
+        "-o",
+        "json"
+      ],
+      "verifies": [
+        "CAP-CLOSE-BYPASS-EVAL"
+      ],
+      "expect": {
+        "exit_code": 0,
+        "stdout_contains": [
+          "pull/71",
+          "pull/72",
+          "feat/push-del"
+        ],
+        "stdout_not_contains": [
+          "script-me.txt"
+        ]
+      }
+    }
+  ],
+  "level2_handoff": false
+}

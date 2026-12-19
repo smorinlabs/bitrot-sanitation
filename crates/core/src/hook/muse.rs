@@ -191,6 +191,7 @@ fn tool(
                     None => cwd.map(Path::to_path_buf),
                 },
                 failed: failed || (!bg_running && exit != Some(0)),
+                exit_known: failed || exit.is_some(),
                 output: result
                     .as_ref()
                     .and_then(|r| str_at(r, "/output"))

@@ -43,6 +43,14 @@ pub(super) fn object_cleaned(r: &dyn StoreRead, reference: Option<&str>) -> Resu
         )));
     };
     Ok(match r.object(id)? {
+        Some(o)
+            if o.status == Status::Cleaned
+                && o.close.verified == Some(crate::model::CloseVerification::Unverified) =>
+        {
+            Tri::Unknown(
+                "target auto-close is unverified; run 'brot reconcile --verify-only'".to_owned(),
+            )
+        }
         Some(o) if o.status == Status::Cleaned => Tri::True,
         Some(_) => Tri::False,
         None => Tri::Unknown(format!("no object {id}")),

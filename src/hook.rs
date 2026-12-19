@@ -257,11 +257,23 @@ fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> 
             .ok()
             .map(|s| etcetera::BaseStrategy::data_dir(&s).join("muse/session-index.db")),
     };
-    let recognize = |cwd: Option<&Path>| -> Result<RecognizeConfig, BrotError> {
-        recognize_config(dirs, cwd).map(|c| c.recognize)
+    type CachedConfig = Option<(Option<PathBuf>, Result<Config, BrotError>)>;
+    let cached_cfg: RefCell<CachedConfig> = RefCell::new(None);
+    let load_cfg = |cwd: Option<&Path>| -> Result<Config, BrotError> {
+        let key = cwd.map(Path::to_path_buf);
+        if let Some((cached_key, cached_res)) = cached_cfg.borrow().as_ref()
+            && *cached_key == key
+        {
+            return cached_res.clone();
+        }
+        let res = recognize_config(dirs, cwd);
+        *cached_cfg.borrow_mut() = Some((key, res.clone()));
+        res
     };
-    let guard_config =
-        |cwd: Option<&Path>| -> Result<Config, BrotError> { recognize_config(dirs, cwd) };
+    let recognize = |cwd: Option<&Path>| -> Result<RecognizeConfig, BrotError> {
+        load_cfg(cwd).map(|c| c.recognize)
+    };
+    let guard_config = |cwd: Option<&Path>| -> Result<Config, BrotError> { load_cfg(cwd) };
     let clean_env = || -> Option<bitrot_sanitation_core::clean::CleanEnv> {
         let d = dirs?;
         let h = home.clone()?;

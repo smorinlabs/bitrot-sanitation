@@ -34,8 +34,8 @@ use std::time::Duration;
 
 use bitrot_sanitation_core::config::{Config, Layer, LayerTable, resolve as resolve_config};
 use bitrot_sanitation_core::recognize::{
-    CommandCall, DeleteCall, DeleteRule, DeleteTarget, recognize_command_with_config,
-    recognize_deletes_with_config,
+    CommandCall, DeleteCall, DeleteRule, DeleteTarget, recognize_closes_with_config,
+    recognize_command_with_config, recognize_deletes_with_config,
 };
 use bitrot_sanitation_core::rules;
 use rusqlite::Connection;
@@ -881,6 +881,24 @@ fn config_from_json(cfg: &Value) -> Config {
         root.insert("recognize".to_owned(), Value::Object(recognize));
     }
 
+    let mut close = serde_json::Map::new();
+    if let Some(b) = cfg.get("close_enabled").and_then(Value::as_bool) {
+        close.insert("enabled".to_owned(), Value::Bool(b));
+    }
+    if let Some(cr) = cfg.get("close_custom_rules").and_then(Value::as_array)
+        && !cr.is_empty()
+    {
+        close.insert("custom-rules".to_owned(), Value::Array(cr.clone()));
+    }
+    if let Some(rm) = cfg.get("close_rules").and_then(Value::as_object)
+        && !rm.is_empty()
+    {
+        close.insert("rules".to_owned(), Value::Object(rm.clone()));
+    }
+    if !close.is_empty() {
+        root.insert("close".to_owned(), Value::Object(close));
+    }
+
     if root.is_empty() {
         return Config::default();
     }
@@ -949,14 +967,27 @@ fn delete_target_summary(t: &DeleteTarget) -> (DeleteRule, String, Option<bool>)
         DeleteTarget::CustomCommand { config_key, .. } => {
             (DeleteRule::Custom, config_key.clone(), None)
         }
+        DeleteTarget::CustomClose {
+            locator, recursive, ..
+        } => (DeleteRule::Custom, locator.clone(), Some(*recursive)),
     }
 }
 
 fn delete_target_rule_key(t: &DeleteTarget) -> String {
     match t {
         DeleteTarget::CustomPath { config_key, .. }
-        | DeleteTarget::CustomCommand { config_key, .. } => config_key.clone(),
+        | DeleteTarget::CustomCommand { config_key, .. }
+        | DeleteTarget::CustomClose { config_key, .. } => config_key.clone(),
         _ => t.rule().as_str().to_owned(),
+    }
+}
+
+fn close_target_rule_key(t: &DeleteTarget) -> String {
+    match t {
+        DeleteTarget::CustomPath { config_key, .. }
+        | DeleteTarget::CustomCommand { config_key, .. }
+        | DeleteTarget::CustomClose { config_key, .. } => config_key.clone(),
+        _ => t.rule().close_config_key().to_owned(),
     }
 }
 
@@ -965,6 +996,7 @@ fn eval_layer_a_pure_recognizer_and_guard_replay() {
     let home = Path::new("/Users/dev");
     let mut checked_create = 0usize;
     let mut checked_delete = 0usize;
+    let mut checked_close = 0usize;
 
     for file in corpus_files() {
         let doc = load_json(&file);
@@ -1115,6 +1147,34 @@ fn eval_layer_a_pure_recognizer_and_guard_replay() {
                 }
                 checked_delete += 1;
             }
+
+            if let Some(want_close) = expect.get("layer_a_close_rules").and_then(Value::as_array) {
+                let cmd = substitute_synthetic(step["command"].as_str().expect("command"));
+                let cwd = step
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(substitute_synthetic);
+                let targets = recognize_closes_with_config(
+                    &DeleteCall {
+                        command: &cmd,
+                        cwd: cwd.as_deref().map(Path::new),
+                        home: Some(home),
+                        git_env: false,
+                    },
+                    &full_cfg,
+                );
+                let got: Vec<String> = targets.iter().map(close_target_rule_key).collect();
+                let want: Vec<String> = want_close
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                assert_eq!(
+                    got, want,
+                    "Layer A close mismatch in {sid}::{step_id}\ncmd: {cmd}"
+                );
+                checked_close += 1;
+            }
         }
     }
 
@@ -1125,6 +1185,10 @@ fn eval_layer_a_pure_recognizer_and_guard_replay() {
     assert!(
         checked_delete >= 15,
         "expected >= 15 Layer A delete checks, got {checked_delete}"
+    );
+    assert!(
+        checked_close >= 10,
+        "expected >= 10 Layer A close checks, got {checked_close}"
     );
 }
 
@@ -1411,6 +1475,29 @@ impl EvalWorld {
         }
         toml.push('\n');
 
+        let close_enabled = cfg
+            .get("close_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        toml.push_str(&format!("[close]\nenabled = {close_enabled}\n"));
+        if let Some(ccustom) = cfg.get("close_custom_rules").and_then(Value::as_array) {
+            for rule in ccustom {
+                toml.push_str("\n[[close.custom-rules]]\n");
+                for (k, v) in rule.as_object().expect("close custom rule object") {
+                    self.write_toml_field(&mut toml, k, v);
+                }
+            }
+        }
+        if let Some(crules) = cfg.get("close_rules").and_then(Value::as_object)
+            && !crules.is_empty()
+        {
+            toml.push_str("\n[close.rules]\n");
+            for (k, v) in crules {
+                toml.push_str(&format!("{k:?} = {:?}\n", v.as_str().expect("str")));
+            }
+        }
+        toml.push('\n');
+
         let rec_enabled = cfg
             .get("recognize_enabled")
             .and_then(Value::as_bool)
@@ -1615,6 +1702,16 @@ impl EvalWorld {
                         fs::remove_file(&path).expect("remove file");
                     }
                 }
+                "remove-worktree" => {
+                    let repo = self.resolve_contained_path(op["repo"].as_str().expect("repo"));
+                    let path = self.resolve_contained_path(op["path"].as_str().expect("path"));
+                    let path_s = path.to_string_lossy().into_owned();
+                    run_git(&repo, &["worktree", "remove", "--force", &path_s]);
+                }
+                "prune-worktree" => {
+                    let repo = self.resolve_contained_path(op["repo"].as_str().expect("repo"));
+                    run_git(&repo, &["worktree", "prune"]);
+                }
                 other => panic!("unsupported typed fixture op: {other}"),
             }
         }
@@ -1719,7 +1816,8 @@ impl EvalWorld {
         assert_eq!(
             new_rows.len(),
             1,
-            "{ctx}: expected exactly 1 new hook_events row after id={before_id}, got {new_rows:?}"
+            "{ctx}: expected exactly 1 new hook_events row after id={before_id}, got {new_rows:?}; hook_log={:?}",
+            self.hook_log()
         );
         assert_eq!(
             new_rows[0],
@@ -1797,6 +1895,33 @@ impl EvalWorld {
                 |r| r.get(0),
             )
             .ok()
+    }
+
+    fn object_close_info(
+        &self,
+        oid: i64,
+    ) -> (String, Option<String>, Option<String>, Option<String>, i64) {
+        self.conn()
+            .query_row(
+                "SELECT status, close_verified, close_rule, close_prior_status, close_bypass \
+                 FROM objects WHERE id = ?1",
+                [oid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .expect("query object close info")
+    }
+
+    fn has_clean_hook_action(&self, oid: i64, rule_code: &str) -> bool {
+        let count: i64 = self
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM action_log \
+                 WHERE object_id = ?1 AND action = 'clean-hook' AND detail LIKE ?2",
+                rusqlite::params![oid, format!("%{rule_code}%")],
+                |r| r.get(0),
+            )
+            .expect("query action_log clean-hook");
+        count > 0
     }
 
     fn links_of_kind(&self, kind: &str) -> Vec<(String, String)> {
@@ -2339,6 +2464,7 @@ struct HarnessScorecard {
     regression_sims: usize,
     holdout_sims: usize,
     captures_verified: usize,
+    closes_verified: usize,
     true_negatives_verified: usize,
     unsupported_verified: usize,
     guards_blocked: usize,
@@ -2825,6 +2951,7 @@ fn run_scenario_on_harness(doc: &Value, harness: &'static str, score: &mut Harne
                     sub_id
                 };
                 verify_added_objects(&ctx, &expect, harness, &added, expected_child, step, score);
+                verify_closed_objects(&w, &ctx, &expect, step, score);
             }
             "file-write" => {
                 if let Some(ops) = step.get("fixture_ops").and_then(Value::as_array) {
@@ -3073,6 +3200,105 @@ fn run_scenario_on_harness(doc: &Value, harness: &'static str, score: &mut Harne
                     score.record_verifies(step, "blocked");
                 }
             }
+            "post-exit-worktree" => {
+                assert_eq!(
+                    harness, "claude-code",
+                    "post-exit-worktree is Claude-specific"
+                );
+                if let Some(ops) = step.get("fixture_ops").and_then(Value::as_array) {
+                    w.apply_fixture_ops(ops);
+                }
+                let action = step["action"].as_str().expect("action");
+                let wt_path = w.substitute(step["worktree_path"].as_str().expect("worktree_path"));
+                let cwd = step
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(|c| w.substitute(c))
+                    .unwrap_or_else(|| w.repo.to_string_lossy().into_owned());
+                let sid_val = w.current_session_id().to_owned();
+                let payload = json!({
+                    "session_id": sid_val,
+                    "hook_event_name": "PostToolUse",
+                    "cwd": cwd,
+                    "tool_name": "ExitWorktree",
+                    "tool_input": {
+                        "action": action,
+                        "worktreePath": wt_path,
+                    },
+                    "tool_response": {
+                        "action": action,
+                        "worktreePath": wt_path,
+                    }
+                });
+                let bytes = serde_json::to_vec(&payload).expect("json");
+                let want_out = expected_outcome_for(&expect, harness, "ok");
+                let _ = w.run_hook_verified("post-tool-use", &bytes, &[], &want_out, &ctx);
+                verify_closed_objects(&w, &ctx, &expect, step, score);
+            }
+            "post-mcp-pr-close" => {
+                assert_eq!(harness, "codex", "post-mcp-pr-close is Codex-specific");
+                let owner = step["owner"].as_str().expect("owner");
+                let repo_slug = step["repo"].as_str().expect("repo");
+                let number = step["number"].as_u64().expect("number");
+                let state = step
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("closed");
+                let cwd = step
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(|c| w.substitute(c))
+                    .unwrap_or_else(|| w.repo.to_string_lossy().into_owned());
+                let resp = step
+                    .get("tool_response")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"number": number, "state": state}));
+                let sid_val = w.current_session_id().to_owned();
+                let payload = json!({
+                    "session_id": sid_val,
+                    "hook_event_name": "PostToolUse",
+                    "cwd": cwd,
+                    "tool_name": "mcp__codex_apps__github_update_pull_request",
+                    "tool_input": {
+                        "owner": owner,
+                        "repo": repo_slug,
+                        "pull_number": number,
+                        "state": state
+                    },
+                    "tool_response": resp
+                });
+                let bytes = serde_json::to_vec(&payload).expect("json");
+                let want_out = expected_outcome_for(&expect, harness, "ok");
+                let _ = w.run_hook_verified("post-tool-use", &bytes, &[], &want_out, &ctx);
+                verify_closed_objects(&w, &ctx, &expect, step, score);
+            }
+            "post-patch-delete" => {
+                assert_eq!(harness, "codex", "post-patch-delete is Codex-specific");
+                if let Some(ops) = step.get("fixture_ops").and_then(Value::as_array) {
+                    w.apply_fixture_ops(ops);
+                }
+                let path = w.substitute(step["path"].as_str().expect("path"));
+                let cwd = step
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(|c| w.substitute(c))
+                    .unwrap_or_else(|| w.repo.to_string_lossy().into_owned());
+                let sid_val = w.current_session_id().to_owned();
+                let payload = json!({
+                    "session_id": sid_val,
+                    "hook_event_name": "PostToolUse",
+                    "cwd": cwd,
+                    "tool_name": "apply_patch",
+                    "tool_input": {
+                        "command": format!("*** Begin Patch\n*** Delete File: {path}\n*** End Patch\n")
+                    },
+                    "tool_response": format!("Success. Updated the following files:\nD {path}\n")
+                });
+                let bytes = serde_json::to_vec(&payload).expect("json");
+                let want_out = expected_outcome_for(&expect, harness, "ok");
+                let _ = w.run_hook_verified("post-tool-use", &bytes, &[], &want_out, &ctx);
+                verify_closed_objects(&w, &ctx, &expect, step, score);
+            }
             "location-shutdown" => {
                 assert_eq!(
                     harness, "opencode",
@@ -3135,6 +3361,24 @@ fn run_scenario_on_harness(doc: &Value, harness: &'static str, score: &mut Harne
                         combined.contains(err_code),
                         "{ctx}: expected error code {err_code} in output:\n{combined}"
                     );
+                }
+                if let Some(needles) = expect.get("stdout_contains").and_then(Value::as_array) {
+                    for n in needles {
+                        let s = n.as_str().expect("needle");
+                        assert!(
+                            stdout.contains(s),
+                            "{ctx}: brot stdout missing '{s}'; stdout={stdout}"
+                        );
+                    }
+                }
+                if let Some(needles) = expect.get("stdout_not_contains").and_then(Value::as_array) {
+                    for n in needles {
+                        let s = n.as_str().expect("needle");
+                        assert!(
+                            !stdout.contains(s),
+                            "{ctx}: brot stdout unexpectedly contained '{s}'; stdout={stdout}"
+                        );
+                    }
                 }
                 if let Some(cleared) = expect
                     .get("needs_validation_cleared")
@@ -3381,6 +3625,95 @@ fn verify_added_objects(
     }
 }
 
+fn verify_closed_objects(
+    w: &EvalWorld,
+    ctx: &str,
+    expect: &Value,
+    step: &Value,
+    score: &mut HarnessScorecard,
+) {
+    if let Some(closed_list) = expect.get("objects_closed").and_then(Value::as_array) {
+        for item in closed_list {
+            let spec = item["spec"].as_str().expect("close spec");
+            let want_rule = item["rule_code"].as_str().expect("close rule_code");
+            let want_ver = item["verified"].as_str().expect("close verified");
+            let oid: i64 = w
+                .find_obj_id(spec)
+                .strip_prefix("obj_")
+                .expect("obj_")
+                .parse()
+                .expect("id");
+            let (status, close_verified, close_rule, close_prior, close_bypass) =
+                w.object_close_info(oid);
+            assert_eq!(
+                status, "cleaned",
+                "{ctx}: expected {spec} (obj_{oid}) to be auto-closed to 'cleaned', got '{status}'"
+            );
+            assert_eq!(
+                close_verified.as_deref(),
+                Some(want_ver),
+                "{ctx}: close_verified mismatch for {spec} (obj_{oid})"
+            );
+            assert_eq!(
+                close_rule.as_deref(),
+                Some(want_rule),
+                "{ctx}: close_rule mismatch for {spec} (obj_{oid})"
+            );
+            if let Some(prior) = item.get("prior_status").and_then(Value::as_str) {
+                assert_eq!(
+                    close_prior.as_deref(),
+                    Some(prior),
+                    "{ctx}: close_prior_status mismatch for {spec} (obj_{oid})"
+                );
+            }
+            if let Some(want_bypass) = item.get("bypass").and_then(Value::as_bool) {
+                assert_eq!(
+                    close_bypass != 0,
+                    want_bypass,
+                    "{ctx}: close_bypass mismatch for {spec} (obj_{oid})"
+                );
+            }
+            assert!(
+                w.has_clean_hook_action(oid, want_rule),
+                "{ctx}: missing action_log clean-hook row for obj_{oid} ({want_rule})"
+            );
+            score.closes_verified += 1;
+        }
+        score.record_verifies(step, "closed");
+        if closed_list
+            .iter()
+            .any(|item| item.get("bypass").and_then(Value::as_bool) == Some(true))
+        {
+            score.record_verifies(step, "verified");
+        }
+    }
+
+    if let Some(still) = expect
+        .get("objects_still_status")
+        .and_then(Value::as_object)
+    {
+        for (spec, want_status) in still {
+            let oid: i64 = w
+                .find_obj_id(spec)
+                .strip_prefix("obj_")
+                .expect("obj_")
+                .parse()
+                .expect("id");
+            let (status, _ver, close_rule, _prior, _bypass) = w.object_close_info(oid);
+            assert_eq!(
+                status,
+                want_status.as_str().expect("status"),
+                "{ctx}: expected {spec} (obj_{oid}) to remain '{want_status}', got '{status}'"
+            );
+            assert!(
+                close_rule.is_none(),
+                "{ctx}: expected {spec} (obj_{oid}) not to have close_rule set, got {close_rule:?}"
+            );
+        }
+        score.record_verifies(step, "verified");
+    }
+}
+
 fn run_layer_b_for_harness(harness: &'static str) {
     assert!(ALL_HARNESSES.contains(&harness));
     let mut score = HarnessScorecard::default();
@@ -3418,6 +3751,9 @@ fn run_layer_b_for_harness(harness: &'static str) {
                     | "CAP-GUARD-HARNESS-WORKTREE-REMOVE"
                     | "CAP-GUARD-MCP-PR-CLOSE"
                     | "CAP-GUARD-PATCH-DELETE"
+                    | "CAP-CLOSE-HARNESS-WORKTREE-REMOVE"
+                    | "CAP-CLOSE-MCP-PR-CLOSE"
+                    | "CAP-CLOSE-PATCH-DELETE"
             )
         {
             continue;
@@ -3438,14 +3774,15 @@ fn run_layer_b_for_harness(harness: &'static str) {
     );
 
     assert_eq!(
-        score.regression_sims, 21,
-        "expected 21 regression sims on {harness}"
+        score.regression_sims, 23,
+        "expected 23 regression sims on {harness}"
     );
     assert_eq!(
         score.holdout_sims, 6,
         "expected 6 holdout sims on {harness}"
     );
     assert!(score.captures_verified >= 18, "captures={score:?}");
+    assert!(score.closes_verified >= 12, "closes={score:?}");
     assert!(score.guards_blocked >= 10, "guards_blocked={score:?}");
     assert!(score.guards_warned >= 4, "guards_warned={score:?}");
     assert!(score.guards_suppressed >= 2, "guards_suppressed={score:?}");
@@ -3455,10 +3792,11 @@ fn run_layer_b_for_harness(harness: &'static str) {
     );
 
     eprintln!(
-        "[hook_evals:{harness}] reg={} holdout={} captures={} true_neg={} unsup={} blocked={} warned={} allowed={} suppressed={} cleanups={} caps_proven={}/{}",
+        "[hook_evals:{harness}] reg={} holdout={} captures={} closes={} true_neg={} unsup={} blocked={} warned={} allowed={} suppressed={} cleanups={} caps_proven={}/{}",
         score.regression_sims,
         score.holdout_sims,
         score.captures_verified,
+        score.closes_verified,
         score.true_negatives_verified,
         score.unsupported_verified,
         score.guards_blocked,

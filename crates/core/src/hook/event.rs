@@ -121,6 +121,10 @@ pub enum EventKind {
     },
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 /// A tool use the recognizers (FR-OBJ-9) read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "tool", rename_all = "kebab-case")]
@@ -137,6 +141,11 @@ pub enum ToolUse {
         /// Codex never gives one and counts as succeeded). A recognizer
         /// registers nothing for a failed command.
         failed: bool,
+        /// Whether the harness payload explicitly confirmed an exit status or
+        /// success/failure channel (`false` on Codex plain-string responses
+        /// without an exit code, and on Muse `background_running`).
+        #[serde(skip_serializing_if = "is_true")]
+        exit_known: bool,
         /// Its output, when the payload gives it (`gh pr create` prints the
         /// PR URL).
         output: Option<String>,
@@ -152,6 +161,13 @@ pub enum ToolUse {
     FileWrites {
         /// Every created file path in patch order.
         writes: Vec<WritePath>,
+    },
+    /// Mixed file creations and deletions from one structured patch tool (Codex `apply_patch`).
+    Patch {
+        /// Every created file path in patch order.
+        writes: Vec<WritePath>,
+        /// Every deleted file target in patch order.
+        deletes: Vec<PreToolTarget>,
     },
     /// Built-in harness worktree creation (Claude Code `EnterWorktree`).
     WorktreeCreated {
@@ -171,6 +187,15 @@ pub enum ToolUse {
         /// Session working directory, if known.
         #[serde(skip_serializing_if = "Option::is_none")]
         cwd: Option<PathBuf>,
+    },
+    /// Structured non-shell close/delete tool call that succeeded (`ExitWorktree(remove)`,
+    /// pure-delete `apply_patch`, or `mcp__codex_apps__github_update_pull_request(state="closed")`).
+    CloseTargets {
+        /// Structured close targets evaluated by post-tool auto-close capture.
+        targets: Vec<PreToolTarget>,
+        /// Optional response text for error checking (e.g. Codex MCP responses).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
 }
 

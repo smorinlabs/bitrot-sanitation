@@ -206,6 +206,7 @@ fn tool(
                     None => directory.cloned(),
                 },
                 failed: !completed || exit != Some(0),
+                exit_known: !completed || exit.is_some(),
                 output: str_at(v, "/result/output/output")
                     .or_else(|| str_at(v, "/result/content/0/text"))
                     .map(str::to_owned),

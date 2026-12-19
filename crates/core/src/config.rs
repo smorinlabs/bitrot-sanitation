@@ -15,10 +15,10 @@ use serde_json::Value;
 
 use crate::error::{BrotError, ErrorCode};
 use crate::rules::{
-    self, CaptureRuleAction, CustomCaptureRule, CustomGuardAction, CustomGuardRule,
-    CustomGuardTarget, CustomLocatorSource, GuardRuleAction, MAX_CUSTOM_FLAGS,
-    MAX_CUSTOM_PREFIX_TOKENS, MAX_CUSTOM_RULES, MAX_CUSTOM_TEXT_BYTES, MAX_CUSTOM_TOKEN_BYTES,
-    RuleDefault, RuleFamily,
+    self, CaptureRuleAction, CloseRuleAction, CustomCaptureRule, CustomCloseRule,
+    CustomGuardAction, CustomGuardRule, CustomGuardTarget, CustomLocatorSource, GuardRuleAction,
+    MAX_CUSTOM_FLAGS, MAX_CUSTOM_PREFIX_TOKENS, MAX_CUSTOM_RULES, MAX_CUSTOM_TEXT_BYTES,
+    MAX_CUSTOM_TOKEN_BYTES, RuleDefault, RuleFamily,
 };
 
 /// Where a configuration table came from, lowest precedence first.
@@ -890,6 +890,89 @@ impl RecognizeConfig {
     }
 }
 
+/// `[close]` (post-tool non-blocking auto-close capture).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseConfig {
+    /// Master switch (`close.enabled`; default `true`). When `false`, all
+    /// auto-close capture rules are turned off.
+    pub enabled: bool,
+    /// Per-rule auto-close overrides (`[close.rules]`).
+    pub rules: BTreeMap<String, CloseRuleAction>,
+    /// User-defined post-tool auto-close rules (`[[close.custom-rules]]`).
+    pub custom_rules: Vec<CustomCloseRule>,
+}
+
+impl Default for CloseConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rules: BTreeMap::new(),
+            custom_rules: Vec::new(),
+        }
+    }
+}
+
+impl CloseConfig {
+    /// Whether any auto-close rule can fire under this configuration.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        rules::rules_in_family(RuleFamily::Close)
+            .any(|r| self.effective_rule(r.config_key) == CloseRuleAction::On)
+            || self
+                .custom_rules
+                .iter()
+                .any(|r| self.effective_custom_rule(&r.config_key) == CloseRuleAction::On)
+    }
+
+    /// Find a user-defined close rule by code (`UX101`), full ID
+    /// (`close.custom.<name>`), config key (`custom.<name>`), or short `<name>`.
+    #[must_use]
+    pub fn find_custom_rule(&self, key_or_code: &str) -> Option<&CustomCloseRule> {
+        self.custom_rules.iter().find(|r| {
+            r.code.eq_ignore_ascii_case(key_or_code)
+                || r.id == key_or_code
+                || r.config_key == key_or_code
+                || r.name == key_or_code
+        })
+    }
+
+    /// Effective action for a user-defined close rule.
+    #[must_use]
+    pub fn effective_custom_rule(&self, key_or_code: &str) -> CloseRuleAction {
+        if !self.enabled {
+            return CloseRuleAction::Off;
+        }
+        let Some(rule) = self.find_custom_rule(key_or_code) else {
+            return CloseRuleAction::Off;
+        };
+        if let Some(&overridden) = self.rules.get(&rule.config_key) {
+            return overridden;
+        }
+        rule.default_action
+    }
+
+    /// Effective action for a built-in close rule identified by its short
+    /// `config_key`, fixed code (`"X202"` / `"x202"`), or full ID (`"close.gh-pr-merge"`).
+    #[must_use]
+    pub fn effective_rule(&self, key_or_code: &str) -> CloseRuleAction {
+        if !self.enabled {
+            return CloseRuleAction::Off;
+        }
+        let spec = rules::find_by_family_key(RuleFamily::Close, key_or_code);
+        let canonical = spec.map_or(key_or_code, |r| r.config_key);
+        if let Some(&overridden) = self.rules.get(canonical) {
+            return overridden;
+        }
+        match spec.map(|r| r.default_state) {
+            Some(RuleDefault::Close(action)) => action,
+            _ => CloseRuleAction::Off,
+        }
+    }
+}
+
 /// `[liveness]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LivenessConfig {
@@ -906,6 +989,8 @@ pub struct Config {
     pub evaluate: EvaluateConfig,
     /// `[guard]`.
     pub guard: GuardConfig,
+    /// `[close]`.
+    pub close: CloseConfig,
     /// `[delete]`.
     pub delete: DeleteConfig,
     /// `[deny]`.
@@ -964,6 +1049,7 @@ impl Default for Config {
                 triggers: vec![Trigger::OnDemand, Trigger::SessionStart],
             },
             guard: GuardConfig::default(),
+            close: CloseConfig::default(),
             delete: DeleteConfig {
                 mode: DeleteMode::Quarantine,
                 quarantine_retention: DurationValue::default_of("14d"),
@@ -1167,6 +1253,7 @@ fn apply_layer(config: &mut Config, l: &LayerTable) -> Result<(), BrotError> {
             "clean" => apply_clean(config, &cx, table)?,
             "evaluate" => apply_evaluate(config, &cx, table)?,
             "guard" => apply_guard(config, &cx, table)?,
+            "close" => apply_close(config, &cx, table)?,
             "delete" => apply_delete(config, &cx, table)?,
             "deny" => apply_deny(config, &cx, table)?,
             "recognize" => apply_recognize(config, &cx, table)?,
@@ -1381,6 +1468,18 @@ fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
             "a cloned repository may not define custom capture rules",
         )?;
         config.recognize.custom_rules = parse_recognize_custom_rules(cx, key, v)?;
+        // Prune lower-layer `[recognize.rules]` overrides belonging to replaced custom rules.
+        let stale: Vec<String> = config
+            .recognize
+            .rules
+            .keys()
+            .filter(|k| rules::find_by_family_key(RuleFamily::Capture, k).is_none())
+            .cloned()
+            .collect();
+        for k in stale {
+            config.recognize.rules.remove(&k);
+            config.origins.remove(&format!("recognize.rules.{k}"));
+        }
         set_origin(config, cx, key);
     }
     for (k, v) in t {
@@ -1573,6 +1672,18 @@ fn apply_guard(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotE
             "a cloned repository may not define custom pre-tool guard rules",
         )?;
         config.guard.custom_rules = parse_guard_custom_rules(cx, key, v)?;
+        // Prune lower-layer `[guard.rules]` overrides belonging to replaced custom rules.
+        let stale: Vec<String> = config
+            .guard
+            .rules
+            .keys()
+            .filter(|k| rules::find_by_family_key(RuleFamily::Guard, k).is_none())
+            .cloned()
+            .collect();
+        for k in stale {
+            config.guard.rules.remove(&k);
+            config.origins.remove(&format!("guard.rules.{k}"));
+        }
         set_origin(config, cx, key);
     }
     for (k, v) in t {
@@ -1807,7 +1918,7 @@ fn parse_guard_custom_rules(
                             format!("'{s}' must be kebab-case ASCII (1..=64 chars, [a-z0-9-])"),
                         ));
                     }
-                    if rules::find_rule(s).is_some() {
+                    if rules::collides_with_builtin(s) {
                         return Err(cx.invalid(
                             &fkey,
                             format!("custom rule name '{s}' collides with a built-in rule"),
@@ -2009,7 +2120,7 @@ fn parse_recognize_custom_rules(
                             format!("'{s}' must be kebab-case ASCII (1..=64 chars, [a-z0-9-])"),
                         ));
                     }
-                    if rules::find_rule(s).is_some() {
+                    if rules::collides_with_builtin(s) {
                         return Err(cx.invalid(
                             &fkey,
                             format!("custom rule name '{s}' collides with a built-in rule"),
@@ -2190,6 +2301,342 @@ fn parse_recognize_custom_rules(
             object_type: item.object_type,
             subtype: item.subtype,
             locator_from: item.locator_from,
+        });
+    }
+    Ok(out)
+}
+
+fn apply_close(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
+    // Parse `custom-rules` before `rules` so `[close.rules]` can reference
+    // custom rules declared in the same file regardless of TOML key order.
+    if let Some(v) = t.get("custom-rules") {
+        let key = "close.custom-rules";
+        cx.not_in_project(
+            key,
+            "a cloned repository may not define custom auto-close rules",
+        )?;
+        config.close.custom_rules = parse_close_custom_rules(cx, key, v)?;
+        // Prune lower-layer `[close.rules]` overrides belonging to replaced custom rules.
+        let stale: Vec<String> = config
+            .close
+            .rules
+            .keys()
+            .filter(|k| rules::find_by_family_key(RuleFamily::Close, k).is_none())
+            .cloned()
+            .collect();
+        for k in stale {
+            config.close.rules.remove(&k);
+            config.origins.remove(&format!("close.rules.{k}"));
+        }
+        set_origin(config, cx, key);
+    }
+    for (k, v) in t {
+        if k == "custom-rules" {
+            continue;
+        }
+        let key = format!("close.{k}");
+        match k.as_str() {
+            "enabled" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not override the global auto-close master switch",
+                )?;
+                config.close.enabled = cx.boolean(&key, v)?;
+            }
+            "rules" => {
+                cx.not_in_project(&key, "a cloned repository may not alter auto-close rules")?;
+                let table = cx.table(&key, v)?;
+                let mut seen = std::collections::BTreeSet::new();
+                for (rule_key, rv) in table {
+                    let raw_full_key = format!("{key}.{rule_key}");
+                    let (canonical_key, code_label, id_label) = if let Some(spec) =
+                        rules::find_by_family_key(RuleFamily::Close, rule_key)
+                    {
+                        (
+                            spec.config_key.to_owned(),
+                            spec.code.to_owned(),
+                            spec.id.to_owned(),
+                        )
+                    } else if let Some(custom) = config.close.find_custom_rule(rule_key) {
+                        (
+                            custom.config_key.clone(),
+                            custom.code.clone(),
+                            custom.id.clone(),
+                        )
+                    } else {
+                        return Err(cx
+                            .invalid(&raw_full_key, format!("unknown close rule '{rule_key}'"))
+                            .with_hint(
+                                "run 'brot rule list --family close' to see valid close rule codes and names",
+                            ));
+                    };
+                    if !seen.insert(canonical_key.clone()) {
+                        return Err(cx.invalid(
+                            &raw_full_key,
+                            format!(
+                                "duplicate configuration for close rule {code_label} ({id_label}) in the same table"
+                            ),
+                        ));
+                    }
+                    let raw = cx.string(&raw_full_key, rv)?;
+                    let action = CloseRuleAction::parse(raw).ok_or_else(|| {
+                        cx.invalid(
+                            &raw_full_key,
+                            format!("'{raw}' is not a close rule state (on, off)"),
+                        )
+                    })?;
+                    let canonical_full = format!("{key}.{canonical_key}");
+                    config.close.rules.insert(canonical_key, action);
+                    set_origin(config, cx, &canonical_full);
+                }
+                continue;
+            }
+            _ => return Err(cx.invalid(&key, "unknown key")),
+        }
+        set_origin(config, cx, &key);
+    }
+    Ok(())
+}
+
+fn parse_close_custom_rules(
+    cx: &Ctx<'_>,
+    key: &str,
+    v: &Value,
+) -> Result<Vec<CustomCloseRule>, BrotError> {
+    let entries = v
+        .as_array()
+        .ok_or_else(|| cx.invalid(key, "expected an array of tables"))?;
+    if entries.len() > MAX_CUSTOM_RULES {
+        return Err(cx.invalid(
+            key,
+            format!("at most {MAX_CUSTOM_RULES} custom close rules are allowed"),
+        ));
+    }
+
+    struct RawClose {
+        name: String,
+        explicit_code: Option<String>,
+        summary: Option<String>,
+        argv_prefix: Vec<String>,
+        require_any_flag: Vec<String>,
+        exclude_any_flag: Vec<String>,
+        default_action: CloseRuleAction,
+        object_type: String,
+        subtype: Option<String>,
+        locator_from: CustomLocatorSource,
+        recursive: bool,
+    }
+
+    let mut raw_list = Vec::with_capacity(entries.len());
+    let mut seen_names = std::collections::BTreeSet::new();
+    let mut used_codes = std::collections::BTreeSet::new();
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let ekey = format!("{key}[{idx}]");
+        let tbl = cx.table(&ekey, entry)?;
+        let mut name: Option<String> = None;
+        let mut explicit_code: Option<String> = None;
+        let mut summary: Option<String> = None;
+        let mut argv_prefix: Option<Vec<String>> = None;
+        let mut require_any_flag = Vec::new();
+        let mut exclude_any_flag = Vec::new();
+        let mut default_action = CloseRuleAction::On;
+        let mut object_type: Option<String> = None;
+        let mut subtype: Option<String> = None;
+        let mut locator_from: Option<CustomLocatorSource> = None;
+        let mut recursive = false;
+
+        for (field, fv) in tbl {
+            let fkey = format!("{ekey}.{field}");
+            match field.as_str() {
+                "name" => {
+                    let s = cx.string(&fkey, fv)?;
+                    if !rules::is_valid_custom_name(s) {
+                        return Err(cx.invalid(
+                            &fkey,
+                            format!("'{s}' must be kebab-case ASCII (1..=64 chars, [a-z0-9-])"),
+                        ));
+                    }
+                    if rules::collides_with_builtin(s) {
+                        return Err(cx.invalid(
+                            &fkey,
+                            format!("custom rule name '{s}' collides with a built-in rule"),
+                        ));
+                    }
+                    if !seen_names.insert(s.to_owned()) {
+                        return Err(
+                            cx.invalid(&fkey, format!("duplicate custom close rule name '{s}'"))
+                        );
+                    }
+                    name = Some(s.to_owned());
+                }
+                "code" => {
+                    let s = cx.string(&fkey, fv)?.to_ascii_uppercase();
+                    if !rules::is_valid_custom_code(RuleFamily::Close, &s) {
+                        return Err(cx.invalid(&fkey, format!("'{s}' must match UX001..UX999")));
+                    }
+                    if !used_codes.insert(s.clone()) {
+                        return Err(
+                            cx.invalid(&fkey, format!("duplicate custom close rule code '{s}'"))
+                        );
+                    }
+                    explicit_code = Some(s);
+                }
+                "summary" => {
+                    summary = Some(validate_custom_text(cx, &fkey, cx.string(&fkey, fv)?)?)
+                }
+                "argv-prefix" => {
+                    let toks = cx.strings(&fkey, fv)?;
+                    validate_custom_tokens(
+                        cx,
+                        &fkey,
+                        &toks,
+                        1,
+                        MAX_CUSTOM_PREFIX_TOKENS,
+                        "argv-prefix",
+                    )?;
+                    argv_prefix = Some(toks);
+                }
+                "require-any-flag" => {
+                    let flags = cx.strings(&fkey, fv)?;
+                    validate_custom_tokens(
+                        cx,
+                        &fkey,
+                        &flags,
+                        0,
+                        MAX_CUSTOM_FLAGS,
+                        "require-any-flag",
+                    )?;
+                    if flags.iter().any(|f| !f.starts_with('-') || f == "-") {
+                        return Err(cx.invalid(&fkey, "every flag entry must start with '-'"));
+                    }
+                    require_any_flag = flags;
+                }
+                "exclude-any-flag" => {
+                    let flags = cx.strings(&fkey, fv)?;
+                    validate_custom_tokens(
+                        cx,
+                        &fkey,
+                        &flags,
+                        0,
+                        MAX_CUSTOM_FLAGS,
+                        "exclude-any-flag",
+                    )?;
+                    if flags.iter().any(|f| !f.starts_with('-') || f == "-") {
+                        return Err(cx.invalid(&fkey, "every flag entry must start with '-'"));
+                    }
+                    exclude_any_flag = flags;
+                }
+                "action" => {
+                    let raw = cx.string(&fkey, fv)?;
+                    default_action = CloseRuleAction::parse(raw).ok_or_else(|| {
+                        cx.invalid(
+                            &fkey,
+                            format!("'{raw}' is not a close rule state (on, off)"),
+                        )
+                    })?;
+                }
+                "object-type" => {
+                    let raw = cx.string(&fkey, fv)?;
+                    let Some(ty) = rules::static_object_type(raw) else {
+                        return Err(cx.invalid(
+                            &fkey,
+                            format!(
+                                "'{raw}' is not a valid object-type (file, directory, worktree, branch, pr, cloud, custom)"
+                            ),
+                        ));
+                    };
+                    object_type = Some(ty.to_owned());
+                }
+                "subtype" => {
+                    let raw = cx.string(&fkey, fv)?;
+                    if !rules::is_valid_custom_name(raw) {
+                        return Err(cx.invalid(
+                            &fkey,
+                            format!("'{raw}' must be kebab-case ASCII (1..=64 chars, [a-z0-9-])"),
+                        ));
+                    }
+                    subtype = Some(raw.to_owned());
+                }
+                "locator-from" => {
+                    let raw = cx.string(&fkey, fv)?;
+                    let parsed = CustomLocatorSource::parse(raw).ok_or_else(|| {
+                        cx.invalid(
+                            &fkey,
+                            format!(
+                                "'{raw}' is not a valid locator-from (last-arg, arg:<n>, flag:<opt>)"
+                            ),
+                        )
+                    })?;
+                    if parsed == CustomLocatorSource::StdoutLine {
+                        return Err(cx.invalid(
+                            &fkey,
+                            "custom close rules do not support locator-from = 'stdout-line' (use last-arg, arg:<n>, or flag:<opt>)",
+                        ));
+                    }
+                    locator_from = Some(parsed);
+                }
+                "recursive" => recursive = cx.boolean(&fkey, fv)?,
+                _ => return Err(cx.invalid(&fkey, "unknown key")),
+            }
+        }
+
+        let name = name.ok_or_else(|| cx.invalid(&ekey, "missing required field 'name'"))?;
+        let argv_prefix =
+            argv_prefix.ok_or_else(|| cx.invalid(&ekey, "missing required field 'argv-prefix'"))?;
+        let object_type = object_type.unwrap_or_else(|| "file".to_owned());
+        let locator_from = locator_from.unwrap_or(CustomLocatorSource::LastArg);
+        if object_type == "custom" && subtype.is_none() {
+            return Err(cx.invalid(
+                &ekey,
+                "custom close rules with object-type = 'custom' require 'subtype'",
+            ));
+        }
+        raw_list.push(RawClose {
+            name,
+            explicit_code,
+            summary,
+            argv_prefix,
+            require_any_flag,
+            exclude_any_flag,
+            default_action,
+            object_type,
+            subtype,
+            locator_from,
+            recursive,
+        });
+    }
+
+    let mut out = Vec::with_capacity(raw_list.len());
+    for item in raw_list {
+        let code = match item.explicit_code {
+            Some(c) => c,
+            None => allocate_custom_code("UX", &mut used_codes)
+                .ok_or_else(|| cx.invalid(key, "exhausted custom close rule codes"))?,
+        };
+        let joined = item.argv_prefix.join(" ");
+        let summary = item.summary.unwrap_or_else(|| {
+            format!(
+                "Auto-close tracked {} objects matched by `{joined}` (user-defined rule).",
+                item.object_type
+            )
+        });
+        let id = format!("close.custom.{}", item.name);
+        let config_key = format!("custom.{}", item.name);
+        out.push(CustomCloseRule {
+            code,
+            name: item.name,
+            id,
+            config_key,
+            summary,
+            argv_prefix: item.argv_prefix,
+            require_any_flag: item.require_any_flag,
+            exclude_any_flag: item.exclude_any_flag,
+            default_action: item.default_action,
+            object_type: item.object_type,
+            subtype: item.subtype,
+            locator_from: item.locator_from,
+            recursive: item.recursive,
         });
     }
     Ok(out)
@@ -3485,5 +3932,171 @@ mod tests {
             .map(|i| json!({ "name": format!("rule-{i}"), "argv-prefix": ["tool", format!("sub-{i}")] }))
             .collect();
         invalid(&[user(json!({ "guard": { "custom-rules": too_many } }))]);
+    }
+
+    #[test]
+    fn close_config_defaults_overrides_custom_rules_and_project_refusal() {
+        // 1. Defaults: `[close].enabled = true` and every built-in `X###` rule is `on`.
+        let def = resolve(&[]).unwrap();
+        assert!(def.close.enabled);
+        assert!(def.close.is_active());
+        for spec in crate::rules::rules_in_family(RuleFamily::Close) {
+            assert_eq!(
+                def.close.effective_rule(spec.config_key),
+                CloseRuleAction::On,
+                "expected {} ({}) to default to on",
+                spec.code,
+                spec.id
+            );
+        }
+
+        // 2. Per-rule overrides by fixed code, short key, full ID, plus custom UX rules.
+        let c = resolve(&[user(json!({
+            "close": {
+                "enabled": true,
+                "custom-rules": [
+                    {
+                        "name": "limactl-delete",
+                        "code": "UX101",
+                        "argv-prefix": ["limactl", "delete"],
+                        "exclude-any-flag": ["--dry-run"],
+                        "object-type": "custom",
+                        "subtype": "lima-vm",
+                        "locator-from": "last-arg"
+                    },
+                    {
+                        "name": "rimraf",
+                        "argv-prefix": ["rimraf"],
+                        "object-type": "directory",
+                        "locator-from": "last-arg",
+                        "recursive": true
+                    }
+                ],
+                "rules": {
+                    "X202": "off",
+                    "close.rm": "off",
+                    "trash": "off",
+                    "UX101": "off"
+                }
+            }
+        }))])
+        .unwrap();
+        assert_eq!(c.close.effective_rule("gh-pr-merge"), CloseRuleAction::Off);
+        assert_eq!(c.close.effective_rule("rm"), CloseRuleAction::Off);
+        assert_eq!(c.close.effective_rule("trash"), CloseRuleAction::Off);
+        assert_eq!(c.close.effective_rule("gh-pr-close"), CloseRuleAction::On);
+        assert_eq!(c.close.custom_rules.len(), 2);
+        assert_eq!(c.close.custom_rules[0].code, "UX101");
+        assert_eq!(c.close.custom_rules[1].code, "UX001");
+        assert_eq!(c.close.effective_custom_rule("UX101"), CloseRuleAction::Off);
+        assert_eq!(c.close.effective_custom_rule("rimraf"), CloseRuleAction::On);
+
+        // 3. Master kill switch `[close].enabled = false` suppresses all built-in and custom close rules.
+        let off = resolve(&[user(json!({
+            "close": {
+                "enabled": false,
+                "custom-rules": [{
+                    "name": "rimraf",
+                    "argv-prefix": ["rimraf"],
+                    "object-type": "directory",
+                    "locator-from": "last-arg"
+                }]
+            }
+        }))])
+        .unwrap();
+        assert!(!off.close.is_active());
+        assert_eq!(off.close.effective_rule("rm"), CloseRuleAction::Off);
+        assert_eq!(
+            off.close.effective_custom_rule("rimraf"),
+            CloseRuleAction::Off
+        );
+
+        // 4. `Layer::Project` MUST refuse all `[close]` keys (`BROT203`).
+        for tbl in [
+            json!({ "close": { "enabled": false } }),
+            json!({ "close": { "rules": { "X301": "off" } } }),
+            json!({ "close": { "custom-rules": [{
+                "name": "rimraf",
+                "argv-prefix": ["rimraf"],
+                "object-type": "directory",
+                "locator-from": "last-arg"
+            }] } }),
+        ] {
+            let err = resolve(&[project(tbl)]).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConfigInvalid);
+        }
+
+        // 5. Rejects built-in collisions (including shared short keys like `rm`),
+        //    wrong code prefix, duplicate rules in same table, and missing subtype.
+        invalid(&[user(json!({
+            "close": { "custom-rules": [{
+                "name": "rm",
+                "argv-prefix": ["rm"],
+                "object-type": "file",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+        invalid(&[user(json!({
+            "close": { "custom-rules": [{
+                "name": "bad-code",
+                "code": "UG101",
+                "argv-prefix": ["foo"],
+                "object-type": "file",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+        invalid(&[user(json!({
+            "close": { "rules": { "X301": "off", "rm": "on" } }
+        }))]);
+        invalid(&[user(json!({
+            "close": { "custom-rules": [{
+                "name": "missing-sub",
+                "argv-prefix": ["limactl", "delete"],
+                "object-type": "custom",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+        // `UX000` is outside the documented `UX001`..`UX999` range.
+        invalid(&[user(json!({
+            "close": { "custom-rules": [{
+                "name": "zero-code",
+                "code": "UX000",
+                "argv-prefix": ["foo"],
+                "object-type": "file",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+
+        // 6. Replacing `[[close.custom-rules]]` in a higher layer clears lower-layer custom `[close.rules]` overrides.
+        let replaced = resolve(&[
+            system(json!({
+                "close": {
+                    "custom-rules": [{
+                        "name": "my-tool",
+                        "code": "UX101",
+                        "argv-prefix": ["my-tool", "rm"],
+                        "object-type": "file",
+                        "locator-from": "last-arg"
+                    }],
+                    "rules": { "UX101": "off" }
+                }
+            })),
+            user(json!({
+                "close": {
+                    "custom-rules": [{
+                        "name": "my-tool",
+                        "code": "UX101",
+                        "argv-prefix": ["my-tool", "delete"],
+                        "object-type": "file",
+                        "locator-from": "last-arg"
+                    }]
+                }
+            })),
+        ])
+        .unwrap();
+        assert_eq!(
+            replaced.close.effective_custom_rule("UX101"),
+            CloseRuleAction::On
+        );
     }
 }

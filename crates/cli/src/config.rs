@@ -12,7 +12,8 @@ use bitrot_sanitation_core::config::{
     Layer, ParseConfig, Trigger,
 };
 use bitrot_sanitation_core::rules::{
-    CaptureRuleAction, CustomCaptureRule, CustomGuardRule, GuardRuleAction,
+    CaptureRuleAction, CloseRuleAction, CustomCaptureRule, CustomCloseRule, CustomGuardRule,
+    GuardRuleAction,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -104,6 +105,18 @@ pub struct EvaluateSection {
     pub triggers: Vec<Trigger>,
 }
 
+/// `[close]` section in `config view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CloseSection {
+    /// Effective `close.enabled` master kill switch.
+    pub enabled: bool,
+    /// Explicit per-rule overrides under `[close.rules]`.
+    pub rules: BTreeMap<String, CloseRuleAction>,
+    /// User-defined post-tool auto-close rules (`[[close.custom-rules]]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_rules: Vec<CustomCloseRule>,
+}
+
 /// `[guard]` section in `config view`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuardSection {
@@ -156,6 +169,8 @@ pub struct ConfigView {
     pub evaluate: EvaluateSection,
     /// `[guard]`.
     pub guard: GuardSection,
+    /// `[close]`.
+    pub close: CloseSection,
     /// `[recognize]`.
     pub recognize: RecognizeSection,
     /// `[liveness]`.
@@ -214,6 +229,7 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
         "evaluate.triggers",
         "guard.enabled",
         "guard.mode",
+        "close.enabled",
         "recognize.enabled",
         "recognize.file-exclude-prefixes",
         "recognize.cloud",
@@ -236,6 +252,10 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
         let key = format!("guard.rules.{rule_key}");
         origins.insert(key.clone(), OriginInfo::for_key(config, &key));
     }
+    for rule_key in config.close.rules.keys() {
+        let key = format!("close.rules.{rule_key}");
+        origins.insert(key.clone(), OriginInfo::for_key(config, &key));
+    }
     for rule_key in config.recognize.rules.keys() {
         let key = format!("recognize.rules.{rule_key}");
         origins.insert(key.clone(), OriginInfo::for_key(config, &key));
@@ -244,6 +264,12 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
         origins.insert(
             "guard.custom-rules".to_owned(),
             OriginInfo::for_key(config, "guard.custom-rules"),
+        );
+    }
+    if !config.close.custom_rules.is_empty() {
+        origins.insert(
+            "close.custom-rules".to_owned(),
+            OriginInfo::for_key(config, "close.custom-rules"),
         );
     }
     if !config.recognize.custom_rules.is_empty() {
@@ -278,6 +304,11 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
             mode: config.guard.mode,
             rules: config.guard.rules.clone(),
             custom_rules: config.guard.custom_rules.clone(),
+        },
+        close: CloseSection {
+            enabled: config.close.enabled,
+            rules: config.close.rules.clone(),
+            custom_rules: config.close.custom_rules.clone(),
         },
         recognize: RecognizeSection {
             enabled: config.recognize.enabled,
@@ -429,6 +460,24 @@ pub(crate) fn view_table(v: &ConfigView, out: &mut dyn Write) -> io::Result<()> 
             "guard.custom-rules = {} rule(s)  {}",
             v.guard.custom_rules.len(),
             origin_tag(v, "guard.custom-rules")
+        )?;
+    }
+    row!(
+        out,
+        "close.enabled = {}  {}",
+        v.close.enabled,
+        origin_tag(v, "close.enabled")
+    )?;
+    for (rule_key, action) in &v.close.rules {
+        let key = format!("close.rules.{rule_key}");
+        row!(out, "{key} = {}  {}", action.as_str(), origin_tag(v, &key))?;
+    }
+    if !v.close.custom_rules.is_empty() {
+        row!(
+            out,
+            "close.custom-rules = {} rule(s)  {}",
+            v.close.custom_rules.len(),
+            origin_tag(v, "close.custom-rules")
         )?;
     }
     row!(

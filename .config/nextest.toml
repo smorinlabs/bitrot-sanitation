@@ -13,6 +13,17 @@ failure-output = "immediate-final"
 [test-groups.timing-sensitive]
 max-threads = 1
 
+# Limit concurrency for multi-harness hook simulation tests (each spawns ~250
+# debug hook processes subject to the 1000 ms hook watchdog deadline).
+[test-groups.hook-evals]
+max-threads = 2
+
+[[profile.default.overrides]]
+filter = 'test(hook_evals::eval_layer_b_)'
+test-group = "hook-evals"
+threads-required = 4
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 # Start the longest tests first in every shard so they never tail a run.
 [[profile.ci.overrides]]
 filter = 'test(ts23_time_limit_kills_the_whole_group_and_reaps) | test(hook_evals::eval_layer_b_) | test(p31_remote_branch_cleanup::) | test(backup_refs::) | test(p30_branch_pr_merge::) | test(clean_soft_delete_modes::) | test(clean_paste::) | test(clean_sanity::)'

@@ -453,6 +453,7 @@ pub fn prepare(
                     });
                 }
             }
+            DeleteTarget::CustomClose { .. } => {}
         }
     }
 
@@ -756,7 +757,7 @@ pub fn render_message(mode: GuardMode, found: &GuardMatch) -> Option<String> {
     }
 }
 
-fn path_forms(
+pub(super) fn path_forms(
     written: &Path,
     cwd: Option<&Path>,
     types: &TypeRegistry,
@@ -773,13 +774,13 @@ fn path_forms(
     forms
 }
 
-fn push_unique(list: &mut Vec<PathBuf>, item: PathBuf) {
+pub(super) fn push_unique(list: &mut Vec<PathBuf>, item: PathBuf) {
     if !list.contains(&item) {
         list.push(item);
     }
 }
 
-fn stored_object_path(obj: &ObjectRow) -> Option<&str> {
+pub(super) fn stored_object_path(obj: &ObjectRow) -> Option<&str> {
     match obj.type_key.as_str() {
         "file" => obj.locator_key.strip_prefix("file:"),
         "directory" => obj.locator_key.strip_prefix("directory:"),
@@ -791,13 +792,13 @@ fn stored_object_path(obj: &ObjectRow) -> Option<&str> {
     }
 }
 
-fn stored_worktree_repo(obj: &ObjectRow) -> Option<&str> {
+pub(super) fn stored_worktree_repo(obj: &ObjectRow) -> Option<&str> {
     obj.locator_key
         .strip_prefix("worktree:")
         .and_then(|rest| rest.split_once("?repo=").map(|(_, r)| r))
 }
 
-fn resolve_pr_number(
+pub(super) fn resolve_pr_number(
     number: u64,
     repo_flag: Option<&str>,
     cwd: Option<&Path>,
@@ -829,7 +830,7 @@ fn parse_repo_flag(spec: &str) -> Option<(&str, &str, &str)> {
     }
 }
 
-fn parse_remote_repo_url(url: &str) -> Option<(String, String, String)> {
+pub(super) fn parse_remote_repo_url(url: &str) -> Option<(String, String, String)> {
     let s = url.trim();
     if let Some((_, rest)) = s.split_once("://") {
         let rest = rest.split(['?', '#']).next().unwrap_or("");

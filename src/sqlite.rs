@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use bitrot_sanitation_core::model::{
     Action, ActionId, ActionRow, BackupRefId, BackupRefRow, BackupRefState, BlockerId, BlockerRow,
-    BlockerState, ClaimRow, Harness, HookEventRow, Liveness, NewBackupRef, NewBlocker, NewObject,
-    NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow, ObjectRow,
-    QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, QuarantineSummary,
-    RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess,
-    SessionRow, Source, StartSource, StatusUpdate,
+    BlockerState, ClaimRow, CloseMetadata, Harness, HookEventRow, Liveness, NewBackupRef,
+    NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow,
+    ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState,
+    QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow,
+    SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
 };
 use bitrot_sanitation_core::store::{
     HookEventStats, RegistrationStats, Store, StoreRead, StoreResult, StoreTx, claim_taken,
@@ -62,13 +62,14 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/007_soft_delete_modes.sql")).foreign_key_check(),
         M::up(include_str!("migrations/008_backup_refs.sql")),
         M::up(include_str!("migrations/009_quarantine_size_bytes.sql")),
+        M::up(include_str!("migrations/010_auto_close_and_reconcile.sql")).foreign_key_check(),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub const fn latest_version() -> usize {
-    9
+    10
 }
 
 /// The oldest schema version whose rows fit the latest unchanged:
@@ -626,7 +627,8 @@ fn is_constraint(e: &rusqlite::Error, extended: std::ffi::c_int) -> bool {
 
 const OBJECT_COLS: &str = "id, type, subtype, locator_key, locator_json, status, orphaned, \
      needs_validation, status_checked_at, status_reason, created_at, updated_at, \
-     delete_command, check_command, check_timeout_ms";
+     delete_command, check_command, check_timeout_ms, \
+     close_verified, close_rule, close_prior_status, close_bypass";
 
 fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
     Ok(ObjectRow {
@@ -646,6 +648,12 @@ fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
             delete_command: r.get(12)?,
             check_command: r.get(13)?,
             check_timeout_ms: r.get(14)?,
+        },
+        close: CloseMetadata {
+            verified: parsed_opt(r, 15)?,
+            rule: r.get(16)?,
+            prior_status: parsed_opt(r, 17)?,
+            bypass: r.get::<_, i64>(18)? != 0,
         },
     })
 }
@@ -675,8 +683,8 @@ fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
 }
 
 /// `NON_SCOPING_ACTIONS` as SQL text; the store contract checks they agree.
-const NON_SCOPING: &str =
-    "'blocker-evaluate', 'doctor', 'doctor-fix', 'check-run', 'import', 'prune'";
+const NON_SCOPING: &str = "'blocker-evaluate', 'doctor', 'doctor-fix', 'reconcile', \
+     'reconcile-verify', 'reconcile-reopen', 'check-run', 'import', 'prune'";
 
 /// The D-21 walk (design §7). `UNION`, not `UNION ALL`, so cycles end.
 const SCOPE_CTE: &str = "WITH RECURSIVE scope(sid) AS (\
@@ -1328,6 +1336,10 @@ impl StoreRead for Db<'_> {
             oldest_expired_backup_ref_at,
         })
     }
+
+    fn meta_get(&self, key: &str) -> StoreResult<Option<String>> {
+        self.one("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+    }
 }
 
 impl StoreTx for Db<'_> {
@@ -1370,6 +1382,34 @@ impl StoreTx for Db<'_> {
         } else {
             Err(BrotError::new(ErrorCode::Io, format!("no object {id}")))
         }
+    }
+
+    fn set_close_metadata(&mut self, id: ObjectId, close: &CloseMetadata) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE objects SET close_verified = ?2, close_rule = ?3, \
+             close_prior_status = ?4, close_bypass = ?5 WHERE id = ?1",
+            params![
+                id.0,
+                close
+                    .verified
+                    .map(bitrot_sanitation_core::model::CloseVerification::as_str),
+                close.rule.as_deref(),
+                close
+                    .prior_status
+                    .map(bitrot_sanitation_core::model::Status::as_str),
+                i64::from(close.bypass),
+            ],
+        )?;
+        one_row(n, || format!("no object {id}"))
+    }
+
+    fn meta_set(&mut self, key: &str, value: &str) -> StoreResult<()> {
+        self.exec(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     fn insert_registration(

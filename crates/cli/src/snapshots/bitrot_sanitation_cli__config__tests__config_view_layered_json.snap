@@ -8,6 +8,10 @@ expression: value
       "check_pr_merge": "auto",
       "policy": "confirm-each"
     },
+    "close": {
+      "enabled": true,
+      "rules": {}
+    },
     "delete": {
       "auto_purge": "background",
       "mode": "quarantine",
@@ -47,6 +51,10 @@ expression: value
       "clean.policy": {
         "layer": "project",
         "path": "/Users/s/c/repo/.brot/brot_config.toml"
+      },
+      "close.enabled": {
+        "layer": "default",
+        "path": null
       },
       "delete.auto-purge": {
         "layer": "default",

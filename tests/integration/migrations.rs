@@ -8,6 +8,49 @@ use bitrot_sanitation::sqlite::{SqliteStore, latest_version};
 use bitrot_sanitation_core::ErrorCode;
 use rusqlite::Connection;
 
+/// What migration 10 adds, taken away again: turns a fresh database into a v9
+/// one (without `objects.close_*` columns/indexes and without the widened
+/// `action_log.action` CHECK constraint).
+const UNDO_V10: &str = "PRAGMA foreign_keys = OFF; \
+     DROP INDEX objects_close_unverified; \
+     DROP INDEX objects_close_bypass; \
+     ALTER TABLE objects DROP COLUMN close_verified; \
+     ALTER TABLE objects DROP COLUMN close_rule; \
+     ALTER TABLE objects DROP COLUMN close_prior_status; \
+     ALTER TABLE objects DROP COLUMN close_bypass; \
+     CREATE TABLE action_log_v9 (\
+       id INTEGER PRIMARY KEY, \
+       ts TEXT NOT NULL, \
+       action TEXT NOT NULL CHECK (action IN (\
+         'register','update','link','note','blocker-add','blocker-resolve','blocker-evaluate',\
+         'validate','clean','clean-manual','restore','purge','adopt','override',\
+         'check-run','doctor','doctor-fix','import','prune')), \
+       object_id INTEGER REFERENCES objects(id), \
+       session_id INTEGER REFERENCES sessions(id), \
+       harness TEXT, \
+       trust TEXT NOT NULL, \
+       hostname TEXT NOT NULL, \
+       machine_id TEXT NOT NULL, \
+       os_user TEXT NOT NULL, \
+       brot_version TEXT NOT NULL, \
+       detail TEXT NOT NULL DEFAULT '{}'\
+     ) STRICT; \
+     INSERT INTO action_log_v9 SELECT * FROM action_log; \
+     DROP TABLE action_log; \
+     ALTER TABLE action_log_v9 RENAME TO action_log; \
+     CREATE TRIGGER action_log_no_update BEFORE UPDATE ON action_log \
+       BEGIN SELECT RAISE(ABORT, 'action_log is append-only'); END; \
+     CREATE TRIGGER action_log_no_delete BEFORE DELETE ON action_log \
+       WHEN (SELECT value FROM meta WHERE key = 'prune_in_progress') IS NULL \
+       BEGIN SELECT RAISE(ABORT, 'action_log is append-only'); END; \
+     CREATE TRIGGER action_log_no_replace BEFORE INSERT ON action_log \
+       WHEN NEW.id > 0 AND EXISTS (SELECT 1 FROM action_log WHERE id = NEW.id) \
+       BEGIN SELECT RAISE(ABORT, 'action_log is append-only'); END; \
+     CREATE INDEX action_log_session_object ON action_log(session_id, object_id); \
+     CREATE INDEX action_log_object_ts ON action_log(object_id, ts); \
+     CREATE INDEX action_log_action_id ON action_log(action, id); \
+     PRAGMA foreign_keys = ON;";
+
 /// What migration 9 adds, taken away again: turns a fresh database into a v8
 /// one (without `quarantine_items.size_bytes` and `quarantine_items_state_moved`).
 const UNDO_V9: &str =
@@ -118,6 +161,7 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
@@ -163,6 +207,7 @@ fn a_v2_database_upgrades_to_v3_with_a_backup() {
     let db = support::fresh_db("v2");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
@@ -284,6 +329,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     let db = support::fresh_db("v3");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
@@ -389,6 +435,7 @@ fn a_v4_database_upgrades_to_v5_with_a_backup() {
     let db = support::fresh_db("v4");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
@@ -428,6 +475,7 @@ fn a_v5_database_upgrades_to_v6_preserving_foreign_keys_and_allowing_antigravity
     let db = support::fresh_db("v5");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
@@ -548,6 +596,7 @@ fn a_v6_database_upgrades_to_v7_allowing_soft_delete_modes() {
     let db = support::fresh_db("v6");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(UNDO_V8).unwrap();
     conn.execute_batch(UNDO_V7).unwrap();
@@ -632,6 +681,7 @@ fn a_v7_database_upgrades_to_v8_adding_backup_refs() {
     let db = support::fresh_db("v7");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(
         "DROP TABLE IF EXISTS backup_refs;
@@ -706,6 +756,7 @@ fn a_v8_database_upgrades_to_v9_adding_size_bytes() {
     let db = support::fresh_db("v8");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V10).unwrap();
     conn.execute_batch(UNDO_V9).unwrap();
     conn.execute_batch(
         "INSERT INTO objects VALUES (1,'file',NULL,'file:/w/a','{\"path\":\"/w/a\"}','quarantined',
@@ -725,8 +776,8 @@ fn a_v8_database_upgrades_to_v9_adding_size_bytes() {
     drop(conn);
 
     drop(SqliteStore::open(&db).unwrap());
-    assert_eq!(user_version(&db), 9);
-    assert_eq!(latest_version(), 9);
+    assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
+    assert_eq!(latest_version(), 10);
     let conn = Connection::open(&db).unwrap();
     let columns: Vec<String> = {
         let mut stmt = conn
@@ -779,6 +830,88 @@ fn a_v8_database_upgrades_to_v9_adding_size_bytes() {
     );
 }
 
+/// Migration 10: a v9 database gains `objects.close_*` columns/indexes and the
+/// widened `action_log.action` CHECK constraint (`clean-hook`, `reconcile`,
+/// `reconcile-verify`, `reconcile-reopen`), preserving existing v9 rows and
+/// append-only triggers with a v9 backup taken first.
+#[test]
+fn a_v9_database_upgrades_to_v10_adding_auto_close_metadata() {
+    let db = support::fresh_db("v9");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V10).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         INSERT INTO objects VALUES (1,'file',NULL,'file:/w/a','{\"path\":\"/w/a\"}','active',
+           0,0,'2026-11-01T00:00:00.000Z','registered',NULL,NULL,NULL,
+           '2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z');
+         INSERT INTO action_log (ts, action, object_id, trust, hostname, machine_id, os_user, brot_version)
+           VALUES ('2026-11-01T00:00:00.000Z', 'register', 1, 'agent', 'h',
+                   (SELECT value FROM meta WHERE key = 'machine_id'), 'u', '0.10.0');
+         PRAGMA user_version = 9;",
+    )
+    .unwrap();
+    // Before migration 10, `clean-hook` is rejected by action_log CHECK.
+    assert!(
+        conn.execute(
+            "INSERT INTO action_log (ts, action, object_id, trust, hostname, machine_id, os_user, brot_version) \
+             VALUES ('2026-11-01T00:00:01.000Z', 'clean-hook', 1, 'hook', 'h', \
+                     (SELECT value FROM meta WHERE key = 'machine_id'), 'u', '0.10.0')",
+            [],
+        )
+        .is_err()
+    );
+    drop(conn);
+
+    drop(SqliteStore::open(&db).unwrap());
+    assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    // Legacy v9 object row defaults to NULL close metadata and close_bypass = 0.
+    let legacy: (Option<String>, Option<String>, Option<String>, i64) = conn
+        .query_row(
+            "SELECT close_verified, close_rule, close_prior_status, close_bypass FROM objects WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(legacy, (None, None, None, 0));
+    // All four new action_log actions succeed and append-only triggers remain active.
+    for action in [
+        "clean-hook",
+        "reconcile",
+        "reconcile-verify",
+        "reconcile-reopen",
+    ] {
+        conn.execute(
+            "INSERT INTO action_log (ts, action, object_id, trust, hostname, machine_id, os_user, brot_version) \
+             VALUES ('2026-11-02T00:00:00.000Z', ?1, 1, 'hook', 'h', \
+                     (SELECT value FROM meta WHERE key = 'machine_id'), 'u', '0.11.0')",
+            [action],
+        )
+        .unwrap();
+    }
+    assert!(
+        conn.execute("UPDATE action_log SET detail = '{}' WHERE id = 1", [])
+            .is_err(),
+        "action_log_no_update trigger must survive rebuild"
+    );
+    assert!(
+        conn.execute("DELETE FROM action_log WHERE id = 1", [])
+            .is_err(),
+        "action_log_no_delete trigger must survive rebuild"
+    );
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v9-")),
+        "{backups:?}"
+    );
+}
+
 /// P05-TS24: the one-live index refuses a second `pending` or `held` row
 /// for one object at the SQL level, and allows any number of ended ones.
 #[test]
@@ -787,8 +920,10 @@ fn a_second_live_quarantine_row_is_refused_by_the_schema() {
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
     conn.execute_batch(
-        "INSERT INTO objects VALUES (1,'file',NULL,'file:/w/a','{}','cleaning',0,0,\
-         't','cleaning',NULL,NULL,NULL,'t','t');",
+        "INSERT INTO objects (id, type, subtype, locator_key, locator_json, status, orphaned, \
+         needs_validation, status_checked_at, status_reason, delete_command, check_command, \
+         check_timeout_ms, created_at, updated_at) VALUES (1,'file',NULL,'file:/w/a','{}',\
+         'cleaning',0,0,'t','cleaning',NULL,NULL,NULL,'t','t');",
     )
     .unwrap();
     let row = |state: &str| {

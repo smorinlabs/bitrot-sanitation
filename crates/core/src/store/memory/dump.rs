@@ -14,9 +14,9 @@ use super::{State, constraint};
 use crate::dbio::{ID_FLOOR_PREFIX, Row, Snapshot, TABLES, Tables, id_floor};
 use crate::error::BrotError;
 use crate::model::{
-    ActionId, ActionRow, BackupRefId, BackupRefRow, BlockerId, BlockerRow, ClaimRow, HookEventRow,
-    NoteRow, ObjectCommands, ObjectId, ObjectRow, QuarantineItemId, QuarantineRow, RegistrationId,
-    RegistrationRow, SessionId, SessionLinkRow, SessionRow,
+    ActionId, ActionRow, BackupRefId, BackupRefRow, BlockerId, BlockerRow, ClaimRow, CloseMetadata,
+    HookEventRow, NoteRow, ObjectCommands, ObjectId, ObjectRow, QuarantineItemId, QuarantineRow,
+    RegistrationId, RegistrationRow, SessionId, SessionLinkRow, SessionRow,
 };
 use crate::store::{StoreRead, StoreResult, StoreTx};
 
@@ -90,6 +90,10 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                     "delete_command": x.commands.delete_command,
                     "check_command": x.commands.check_command,
                     "check_timeout_ms": x.commands.check_timeout_ms,
+                    "close_verified": opt(x.close.verified.as_ref()),
+                    "close_rule": x.close.rule,
+                    "close_prior_status": opt(x.close.prior_status.as_ref()),
+                    "close_bypass": i64::from(x.close.bypass),
                 }))
             })
             .collect(),
@@ -419,6 +423,10 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 "delete_command",
                 "check_command",
                 "check_timeout_ms",
+                "close_verified",
+                "close_rule",
+                "close_prior_status",
+                "close_bypass",
             ])?;
             let id = ObjectId(c.int("id")?);
             unique(s.objects.iter().any(|x| x.id == id), table)?;
@@ -446,6 +454,12 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                     delete_command: c.opt_str("delete_command")?,
                     check_command: c.opt_str("check_command")?,
                     check_timeout_ms: c.opt_int("check_timeout_ms")?,
+                },
+                close: CloseMetadata {
+                    verified: c.opt_parsed("close_verified")?,
+                    rule: c.opt_str("close_rule")?,
+                    prior_status: c.opt_parsed("close_prior_status")?,
+                    bypass: c.bool_or_false("close_bypass")?,
                 },
             });
             Ok(())

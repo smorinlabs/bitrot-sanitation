@@ -150,6 +150,7 @@ fn tool(v: &Value, cwd: Option<&Path>) -> Result<Result<ToolUse, IgnoreReason>, 
                     None => cwd.map(Path::to_path_buf),
                 },
                 failed,
+                exit_known: true,
                 // Antigravity PostToolUse does not carry tool output.
                 output: None,
             })
@@ -285,6 +286,7 @@ mod tests {
                         command: "git branch feat".to_owned(),
                         cwd: Some(PathBuf::from("/w/sub")),
                         failed: false,
+                        exit_known: true,
                         output: None,
                     },
                 },
@@ -306,6 +308,7 @@ mod tests {
                     command: "git branch feat".to_owned(),
                     cwd: Some(PathBuf::from("/w/ws")),
                     failed: true,
+                    exit_known: true,
                     output: None,
                 },
             }

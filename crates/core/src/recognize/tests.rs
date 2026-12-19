@@ -2807,3 +2807,105 @@ fn pr2_filter_excludes_scratchpad_clone_repos_but_keeps_real_repo_worktrees_in_s
     assert_eq!(out.accepted[0].candidate.type_key, "worktree");
     assert_eq!(out.rejected.len(), 1);
 }
+
+#[test]
+fn close_recognizer_handles_plain_gh_pr_merge_skips_auto_and_evaluates_custom_close_rules() {
+    use crate::config::{Layer, LayerTable, resolve};
+    use serde_json::json;
+
+    let cfg = resolve(&[LayerTable {
+        layer: Layer::User,
+        origin: "test".to_owned(),
+        table: json!({
+            "close": {
+                "custom-rules": [
+                    {
+                        "name": "limactl-delete",
+                        "code": "UX101",
+                        "argv-prefix": ["limactl", "delete"],
+                        "exclude-any-flag": ["--dry-run"],
+                        "object-type": "custom",
+                        "subtype": "lima-vm",
+                        "locator-from": "last-arg"
+                    },
+                    {
+                        "name": "wt-drop",
+                        "code": "UX102",
+                        "argv-prefix": ["wt", "drop"],
+                        "require-any-flag": ["--yes"],
+                        "object-type": "worktree",
+                        "locator-from": "flag:--path"
+                    }
+                ]
+            }
+        }),
+    }])
+    .unwrap();
+
+    let call = |cmd: &'static str| DeleteCall {
+        command: cmd,
+        cwd: Some(Path::new("/Users/dev/src/web-app")),
+        home: Some(Path::new("/Users/dev")),
+        git_env: false,
+    };
+
+    // Plain `gh pr merge 42 --squash` matches close (`X202`) but NOT pre-tool guard.
+    let plain_guard = recognize_deletes_with_config(&call("gh pr merge 42 --squash"), &cfg);
+    assert!(plain_guard.is_empty(), "plain merge must not trigger guard");
+    let plain_close = recognize_closes_with_config(&call("gh pr merge 42 --squash"), &cfg);
+    assert_eq!(plain_close.len(), 1);
+    assert_eq!(plain_close[0].rule(), DeleteRule::GhPrMerge);
+    assert_eq!(plain_close[0].rule().close_code(), "X202");
+
+    // `gh pr merge 42 --delete-branch` matches BOTH guard (`G202`) and close (`X202`).
+    let del_guard = recognize_deletes_with_config(&call("gh pr merge 42 --delete-branch"), &cfg);
+    assert_eq!(del_guard.len(), 1);
+    assert_eq!(del_guard[0].rule(), DeleteRule::GhPrMergeDeleteBranch);
+    let del_close = recognize_closes_with_config(&call("gh pr merge 42 --delete-branch"), &cfg);
+    assert_eq!(del_close.len(), 1);
+    assert_eq!(del_close[0].rule().close_code(), "X202");
+
+    // `--auto` and `--disable-auto` queue toggles match NEITHER.
+    assert!(recognize_closes_with_config(&call("gh pr merge 42 --auto --squash"), &cfg).is_empty());
+    assert!(recognize_closes_with_config(&call("gh pr merge 42 --disable-auto"), &cfg).is_empty());
+
+    // Custom close rules (`UX101`, `UX102`).
+    let custom_hits = recognize_closes_with_config(
+        &call("limactl delete sandbox-01 && wt drop --yes --path /tmp/wt-a"),
+        &cfg,
+    );
+    assert_eq!(custom_hits.len(), 2);
+    match &custom_hits[0] {
+        DeleteTarget::CustomClose {
+            rule_code,
+            object_type,
+            subtype,
+            locator,
+            ..
+        } => {
+            assert_eq!(rule_code, "UX101");
+            assert_eq!(object_type, "custom");
+            assert_eq!(subtype.as_deref(), Some("lima-vm"));
+            assert_eq!(locator, "sandbox-01");
+        }
+        other => panic!("expected CustomClose, got {other:?}"),
+    }
+    match &custom_hits[1] {
+        DeleteTarget::CustomClose {
+            rule_code,
+            object_type,
+            locator,
+            ..
+        } => {
+            assert_eq!(rule_code, "UX102");
+            assert_eq!(object_type, "worktree");
+            assert_eq!(locator, "/tmp/wt-a");
+        }
+        other => panic!("expected CustomClose, got {other:?}"),
+    }
+    // Excluded/missing-flag commands do not fire.
+    assert!(
+        recognize_closes_with_config(&call("limactl delete --dry-run sandbox-01"), &cfg).is_empty()
+    );
+    assert!(recognize_closes_with_config(&call("wt drop --path /tmp/wt-a"), &cfg).is_empty());
+}

@@ -33,8 +33,8 @@ use crate::types::RawLocator;
 use lex::{MAX_STATIC_VARS, Op};
 
 pub use delete::{
-    DeleteCall, DeleteRule, DeleteTarget, recognize_deletes, recognize_deletes_with_config,
-    recognize_deletes_with_vars,
+    DeleteCall, DeleteRule, DeleteTarget, recognize_closes_with_config, recognize_deletes,
+    recognize_deletes_with_config, recognize_deletes_with_vars,
 };
 pub use filter::{Accepted, Exclusions, Filtered, Rejected, filter_candidates};
 
