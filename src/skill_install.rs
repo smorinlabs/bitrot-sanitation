@@ -1168,14 +1168,18 @@ where
         // Even when `tmp_name` still matches `tmp_id` + `proposed_content`, an
         // external editor could have opened a non-truncating writable FD while
         // `tmp_id` was transiently visible at `target_name`. Disarm cleanup on
-        // every post-exchange rollback and report `recovery_path` so any late
-        // write through a surviving open FD lands intact on disk (`H5`).
+        // every post-exchange rollback and report `recovery_path` with neutral
+        // wording (prior file was restored; staged file is retained in case of
+        // late writes through a surviving open FD) (`H5`).
         guard.disarm();
         let _ = rustix::fs::fsync(parent_fd);
-        return Err(recovery_conflict_error(
-            path,
-            &recovery_path,
-            "write rollback",
+        return Err(BrotError::new(
+            ErrorCode::TargetChanged,
+            format!(
+                "{} changed concurrently during write rollback; prior file restored and staged file retained at {} in case of late writes through an open file descriptor",
+                path.display(),
+                recovery_path.display()
+            ),
         ));
     }
     // `tmp_name` now holds the verified superseded prior file; `guard` unlinks it.
@@ -1730,8 +1734,12 @@ mod tests {
             assert!(
                 ex_err
                     .message
-                    .contains(&race_recovery.display().to_string()),
-                "BROT509 on post-exchange rollback must report recovery path: {}",
+                    .contains(&race_recovery.display().to_string())
+                    && ex_err
+                        .message
+                        .contains("prior file restored and staged file retained at")
+                    && !ex_err.message.contains("displaced concurrent edit"),
+                "BROT509 on restored rollback must use neutral retention wording and report path: {}",
                 ex_err.message
             );
             assert_eq!(

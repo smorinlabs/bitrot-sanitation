@@ -311,6 +311,7 @@ export default {
     void (async () => {
       try {
         for await (const ev of ctx.event.subscribe({ signal: controller.signal })) {
+          if (disposed) break;
           try {
             const type = ev && ev.type;
             const evDir = resolveEventDirectory(ctx, ev);
