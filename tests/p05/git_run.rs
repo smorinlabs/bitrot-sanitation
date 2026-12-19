@@ -962,8 +962,8 @@ mod slow {
     fn ts23_time_limit_kills_the_whole_group_and_reaps() {
         let _v = support::repo::VersionOnFailure;
         let limits = Limits {
-            call: Duration::from_secs(2),
-            worktree_remove: Duration::from_secs(20),
+            call: Duration::from_millis(500),
+            worktree_remove: Duration::from_secs(10),
         };
         let stub = Stub::new("gr-limit", &[("STUB_GIT_SLEEP", "30")]);
         let runner = stub.runner().with_limits(limits);
@@ -1004,7 +1004,7 @@ mod slow {
 
         // `git worktree remove` gets its own limit; the same sleep under the
         // class `Write` limit is stopped.
-        let stub = Stub::new("gr-remove", &[("STUB_GIT_SLEEP", "4")]);
+        let stub = Stub::new("gr-remove", &[("STUB_GIT_SLEEP", "1")]);
         let runner = stub.runner().with_limits(limits);
         let out = runner
             .run(&call(
@@ -1037,7 +1037,7 @@ mod slow {
         let (gh, log) = gh_stub("gh-slow", &[("STUB_GH_SLEEP", "30")]);
         let started = Instant::now();
         let e = GhCli::with_program(&gh)
-            .with_effects_timeout(Duration::from_secs(2))
+            .with_effects_timeout(Duration::from_millis(500))
             .pr_close(PR)
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(10));
