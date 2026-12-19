@@ -100,6 +100,7 @@ pub struct Repo {
     pub root: PathBuf,
     /// The primary work tree.
     pub path: PathBuf,
+    owns_root: bool,
     _version: VersionOnFailure,
 }
 
@@ -121,6 +122,7 @@ impl Repo {
         Self {
             root,
             path,
+            owns_root: true,
             _version: VersionOnFailure,
         }
     }
@@ -131,6 +133,7 @@ impl Repo {
         Self {
             root: root.to_path_buf(),
             path: std::fs::canonicalize(path).expect("canonicalize repo"),
+            owns_root: false,
             _version: VersionOnFailure,
         }
     }
@@ -214,7 +217,16 @@ impl Repo {
         Repo {
             root: self.root.clone(),
             path: std::fs::canonicalize(&path).expect("canonicalize clone"),
+            owns_root: false,
             _version: VersionOnFailure,
+        }
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        if self.owns_root {
+            super::cleanup_temp_dir(&self.root);
         }
     }
 }

@@ -303,6 +303,12 @@ impl Repo {
     }
 }
 
+impl Drop for Repo {
+    fn drop(&mut self) {
+        crate::support::cleanup_temp_dir(&self.root);
+    }
+}
+
 /// `support::temp_dir`, reached from this module.
 fn bitrot_sanitation_test_support_temp_dir(label: &str) -> PathBuf {
     crate::support::temp_dir(label)

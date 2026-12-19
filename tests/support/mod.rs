@@ -23,6 +23,41 @@ pub fn temp_dir(label: &str) -> PathBuf {
     std::fs::canonicalize(&dir).expect("canonicalize temp dir")
 }
 
+/// Remove a temporary test directory created by [`temp_dir`], making any
+/// read-only subdirectories writable first (without following symlinks).
+/// Best-effort: never panics in `Drop`, and preserves the directory when the
+/// current thread is panicking so failed tests remain inspectable on disk.
+pub fn cleanup_temp_dir(dir: &std::path::Path) {
+    if std::thread::panicking() || !dir.exists() {
+        return;
+    }
+    #[cfg(unix)]
+    fn make_writable(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.is_dir() {
+            let mode = meta.permissions().mode();
+            if mode & 0o700 != 0o700 {
+                let _ =
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o700));
+            }
+            if let Ok(it) = std::fs::read_dir(path) {
+                for entry in it.flatten() {
+                    make_writable(&entry.path());
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    make_writable(dir);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A database path inside a fresh temp dir.
 pub fn fresh_db(label: &str) -> PathBuf {
     temp_dir(label).join("brot.db")

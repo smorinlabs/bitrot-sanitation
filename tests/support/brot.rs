@@ -63,3 +63,9 @@ impl Sandbox {
         c
     }
 }
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        super::cleanup_temp_dir(&self.dir);
+    }
+}
