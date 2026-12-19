@@ -219,54 +219,81 @@ const fn display(h: Harness) -> &'static str {
     }
 }
 
-/// How to give consent, per harness.
-fn consent_advice(h: Harness, sources: &[HookSource]) -> String {
+/// How to give consent, per harness. Returns one advice line per distinct
+/// blocked cause so mixed causes (for example, a disabled global Pi extension
+/// alongside an untrusted project Pi extension) all keep actionable advice.
+fn consent_advice(h: Harness, sources: &[HookSource]) -> Vec<String> {
     let plugin = sources
         .iter()
         .find_map(|s| s.plugin.as_deref())
         .unwrap_or("<plugin>");
     match h {
-        Harness::ClaudeCode => {
-            format!("enable the plugin in Claude Code: /plugin, then enable {plugin}")
-        }
-        Harness::Codex => "trust the hook in Codex: run /hooks in a Codex session".to_owned(),
-        Harness::Muse => format!("approve the plugin's hooks: muse plugins approve {plugin}"),
-        Harness::Antigravity => match sources.iter().find_map(|s| s.plugin.as_deref()) {
+        Harness::ClaudeCode => vec![format!(
+            "enable the plugin in Claude Code: /plugin, then enable {plugin}"
+        )],
+        Harness::Codex => vec!["trust the hook in Codex: run /hooks in a Codex session".to_owned()],
+        Harness::Muse => vec![format!(
+            "approve the plugin's hooks: muse plugins approve {plugin}"
+        )],
+        Harness::Antigravity => vec![match sources.iter().find_map(|s| s.plugin.as_deref()) {
             Some(p) => format!("enable the plugin in Antigravity: agy plugin enable {p}"),
             None => format!(
                 "enable the hook in Antigravity's hooks.json (remove \"enabled\": false); see {CONTRACT}"
             ),
-        },
-        Harness::OpenCode => match sources.iter().find_map(|s| s.plugin.as_deref()) {
+        }],
+        Harness::OpenCode => vec![match sources.iter().find_map(|s| s.plugin.as_deref()) {
             Some(p) => format!(
                 "enable the plugin in OpenCode: remove the \"-{p}\" entry from opencode.json / opencode.jsonc"
             ),
             None => format!(
                 "enable the plugin in OpenCode: remove its disabled \"-…\" entry from opencode.json / opencode.jsonc; see {CONTRACT}"
             ),
-        },
-        Harness::Borg1 => {
-            if sources
-                .iter()
-                .any(|s| s.trust_reason.contains("format = \"claude\""))
-            {
-                format!(
-                    "set format = \"claude\" on each brot hook in Borg One's config.toml; see {CONTRACT} §2"
-                )
-            } else {
-                format!(
-                    "trust the repository in Borg One (~/.borg1/trust.toml) or declare hooks in ~/.borg1/config.toml; see {CONTRACT} §2"
-                )
-            }
-        }
+        }],
+        Harness::Borg1 => vec![if sources
+            .iter()
+            .any(|s| s.trust_reason.contains("format = \"claude\""))
+        {
+            format!(
+                "set format = \"claude\" on each brot hook in Borg One's config.toml; see {CONTRACT} §2"
+            )
+        } else {
+            format!(
+                "trust the repository in Borg One (~/.borg1/trust.toml) or declare hooks in ~/.borg1/config.toml; see {CONTRACT} §2"
+            )
+        }],
         Harness::Pi => {
-            if sources.iter().any(|s| s.trust_reason.contains("disabled")) {
-                format!("enable the brot extension in Pi's settings.json; see {CONTRACT}")
-            } else {
-                "trust the project in Pi (run pi in the project directory and choose Trust, or install the extension globally under ~/.pi/agent/extensions/)".to_owned()
+            let mut lines = Vec::new();
+            let has_disabled = sources
+                .iter()
+                .any(|s| s.trust_reason.starts_with("disabled in "));
+            let has_never_policy = sources.iter().any(|s| {
+                s.trust_reason
+                    .starts_with("defaultProjectTrust is \"never\"")
+            });
+            let has_project_trust = sources.iter().any(|s| {
+                !s.trust_reason.starts_with("disabled in ")
+                    && !s
+                        .trust_reason
+                        .starts_with("defaultProjectTrust is \"never\"")
+            });
+            if has_disabled {
+                lines.push(format!(
+                    "enable the brot extension in Pi's settings.json; see {CONTRACT}"
+                ));
             }
+            if has_never_policy {
+                lines.push(
+                    "Pi's defaultProjectTrust is \"never\"; change defaultProjectTrust in Pi's settings.json or install the trusted brot companion extension globally under ~/.pi/agent/extensions/ (see docs/setup.md)".to_owned(),
+                );
+            }
+            if has_project_trust || lines.is_empty() {
+                lines.push(
+                    "trust the project in Pi (run pi in the project directory and choose Trust, or install the trusted brot companion extension globally under ~/.pi/agent/extensions/)".to_owned(),
+                );
+            }
+            lines
         }
-        Harness::Other => format!("see {CONTRACT}"),
+        Harness::Other => vec![format!("see {CONTRACT}")],
     }
 }
 
@@ -310,9 +337,11 @@ fn advice(
                 .cloned()
                 .collect();
             if !blocked.is_empty() {
-                out.push(consent_advice(h, &blocked));
+                out.extend(consent_advice(h, &blocked));
             } else if trust == Some(Trust::Unknown) && events == 0 {
-                out.push(format!("if no event arrives, {}", consent_advice(h, &config.sources)));
+                for line in consent_advice(h, &config.sources) {
+                    out.push(format!("if no event arrives, {line}"));
+                }
             }
         }
     }
@@ -742,7 +771,7 @@ mod tests {
             (
                 Harness::Pi,
                 "Pi",
-                "trust the project in Pi (run pi in the project directory and choose Trust, or install the extension globally under ~/.pi/agent/extensions/)",
+                "trust the project in Pi (run pi in the project directory and choose Trust, or install the trusted brot companion extension globally under ~/.pi/agent/extensions/)",
             ),
         ];
         for (h, name, enable) in consent {
@@ -1047,5 +1076,80 @@ mod tests {
 
         let (_, a) = run(&InMemoryStore::new(), &FakeHarnessConfig::new(), false);
         assert_eq!(a.unattributed_causes, None);
+    }
+
+    #[test]
+    fn pi_consent_advice_separates_disabled_never_policy_and_project_trust() {
+        // 1. A project path containing "disabled" must not trigger settings.json enablement advice.
+        let mut path_with_disabled = declared(Trust::NotTrusted);
+        path_with_disabled.sources[0].trust_reason =
+            "no project trust recorded in /Users/disabled/.pi/agent/trust.json; trust the project in Pi"
+                .to_owned();
+        let port = FakeHarnessConfig::new();
+        port.set(Harness::Pi, path_with_disabled);
+        let (hooks, _) = run(&InMemoryStore::new(), &port, false);
+        let e = entry(&hooks, Harness::Pi);
+        assert!(
+            e.advice
+                .iter()
+                .any(|a| a.contains("run pi in the project directory and choose Trust")),
+            "{:?}",
+            e.advice
+        );
+        assert!(
+            e.advice
+                .iter()
+                .all(|a| !a.contains("enable the brot extension in Pi's settings.json")),
+            "{:?}",
+            e.advice
+        );
+
+        // 2. defaultProjectTrust: "never" omits the non-existent Trust prompt and names the trusted companion.
+        let mut never_policy = declared(Trust::NotTrusted);
+        never_policy.sources[0].trust_reason =
+            "defaultProjectTrust is \"never\" in /p/settings.json".to_owned();
+        let port = FakeHarnessConfig::new();
+        port.set(Harness::Pi, never_policy);
+        let (hooks, _) = run(&InMemoryStore::new(), &port, false);
+        let e = entry(&hooks, Harness::Pi);
+        assert!(
+            e.advice
+                .iter()
+                .any(|a| a.contains("defaultProjectTrust is \"never\"")
+                    && a.contains("trusted brot companion extension")),
+            "{:?}",
+            e.advice
+        );
+        assert!(
+            e.advice.iter().all(|a| !a.contains("choose Trust")),
+            "{:?}",
+            e.advice
+        );
+
+        // 3. Mixed disabled global extension + untrusted project extension emits both advice lines.
+        let mut mixed = declared(Trust::NotTrusted);
+        mixed.sources[0].trust_reason = "disabled in /p/settings.json".to_owned();
+        let mut project_src = source("/repo/.pi/extensions/brot.ts", Trust::NotTrusted);
+        project_src.trust_reason =
+            "no project trust recorded in /p/trust.json; trust the project in Pi".to_owned();
+        mixed.sources.push(project_src);
+        let port = FakeHarnessConfig::new();
+        port.set(Harness::Pi, mixed);
+        let (hooks, _) = run(&InMemoryStore::new(), &port, false);
+        let e = entry(&hooks, Harness::Pi);
+        assert!(
+            e.advice
+                .iter()
+                .any(|a| a.contains("enable the brot extension in Pi's settings.json")),
+            "{:?}",
+            e.advice
+        );
+        assert!(
+            e.advice
+                .iter()
+                .any(|a| a.contains("run pi in the project directory and choose Trust")),
+            "{:?}",
+            e.advice
+        );
     }
 }

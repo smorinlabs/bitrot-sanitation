@@ -1735,6 +1735,10 @@ brot object restore obj_4           # pushes backup ref back to origin if needed
 - [x] `Harness::Pi`, `src/migrations/012_pi_harness.sql`, `crates/core/src/hook/pi.rs`, `crates/core/src/hook/output.rs`, `crates/core/src/rules.rs`, `PI_SESSION_ID` context resolution and detached-runner env stripping, `~/.pi` exclusion, `src/harness_config.rs`, `crates/core/src/service/doctor_hooks.rs`, and `docs/{research/pi,hook-contract,setup,design,requirements}.md` + `README.md`
 - [x] Companion Pi TypeScript extension (`plugins/brot/pi/brot.ts`), Pi package manifest (`plugins/brot/package.json`), Node tests, and docs in `bitrot-sanitation-skill` (`feat/pi-hooks-support`)
 
+### Follow-ups (deferred from PR #61)
+- [ ] Expand glob patterns (e.g. `./src/*.ts`) and manifest exclusions (`!glob`, `-path`) inside `package.json` `pi.extensions` before applying user package filters in `brot doctor` (PR #61 review thread `4989453421`)
+- [ ] Merge cross-scope Pi package-identity overrides (`npm:` / `git:` / local package identity precedence and `autoload: false` deltas between global and project `settings.json`) in `brot doctor` (PR #61 review thread `4989453434`)
+
 ### Automated Verification
 - `make check`, `just all`, `just test-ci`, `just check-no-sqlite`, and `just msrv` pass in `bitrot-sanitation`
 - `just all` and live isolated `pi -e plugins/brot/pi/brot.ts` smoke tests pass in `bitrot-sanitation-skill`

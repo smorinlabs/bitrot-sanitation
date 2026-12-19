@@ -1515,3 +1515,311 @@ export default function(pi: any) {
     assert_eq!(c.declaration, Declaration::Declared);
     assert_eq!(c.sources[0].trust, Trust::Unknown);
 }
+
+#[test]
+fn pi_review_hardening_symlinks_filters_budget_and_trust() {
+    let ext_src = r#"import { spawn } from "node:child_process";
+export default function(pi: any) {
+  spawn("brot", ["hook", "pi", "session-start"]);
+}"#;
+
+    // 1. Tilde expansion in PI_CODING_AGENT_DIR (and unset HOME fail-safe).
+    let dir = support::temp_dir("hc-pi-tilde");
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join("custom-pi/extensions")).unwrap();
+    std::fs::write(home.join("custom-pi/extensions/brot.ts"), ext_src).unwrap();
+    let vars: BTreeMap<&str, OsString> = [
+        ("HOME", home.clone().into_os_string()),
+        ("PI_CODING_AGENT_DIR", OsString::from("~/custom-pi")),
+    ]
+    .into_iter()
+    .collect();
+    let c = HarnessConfigFiles::from_env(|k| vars.get(k).cloned()).hook_config(Harness::Pi);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert!(c.sources[0].path.ends_with("custom-pi/extensions/brot.ts"));
+
+    let no_home = HarnessConfigFiles::from_env(|k| {
+        (k == "PI_CODING_AGENT_DIR").then(|| OsString::from("~/custom-pi"))
+    })
+    .hook_config(Harness::Pi);
+    assert_eq!(no_home.declaration, Declaration::Unknown, "{no_home:?}");
+
+    // 2. Manifest symlink escape guard (direct file & nested dir) while keeping
+    //    user symlinks in top-level `extensions/` working.
+    let dir = support::temp_dir("hc-pi-symlink");
+    let pi_dir = dir.join("pi");
+    let outside = dir.join("outside.ts");
+    std::fs::write(&outside, ext_src).unwrap();
+    let pkg = pi_dir.join("pkg");
+    std::fs::create_dir_all(pkg.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&outside, pkg.join("escaped.ts")).unwrap();
+    std::os::unix::fs::symlink(&outside, pkg.join("sub/escaped-child.ts")).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"evil-pkg","version":"1.0.0","pi":{"extensions":["./escaped.ts","./sub"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(pi_dir.join("settings.json"), r#"{"packages":["./pkg"]}"#).unwrap();
+    let c = check(&dir, Harness::Pi);
+    assert_eq!(
+        c.declaration,
+        Declaration::NotDeclared,
+        "manifest symlinks escaping package root must be ignored: {c:?}"
+    );
+    // An extension legitimately inside the package still registers.
+    std::fs::write(pkg.join("sub/inside.ts"), ext_src).unwrap();
+    let c = check(&dir, Harness::Pi);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources.len(), 1);
+    assert!(c.sources[0].path.ends_with("sub/inside.ts"));
+
+    // Top-level `~/.pi/agent/extensions/brot.ts` symlinked outside agent dir still works.
+    let dir = support::temp_dir("hc-pi-top-symlink");
+    let pi_dir = dir.join("pi");
+    let plugin_file = dir.join("plugins/brot/pi/brot.ts");
+    std::fs::create_dir_all(plugin_file.parent().unwrap()).unwrap();
+    std::fs::write(&plugin_file, ext_src).unwrap();
+    std::fs::create_dir_all(pi_dir.join("extensions")).unwrap();
+    std::os::unix::fs::symlink(&plugin_file, pi_dir.join("extensions/brot.ts")).unwrap();
+    let c = check(&dir, Harness::Pi);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+
+    // 3. Unreadable package `extensions/` directory yields Unknown without leaking package name.
+    if !nix_root() {
+        let dir = support::temp_dir("hc-pi-unreadable-pkg");
+        let pi_dir = dir.join("pi");
+        let pkg_ext = pi_dir.join("lint/extensions");
+        std::fs::create_dir_all(&pkg_ext).unwrap();
+        std::fs::write(pi_dir.join("settings.json"), r#"{"packages":["./lint"]}"#).unwrap();
+        std::fs::set_permissions(&pkg_ext, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let c = check(&dir, Harness::Pi);
+        std::fs::set_permissions(&pkg_ext, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            c.declaration,
+            Declaration::Unknown,
+            "unreadable package extensions dir must yield Unknown: {c:?}"
+        );
+    }
+
+    // 4. Single-file local package (`"packages": ["./brot.ts"]`) and disable filter.
+    let dir = support::temp_dir("hc-pi-single-file-pkg");
+    let pi_dir = dir.join("pi");
+    std::fs::create_dir_all(&pi_dir).unwrap();
+    std::fs::write(pi_dir.join("brot.ts"), ext_src).unwrap();
+    std::fs::write(
+        pi_dir.join("settings.json"),
+        r#"{"packages":["./brot.ts"]}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Pi);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].plugin.as_deref(), Some("brot"));
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable);
+
+    std::fs::write(
+        pi_dir.join("settings.json"),
+        r#"{"packages":[{"source":"./brot.ts","extensions":[]}]}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Pi);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted);
+
+    // 5. Filter precedence (`-path` > `+path` > `!glob`) in package filters and top-level `extensions`,
+    //    and `!**/brot.ts` does not match `notbrot.ts`.
+    let dir = support::temp_dir("hc-pi-filter-precedence");
+    let pi_dir = dir.join("pi");
+    let pkg = pi_dir.join("pkg");
+    std::fs::create_dir_all(pkg.join("extensions")).unwrap();
+    std::fs::write(pkg.join("extensions/brot.ts"), ext_src).unwrap();
+
+    // Package filter: `+extensions/brot.ts` overrides `!**/brot.ts`.
+    std::fs::write(
+        pi_dir.join("settings.json"),
+        r#"{"packages":[{"source":"./pkg","extensions":["!**/brot.ts","+extensions/brot.ts"]}]}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Pi);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable, "{c:?}");
+
+    // Package filter: `-extensions/brot.ts` wins over `+extensions/brot.ts`.
+    std::fs::write(
+        pi_dir.join("settings.json"),
+        r#"{"packages":[{"source":"./pkg","extensions":["!**/brot.ts","+extensions/brot.ts","-extensions/brot.ts"]}]}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Pi);
+    assert_eq!(c.sources[0].trust, Trust::NotTrusted, "{c:?}");
+
+    // Top-level `extensions`: `+extensions/brot.ts` overrides `!**/brot.ts`, `-` wins last,
+    // and `!**/brot.ts` does not disable `notbrot.ts`.
+    let dir = support::temp_dir("hc-pi-top-filter-precedence");
+    let pi_dir = dir.join("pi");
+    std::fs::create_dir_all(pi_dir.join("extensions")).unwrap();
+    std::fs::write(pi_dir.join("extensions/brot.ts"), ext_src).unwrap();
+    std::fs::write(pi_dir.join("extensions/notbrot.ts"), ext_src).unwrap();
+
+    std::fs::write(
+        pi_dir.join("settings.json"),
+        r#"{"extensions":["!**/brot.ts","+extensions/brot.ts"]}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Pi);
+    assert_eq!(c.sources.len(), 2, "{c:?}");
+    assert!(
+        c.sources.iter().all(|s| s.trust == Trust::NotApplicable),
+        "{c:?}"
+    );
+
+    std::fs::write(
+        pi_dir.join("settings.json"),
+        r#"{"extensions":["!**/brot.ts"]}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Pi);
+    let brot = c
+        .sources
+        .iter()
+        .find(|s| s.path.ends_with("/brot.ts"))
+        .unwrap();
+    let notbrot = c
+        .sources
+        .iter()
+        .find(|s| s.path.ends_with("/notbrot.ts"))
+        .unwrap();
+    assert_eq!(brot.trust, Trust::NotTrusted);
+    assert_eq!(
+        notbrot.trust,
+        Trust::NotApplicable,
+        "!**/brot.ts must not match notbrot.ts"
+    );
+
+    std::fs::write(
+        pi_dir.join("settings.json"),
+        r#"{"extensions":["!**/brot.ts","+extensions/brot.ts","-extensions/brot.ts"]}"#,
+    )
+    .unwrap();
+    let c = check(&dir, Harness::Pi);
+    let brot = c
+        .sources
+        .iter()
+        .find(|s| s.path.ends_with("/brot.ts"))
+        .unwrap();
+    assert_eq!(brot.trust, Trust::NotTrusted);
+
+    // 6. Discovery manifest budget cap (`MAX_PLUGINS = 200`) across global + project scopes.
+    let dir = support::temp_dir("hc-pi-manifest-budget");
+    let pi_dir = dir.join("pi");
+    let ws = dir.join("repo");
+    std::fs::create_dir_all(&pi_dir).unwrap();
+    std::fs::create_dir_all(ws.join(".pi")).unwrap();
+    let mut global_pkgs = Vec::new();
+    for i in 0..120 {
+        let p = pi_dir.join(format!("p{i}"));
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("package.json"), r#"{"name":"empty"}"#).unwrap();
+        global_pkgs.push(format!("./p{i}"));
+    }
+    let mut project_pkgs = Vec::new();
+    for i in 0..85 {
+        let p = ws.join(format!(".pi/q{i}"));
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("package.json"), r#"{"name":"empty"}"#).unwrap();
+        project_pkgs.push(format!("./q{i}"));
+    }
+    std::fs::write(
+        pi_dir.join("settings.json"),
+        serde_json::json!({ "packages": global_pkgs }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join(".pi/settings.json"),
+        serde_json::json!({ "packages": project_pkgs }).to_string(),
+    )
+    .unwrap();
+    let c = adapter(&dir)
+        .with_workspace(Some(ws.clone()))
+        .hook_config(Harness::Pi);
+    no_secrets(&c);
+    assert_eq!(
+        c.declaration,
+        Declaration::Unknown,
+        "exceeding 200 packages across scopes must report Unknown: {c:?}"
+    );
+    assert!(
+        c.plugin_files_read <= 200,
+        "manifest reads must be bounded by MAX_PLUGINS: {}",
+        c.plugin_files_read
+    );
+
+    // 7. Non-boolean `trust.json` value fails safe to Unknown (never Trusted via defaultProjectTrust),
+    //    while `null` is skipped cleanly for ancestor lookup.
+    let dir = support::temp_dir("hc-pi-trust-non-bool");
+    let pi_dir = dir.join("pi");
+    let parent = dir.join("projects");
+    let ws = parent.join("repo");
+    std::fs::create_dir_all(&pi_dir).unwrap();
+    std::fs::create_dir_all(ws.join(".pi/extensions")).unwrap();
+    std::fs::write(ws.join(".pi/extensions/brot.ts"), ext_src).unwrap();
+    std::fs::write(
+        pi_dir.join("settings.json"),
+        r#"{"defaultProjectTrust":"always"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pi_dir.join("trust.json"),
+        serde_json::json!({ ws.display().to_string(): SECRET }).to_string(),
+    )
+    .unwrap();
+    let c = adapter(&dir)
+        .with_workspace(Some(ws.clone()))
+        .hook_config(Harness::Pi);
+    no_secrets(&c);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(
+        c.sources[0].trust,
+        Trust::Unknown,
+        "non-boolean trust.json value must never fall through to defaultProjectTrust: always: {c:?}"
+    );
+
+    std::fs::write(
+        pi_dir.join("trust.json"),
+        serde_json::json!({
+            parent.display().to_string(): true,
+            ws.display().to_string(): serde_json::Value::Null,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let c = adapter(&dir)
+        .with_workspace(Some(ws.clone()))
+        .hook_config(Harness::Pi);
+    assert_eq!(c.sources[0].trust, Trust::Trusted, "{c:?}");
+
+    // 8. Global and project declarations referencing the same file preserve both scopes' trust.
+    let dir = support::temp_dir("hc-pi-shared-scope");
+    let pi_dir = dir.join("pi");
+    let shared = dir.join("shared/brot.ts");
+    let ws = dir.join("repo");
+    std::fs::create_dir_all(&pi_dir).unwrap();
+    std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(ws.join(".pi")).unwrap();
+    std::fs::write(&shared, ext_src).unwrap();
+    let settings = serde_json::json!({ "extensions": [shared.display().to_string()] }).to_string();
+    std::fs::write(pi_dir.join("settings.json"), &settings).unwrap();
+    std::fs::write(ws.join(".pi/settings.json"), &settings).unwrap();
+    let c = adapter(&dir)
+        .with_workspace(Some(ws))
+        .hook_config(Harness::Pi);
+    no_secrets(&c);
+    assert_eq!(c.declaration, Declaration::Declared, "{c:?}");
+    assert_eq!(
+        c.sources.len(),
+        2,
+        "global and project declarations of the same file must both be reported: {c:?}"
+    );
+    assert_eq!(c.sources[0].trust, Trust::NotApplicable);
+    assert_eq!(c.sources[1].trust, Trust::NotTrusted);
+    assert_eq!(c.trust(), Some(Trust::Mixed));
+}
