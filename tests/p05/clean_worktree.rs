@@ -238,7 +238,7 @@ mod slow {
     /// A clone in the reftable ref format of a fresh fixture's remote;
     /// `None` (with a SKIPPED line) when this git has no reftable.
     fn reftable_repo(label: &str) -> Option<Repo> {
-        let files = Repo::new(label);
+        let mut files = Repo::new(label);
         let probe = git_try(
             &files.root,
             &["init", "-q", "--ref-format=reftable", "probe"],
@@ -254,16 +254,12 @@ mod slow {
             &files.root,
             &["clone", "-q", "--ref-format=reftable", "origin.git", "rt"],
         );
-        let repo = Repo {
-            root: files.root.clone(),
-            origin: files.origin.clone(),
-            main: files.root.join("rt"),
-        };
+        files.main = files.root.join("rt");
         assert!(
-            repo.common().join("reftable").is_dir(),
+            files.common().join("reftable").is_dir(),
             "a reftable repository"
         );
-        Some(repo)
+        Some(files)
     }
 
     /// P15 confirmation n1: a branch named like a pseudo-ref is not an

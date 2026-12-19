@@ -58,6 +58,24 @@ pub fn cleanup_temp_dir(dir: &std::path::Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Shared RAII guard that removes `dir` when the last owner drops (preserving
+/// it when the current thread is panicking).
+#[derive(Debug)]
+pub struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    /// Wrap a temporary directory root for RAII cleanup.
+    pub fn new(dir: PathBuf) -> Self {
+        Self(dir)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        cleanup_temp_dir(&self.0);
+    }
+}
+
 /// A database path inside a fresh temp dir.
 pub fn fresh_db(label: &str) -> PathBuf {
     temp_dir(label).join("brot.db")
