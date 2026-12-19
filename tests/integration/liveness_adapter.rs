@@ -35,25 +35,27 @@ fn a_child_process_is_seen_running_then_gone() {
         .spawn()
         .unwrap();
     let pid = i64::from(child.id());
-    let first = SystemLiveness.process_started(pid).unwrap();
+    let liveness = SystemLiveness::default();
+    let first = liveness.process_started(pid).unwrap();
     let started = first.expect("the child is running");
     assert!(!started.is_empty());
     assert_eq!(
-        SystemLiveness.process_started(pid).unwrap().as_deref(),
+        liveness.process_started(pid).unwrap().as_deref(),
         Some(started.as_str()),
         "the start time is stable"
     );
     child.kill().unwrap();
     child.wait().unwrap();
-    assert_eq!(SystemLiveness.process_started(pid).unwrap(), None);
-    assert!(SystemLiveness.process_started(0).is_err());
+    assert_eq!(liveness.process_started(pid).unwrap(), None);
+    assert!(liveness.process_started(0).is_err());
 }
 
 #[test]
 fn transcript_mtime_and_absence() {
     let dir = support::temp_dir("liveness");
     let path = dir.join("t.jsonl");
-    assert_eq!(SystemLiveness.modified(&path).unwrap(), None);
+    let liveness = SystemLiveness::default();
+    assert_eq!(liveness.modified(&path).unwrap(), None);
     std::fs::write(&path, "{}\n").unwrap();
     let old = SystemTime::now() - Duration::from_secs(7 * 3600);
     std::fs::File::options()
@@ -62,7 +64,7 @@ fn transcript_mtime_and_absence() {
         .unwrap()
         .set_modified(old)
         .unwrap();
-    let got = SystemLiveness.modified(&path).unwrap().unwrap();
+    let got = liveness.modified(&path).unwrap().unwrap();
     let want = jiff::Timestamp::try_from(old).unwrap();
     assert!(
         (got.as_second() - want.as_second()).abs() <= 1,
@@ -72,15 +74,16 @@ fn transcript_mtime_and_absence() {
 
 #[test]
 fn only_muse_and_opencode_have_native_lists() {
+    let liveness = SystemLiveness::default();
     for h in [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Antigravity,
         Harness::Other,
     ] {
-        assert_eq!(SystemLiveness.natively_listed(h, "x").unwrap(), None);
+        assert_eq!(liveness.natively_listed(h, "x").unwrap(), None);
     }
     for h in [Harness::Muse, Harness::OpenCode] {
-        assert!(SystemLiveness.natively_listed(h, "x").is_err(), "{h}");
+        assert!(liveness.natively_listed(h, "x").is_err(), "{h}");
     }
 }

@@ -79,10 +79,21 @@ muse plugins approve brot
 
 ### OpenCode
 
+Install the packaged `brot-opencode` plugin directly with `opencode plugin add` (OpenCode v2.5.1+), and link the `brot` skill (OpenCode v2.5.1 discovers both `~/.agents/skills/brot` and `~/.config/opencode/skills/brot`):
+
 ```sh
+opencode plugin add 'github:smorinlabs/bitrot-sanitation-skill#main::path:plugins/brot/opencode'
+
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
+mkdir -p ~/.config/opencode/skills
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.config/opencode/skills/brot
+```
+
+Or, for a local checkout of `bitrot-sanitation-skill`, link the plugin package directory instead of using `opencode plugin add`:
+
+```sh
 mkdir -p ~/.config/opencode/plugins ~/.config/opencode/skills
-ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/opencode/brot.js" ~/.config/opencode/plugins/brot.js
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/opencode" ~/.config/opencode/plugins/brot
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.config/opencode/skills/brot
 ```
 
@@ -281,12 +292,18 @@ Merge this `hooks` block into `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`
 
 ### OpenCode
 
-OpenCode separates plugin modules from skills naturally. Link only `brot.js` (skip the `skills/brot` symlink):
+OpenCode separates plugin modules from skills naturally. Install only the plugin (skip linking `skills/brot`):
+
+```sh
+opencode plugin add 'github:smorinlabs/bitrot-sanitation-skill#main::path:plugins/brot/opencode'
+```
+
+Or link the plugin package directory from a local checkout:
 
 ```sh
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
 mkdir -p ~/.config/opencode/plugins
-ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/opencode/brot.js" ~/.config/opencode/plugins/brot.js
+ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/opencode" ~/.config/opencode/plugins/brot
 ```
 
 ### Antigravity
@@ -356,7 +373,7 @@ Clone [`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitro
 ```sh
 git clone https://github.com/smorinlabs/bitrot-sanitation-skill.git
 
-# Shared agent skills directory (Antigravity, Codex, and tools reading ~/.agents/skills)
+# Shared agent skills directory (Antigravity, Codex, OpenCode v2.5.1+, and tools reading ~/.agents/skills)
 mkdir -p ~/.agents/skills
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.agents/skills/brot
 
@@ -364,7 +381,7 @@ ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.agents/skills/b
 mkdir -p ~/.claude/skills
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.claude/skills/brot
 
-# OpenCode
+# OpenCode (alternative OpenCode-specific skills directory)
 mkdir -p ~/.config/opencode/skills
 ln -s "$PWD/bitrot-sanitation-skill/plugins/brot/skills/brot" ~/.config/opencode/skills/brot
 ```

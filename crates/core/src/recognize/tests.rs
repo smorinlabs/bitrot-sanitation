@@ -1330,6 +1330,8 @@ fn the_default_exclusion_list() {
         "/home/u/.gemini",
         "/home/u/.local/share/muse",
         "/home/u/.local/share/opencode",
+        "/home/u/.local/state/opencode",
+        "/home/u/.opencode",
         "/home/u/.cache",
         "/home/u/Library/Caches",
     ] {

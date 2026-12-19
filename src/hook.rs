@@ -51,7 +51,8 @@ use bitrot_sanitation_core::types::builtin_registry;
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 
 use crate::adapters::{
-    HarnessRecords, HookGit, SystemClock, SystemFs, SystemLiveness, SystemProcesses, host_facts,
+    HarnessRecords, HookGit, SystemClock, SystemFs, SystemLiveness, SystemProcesses,
+    default_opencode_db, host_facts,
 };
 use crate::paths::Dirs;
 use crate::refresh::SpawnRefresh;
@@ -244,19 +245,12 @@ fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> 
     let git = HookGit::default();
     let home = etcetera::home_dir().ok();
     let records = HarnessRecords {
-        opencode_db: std::env::var_os("OPENCODE_DB")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                // `Dirs::data_dir` is brot's own; OpenCode's sits beside it.
-                etcetera::base_strategy::choose_base_strategy()
-                    .ok()
-                    .map(|s| etcetera::BaseStrategy::data_dir(&s).join("opencode/opencode.db"))
-            }),
+        opencode_db: default_opencode_db(),
         muse_session_index_db: etcetera::base_strategy::choose_base_strategy()
             .ok()
             .map(|s| etcetera::BaseStrategy::data_dir(&s).join("muse/session-index.db")),
     };
+    let liveness = SystemLiveness::from_env();
     type CachedConfig = Option<(Option<PathBuf>, Result<Config, BrotError>)>;
     let cached_cfg: RefCell<CachedConfig> = RefCell::new(None);
     let load_cfg = |cwd: Option<&Path>| -> Result<Config, BrotError> {
@@ -324,7 +318,7 @@ fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> 
         },
         ports: HookPorts {
             processes: &SystemProcesses,
-            liveness: &SystemLiveness,
+            liveness: &liveness,
             records: &records,
         },
         event_name: req.event,
@@ -480,12 +474,13 @@ fn open_store(dirs: Option<&Dirs>) -> Result<SqliteStore, String> {
 /// failure gives `None`.
 fn plugin_version() -> Option<String> {
     const ROOTS: [&str; 3] = ["MUSE_PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT"];
-    const MANIFESTS: [&str; 5] = [
+    const MANIFESTS: [&str; 6] = [
         ".claude-plugin/plugin.json",
         ".muse-plugin/plugin.json",
         ".codex-plugin/plugin.json",
         ".antigravity-plugin/plugin.json",
         "plugin.json",
+        "package.json",
     ];
     ROOTS.iter().filter_map(|k| var(k)).find_map(|root| {
         MANIFESTS
