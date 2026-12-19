@@ -68,6 +68,12 @@ impl World {
     }
 }
 
+impl Drop for World {
+    fn drop(&mut self) {
+        support::cleanup_temp_dir(&self.base);
+    }
+}
+
 fn plan(root: &Path) -> CleanPlan {
     CleanPlan {
         effects: vec![Effect::Quarantine {
@@ -491,4 +497,154 @@ fn r3_a_worktree_with_checked_out_submodules_passes_stage_6() {
         &["submodule", "update", "-q", "--init", "--recursive"],
     );
     assert!(w.run(&plan(&app.join("lib")), &none).is_ok());
+}
+
+/// Dogfood fix: an empty `.git` directory (for example a test-sandbox ceiling
+/// marker like `target/tmp/sandbox/.git`) is not a primary repository root and
+/// must not trigger `BROT505` or `BROT506:*`, while turning it into a real
+/// `.git` directory (`HEAD`, `objects/`, `refs/`) triggers the normal repo rules.
+#[test]
+fn empty_dot_git_marker_does_not_trigger_brot505() {
+    use bitrot_sanitation_core::config::DeleteMode;
+
+    let w = World::new("sanity-empty-git");
+    // Host `wt_tree` inside an isolated throwaway repo so in-process `GitCli`
+    // calls (without `GIT_CEILING_DIRECTORIES`) never ascend to the host checkout
+    // and its sibling worktrees during Stage 6d borrower scanning.
+    let outer = w.base.join("outer");
+    repo(&outer);
+    let wt_tree = outer.join("tree");
+    std::fs::create_dir_all(wt_tree.join("target/tmp/sandbox/.git")).unwrap();
+    std::fs::write(wt_tree.join("README.md"), "ok\n").unwrap();
+
+    let none = Config::default();
+    let r = w.run(&plan(&wt_tree), &none).unwrap();
+    assert!(r.refusals.is_empty(), "{r:?}");
+    assert!(r.nested_repos.is_empty(), "{r:?}");
+    assert!(
+        w.run(&plan(&wt_tree.join("target/tmp/sandbox")), &none)
+            .is_ok()
+    );
+
+    // Contrast: turning it into a real git directory triggers BROT505 at the
+    // repo root and in hard mode, and BROT506:nested-repository in reversible mode.
+    let dot_git = wt_tree.join("target/tmp/sandbox/.git");
+    std::fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(dot_git.join("objects")).unwrap();
+    std::fs::create_dir_all(dot_git.join("refs")).unwrap();
+
+    let e_root = w
+        .run(&plan(&wt_tree.join("target/tmp/sandbox")), &none)
+        .unwrap_err();
+    assert_eq!(e_root.code, ErrorCode::DenyList);
+    assert!(
+        e_root.message.contains("primary repository root"),
+        "{e_root:?}"
+    );
+
+    let r_nested = w.run(&plan(&wt_tree), &none).unwrap();
+    assert_eq!(r_nested.refusals.len(), 1, "{r_nested:?}");
+    assert_eq!(r_nested.refusals[0].key, RefusalKey::NestedRepository);
+
+    let mut hard = plan(&wt_tree);
+    hard.effects = vec![Effect::Unlink {
+        root: wt_tree.clone(),
+    }];
+    hard.mode = Some(DeleteMode::Hard);
+    let e_hard = w.run(&hard, &none).unwrap_err();
+    assert_eq!(e_hard.code, ErrorCode::DenyList);
+}
+
+/// Real-git e2e (Option 2): escaping symlinks strictly inside a gitignored
+/// worktree directory (such as `.venv/bin/python -> /usr/bin/env`) are surfaced
+/// as a `plan.notes` entry at `risk: low` and clean cleanly without
+/// `--force-agent`, while a non-ignored escaping symlink in the same worktree
+/// still refuses with `BROT506:escaping-symlink`.
+#[test]
+fn ignored_venv_escaping_symlinks_in_worktree_clean_without_override() {
+    use support::brot::Sandbox;
+
+    let sb = Sandbox::new("sanity-ignored-venv-link");
+    let origin = sb.dir.join("origin.git");
+    let app = sb.dir.join("app");
+    let wt = sb.dir.join("wt");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+    repo(&app);
+    std::fs::write(app.join(".gitignore"), ".venv/\n").unwrap();
+    git(&app, &["add", ".gitignore"]);
+    git(&app, &["commit", "-q", "-m", "ignore venv"]);
+    git(&app, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&app, &["push", "-q", "-u", "origin", "main"]);
+    git(
+        &app,
+        &["worktree", "add", "-q", "-b", "topic", wt.to_str().unwrap()],
+    );
+    git(&wt, &["push", "-q", "-u", "origin", "topic"]);
+
+    // Create typical uv/venv symlinks inside gitignored `.venv/bin/`.
+    let venv_bin = wt.join(".venv/bin");
+    std::fs::create_dir_all(&venv_bin).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/env", venv_bin.join("python")).unwrap();
+    std::os::unix::fs::symlink("python", venv_bin.join("python3")).unwrap();
+
+    let brot = |args: &[&str]| {
+        let out = sb
+            .cmd(args)
+            .env("CLAUDE_CODE_SESSION_ID", "s-ignored-venv")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (c, _, err) = brot(&[
+        "object",
+        "register",
+        wt.to_str().unwrap(),
+        "--type",
+        "worktree",
+    ]);
+    assert_eq!(c, 0, "{err}");
+
+    // 1. Non-ignored escaping symlink in the same worktree still refuses (exit 5).
+    let non_ignored = wt.join("escape-link");
+    std::os::unix::fs::symlink("/usr/bin/env", &non_ignored).unwrap();
+    let (c, out, err) = brot(&["object", "clean", "obj_1", "--dry-run", "-o", "json"]);
+    assert_eq!(c, 5, "stdout={out}\nstderr={err}");
+    let v_refused: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let refusals = v_refused["clean"]["objects"][0]["plan"]["refusals"]
+        .as_array()
+        .expect("refusals");
+    assert!(
+        refusals
+            .iter()
+            .any(|r| r["key"] == "BROT506:escaping-symlink"),
+        "{v_refused}"
+    );
+    std::fs::remove_file(&non_ignored).unwrap();
+
+    // 2. With only `.venv/bin/*` symlinks, dry-run succeeds at `risk: low`
+    //    with zero refusals and a `plan.notes` entry.
+    let (c, out, err) = brot(&["object", "clean", "obj_1", "--dry-run", "-o", "json"]);
+    assert_eq!(c, 0, "stdout={out}\nstderr={err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let plan = &v["clean"]["objects"][0]["plan"];
+    assert_eq!(plan["risk_class"], "low", "{v}");
+    assert!(plan.get("refusals").is_none(), "{v}");
+    let notes = plan["notes"].as_array().expect("plan notes");
+    assert!(
+        notes.iter().any(|n| n
+            .as_str()
+            .is_some_and(|s| s.contains("2 escaping symlinks") && s.contains(".venv/bin/python"))),
+        "{notes:?}"
+    );
+
+    // 3. Real clean succeeds without `--force-agent` or `--override`, and target is untouched.
+    let (c, out, err) = brot(&["object", "clean", "obj_1"]);
+    assert_eq!(c, 0, "stdout={out}\nstderr={err}");
+    assert!(!wt.exists());
+    assert!(std::path::Path::new("/usr/bin/env").exists());
 }

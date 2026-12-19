@@ -55,7 +55,8 @@ pub struct PlanView {
     pub effects: Vec<Value>,
     /// The filesystem roots.
     pub roots: Vec<String>,
-    /// The full resolved path set of step 6a: every walked entry.
+    /// The resolved paths of step 6a (gitignored worktree directories are
+    /// collapsed to one summary entry each).
     pub paths: Vec<String>,
     /// Where each captured root goes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -296,25 +297,95 @@ pub struct ViewInput<'a> {
     pub stale_entry: bool,
 }
 
+/// Project a root's walked manifest into `PlanView.paths`, collapsing
+/// descendants of gitignored directories (`ignored_dirs`, relative to `root`)
+/// into a single summary line per directory so large build/virtualenv trees do
+/// not flood the printed plan. `WalkManifest` itself is unchanged.
+fn summarized_paths(root: &Path, manifest: &WalkManifest, ignored_dirs: &[&Path]) -> Vec<String> {
+    let d = |p: &Path| p.display().to_string();
+    if ignored_dirs.is_empty() {
+        return manifest
+            .entries
+            .iter()
+            .map(|e| {
+                if e.rel.as_os_str().is_empty() {
+                    d(root)
+                } else {
+                    d(&root.join(&e.rel))
+                }
+            })
+            .collect();
+    }
+    let mut top: Vec<&Path> = ignored_dirs.to_vec();
+    top.sort();
+    top.dedup();
+    let mut dirs: Vec<&Path> = Vec::with_capacity(top.len());
+    for dir in top {
+        if !dirs.iter().any(|outer| dir.starts_with(outer)) {
+            dirs.push(dir);
+        }
+    }
+    let mut counts: std::collections::BTreeMap<&Path, usize> =
+        dirs.iter().map(|&dir| (dir, 0)).collect();
+    for e in &manifest.entries {
+        if e.rel.as_os_str().is_empty() {
+            continue;
+        }
+        if let Some(&outer) = dirs
+            .iter()
+            .find(|&&dir| e.rel.as_path() != dir && e.rel.starts_with(dir))
+        {
+            *counts.entry(outer).or_insert(0) += 1;
+        }
+    }
+    let mut out = Vec::new();
+    for e in &manifest.entries {
+        if e.rel.as_os_str().is_empty() {
+            out.push(d(root));
+            continue;
+        }
+        if let Some(&outer) = dirs.iter().find(|&&dir| e.rel.starts_with(dir)) {
+            if e.rel.as_path() == outer {
+                let n = counts.get(outer).copied().unwrap_or(0);
+                let noun = if n == 1 { "entry" } else { "entries" };
+                out.push(format!("{}/ (ignored, {n} {noun})", d(&root.join(&e.rel))));
+            }
+            continue;
+        }
+        out.push(d(&root.join(&e.rel)));
+    }
+    out
+}
+
 /// Build the printed plan.
 #[must_use]
 pub fn build(v: &ViewInput<'_>) -> PlanView {
     let d = |p: &Path| p.display().to_string();
+    let ignored_dirs: Vec<&Path> = v
+        .plan
+        .lists
+        .ignored
+        .iter()
+        .filter_map(|s| s.strip_suffix('/').filter(|p| !p.is_empty()).map(Path::new))
+        .collect();
+    let worktree_roots: Vec<&Path> = v
+        .plan
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::GitWorktreeRemove { path, .. } => Some(path.as_path()),
+            _ => None,
+        })
+        .collect();
     let paths = v
         .manifests
         .iter()
         .flat_map(|(root, m)| match m {
-            Some(m) => m
-                .entries
-                .iter()
-                .map(|e| {
-                    if e.rel.as_os_str().is_empty() {
-                        d(root)
-                    } else {
-                        d(&root.join(&e.rel))
-                    }
-                })
-                .collect::<Vec<_>>(),
+            Some(m) => {
+                let apply_ignored = !ignored_dirs.is_empty()
+                    && (worktree_roots.is_empty() || worktree_roots.contains(&root.as_path()));
+                summarized_paths(root, m, if apply_ignored { &ignored_dirs } else { &[] })
+            }
             None => vec![format!("{} (must be absent)", d(root))],
         })
         .collect();
@@ -1040,6 +1111,96 @@ mod tests {
         assert!(
             lines(&v)
                 .contains(&"  effect: remove the worktree (common_dir=/c, force=true)".to_owned())
+        );
+    }
+
+    /// Dogfood fix: gitignored worktree directories collapse to one summary
+    /// entry in `PlanView.paths`, while ignored files and non-ignored siblings
+    /// remain listed individually.
+    #[test]
+    fn ignored_worktree_dirs_collapse_in_plan_view_paths() {
+        use crate::clean::model::{Root, WalkEntry};
+        use crate::ports::{EntryStat, FileId, FileKind};
+
+        let stat = |kind: FileKind, ino: u64| EntryStat {
+            kind,
+            id: FileId { dev: 1, ino },
+            mount_id: None,
+            size: 0,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            mode: 0o644,
+            uid: 0,
+            nlink: 1,
+            flags: 0,
+        };
+        let entry = |rel: &str, kind: FileKind, ino: u64| WalkEntry {
+            rel: PathBuf::from(rel),
+            stat: stat(kind, ino),
+            link_target: None,
+        };
+        let manifest = WalkManifest {
+            parent: stat(FileKind::Dir, 0),
+            entries: vec![
+                entry("", FileKind::Dir, 1),
+                entry(".env", FileKind::File, 2),
+                entry(".venv", FileKind::Dir, 3),
+                entry(".venv/bin", FileKind::Dir, 4),
+                entry(".venv/bin/python", FileKind::Symlink, 5),
+                entry(".venv/pyvenv.cfg", FileKind::File, 6),
+                entry("README.md", FileKind::File, 7),
+                entry("target", FileKind::Dir, 8),
+                entry("target/out", FileKind::File, 9),
+                entry("target_extra", FileKind::Dir, 10),
+                entry("target_extra/keep.txt", FileKind::File, 11),
+                entry("empty-ignored", FileKind::Dir, 12),
+            ],
+        };
+        let mut plan = CleanPlan {
+            effects: vec![Effect::GitWorktreeRemove {
+                common_dir: PathBuf::from("/c"),
+                path: PathBuf::from("/wt"),
+                force: false,
+                stale_entry: false,
+            }],
+            roots: vec![Root {
+                path: PathBuf::from("/wt"),
+                must_be_absent: false,
+            }],
+            ..CleanPlan::default()
+        };
+        plan.lists.ignored = vec![
+            ".env".to_owned(),
+            ".venv/".to_owned(),
+            ".venv/bin/".to_owned(),
+            "target/".to_owned(),
+            "empty-ignored/".to_owned(),
+        ];
+        let g = gate(&[], &[]);
+        let manifests = vec![(PathBuf::from("/wt"), Some(manifest))];
+        let v = build(&ViewInput {
+            object: ObjectId(1),
+            plan: &plan,
+            manifests: &manifests,
+            collected: &[],
+            gate: &g,
+            orphaned: false,
+            item: None,
+            effective_policy: CleanPolicy::Auto,
+            stale_entry: false,
+        });
+        assert_eq!(
+            v.paths,
+            vec![
+                "/wt",
+                "/wt/.env",
+                "/wt/.venv/ (ignored, 3 entries)",
+                "/wt/README.md",
+                "/wt/target/ (ignored, 1 entry)",
+                "/wt/target_extra",
+                "/wt/target_extra/keep.txt",
+                "/wt/empty-ignored/ (ignored, 0 entries)",
+            ]
         );
     }
 }

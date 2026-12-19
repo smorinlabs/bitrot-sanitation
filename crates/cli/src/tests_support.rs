@@ -2142,3 +2142,67 @@ fn an_unresolved_clean_env_fails_the_p05_commands() {
     assert_eq!((h.opens.get(), h.read_only_opens.get()), (0, 0));
     h.ok(&["brot", "object", "list"]);
 }
+
+/// Variadic `brot object validate <id>...`: single ID keeps `{"object": ...}`,
+/// multiple IDs validate atomically in one transaction (deduplicating repeats)
+/// and return `{"objects": [...]}`; a failing ID rolls back the whole batch.
+#[test]
+fn object_validate_accepts_multiple_ids_atomically() {
+    let mut h = Harness::new();
+    h.fs.file("/Users/s/tmp/a.txt")
+        .file("/Users/s/tmp/b.txt")
+        .file("/Users/s/tmp/c.txt");
+    h.env.stdin_tty = false;
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "--type",
+        "file",
+        "/Users/s/tmp/a.txt",
+    ]);
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "--type",
+        "file",
+        "/Users/s/tmp/b.txt",
+    ]);
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "--type",
+        "file",
+        "/Users/s/tmp/c.txt",
+    ]);
+    h.env.stdin_tty = true;
+
+    // Atomic rollback: invalid second ID must leave obj_1 needing validation.
+    assert_eq!(
+        h.err(&["brot", "object", "validate", "obj_1", "obj_999"]),
+        "BROT301"
+    );
+    let view = json(&h.ok(&["brot", "object", "view", "obj_1", "--json"]));
+    assert_eq!(view["object"]["needs_validation"], true);
+
+    // Multiple IDs with a duplicate: deduplicated, returns `{"objects": [...]}`.
+    let batch = json(&h.ok(&[
+        "brot", "object", "validate", "obj_1", "obj_2", "obj_1", "-o", "json",
+    ]));
+    let objs = batch["objects"].as_array().expect("objects array");
+    assert_eq!(objs.len(), 2);
+    assert_eq!(objs[0]["id"], "obj_1");
+    assert_eq!(objs[0]["needs_validation"], false);
+    assert_eq!(objs[1]["id"], "obj_2");
+    assert_eq!(objs[1]["needs_validation"], false);
+
+    // Single ID preserves the existing `{"object": ...}` response shape.
+    let single = json(&h.ok(&[
+        "brot", "object", "validate", "obj_3", "--keep", "-o", "json",
+    ]));
+    assert_eq!(single["object"]["id"], "obj_3");
+    assert_eq!(single["object"]["needs_validation"], false);
+    assert_eq!(single["object"]["status"], "keep");
+}

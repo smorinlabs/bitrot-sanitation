@@ -123,6 +123,7 @@ pub struct Repo {
     pub origin: PathBuf,
     /// The primary checkout.
     pub main: PathBuf,
+    _root_guard: std::sync::Arc<crate::support::TempDirGuard>,
 }
 
 impl Repo {
@@ -150,7 +151,13 @@ impl Repo {
             PLACEHOLDER,
             origin.to_str().expect("utf-8 origin"),
         );
-        Self { root, origin, main }
+        let guard = std::sync::Arc::new(crate::support::TempDirGuard::new(root.clone()));
+        Self {
+            root,
+            origin,
+            main,
+            _root_guard: guard,
+        }
     }
 
     /// The common git directory.

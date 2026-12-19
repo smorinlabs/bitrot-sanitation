@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// The variables a fixture's own git calls remove from their environment.
 const SELECTING: [&str; 6] = [
@@ -100,6 +100,7 @@ pub struct Repo {
     pub root: PathBuf,
     /// The primary work tree.
     pub path: PathBuf,
+    _root_guard: Option<Arc<super::TempDirGuard>>,
     _version: VersionOnFailure,
 }
 
@@ -118,9 +119,11 @@ impl Repo {
         let root = super::temp_dir(label);
         let path = root.join("repo");
         super::copy_dir_all(&template.join("repo"), &path);
+        let guard = Arc::new(super::TempDirGuard::new(root.clone()));
         Self {
             root,
             path,
+            _root_guard: Some(guard),
             _version: VersionOnFailure,
         }
     }
@@ -131,6 +134,7 @@ impl Repo {
         Self {
             root: root.to_path_buf(),
             path: std::fs::canonicalize(path).expect("canonicalize repo"),
+            _root_guard: None,
             _version: VersionOnFailure,
         }
     }
@@ -214,6 +218,7 @@ impl Repo {
         Repo {
             root: self.root.clone(),
             path: std::fs::canonicalize(&path).expect("canonicalize clone"),
+            _root_guard: self._root_guard.clone(),
             _version: VersionOnFailure,
         }
     }
