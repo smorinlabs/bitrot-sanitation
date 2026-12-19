@@ -83,5 +83,16 @@ expression: rendered
       "decision": "warn",
       "reason": "brot pre-tool guard (warn): raw delete targets tracked object obj_1 (file /w/a). Use 'brot object clean obj_1' instead."
     }
+  },
+  "pi": {
+    "block": {
+      "decision": "deny",
+      "reason": "brot pre-tool guard (blocked): raw delete targets tracked object obj_1 (file /w/a). Use 'brot object clean obj_1' instead."
+    },
+    "warn": {
+      "context": "brot pre-tool guard (warn): raw delete targets tracked object obj_1 (file /w/a). Use 'brot object clean obj_1' instead.",
+      "decision": "warn",
+      "reason": "brot pre-tool guard (warn): raw delete targets tracked object obj_1 (file /w/a). Use 'brot object clean obj_1' instead."
+    }
   }
 }

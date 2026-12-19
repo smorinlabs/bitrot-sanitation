@@ -952,23 +952,15 @@ fn hand_edited_files_filtered_uninstall_and_json_integrity_guards() {
         "shared skill remains while OpenCode is still detected"
     );
 
-    // Uninstalling all remaining consumers removes the shared skill cleanly.
+    // Unfiltered uninstall (omitting --harness) removes the shared skill cleanly
+    // while leaving hand-edited Claude SKILL.md and edited OpenCode brot.js untouched.
     brot_in(home, home)
-        .args([
-            "skill",
-            "uninstall",
-            "--harness",
-            "codex",
-            "--harness",
-            "muse",
-            "--harness",
-            "opencode",
-            "--yes",
-            "--no-input",
-        ])
+        .args(["skill", "uninstall", "--yes", "--no-input"])
         .assert()
         .success();
     assert!(!home.join(".agents/skills/brot/SKILL.md").exists());
+    assert!(home.join(".claude/skills/brot/SKILL.md").exists());
+    assert!(home.join(".config/opencode/plugins/brot.js").exists());
 
     // M6 & H13: Duplicate keys, lossy >64-bit integer, and malformed group refuse cleanly
     // without corrupting settings.json or installing Claude skill.
@@ -1997,4 +1989,384 @@ fn skill_install_signals_during_lock_wait_exit_cleanly_without_writing() {
         );
     }
     drop(lock_file);
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_final_regressions_cover_panic_precision_ownership_r63_r75_and_pi() {
+    let tmp = crate::support::temp_dir("skill-codex-final");
+
+    // 1. NEW2-H2 + M6: 0e-2147483648 never panics; 1e-23 and 1e-30 are refused
+    // cleanly with BROT503 instead of corrupting precision; ordinary 0.1/1.5 round-trip.
+    let num_home = tmp.join("num-home");
+    fs::create_dir_all(num_home.join(".claude")).unwrap();
+    fs::write(
+        num_home.join(".claude/settings.json"),
+        r#"{"zero": 0e-2147483648, "ok": 0.1, "half": 1.5}"#,
+    )
+    .unwrap();
+    brot_in(&num_home, &num_home)
+        .args(["skill", "install", "--harness", "claude-code", "-o", "json"])
+        .assert()
+        .success();
+    // Re-install and uninstall must remain idempotent (R8.3).
+    brot_in(&num_home, &num_home)
+        .args([
+            "skill",
+            "uninstall",
+            "--harness",
+            "claude-code",
+            "--yes",
+            "--no-input",
+        ])
+        .assert()
+        .success();
+
+    for lossy in [r#"{"n": 1e-23}"#, r#"{"n": 1e-30}"#] {
+        fs::write(num_home.join(".claude/settings.json"), lossy).unwrap();
+        brot_in(&num_home, &num_home)
+            .args(["skill", "install", "--harness", "claude-code", "-o", "json"])
+            .assert()
+            .code(5)
+            .stdout("");
+        assert_eq!(
+            fs::read_to_string(num_home.join(".claude/settings.json")).unwrap(),
+            lossy
+        );
+    }
+
+    // 2. H8: Dropping `backup_refs` table makes live guide report `unreadable`.
+    let db_home = tmp.join("db-home");
+    fs::create_dir_all(&db_home).unwrap();
+    brot_in(&db_home, &db_home)
+        .args(["doctor", "--fix"])
+        .assert()
+        .success();
+    let db_path = db_home.join("db/brot.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DROP TABLE backup_refs", []).unwrap();
+    }
+    let db_doc: Value = serde_json::from_slice(
+        &brot_in(&db_home, &db_home)
+            .args(["skill", "view", "-o", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(db_doc["environment"]["db_status"], "unreadable");
+
+    // 3. H7 + H13: Empty ~/.config/muse must NOT let filtered Muse uninstall delete
+    // a Codex --skill-only shared stub; and unfiltered uninstall with malformed Codex
+    // hooks.json must NOT delete the shared stub either.
+    let own_home = tmp.join("own-home");
+    fs::create_dir_all(own_home.join(".config/muse")).unwrap();
+    brot_in(&own_home, &own_home)
+        .args(["skill", "install", "--harness", "codex", "--skill-only"])
+        .assert()
+        .success();
+    brot_in(&own_home, &own_home)
+        .args([
+            "skill",
+            "uninstall",
+            "--harness",
+            "muse",
+            "--yes",
+            "--no-input",
+        ])
+        .assert()
+        .success();
+    assert!(
+        own_home.join(".agents/skills/brot/SKILL.md").exists(),
+        "empty ~/.config/muse must not claim ownership of Codex skill-only shared stub"
+    );
+
+    fs::create_dir_all(own_home.join(".codex")).unwrap();
+    fs::write(own_home.join(".codex/hooks.json"), "{bad json").unwrap();
+    brot_in(&own_home, &own_home)
+        .args(["skill", "uninstall", "--yes", "--no-input"])
+        .assert()
+        .code(5);
+    assert!(
+        own_home.join(".agents/skills/brot/SKILL.md").exists(),
+        "unfiltered uninstall must keep shared stub when Codex hooks preflight fails"
+    );
+
+    // 4. NEW2-H1: Foreign OpenCode legacy skill + malformed opencode.json + --force --yes
+    // suppresses mutating legacy skill; CLI-owned legacy skill IS removed by uninstall.
+    let oc_leg = tmp.join("oc-leg");
+    fs::create_dir_all(oc_leg.join(".config/opencode/skills/brot")).unwrap();
+    fs::write(
+        oc_leg.join(".config/opencode/skills/brot/SKILL.md"),
+        "# foreign legacy skill\n",
+    )
+    .unwrap();
+    fs::write(oc_leg.join(".config/opencode/opencode.json"), "{broken").unwrap();
+    brot_in(&oc_leg, &oc_leg)
+        .args([
+            "skill",
+            "install",
+            "--harness",
+            "opencode",
+            "--force",
+            "--yes",
+            "--no-input",
+        ])
+        .assert()
+        .code(5)
+        .stdout("");
+    assert_eq!(
+        fs::read_to_string(oc_leg.join(".config/opencode/skills/brot/SKILL.md")).unwrap(),
+        "# foreign legacy skill\n",
+        "hook conflict must suppress replacing legacy OpenCode skill"
+    );
+    fs::remove_file(oc_leg.join(".config/opencode/opencode.json")).unwrap();
+    fs::write(
+        oc_leg.join(".config/opencode/skills/brot/SKILL.md"),
+        THIN_STUB_CLI_MD,
+    )
+    .unwrap();
+    brot_in(&oc_leg, &oc_leg)
+        .args([
+            "skill",
+            "uninstall",
+            "--harness",
+            "opencode",
+            "--yes",
+            "--no-input",
+        ])
+        .assert()
+        .success();
+    assert!(
+        !oc_leg
+            .join(".config/opencode/skills/brot/SKILL.md")
+            .exists(),
+        "CLI-owned legacy OpenCode skill must be cleaned up on uninstall"
+    );
+
+    // 5. M2 + NEW2-M2: Native Borg One (~/.borg1/skills/brot) and OpenCode (~/.opencode/skills/brot)
+    // symlinks are discovered by status and prevent duplicate ~/.agents/skills/brot creation.
+    let alt_home = tmp.join("alt-home");
+    let src_skill = tmp.join("plugin-src/skills/brot");
+    fs::create_dir_all(&src_skill).unwrap();
+    fs::write(
+        src_skill.join("SKILL.md"),
+        bitrot_sanitation_core::skill::catalog::THIN_STUB_PLUGIN_MD,
+    )
+    .unwrap();
+    fs::create_dir_all(alt_home.join(".borg1/skills")).unwrap();
+    fs::create_dir_all(alt_home.join(".opencode/skills")).unwrap();
+    symlink(&src_skill, alt_home.join(".borg1/skills/brot")).unwrap();
+    symlink(&src_skill, alt_home.join(".opencode/skills/brot")).unwrap();
+
+    brot_in(&alt_home, &alt_home)
+        .args([
+            "skill",
+            "install",
+            "--harness",
+            "borg1",
+            "--harness",
+            "opencode",
+            "--skill-only",
+        ])
+        .assert()
+        .success();
+    assert!(
+        !alt_home.join(".agents/skills/brot/SKILL.md").exists(),
+        "existing native Borg One / ~/.opencode/skills symlinks must prevent duplicate shared stub"
+    );
+
+    // 6. H10: Claude project plugin installed for repo A does NOT suppress project install in repo B.
+    let pp_home = tmp.join("pp-home");
+    let repo_a = tmp.join("repo-a");
+    let repo_b = tmp.join("repo-b");
+    let plug_root = tmp.join("claude-plug");
+    fs::create_dir_all(pp_home.join(".claude/plugins")).unwrap();
+    fs::create_dir_all(repo_a.join(".git")).unwrap();
+    fs::create_dir_all(repo_b.join(".git")).unwrap();
+    fs::create_dir_all(plug_root.join("hooks")).unwrap();
+    fs::write(
+        plug_root.join("hooks/hooks.json"),
+        bitrot_sanitation_core::skill::catalog::CLAUDE_HOOKS_JSON,
+    )
+    .unwrap();
+    fs::write(
+        pp_home.join(".claude/plugins/installed_plugins.json"),
+        serde_json::json!({
+            "version": 2,
+            "plugins": {
+                "brot@bitrot-sanitation-skill": [{
+                    "scope": "project",
+                    "projectPath": repo_a.to_string_lossy(),
+                    "installPath": plug_root.to_string_lossy(),
+                    "version": "0.4.0"
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    brot_in(&pp_home, &repo_b)
+        .args(["skill", "install", "--project", "--harness", "claude-code"])
+        .assert()
+        .success();
+    assert!(
+        repo_b.join(".claude/settings.json").exists(),
+        "Claude project plugin scoped to repo A must not suppress project install in repo B"
+    );
+
+    // 7. M1: Backslash-prefixed `\[test\](foo.md)` is escaped so no clickable Markdown link forms.
+    let esc_home = tmp.join("esc-home");
+    let tricky = esc_home.join(r"dir\[test\](foo.md)");
+    fs::create_dir_all(&tricky).unwrap();
+    fs::write(tricky.join("settings.json"), r#"{"disableAllHooks": true}"#).unwrap();
+    let esc_md = String::from_utf8(
+        brot_in(&esc_home, &esc_home)
+            .env("CLAUDE_CONFIG_DIR", &tricky)
+            .env("CLAUDE_CODE_SESSION_ID", "ses-esc")
+            .args(["skill", "view", "-o", "table"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        esc_md.contains(r"\\\[test\\\]\(foo.md\)"),
+        "expected double-escaped backslash + delimiters in:\n{esc_md}"
+    );
+
+    // 8. M8: Live guide recommends actual discovered Muse plugin ID (`brother`), not hardcoded `brot`.
+    let muse_home = tmp.join("muse-home");
+    let muse_plug = muse_home.join(".local/share/muse/plugins/brother/.muse-plugin");
+    fs::create_dir_all(&muse_plug).unwrap();
+    fs::create_dir_all(muse_home.join(".config/muse")).unwrap();
+    fs::write(
+        muse_home.join(".local/share/muse/plugins/installed.json"),
+        serde_json::json!({
+            "plugins": {
+                "brother": {
+                    "cache_path": "plugins/brother"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        muse_plug.join("plugin.json"),
+        serde_json::json!({
+            "name": "brother",
+            "version": "0.4.0",
+            "capabilities": {
+                "hooks": [
+                    { "id": "brot-session-start", "command": ["brot", "hook", "muse", "session-start"] }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let muse_live: Value = serde_json::from_slice(
+        &brot_in(&muse_home, &muse_home)
+            .env("MUSE_SESSION_ID", "muse-ses-1")
+            .args(["skill", "view", "-o", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        muse_live["environment"]["hooks"]
+            .as_str()
+            .unwrap()
+            .contains("muse plugins approve brother"),
+        "expected actual plugin ID 'brother' in live guide: {}",
+        muse_live["environment"]["hooks"]
+    );
+
+    // 9. NEW2-M3 (R6.3) + H12: Partial failure under `-o name` emits successful
+    // path(s) on stdout AND JSON error envelope with `details.denials` on stderr, exit 1.
+    let r63_home = tmp.join("r63-home");
+    fs::create_dir_all(r63_home.join(".claude/skills/brot")).unwrap();
+    fs::create_dir_all(r63_home.join(".codex")).unwrap();
+    fs::write(
+        r63_home.join(".claude/skills/brot/SKILL.md"),
+        "# custom foreign claude skill\n",
+    )
+    .unwrap();
+    let r63_out = brot_in(&r63_home, &r63_home)
+        .args([
+            "skill",
+            "install",
+            "--harness",
+            "codex",
+            "--harness",
+            "claude-code",
+            "-o",
+            "name",
+        ])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let r63_stdout = String::from_utf8(r63_out.stdout).unwrap();
+    let r63_stderr = String::from_utf8(r63_out.stderr).unwrap();
+    assert!(
+        r63_stdout.contains(".codex/hooks.json"),
+        "expected successful Codex path on stdout: {r63_stdout}"
+    );
+    let r63_err_json: Value = serde_json::from_str(&r63_stderr)
+        .unwrap_or_else(|e| panic!("expected JSON error envelope on stderr ({e}): {r63_stderr}"));
+    assert!(
+        r63_err_json["error"]["details"]["denials"]
+            .as_array()
+            .is_some_and(|d| !d.is_empty()),
+        "expected structured failure details on stderr: {r63_err_json}"
+    );
+
+    // 10. R7.5: All 5 `brot skill <subcmd> --help` outputs include `Examples:`.
+    for sub in ["view", "list", "status", "install", "uninstall"] {
+        let help = String::from_utf8(
+            brot_in(&tmp, &tmp)
+                .args(["skill", sub, "--help"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone(),
+        )
+        .unwrap();
+        assert!(
+            help.contains("Examples:"),
+            "brot skill {sub} --help must include Examples: (R7.5)\n{help}"
+        );
+    }
+
+    // 11. Pi harness support: `brot skill install --harness pi` writes shared skill
+    // and reports manual Pi extension guidance.
+    let pi_home = tmp.join("pi-home");
+    fs::create_dir_all(pi_home.join(".pi/agent")).unwrap();
+    let pi_inst: Value = serde_json::from_slice(
+        &brot_in(&pi_home, &pi_home)
+            .args(["skill", "install", "--harness", "pi", "-o", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert!(pi_home.join(".agents/skills/brot/SKILL.md").exists());
+    assert!(
+        pi_inst["next_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s.as_str().unwrap().contains("pi install")),
+        "expected Pi extension guidance: {pi_inst}"
+    );
 }

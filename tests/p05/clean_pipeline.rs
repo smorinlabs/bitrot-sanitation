@@ -441,6 +441,7 @@ fn ts15_a_paused_clean_holds_off_the_other_commands() {
         .env_remove("OPENCODE_SESSION_ID")
         .env_remove("ANTIGRAVITY_CONVERSATION_ID")
         .env_remove("BORG1_SESSION_ID")
+        .env_remove("PI_SESSION_ID")
         .env("CODEX_THREAD_ID", "lane-d-test")
         .env("BROT_TEST_CHECKPOINT", "after-claim:pause")
         .current_dir(&s.dir)
@@ -576,6 +577,7 @@ print("EXIT", code, prompted, "BROT205" if b"BROT205" in buf else "-")
             .env_remove("OPENCODE_SESSION_ID")
             .env_remove("ANTIGRAVITY_CONVERSATION_ID")
             .env_remove("BORG1_SESSION_ID")
+            .env_remove("PI_SESSION_ID")
             .env("CODEX_THREAD_ID", "lane-d-test")
             .current_dir(&s.dir);
         match send {

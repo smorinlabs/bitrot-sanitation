@@ -140,6 +140,8 @@ pub struct CallEnv {
     pub antigravity_conversation_id: Option<String>,
     /// `BORG1_SESSION_ID`.
     pub borg1_session_id: Option<String>,
+    /// `PI_SESSION_ID`.
+    pub pi_session_id: Option<String>,
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
     /// Whether stderr is a terminal (used by `delete.auto-purge = "notify"`, P29).
@@ -382,6 +384,9 @@ pub enum CliError {
         /// The exit status, when it is not `error`'s own (1 when some of
         /// several items failed).
         exit: Option<u8>,
+        /// Emit the failure summary on stderr when stdout omits failed items
+        /// (e.g. partial-failure `brot skill` batches under `-o name`, R6.3).
+        emit_stderr: bool,
     },
 }
 
@@ -473,6 +478,7 @@ where
         opencode_session_id: rt.env.opencode_session_id.clone(),
         antigravity_conversation_id: rt.env.antigravity_conversation_id.clone(),
         borg1_session_id: rt.env.borg1_session_id.clone(),
+        pi_session_id: rt.env.pi_session_id.clone(),
         stdin_tty: rt.env.stdin_tty,
         as_human: g.as_human,
         on_behalf_of: g.on_behalf_of.clone(),
@@ -785,6 +791,8 @@ fn finish(
             error,
             format,
             exit: status,
+            emit_stderr: format == OutputFormat::Name
+                && matches!(result, render::Rendered::SkillMutation(_)),
         }),
         None => Ok(()),
     }

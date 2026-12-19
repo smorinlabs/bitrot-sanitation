@@ -138,6 +138,14 @@ fn cases(harness: Harness) -> BTreeMap<String, Case> {
                     let prefix = rel.rsplit('/').next().unwrap().split('.').next().unwrap();
                     map_native(prefix)
                 }),
+            Harness::Pi => match payload["type"].as_str().unwrap() {
+                "session_start" => "session-start".to_owned(),
+                "session_shutdown" => "session-end".to_owned(),
+                "tool_call" => "pre-tool".to_owned(),
+                "tool_result" => "post-tool-use".to_owned(),
+                "session_compact" => "post-compact".to_owned(),
+                other => other.to_owned(),
+            },
             _ => map_native(payload["hook_event_name"].as_str().unwrap()),
         };
         let parsed = parse(harness, &event, &bytes, &env_for(&path))
@@ -886,6 +894,128 @@ fn borg1_fixtures() {
     insta::assert_json_snapshot!("borg1", snapshot(&c));
 }
 
+#[test]
+fn pi_fixtures() {
+    let c = cases(Harness::Pi);
+    let start = event(&c, "SessionStart.json");
+    assert_eq!(start.session, "00000000-0000-4000-8000-000000000001");
+    assert_eq!(
+        start.cwd.as_deref(),
+        Some(Path::new("/Users/USER/src/demo"))
+    );
+    assert!(start.transcript.is_some());
+    assert_eq!(
+        start.kind,
+        EventKind::SessionStart {
+            source: StartSource::Startup,
+            forked_from: None,
+            cleared_from: None,
+        }
+    );
+    assert_eq!(
+        event(&c, "SessionStart.new.json").kind,
+        EventKind::SessionStart {
+            source: StartSource::Clear,
+            forked_from: None,
+            cleared_from: Some("00000000-0000-4000-8000-000000000001".to_owned()),
+        }
+    );
+    assert_eq!(
+        event(&c, "SessionStart.fork.json").kind,
+        EventKind::SessionStart {
+            source: StartSource::Fork,
+            forked_from: Some("00000000-0000-4000-8000-000000000001".to_owned()),
+            cleared_from: None,
+        }
+    );
+    assert_eq!(
+        event(&c, "SessionStart.cli-fork.json").kind,
+        EventKind::SessionStart {
+            source: StartSource::Fork,
+            forked_from: Some("00000000-0000-4000-8000-000000000001".to_owned()),
+            cleared_from: None,
+        }
+    );
+    assert_eq!(
+        event(&c, "SessionStart.resume.json").kind,
+        EventKind::SessionStart {
+            source: StartSource::Resume,
+            forked_from: None,
+            cleared_from: None,
+        }
+    );
+    assert_eq!(
+        event(&c, "SessionEnd.quit.json").kind,
+        EventKind::SessionEnd {
+            reason: "quit".to_owned(),
+        }
+    );
+    assert_eq!(
+        event(&c, "SessionEnd.reload.json").kind,
+        EventKind::ExecutionEnded {
+            reason: "reload".to_owned(),
+        }
+    );
+    assert!(matches!(
+        &event(&c, "PreToolUse.bash.json").kind,
+        EventKind::PreToolUse { command, cwd }
+            if command == "git worktree add wt/x-fix -b x-fix"
+                && cwd.as_deref() == Some(Path::new("/Users/USER/src/demo"))
+    ));
+    assert_eq!(
+        ignored(&c, "PreToolUse.read.json"),
+        IgnoreReason::UntrackedTool("read".to_owned())
+    );
+    match tool(&c, "PostToolUse.bash-worktree.json") {
+        ToolUse::Shell {
+            command,
+            failed,
+            output,
+            cwd,
+            ..
+        } => {
+            assert_eq!(command, "git worktree add wt/x-fix -b x-fix");
+            assert!(!failed);
+            assert!(output.as_deref().unwrap().contains("Preparing worktree"));
+            assert_eq!(cwd.as_deref(), Some(Path::new("/Users/USER/src/demo")));
+        }
+        other => panic!("{other:?}"),
+    }
+    match tool(&c, "PostToolUse.bash-pr.json") {
+        ToolUse::Shell {
+            command,
+            failed,
+            output,
+            ..
+        } => {
+            assert_eq!(command, "gh pr create --fill");
+            assert!(!failed);
+            assert_eq!(
+                output.as_deref(),
+                Some("https://github.com/acme/demo/pull/42\n")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        tool(&c, "PostToolUse.bash-failed.json"),
+        ToolUse::Shell { failed: true, .. }
+    ));
+    assert_eq!(
+        tool(&c, "PostToolUse.write.json"),
+        ToolUse::FileWrite {
+            path: WritePath::Absolute("/Users/USER/src/demo/notes.txt".into()),
+            change: FileChange::Unknown,
+        }
+    );
+    assert_eq!(
+        ignored(&c, "PostToolUse.powershell.json"),
+        IgnoreReason::UntrackedTool("powershell".to_owned())
+    );
+    assert_eq!(event(&c, "PostCompact.json").kind, EventKind::Compacted);
+    insta::assert_json_snapshot!("pi", snapshot(&c));
+}
+
 /// A Codex response that does carry a non-zero `exit_code` still counts as
 /// failed; one without it counts as succeeded.
 #[test]
@@ -922,6 +1052,7 @@ fn stdout_is_harness_correct() {
         Harness::OpenCode,
         Harness::Antigravity,
         Harness::Borg1,
+        Harness::Pi,
     ] {
         let start = match h {
             Harness::OpenCode => "session-created",
@@ -1299,7 +1430,12 @@ fn p21_post_compact_adapter_and_stdout_envelopes() {
     assert_eq!(cc_v["hookSpecificOutput"]["hookEventName"], "SessionStart");
     rendered.insert(Harness::ClaudeCode.as_str().to_owned(), cc_v);
 
-    for h in [Harness::Codex, Harness::Muse, Harness::OpenCode] {
+    for h in [
+        Harness::Codex,
+        Harness::Muse,
+        Harness::OpenCode,
+        Harness::Pi,
+    ] {
         let start_event = match h {
             Harness::OpenCode => "session-created",
             _ => "session-start",
@@ -1411,6 +1547,7 @@ fn p24_ts03_pre_tool_adapter_and_stdout_envelopes() {
         Harness::OpenCode,
         Harness::Antigravity,
         Harness::Borg1,
+        Harness::Pi,
     ] {
         // Off / nothing.
         if h == Harness::Antigravity {

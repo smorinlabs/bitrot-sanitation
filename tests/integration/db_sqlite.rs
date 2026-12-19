@@ -80,7 +80,7 @@ fn snapshot_covers_exactly_the_schema_tables() {
         .unwrap();
     let snap = store::read(&store, |r| r.snapshot()).unwrap();
     assert_eq!(snap.tables.keys().cloned().collect::<Vec<_>>(), schema);
-    assert_eq!(snap.schema_version, 11);
+    assert_eq!(snap.schema_version, 12);
     let s = &snap.tables["sessions"][0];
     assert_eq!(s["harness_pid"], 4242);
     assert_eq!(snap.tables["objects"][1]["check_timeout_ms"], 30000);

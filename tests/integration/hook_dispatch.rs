@@ -2057,6 +2057,173 @@ fn antigravity_promoted_subagent_keeps_subagent_source_when_backfilling_cwd() {
     assert_eq!(after.start_cwd.as_deref(), Some(DEMO));
 }
 
+// ---- Pi --------------------------------------------------------------------
+
+#[test]
+fn pi_session_start_records_transcript_lineage_and_binary_pid_policy() {
+    // 1. Node-hosted Pi (`ps -o comm=` = `node`) does not guess a PID.
+    let w = World::new();
+    w.procs.parent(710).process(710, 1, "node");
+    w.live.process(710, STARTED);
+    w.fixture(Harness::Pi, "session-start", "pi/SessionStart.json");
+    let s1 = w.session(Harness::Pi, CC_ID);
+    assert_eq!(s1.start_source, Some(StartSource::Startup));
+    assert_eq!(s1.start_cwd.as_deref(), Some(DEMO));
+    assert_eq!(
+        s1.transcript_path.as_deref(),
+        Some(
+            "/Users/USER/.pi/agent/sessions/--Users-USER-src-demo--/2026-12-17T00-00-00-000Z_00000000-0000-4000-8000-000000000001.jsonl"
+        )
+    );
+    assert_eq!(
+        (s1.harness_pid, s1.harness_pid_started.as_deref()),
+        (None, None)
+    );
+    assert_eq!(s1.liveness, Liveness::Active);
+
+    // 2. `/new` (`clearedFrom`) creates a `continues` link, `/fork` and CLI
+    //    `--fork` (`forkedFrom`) create `forked_from` links.
+    w.fixture(Harness::Pi, "session-start", "pi/SessionStart.new.json");
+    let s2 = w.session(Harness::Pi, "00000000-0000-4000-8000-000000000002");
+    assert_eq!(s2.start_source, Some(StartSource::Clear));
+    let s2_links = read(&w.store, |r| r.session_links(s2.id)).unwrap();
+    assert!(
+        s2_links
+            .iter()
+            .any(|l| l.src == s2.id && l.dst == s1.id && l.kind == "continues"),
+        "{s2_links:?}"
+    );
+
+    w.fixture(Harness::Pi, "session-start", "pi/SessionStart.fork.json");
+    let s3 = w.session(Harness::Pi, "00000000-0000-4000-8000-000000000003");
+    assert_eq!(s3.start_source, Some(StartSource::Fork));
+    let s3_links = read(&w.store, |r| r.session_links(s3.id)).unwrap();
+    assert!(
+        s3_links
+            .iter()
+            .any(|l| l.src == s3.id && l.dst == s1.id && l.kind == "forked_from"),
+        "{s3_links:?}"
+    );
+
+    w.fixture(
+        Harness::Pi,
+        "session-start",
+        "pi/SessionStart.cli-fork.json",
+    );
+    let s4 = w.session(Harness::Pi, "00000000-0000-4000-8000-000000000004");
+    assert_eq!(s4.start_source, Some(StartSource::Fork));
+    let s4_links = read(&w.store, |r| r.session_links(s4.id)).unwrap();
+    assert!(
+        s4_links
+            .iter()
+            .any(|l| l.src == s4.id && l.dst == s1.id && l.kind == "forked_from"),
+        "{s4_links:?}"
+    );
+
+    // 3. Standalone Bun-compiled `pi` binary records `harness_pid`.
+    let w_bin = World::new();
+    w_bin
+        .procs
+        .parent(720)
+        .process(720, 1, "/opt/homebrew/bin/pi");
+    w_bin.live.process(720, STARTED);
+    w_bin.fixture(Harness::Pi, "session-start", "pi/SessionStart.json");
+    let sb = w_bin.session(Harness::Pi, CC_ID);
+    assert_eq!(
+        (sb.harness_pid, sb.harness_pid_started.as_deref()),
+        (Some(720), Some(STARTED))
+    );
+}
+
+#[test]
+fn pi_post_tool_use_registers_worktree_branch_pr_and_excludes_dot_pi() {
+    let w = World::new().with_repo();
+    // Failed bash registers nothing.
+    let r = w.fixture(
+        Harness::Pi,
+        "post-tool-use",
+        "pi/PostToolUse.bash-failed.json",
+    );
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    assert!(w.objects().is_empty());
+
+    // Successful bash registers worktree and branch.
+    w.fixture(
+        Harness::Pi,
+        "post-tool-use",
+        "pi/PostToolUse.bash-worktree.json",
+    );
+    // Successful `gh pr create` registers the PR URL from output.
+    w.fixture(Harness::Pi, "post-tool-use", "pi/PostToolUse.bash-pr.json");
+    let keys: Vec<String> = w.objects().into_iter().map(|o| o.locator_key).collect();
+    assert_eq!(
+        keys,
+        [
+            "worktree:/Users/USER/src/demo/wt/x-fix?repo=/Users/USER/src/demo/.git",
+            "branch:/Users/USER/src/demo/.git#refs/heads/x-fix",
+            "pr:https://github.com/acme/demo/pull/42",
+        ]
+    );
+
+    // `write` maps to `FileChange::Unknown` (D5: never guesses create vs overwrite),
+    // and `powershell` is untracked.
+    let w2 = World::new();
+    w2.fs.file(format!("{DEMO}/notes.txt"));
+    w2.fixture(Harness::Pi, "post-tool-use", "pi/PostToolUse.write.json");
+    let ps = w2.fixture(
+        Harness::Pi,
+        "post-tool-use",
+        "pi/PostToolUse.powershell.json",
+    );
+    assert_eq!(ps.outcome, HookOutcome::Ignored);
+    assert!(w2.objects().is_empty());
+
+    // Internal files under `~/.pi` are excluded by HOME_EXCLUSIONS (even for
+    // harnesses that report FileChange::Created).
+    let w3 = World::new();
+    let pi_file = format!("{HOME}/.pi/agent/sessions/demo.jsonl");
+    w3.fs.file(&pi_file);
+    let payload = serde_json::json!({
+        "conversationId": CC_ID,
+        "cwd": DEMO,
+        "hookEventName": "PostToolUse",
+        "error": "",
+        "toolCall": {
+            "name": "write_file",
+            "args": {"Path": pi_file}
+        }
+    });
+    w3.hook(
+        Harness::Antigravity,
+        "post-tool-use",
+        payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert!(w3.objects().is_empty(), "~/.pi files are excluded");
+}
+
+#[test]
+fn pi_session_end_reload_stays_active_and_quit_ends_session() {
+    let w = World::new();
+    w.fixture(Harness::Pi, "session-start", "pi/SessionStart.json");
+    let before = w.session(Harness::Pi, CC_ID);
+
+    // `/reload` maps to ExecutionEnded so the session stays active.
+    let r = w.fixture(Harness::Pi, "session-end", "pi/SessionEnd.reload.json");
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    let after_reload = w.session(Harness::Pi, CC_ID);
+    assert_eq!(after_reload.liveness, Liveness::Active);
+    assert_eq!(after_reload.ended_at, None);
+    assert_ne!(after_reload.last_event_at, before.last_event_at);
+
+    // `quit` marks the session ended.
+    let r = w.fixture(Harness::Pi, "session-end", "pi/SessionEnd.quit.json");
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    let after_quit = w.session(Harness::Pi, CC_ID);
+    assert_eq!(after_quit.liveness, Liveness::Ended);
+    assert_eq!(after_quit.end_reason.as_deref(), Some("quit"));
+}
+
 // ---- P18: /clear continuation links beyond Claude Code ---------------------
 
 impl World {

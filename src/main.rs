@@ -246,6 +246,7 @@ fn runtime_parts(
         opencode_session_id: var("OPENCODE_SESSION_ID"),
         antigravity_conversation_id: var("ANTIGRAVITY_CONVERSATION_ID"),
         borg1_session_id: var("BORG1_SESSION_ID"),
+        pi_session_id: var("PI_SESSION_ID"),
         stdin_tty: io::stdin().is_terminal(),
         stderr_tty: io::stderr().is_terminal(),
         cwd: std::env::current_dir().ok(),
@@ -734,8 +735,17 @@ fn main() -> ExitCode {
             }
             fail(&error, format)
         }
-        // The results were printed; only the status remains.
-        Ok(Err(CliError::Reported { error, exit, .. })) => {
+        // The results were printed; emit stderr diagnostic when stdout omitted
+        // failed items (R6.3 `-o name` partial failure), then return exit code.
+        Ok(Err(CliError::Reported {
+            error,
+            format,
+            exit,
+            emit_stderr,
+        })) => {
+            if emit_stderr {
+                let _ = render_failure(&error, format, &mut io::stderr().lock());
+            }
             if auto_purge_child {
                 bitrot_sanitation::auto_purge::log_failure(error.code);
             }

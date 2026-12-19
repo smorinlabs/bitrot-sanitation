@@ -1346,8 +1346,8 @@ fn doctor_reports_in_every_format() {
         .lines()
         .map(|l| json(l)["kind"].as_str().unwrap().to_owned())
         .collect();
-    let hooks = ["hooks"; 6];
-    let attribution = ["attribution"; 6];
+    let hooks = ["hooks"; 7];
+    let attribution = ["attribution"; 7];
     let want: Vec<&str> = ["object", "object", "object", "session"]
         .into_iter()
         .chain(hooks)

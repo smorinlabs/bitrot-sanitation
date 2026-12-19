@@ -140,7 +140,7 @@ fn doctor_fix_words_creation() {
         .clone();
     let out = String::from_utf8(out).unwrap();
     assert!(
-        out.starts_with("created the database (schema v11)\n"),
+        out.starts_with("created the database (schema v12)\n"),
         "{out}"
     );
     assert!(!out.contains("schema migrated"), "{out}");
@@ -178,7 +178,7 @@ fn doctor_fix_words_creation() {
         .stdout
         .clone();
     let out = String::from_utf8(out).unwrap();
-    assert!(out.starts_with("schema migrated (v8 → v11)\n"), "{out}");
+    assert!(out.starts_with("schema migrated (v8 → v12)\n"), "{out}");
     assert!(!out.contains("created the database"), "{out}");
 
     // An existing empty schema-v0 file: still a migration.
@@ -192,7 +192,7 @@ fn doctor_fix_words_creation() {
         .stdout
         .clone();
     let out = String::from_utf8(out).unwrap();
-    assert!(out.starts_with("schema migrated (v0 → v11)\n"), "{out}");
+    assert!(out.starts_with("schema migrated (v0 → v12)\n"), "{out}");
     assert!(!out.contains("created the database"), "{out}");
 }
 
@@ -263,7 +263,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     let (schema, bytes) = (schema_sql(&e.db), std::fs::read(&e.db).unwrap());
 
     e.run(&["doctor"]).success().stdout(
-        "schema behind (v1 → v11); objects were not checked; run 'brot doctor --fix' to migrate\n",
+        "schema behind (v1 → v12); objects were not checked; run 'brot doctor --fix' to migrate\n",
     );
     let out = e
         .run(&["doctor", "-o", "json"])
@@ -289,8 +289,8 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
 
     e.run(&["doctor", "--fix"])
         .success()
-        .stdout(contains("schema migrated (v1 → v11)\n").and(contains("no objects in scope")));
-    assert_eq!(user_version(&e.db), 11);
+        .stdout(contains("schema migrated (v1 → v12)\n").and(contains("no objects in scope")));
+    assert_eq!(user_version(&e.db), 12);
     let backups = support::files_in(&data.join("backups"));
     assert_eq!(backups.len(), 1, "{backups:?}");
     assert!(
@@ -447,7 +447,7 @@ fn harness_fixtures(dir: &Path) -> PathBuf {
     }
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/harness-config");
     let root = dir.join("harness-config");
-    for h in ["claude-code", "codex", "opencode"] {
+    for h in ["claude-code", "codex", "opencode", "pi"] {
         copy(&src.join(h), &root.join(h), &root.join(h));
     }
     // Muse lives at `$XDG_CONFIG_HOME/muse` and `$XDG_DATA_HOME/muse`.
@@ -476,16 +476,18 @@ fn harness_fixtures(dir: &Path) -> PathBuf {
 fn hook_sections_read_harness_config_and_write_nothing() {
     let e = Env::new("doctor-hooks");
     let root = harness_fixtures(&e.dir);
-    let (claude, codex, opencode) = (
+    let (claude, codex, opencode, pi) = (
         root.join("claude-code"),
         root.join("codex"),
         root.join("opencode"),
+        root.join("pi"),
     );
     let (xdg_config, xdg_data) = (root.join("xdg-config"), root.join("xdg-data"));
-    let vars: [(&str, &Path); 5] = [
+    let vars: [(&str, &Path); 6] = [
         ("CLAUDE_CONFIG_DIR", &claude),
         ("CODEX_HOME", &codex),
         ("OPENCODE_CONFIG_DIR", &opencode),
+        ("PI_CODING_AGENT_DIR", &pi),
         ("XDG_CONFIG_HOME", &xdg_config),
         ("XDG_DATA_HOME", &xdg_data),
     ];
@@ -530,6 +532,7 @@ fn hook_sections_read_harness_config_and_write_nothing() {
             ("opencode", "declared", "not-applicable"),
             ("antigravity", "declared", "not-applicable"),
             ("borg1", "declared", "not-applicable"),
+            ("pi", "declared", "not-applicable"),
         ]
     );
     assert_eq!(hooks[0]["events"], 1);

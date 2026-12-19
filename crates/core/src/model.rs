@@ -224,6 +224,8 @@ text_enum!(
         Antigravity => "antigravity",
         /// Borg One.
         Borg1 => "borg1",
+        /// Pi (`@earendil-works/pi`).
+        Pi => "pi",
         /// Any other harness.
         Other => "other",
     }

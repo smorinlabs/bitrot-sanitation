@@ -221,6 +221,9 @@ pub enum SkillHarnessArg {
     /// Borg One (`borg1`).
     #[value(name = "borg1")]
     Borg1,
+    /// Pi (`@earendil-works/pi`).
+    #[value(name = "pi")]
+    Pi,
 }
 
 impl SkillHarnessArg {
@@ -234,6 +237,7 @@ impl SkillHarnessArg {
             Self::OpenCode => Harness::OpenCode,
             Self::Antigravity => Harness::Antigravity,
             Self::Borg1 => Harness::Borg1,
+            Self::Pi => Harness::Pi,
         }
     }
 }
@@ -243,6 +247,9 @@ impl SkillHarnessArg {
 #[derive(Debug, Subcommand)]
 pub enum SkillCmd {
     /// Print the agent workflow overview or one focused topic module
+    #[command(
+        after_help = "Examples:\n  brot skill view -o table\n  brot skill view cleanup -o table\n  brot skill view --static -o json"
+    )]
     View {
         /// Topic slug to view (see `brot skill list`); omit for the Layer 1 overview
         #[arg(value_name = "TOPIC", conflicts_with = "all")]
@@ -255,9 +262,15 @@ pub enum SkillCmd {
         static_only: bool,
     },
     /// List every available progressive-disclosure topic in canonical order
-    #[command(visible_alias = "ls")]
+    #[command(
+        visible_alias = "ls",
+        after_help = "Examples:\n  brot skill list\n  brot skill list -o name"
+    )]
     List,
     /// Report per-harness skill and hook installation status (plugin vs. direct)
+    #[command(
+        after_help = "Examples:\n  brot skill status\n  brot skill status --project -o json\n  brot skill status --harness claude-code --harness codex"
+    )]
     Status {
         /// Limit to one or more harnesses (repeatable)
         #[arg(long, value_enum)]
@@ -267,6 +280,9 @@ pub enum SkillCmd {
         project: bool,
     },
     /// Install the thin skill stub and clean direct hooks where no brot plugin is installed
+    #[command(
+        after_help = "Examples:\n  brot skill install --dry-run\n  brot skill install --harness opencode\n  brot skill install --project --skill-only"
+    )]
     Install {
         /// Limit to one or more harnesses (repeatable; default: detected harnesses)
         #[arg(long, value_enum)]
@@ -288,6 +304,9 @@ pub enum SkillCmd {
         yes: bool,
     },
     /// Remove direct brot skill stubs and hook entries (leaves plugins and foreign files untouched)
+    #[command(
+        after_help = "Examples:\n  brot skill uninstall --dry-run\n  brot skill uninstall --harness codex --yes\n  brot skill uninstall --project --yes"
+    )]
     Uninstall {
         /// Limit to one or more harnesses (repeatable; default: all managed harnesses)
         #[arg(long, value_enum)]
@@ -381,6 +400,8 @@ pub enum RuleHarnessArg {
     Antigravity,
     /// Borg One (`borg1`).
     Borg1,
+    /// Pi (`@earendil-works/pi`).
+    Pi,
 }
 
 impl RuleHarnessArg {
@@ -394,6 +415,7 @@ impl RuleHarnessArg {
             RuleHarnessArg::OpenCode => Harness::OpenCode,
             RuleHarnessArg::Antigravity => Harness::Antigravity,
             RuleHarnessArg::Borg1 => Harness::Borg1,
+            RuleHarnessArg::Pi => Harness::Pi,
         }
     }
 }
@@ -481,13 +503,14 @@ Events: claude-code, codex, muse: session-start, session-end, pre-tool, post-too
 post-tool-use-failure, subagent-start, subagent-stop, post-compact. opencode: \
 session-created, session-forked, execution-ended, session-deleted, pre-tool, tool-after, \
 post-compact. antigravity: session-start, pre-tool, post-tool-use, stop. borg1: \
-session-start, session-end, pre-tool, post-tool-use, post-tool-use-failure.";
+session-start, session-end, pre-tool, post-tool-use, post-tool-use-failure. pi: \
+session-start, session-end, pre-tool, post-tool-use, post-compact.";
 
 /// `brot hook` arguments. Free strings: an unknown harness or event is
 /// handled fail-open by the facade, never rejected by the parser.
 #[derive(Debug, Args)]
 pub struct HookArgs {
-    /// claude-code, codex, muse, opencode, antigravity, or borg1
+    /// claude-code, codex, muse, opencode, antigravity, borg1, or pi
     pub harness: String,
     /// The harness event, for example session-start
     pub event: String,

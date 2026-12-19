@@ -398,22 +398,24 @@ fn an_import_row_that_breaks_the_schema_is_brot201() {
     assert_eq!(v["error"]["code"], "BROT201");
 }
 
-/// An export from an older schema whose rows still fit (v1–v10: migrations
+/// An export from an older schema whose rows still fit (v1–v11: migrations
 /// 2, 3 and 5 add only a trigger and indexes, migration 4 a table and
 /// nullable columns, migration 6 widens `sessions.harness` to allow
 /// `antigravity`, migration 7 widens `clean_claims.mode` to allow
 /// `archive`, `backup-ref`, and `close`, migration 8 adds `backup_refs`,
 /// migration 9 adds nullable `size_bytes` and an index on `quarantine_items`,
 /// migration 10 adds nullable/defaulted auto-close metadata on `objects` and
-/// widens `action_log.action`, and migration 11 widens `sessions.harness` to
-/// allow `borg1`) imports into the current one; a newer one is refused.
+/// widens `action_log.action`, migration 11 widens `sessions.harness` to
+/// allow `borg1`, and migration 12 widens `sessions.harness` to allow `pi`)
+/// imports into the current one; a newer one is refused.
 #[test]
 fn an_older_export_imports_and_a_newer_one_is_refused() {
     let s = Sandbox::new("db-versions");
     s.seed("a", 1);
     let export: Value = serde_json::from_slice(&s.ok("a", &["db", "export"])).unwrap();
-    assert_eq!(export["schema_version"], 11);
+    assert_eq!(export["schema_version"], 12);
     for (version, ok) in [
+        (11, true),
         (10, true),
         (9, true),
         (8, true),
@@ -424,7 +426,7 @@ fn an_older_export_imports_and_a_newer_one_is_refused() {
         (3, true),
         (2, true),
         (1, true),
-        (12, false),
+        (13, false),
     ] {
         let mut old = export.clone();
         old["schema_version"] = Value::from(version);

@@ -32,10 +32,13 @@ impl FakeSkillInstall {
 
     /// Seed a regular UTF-8 file at `path`.
     pub fn seed_file(&self, path: impl Into<PathBuf>, content: impl Into<String>) {
-        self.files
-            .lock()
-            .expect("fake skill lock")
-            .insert(path.into(), FileState::File(content.into()));
+        self.files.lock().expect("fake skill lock").insert(
+            path.into(),
+            FileState::File {
+                content: content.into(),
+                file_id: None,
+            },
+        );
     }
 
     /// Seed a symlink at `path`.
@@ -87,7 +90,7 @@ impl FakeSkillInstall {
             .expect("fake skill lock")
             .get(path.as_ref())
         {
-            Some(FileState::File(text)) => Some(text.clone()),
+            Some(FileState::File { content, .. }) => Some(content.clone()),
             _ => None,
         }
     }
@@ -127,6 +130,11 @@ impl SkillInstallPort for FakeSkillInstall {
                     Some(PathBuf::from("/repo/.agents/skills/brot/SKILL.md")),
                     None,
                     Some("Borg One hooks live in config.toml".to_owned()),
+                ),
+                Harness::Pi => (
+                    Some(PathBuf::from("/repo/.agents/skills/brot/SKILL.md")),
+                    None,
+                    Some("Pi extensions are managed via pi install or .pi/extensions/".to_owned()),
                 ),
                 Harness::Other => (None, None, Some("unsupported harness".to_owned())),
             };
@@ -169,6 +177,14 @@ impl SkillInstallPort for FakeSkillInstall {
                 None,
                 Some("Borg One hooks live in config.toml".to_owned()),
             ),
+            Harness::Pi => (
+                Some(PathBuf::from("/home/.agents/skills/brot/SKILL.md")),
+                None,
+                Some(
+                    "Pi extensions are managed via pi install or ~/.pi/agent/extensions/"
+                        .to_owned(),
+                ),
+            ),
             Harness::Other => (None, None, Some("unsupported harness".to_owned())),
         };
         HarnessTargetPaths {
@@ -187,11 +203,25 @@ impl SkillInstallPort for FakeSkillInstall {
         }
     }
 
-    fn opencode_legacy_skill_path(&self, project: bool) -> Option<PathBuf> {
+    fn alternate_skill_paths(&self, harness: Harness, project: bool) -> Vec<PathBuf> {
         if project {
-            None
+            match harness {
+                Harness::Borg1 => vec![PathBuf::from("/repo/.borg1/skills/brot/SKILL.md")],
+                Harness::Pi => vec![PathBuf::from("/repo/.pi/skills/brot/SKILL.md")],
+                _ => Vec::new(),
+            }
         } else {
-            Some(PathBuf::from("/home/.config/opencode/skills/brot/SKILL.md"))
+            match harness {
+                Harness::OpenCode => vec![
+                    PathBuf::from("/home/.config/opencode/skills/brot/SKILL.md"),
+                    PathBuf::from("/home/.config/opencode/skill/brot/SKILL.md"),
+                    PathBuf::from("/home/.opencode/skills/brot/SKILL.md"),
+                    PathBuf::from("/home/.opencode/skill/brot/SKILL.md"),
+                ],
+                Harness::Borg1 => vec![PathBuf::from("/home/.borg1/skills/brot/SKILL.md")],
+                Harness::Pi => vec![PathBuf::from("/home/.pi/agent/skills/brot/SKILL.md")],
+                _ => Vec::new(),
+            }
         }
     }
 
@@ -234,7 +264,16 @@ impl SkillInstallPort for FakeSkillInstall {
         let current = files.get(path).cloned().unwrap_or(FileState::Missing);
         match (expected, current) {
             (ExpectedPrior::Missing, FileState::Missing) => {}
-            (ExpectedPrior::ExactContent(want), FileState::File(got)) if want == &got => {}
+            (
+                ExpectedPrior::ExactContent {
+                    content: want,
+                    file_id: want_id,
+                },
+                FileState::File {
+                    content: got,
+                    file_id: got_id,
+                },
+            ) if want == &got && (want_id.is_none() || *want_id == got_id) => {}
             (_, FileState::Symlink { .. }) => {
                 return Err(BrotError::new(
                     ErrorCode::NotCleanable,
@@ -248,7 +287,13 @@ impl SkillInstallPort for FakeSkillInstall {
                 ));
             }
         }
-        files.insert(path.to_path_buf(), FileState::File(content.to_owned()));
+        files.insert(
+            path.to_path_buf(),
+            FileState::File {
+                content: content.to_owned(),
+                file_id: None,
+            },
+        );
         Ok(())
     }
 
@@ -264,7 +309,16 @@ impl SkillInstallPort for FakeSkillInstall {
         let mut files = self.files.lock().expect("fake skill lock");
         let current = files.get(path).cloned().unwrap_or(FileState::Missing);
         match (expected, current) {
-            (ExpectedPrior::ExactContent(want), FileState::File(got)) if want == &got => {
+            (
+                ExpectedPrior::ExactContent {
+                    content: want,
+                    file_id: want_id,
+                },
+                FileState::File {
+                    content: got,
+                    file_id: got_id,
+                },
+            ) if want == &got && (want_id.is_none() || *want_id == got_id) => {
                 files.remove(path);
                 Ok(())
             }

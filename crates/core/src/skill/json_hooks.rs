@@ -410,34 +410,63 @@ fn scan_number(b: &[u8], pos: &mut usize) -> Result<(), &'static str> {
             );
         }
     } else {
-        // M6: reject fractional/exponent numbers that lose precision, overflow,
-        // or underflow to 0.0 when round-tripped through f64.
-        let parsed: f64 = raw.parse().map_err(|_| "file is not valid JSON")?;
-        if !parsed.is_finite() {
-            return Err("settings JSON contains an out-of-range float; refusing lossy rewrite");
-        }
-        let unsigned = raw.strip_prefix('-').unwrap_or(raw);
-        let (mantissa, exp_part) = unsigned
-            .split_once(['e', 'E'])
-            .map_or((unsigned, None), |(m, e)| (m, Some(e)));
-        let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-        let sig = digits.trim_start_matches('0').trim_end_matches('0');
-        if parsed == 0.0 && !sig.is_empty() {
-            return Err("settings JSON contains an underflowing float; refusing lossy rewrite");
-        }
-        if sig.len() > 15 {
+        // M6 + NEW2-H2: verify exact decimal value preservation across the actual
+        // serde_json parse + serialize round-trip using checked i128 math (no
+        // overflow panic on extreme exponents like `0e-2147483648`, and rejects
+        // any decimal like `1e-23`, `1e-30`, `9007199254740993.0`, or `1e-999`
+        // whose serialized decimal value differs from the input).
+        let val: Value = serde_json::from_str(raw)
+            .map_err(|_| "settings JSON contains an out-of-range float; refusing lossy rewrite")?;
+        let rendered = serde_json::to_string(&val).map_err(
+            |_| "settings JSON contains an unserializable float; refusing lossy rewrite",
+        )?;
+        let orig = canonical_decimal(raw)
+            .ok_or("settings JSON contains an extreme exponent; refusing lossy rewrite")?;
+        let rt = canonical_decimal(&rendered)
+            .ok_or("settings JSON float changed value on round-trip; refusing lossy rewrite")?;
+        if orig != rt {
             return Err(
-                "settings JSON contains a high-precision float (>15 significant digits); refusing lossy rewrite",
+                "settings JSON contains a float that changes decimal value on round-trip; refusing lossy rewrite",
             );
-        }
-        if let Some(exp_str) = exp_part {
-            let exp_val: i32 = exp_str.parse().unwrap_or(i32::MAX);
-            if exp_val.abs() > 300 {
-                return Err("settings JSON contains an extreme exponent; refusing lossy rewrite");
-            }
         }
     }
     Ok(())
+}
+
+/// Canonical exact decimal representation `(negative, significant_digits, exp10)`
+/// where `value = (-1)^negative * int(significant_digits) * 10^exp10` and zero
+/// normalizes to `(negative, "", 0)` regardless of exponent (`M6`, `NEW2-H2`).
+fn canonical_decimal(raw: &str) -> Option<(bool, String, i128)> {
+    let (neg, unsigned) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    let (mantissa, exp_part) = unsigned
+        .split_once(['e', 'E'])
+        .map_or((unsigned, None), |(m, e)| (m, Some(e)));
+    let (int_part, frac_part) = mantissa
+        .split_once('.')
+        .map_or((mantissa, ""), |(i, f)| (i, f));
+
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let trimmed_leading = digits.trim_start_matches('0');
+    let sig = trimmed_leading.trim_end_matches('0');
+    if sig.is_empty() {
+        // Zero has exact value 0 (or -0) regardless of arbitrarily large exponent
+        // (e.g. `0e-2147483648` does not overflow).
+        return Some((neg, String::new(), 0));
+    }
+
+    let trailing_zeros = i128::try_from(trimmed_leading.len() - sig.len()).ok()?;
+    let frac_len = i128::try_from(frac_part.len()).ok()?;
+    let exp_val: i128 = match exp_part {
+        Some(e) => e.parse::<i128>().ok()?,
+        None => 0,
+    };
+    let norm_exp = exp_val.checked_sub(frac_len)?.checked_add(trailing_zeros)?;
+    Some((neg, sig.to_owned(), norm_exp))
 }
 
 /// Validate Claude Code / Codex `"hooks"` schema matches `src/harness_config.rs`

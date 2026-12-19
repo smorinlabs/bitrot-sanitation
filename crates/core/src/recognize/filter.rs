@@ -18,6 +18,7 @@ const HOME_EXCLUSIONS: &[&str] = &[
     ".local/share/opencode",
     ".local/state/opencode",
     ".opencode",
+    ".pi",
     ".cache",
     "Library/Caches",
 ];

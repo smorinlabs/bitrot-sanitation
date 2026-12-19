@@ -252,7 +252,7 @@ pub fn sanitize_inline_markdown(s: &str, max_chars: usize) -> String {
             out.push('?');
         } else if c == '`' {
             out.push('\'');
-        } else if matches!(c, '[' | ']' | '<' | '>') {
+        } else if matches!(c, '\\' | '[' | ']' | '(' | ')' | '<' | '>') {
             out.push('\\');
             out.push(c);
         } else {
@@ -491,7 +491,11 @@ mod tests {
         assert!(!md.contains('\x1b'));
         assert!(!md.contains("`cmd`"));
         assert!(!md.contains("[help](other.md)"));
-        assert!(md.contains("\\[help\\](other.md)"));
+        assert!(md.contains("\\[help\\]\\(other.md\\)"));
+        assert_eq!(
+            sanitize_inline_markdown(r"\[test\](foo.md)", 100),
+            r"\\\[test\\\]\(foo.md\)"
+        );
         assert!(!md.lines().any(|l| l.trim_start() == "second line"));
         assert!(!md.lines().any(|l| l.trim_start() == "b"));
     }

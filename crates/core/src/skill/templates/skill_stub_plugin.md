@@ -17,8 +17,9 @@ if out of range or missing capabilities, report installed version, required
 range, and missing capabilities. Require actual loaded guide content before
 running cleanup, `--force-agent`, or `brot quarantine purge`.
 
-If `brot` is missing, tell the user to install it and stop registering (never
-keep a substitute registry in notes). If `brot skill view -o table` fails (older
-binary or environment error), inspect `brot --version -o json` and `brot --help`:
-you may perform read-only checks and registration, but withhold cleanup,
+If `brot` is missing, tell the user to install it from
+`smorinlabs/bitrot-sanitation` and stop registering (never keep a substitute
+registry in notes). If `brot skill view -o table` fails (older binary or
+environment error), inspect `brot --version -o json` and `brot --help`: you may
+perform read-only checks and registration, but withhold cleanup,
 `--force-agent`, and `brot quarantine purge` until actual guidance loads.

@@ -10,9 +10,7 @@ use std::io::{self, Write};
 use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::context::{Caller, SessionRef};
 use bitrot_sanitation_core::harness_config::{Declaration, Trust};
-use bitrot_sanitation_core::model::{
-    Action, BlockerId, Harness, ObjectId, QuarantineItemId, SessionId,
-};
+use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::skill::catalog::{
     LiveEnvironmentSummary, OVERVIEW_MD, STUB_VERSION, TOPICS, TopicSummary, find_topic,
     render_all_static, render_overview_with_live_header, suggest_topic,
@@ -326,24 +324,14 @@ fn probe_environment(
         };
 
     // H8: strictly read-only probe (`open_read_only`), never checkpoints WAL or
-    // writes to SQLite, and verifies every core registry table exists via
-    // bounded point lookups.
+    // writes to SQLite, and verifies all canonical tables exist via a single
+    // O(1) `sqlite_master` metadata query (zero history table scans).
     let facts = (rt.database_facts)();
     let (db_status, db_note) = match (rt.open_read_only)() {
         Ok(UnmigratedStore::Current(store)) => {
             match bitrot_sanitation_core::store::read(&*store, |tx| {
+                tx.verify_schema_tables()?;
                 tx.machine_id()?;
-                tx.object_by_locator("branch", "")?;
-                tx.registrations(ObjectId(0))?;
-                tx.notes(ObjectId(0))?;
-                tx.object_links(ObjectId(0))?;
-                tx.blocker(BlockerId(0))?;
-                tx.newest_action(Action::Register)?;
-                tx.session(SessionId(0))?;
-                tx.session_links(SessionId(0))?;
-                tx.claim(ObjectId(0))?;
-                tx.quarantine_item(QuarantineItemId(0))?;
-                tx.hook_event_stats("9999-01-01T00:00:00Z")?;
                 Ok(())
             }) {
                 Ok(()) => ("ready".to_owned(), None),
@@ -456,6 +444,8 @@ fn detect_current_harness(rt: &Runtime<'_>, caller: &Caller) -> Option<Harness> 
         Some(Harness::Antigravity)
     } else if rt.env.borg1_session_id.is_some() {
         Some(Harness::Borg1)
+    } else if rt.env.pi_session_id.is_some() {
+        Some(Harness::Pi)
     } else {
         None
     }
@@ -477,9 +467,17 @@ fn summarize_harness_hooks(
             Some(Trust::NotTrusted | Trust::PartlyTrusted) => match harness {
                 Harness::Codex => "declared (not trusted — open /hooks in Codex)".to_owned(),
                 Harness::Muse => {
-                    "declared (not approved — run 'muse plugins approve brot')".to_owned()
+                    // M8: use the actual discovered plugin ID rather than hardcoding `brot`.
+                    let raw_id = hc
+                        .sources
+                        .iter()
+                        .find_map(|s| s.plugin.as_deref())
+                        .unwrap_or("brot");
+                    let pid = raw_id.split('@').next().unwrap_or(raw_id);
+                    format!("declared (not approved — run 'muse plugins approve {pid}')")
                 }
                 Harness::Borg1 => "declared (untrusted repo — run 'borg1 trust allow')".to_owned(),
+                Harness::Pi => "declared (project untrusted — trust project in Pi)".to_owned(),
                 _ => "declared (not trusted — run 'brot doctor')".to_owned(),
             },
             Some(Trust::Mixed) => "declared (mixed trust — run 'brot doctor')".to_owned(),
@@ -491,6 +489,9 @@ fn summarize_harness_hooks(
             Harness::Muse => "not declared (install brot Muse plugin)".to_owned(),
             Harness::Borg1 => {
                 "not declared (merge hooks/borg1-hooks.toml into ~/.borg1/config.toml)".to_owned()
+            }
+            Harness::Pi => {
+                "not declared (install brot Pi extension via 'pi install' or ~/.pi/agent/extensions/brot.ts)".to_owned()
             }
             _ => format!(
                 "not declared (run 'brot skill install --harness {}')",

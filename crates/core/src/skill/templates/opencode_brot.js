@@ -15,10 +15,14 @@ const liveRootsByDir = new Map(); // directory -> Set<sessionID> open in that wo
 const pendingContext = new Map(); // sessionID -> Array<string> hook text not yet shown
 const writeExistedBefore = new Map(); // callKey -> boolean pre-stat for write tool
 const sessionDirs = new Map(); // sessionID -> last known absolute workspace directory
+const sessionOwners = new Map(); // sessionID -> { instanceId, dir } owning plugin instance (`NEW-M2`)
+const closedSessions = new Set(); // recently closed sessions so late async replies never re-queue (`L2`)
+let nextInstanceId = 1;
 
 const MAX_PENDING_ITEMS = 4;
 const MAX_PENDING_BYTES = 8192;
 const MAX_WRITE_STAT_KEYS = 256;
+const MAX_CLOSED_SESSIONS = 512;
 
 const pluginRoot = (() => {
   try {
@@ -64,11 +68,22 @@ function liveRootsFor(directory) {
   return set;
 }
 
+function markClosed(sessionID) {
+  if (!sessionID) return;
+  if (closedSessions.size >= MAX_CLOSED_SESSIONS) {
+    const oldest = closedSessions.values().next().value;
+    if (oldest !== undefined) closedSessions.delete(oldest);
+  }
+  closedSessions.add(sessionID);
+}
+
 function evictSessionState(sessionID) {
   if (!sessionID) return;
   startedRoots.delete(sessionID);
   pendingContext.delete(sessionID);
   sessionDirs.delete(sessionID);
+  sessionOwners.delete(sessionID);
+  markClosed(sessionID);
   for (const [k, set] of liveRootsByDir) {
     set.delete(sessionID);
     if (set.size === 0) liveRootsByDir.delete(k);
@@ -79,18 +94,18 @@ function evictSessionState(sessionID) {
 // OpenCode does not say which, so name it only when exactly one other root
 // is live in the same directory: multiple windows sharing a repo or unrelated
 // repos sharing one `opencode serve` daemon send nothing.
-function clearedFrom(sessionID, directory, instanceRoots) {
-  const roots = liveRootsFor(directory);
+function clearedFrom(sessionID, directory, instanceId) {
+  const clean = absDir(directory);
+  const roots = liveRootsFor(clean);
   const others = [...roots].filter((id) => id !== sessionID);
+  closedSessions.delete(sessionID);
   roots.add(sessionID);
+  sessionOwners.set(sessionID, { instanceId, dir: clean });
   if (others.length !== 1) return undefined;
   const old = others[0];
-  roots.delete(old);
-  // Evict replaced predecessor's cached state so pending context never leaks (`L2`).
-  startedRoots.delete(old);
-  pendingContext.delete(old);
-  sessionDirs.delete(old);
-  if (instanceRoots) instanceRoots.delete(old);
+  // Evict replaced predecessor's cached state and ownership so pending context
+  // never leaks and disposal never shuts it down twice (`L2`, `NEW-M2`).
+  evictSessionState(old);
   return old;
 }
 
@@ -250,24 +265,33 @@ export default {
   id: "brot",
   async setup(ctx) {
     const controller = new AbortController();
-    const setupDir = absDir(ctx && ctx.location && ctx.location.directory);
-    // Track sessions owned by this plugin instance with their actual directory
-    // so disposal cleans up cross-directory sessions too (`NEW-M2`).
-    const instanceRoots = new Map(); // sessionID -> directory
+    const instanceId = nextInstanceId++;
+    let disposed = false;
 
     function trackInstanceRoot(sessionID, directory) {
-      if (!sessionID) return;
+      if (!sessionID || disposed) return;
       const clean = absDir(directory);
+      closedSessions.delete(sessionID);
       liveRootsFor(clean).add(sessionID);
       rememberDir(sessionID, clean);
-      instanceRoots.set(sessionID, clean);
+      sessionOwners.set(sessionID, { instanceId, dir: clean });
+    }
+
+    function keepContextIfAlive(sessionID, out) {
+      if (!sessionID || disposed || closedSessions.has(sessionID)) return;
+      keepContext(sessionID, out);
+    }
+
+    function appendContextIfAlive(sessionID, text) {
+      if (!sessionID || disposed || closedSessions.has(sessionID)) return;
+      appendContext(sessionID, text);
     }
 
     // OpenCode does not deliver a root session's own session.created to plugins
     // during one-shot `opencode run --standalone`, so the first sign of a root
     // session starts it.
     async function startRoot(sessionID, directory) {
-      if (!sessionID || startedRoots.has(sessionID)) return;
+      if (!sessionID || disposed || startedRoots.has(sessionID)) return;
       startedRoots.add(sessionID);
       // Only a delivered session.created can be a /clear (P17 capture); a root
       // first seen through its tool events is counted as live, never linked.
@@ -275,7 +299,7 @@ export default {
       const payload = directory
         ? { data: { sessionID }, directory }
         : { data: { sessionID } };
-      keepContext(sessionID, await brot("session-created", payload, true));
+      keepContextIfAlive(sessionID, await brot("session-created", payload, true));
     }
 
     void (async () => {
@@ -286,14 +310,17 @@ export default {
             const evDir = resolveEventDirectory(ctx, ev);
             if (type === "session.created") {
               const id = ev.data && ev.data.sessionID;
+              if (id) closedSessions.delete(id);
               rememberDir(id, evDir);
               if (id) startedRoots.add(id);
               const base = withResolvedDirectory(ev, evDir);
               if (ev.data && ev.data.parentID) void brot("session-created", base, false);
               else if (id) {
-                const old = clearedFrom(id, evDir, instanceRoots);
-                instanceRoots.set(id, evDir);
-                keepContext(id, await brot("session-created", old ? { ...base, clearedFrom: old } : base, true));
+                const old = clearedFrom(id, evDir, instanceId);
+                keepContextIfAlive(
+                  id,
+                  await brot("session-created", old ? { ...base, clearedFrom: old } : base, true),
+                );
               }
             } else if (type === "session.forked") {
               const id = ev.data && ev.data.sessionID;
@@ -301,13 +328,12 @@ export default {
                 startedRoots.add(id);
                 trackInstanceRoot(id, evDir);
                 const base = withResolvedDirectory(ev, evDir);
-                keepContext(id, await brot("session-forked", base, true));
+                keepContextIfAlive(id, await brot("session-forked", base, true));
               }
             } else if (type === "session.deleted") {
               const id = ev.data && ev.data.sessionID;
               if (id) {
                 evictSessionState(id);
-                instanceRoots.delete(id);
               }
               void brot("session-deleted", ev, false);
             } else if (type === "location.shutdown") {
@@ -315,13 +341,12 @@ export default {
               liveRootsByDir.delete(dirKey(evDir));
               for (const sid of roots) {
                 evictSessionState(sid);
-                instanceRoots.delete(sid);
                 void brot("location-shutdown", evDir ? { sessionID: sid, directory: evDir } : { sessionID: sid }, false);
               }
             } else if (type === "session.compaction.ended") {
               const id = ev.data && ev.data.sessionID;
               rememberDir(id, evDir);
-              if (id) keepContext(id, await brot("post-compact", ev, true));
+              if (id) keepContextIfAlive(id, await brot("post-compact", ev, true));
               else void brot("post-compact", ev, false);
             } else if (
               typeof type === "string" &&
@@ -386,7 +411,7 @@ export default {
           (typeof parsed.context === "string" && parsed.context) ||
           (typeof parsed.reason === "string" && parsed.reason) ||
           "";
-        if (msg && e.sessionID) appendContext(e.sessionID, msg);
+        if (msg && e.sessionID) appendContextIfAlive(e.sessionID, msg);
       }
     });
 
@@ -409,14 +434,15 @@ export default {
     });
 
     ctx.session.hook("fork", async (e) => {
-      if (!e || !e.sessionID || startedRoots.has(e.sessionID)) return;
+      if (!e || !e.sessionID || disposed || startedRoots.has(e.sessionID)) return;
       startedRoots.add(e.sessionID);
       const { forkedFrom, directory } = await resolveForkInfo(ctx, e);
+      if (disposed || closedSessions.has(e.sessionID)) return;
       trackInstanceRoot(e.sessionID, directory);
       const payload = { sessionID: e.sessionID };
       if (forkedFrom) payload.forkedFrom = forkedFrom;
       if (directory) payload.directory = directory;
-      keepContext(e.sessionID, await brot("session-forked", payload, true));
+      keepContextIfAlive(e.sessionID, await brot("session-forked", payload, true));
     });
 
     ctx.session.hook("context", (e) => {
@@ -428,15 +454,19 @@ export default {
     });
 
     return () => {
+      disposed = true;
       controller.abort();
-      const toShutdown = new Map(instanceRoots);
-      instanceRoots.clear();
-      for (const sid of liveRootsFor(setupDir)) {
-        if (!toShutdown.has(sid)) toShutdown.set(sid, setupDir);
+      // Only flush sessions currently owned by THIS plugin instance so disposing
+      // one instance never terminates another instance's sessions or sends
+      // duplicate shutdowns (`NEW-M2`, `L2`).
+      const owned = [];
+      for (const [sid, owner] of sessionOwners) {
+        if (owner.instanceId === instanceId) {
+          owned.push([sid, owner.dir]);
+        }
       }
-      liveRootsByDir.delete(dirKey(setupDir));
       const pending = [];
-      for (const [sid, dir] of toShutdown) {
+      for (const [sid, dir] of owned) {
         evictSessionState(sid);
         pending.push(
           brot("location-shutdown", dir ? { sessionID: sid, directory: dir } : { sessionID: sid }, false),

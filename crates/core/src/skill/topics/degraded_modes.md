@@ -29,15 +29,17 @@ plugin (`-brot`/`-brot-opencode` in `opencode.json[c]`), Borg One hooks are
 missing from `~/.borg1/config.toml` or project repo lacks trust, or `brot.db`
 is missing.
 
-1. **Start check:** Run `brot session view <ses>` (e.g.
-   `claude-code:$CLAUDE_CODE_SESSION_ID`, `borg1:$BORG1_SESSION_ID`). A session
-   first seen only via an explicit command (not a start hook) means the start
-   hook did not fire; if session identity cannot be resolved, treat hook
-   activity as unverified.
+1. **Start check:** Run `brot session view <ses> -o json` (e.g.
+   `claude-code:$CLAUDE_CODE_SESSION_ID`, `borg1:$BORG1_SESSION_ID`,
+   `pi:$PI_SESSION_ID`) and inspect `session.start_source`. A missing session or
+   `start_source: "unknown"` (created only via an explicit command rather than a
+   start hook) means the start hook did not fire; if session identity cannot be
+   resolved, treat hook activity as unverified.
 2. **Tool capture check:** After a capturable command (such as
    `git worktree add`), inspect `brot object view <obj> -o json` and confirm
-   `registrations[]` includes a `source: "hook"` entry for the current session
-   (not merely an older or manual registration).
+   `object.registration_list[]` includes an entry with `source: "hook"` whose
+   `session` matches the current session ID (not merely an older or manual
+   registration; `object.registrations` is only the integer count).
 3. **Diagnose installation, hooks, and attribution:**
    ```sh
    brot skill status

@@ -1718,6 +1718,33 @@ brot object restore obj_4           # pushes backup ref back to origin if needed
 
 ---
 
+## [x] Pi (`@earendil-works/pi`) harness support (schema v12; version not assigned)
+**Goal/Requirement**: add first-class support for Pi (`@earendil-works/pi`) as a 7th harness across hook ingestion, session/fork/new lineage, post-compaction context, pre-tool raw-delete guard, rule matrix (`HarnessMatrix` / `RuleHarnessArg`), `PI_SESSION_ID` attribution, `~/.pi` home exclusion, schema migration v12, and read-only `brot doctor` detection.
+- Research & contract: `docs/research/pi.md` (C1–C13 gap table verified against Pi 1.10.0 source and live isolated probes).
+- Hook events: `session-start` (`session_start` with `startup`/`resume`/`reload`/`new`/`fork`, `forkedFrom` including CLI `pi --fork`, `clearedFrom`), `session-end` (`session_shutdown`, with `reason: "reload"` mapped to `ExecutionEnded` so active sessions stay open), `pre-tool` (`tool_call` on `bash`), `post-tool-use` (`tool_result` on `bash` and `write` as `FileChange::Unknown` per D5; `powershell` untracked), `post-compact` (`session_compact`).
+- Output contract: JSON envelopes on stdout matching OpenCode (`{"context":"…"}` on `session-start`/`post-compact`, `{"context":"…","decision":"warn","reason":"…"}` / `{"decision":"deny","reason":"…"}` on `pre-tool`, empty stdout otherwise).
+- Attribution via `PI_SESSION_ID`; `~/.pi` excluded from automatic file registration; liveness via `sessionFile` mtime (plus `harness_pid` on standalone `pi` binaries; Node-hosted installs keep `harness_pid = NULL`).
+- `brot doctor` inspects global `$PI_CODING_AGENT_DIR` (default `~/.pi/agent`) `extensions/` and `settings.json` (`extensions`, local/`npm:`/`git:` `packages`), plus project `<cwd>/.pi/` gated by `<agent_dir>/trust.json` and global `defaultProjectTrust`.
+
+**Out of Scope**
+- Built-in subagent lifecycle events (Pi core has no subagent runtime).
+- Parsing PowerShell syntax in `powershell` tool calls (POSIX shell lexer only).
+
+### Tests & Tasks
+- [x] Adapter, dispatcher, context-envelope, migration v12, rule-matrix, pre-tool guard, and `doctor` fixture tests (`tests/fixtures/hooks/pi/`, `tests/fixtures/harness-config/pi/`, `tests/integration/{hook_adapters,hook_dispatch,hook_context,cli_hook,cli_doctor,harness_config,migrations,liveness_adapter,db,db_sqlite}.rs`)
+- [x] `Harness::Pi`, `src/migrations/012_pi_harness.sql`, `crates/core/src/hook/pi.rs`, `crates/core/src/hook/output.rs`, `crates/core/src/rules.rs`, `PI_SESSION_ID` context resolution and detached-runner env stripping, `~/.pi` exclusion, `src/harness_config.rs`, `crates/core/src/service/doctor_hooks.rs`, and `docs/{research/pi,hook-contract,setup,design,requirements}.md` + `README.md`
+- [x] Companion Pi TypeScript extension (`plugins/brot/pi/brot.ts`), Pi package manifest (`plugins/brot/package.json`), Node tests, and docs in `bitrot-sanitation-skill` (`feat/pi-hooks-support`)
+
+### Follow-ups (deferred from PR #61)
+- [ ] Expand glob patterns (e.g. `./src/*.ts`) and manifest exclusions (`!glob`, `-path`) inside `package.json` `pi.extensions` before applying user package filters in `brot doctor` (PR #61 review thread `4989453421`)
+- [ ] Merge cross-scope Pi package-identity overrides (`npm:` / `git:` / local package identity precedence and `autoload: false` deltas between global and project `settings.json`) in `brot doctor` (PR #61 review thread `4989453434`)
+
+### Automated Verification
+- `make check`, `just all`, `just test-ci`, `just check-no-sqlite`, and `just msrv` pass in `bitrot-sanitation`
+- `just all` and live isolated `pi -e plugins/brot/pi/brot.ts` smoke tests pass in `bitrot-sanitation-skill`
+
+---
+
 ## [~] Project P32: Built-in `brot skill` command and plugin-aware setup (target v0.11.0)
 **Goal/Requirement**: Ship the canonical agent workflow guide with progressive disclosure directly inside the `brot` binary (`brot skill view`, `brot skill list`), provide Rex-style plugin-aware harness setup (`brot skill status`, `brot skill install`, `brot skill uninstall`), and cut `smorinlabs/bitrot-sanitation-skill` over to a thin `SKILL.md` wrapper so CLI upgrades keep agent guidance automatically up to date without plugin re-trust churn.
 - **Plan:** `docs/plans/2026-12-18-p32-skill-command.md`
@@ -1742,7 +1769,7 @@ brot object restore obj_4           # pushes backup ref back to origin if needed
 - [x] [P32-T05] Amend `D-16`/`FR-HOOK-17` in `docs/requirements.md`, update `docs/design.md`, `CONFORMANCE.md`, `docs/setup.md`, `README.md`, and verify `just all`
 - [x] [P32-T06] Cut over `smorinlabs/bitrot-sanitation-skill` (worktree `../bitrot-sanitation-skill-p32`) to thin `SKILL.md` wrapper, remove `references/*.md`, bump `compat.toml` to `>=0.11.0, <0.12.0`, add template parity tests, and update plugin docs
 - [x] Regression Test Status
-      2026-12-19, macOS arm64: updated after final integration with `origin/main` and Codex Astra 6.3 verification.
+      2026-12-19, macOS arm64: updated after final integration with `origin/main` (including Pi / schema v12) and Codex Astra 6.3 verification.
 
 ### Deliverable
 ```sh
