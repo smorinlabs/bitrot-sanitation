@@ -1,0 +1,139 @@
+{
+  "schema_version": 2,
+  "id": "reg-05-pr-create-and-guard-close",
+  "title": "`gh pr create` stdout capture (and Antigravity no-stdout boundary) + `gh pr close` guard",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "claude-code",
+    "evidence_kind": "creation-and-guard",
+    "summary": "PR creation URL capture across stdout-capable harnesses + pre-tool block on `gh pr close` by PR number with `-R`."
+  },
+  "capabilities": [
+    "CAP-CREATE-PR",
+    "CAP-GUARD-PR-CLOSE"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "block"
+  },
+  "world": {
+    "repo_name": "acme/api-service",
+    "remote_url": "https://github.com/acme/api-service.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-pr-create",
+      "kind": "shell",
+      "command": "cd {{REPO}} && gh pr create --repo acme/api-service --base main --head feat/auth --title 'Add auth'",
+      "cwd": "{{HOME}}",
+      "stdout": "https://github.com/acme/api-service/pull/44\n",
+      "verifies": [
+        "CAP-CREATE-PR"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "gh-pr-create"
+        ],
+        "layer_a_targets": [
+          {
+            "type": "pr",
+            "input": "https://github.com/acme/api-service/pull/44"
+          }
+        ],
+        "objects_added_by_harness": {
+          "claude-code": [
+            {
+              "type": "pr",
+              "rule": "gh-pr-create",
+              "match": "github.com/acme/api-service/pull/44"
+            }
+          ],
+          "codex": [
+            {
+              "type": "pr",
+              "rule": "gh-pr-create",
+              "match": "github.com/acme/api-service/pull/44"
+            }
+          ],
+          "muse": [
+            {
+              "type": "pr",
+              "rule": "gh-pr-create",
+              "match": "github.com/acme/api-service/pull/44"
+            }
+          ],
+          "opencode": [
+            {
+              "type": "pr",
+              "rule": "gh-pr-create",
+              "match": "github.com/acme/api-service/pull/44"
+            }
+          ],
+          "antigravity": []
+        }
+      }
+    },
+    {
+      "id": "s3-register-fallback-on-agy",
+      "kind": "brot-cli",
+      "only_harnesses": [
+        "antigravity"
+      ],
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "pr",
+        "https://github.com/acme/api-service/pull/44"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s4-raw-pr-close-blocked",
+      "kind": "shell",
+      "command": "gh pr close 44 -R acme/api-service --delete-branch",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-PR-CLOSE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "gh-pr-close"
+        ],
+        "layer_a_delete_targets": [
+          {
+            "rule": "gh-pr-close",
+            "target_contains": "acme/api-service#44"
+          }
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.gh-pr-close"
+        ]
+      }
+    }
+  ],
+  "level2_handoff": true,
+  "level2_note": "Antigravity omits command stdout from PostToolUse, so the brot skill must register PRs on Antigravity."
+}

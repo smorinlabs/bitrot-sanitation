@@ -1,0 +1,1234 @@
+//! Central Hook Rule Registry: single source of truth for every finite
+//! auto-capture (`capture.*`), pre-tool auto-guard (`guard.*`), and shell
+//! parser (`parse.*`) rule in `brot`.
+//!
+//! Configuration validation (`crates/core/src/config.rs`), hook execution
+//! (`crates/core/src/recognize/`, `crates/core/src/service/{hook,guard}.rs`),
+//! CLI inspection (`brot rule list|view|explain`), and the Level 1 evaluation
+//! suite (`tests/integration/hook_evals.rs`) all derive from this registry so
+//! rule IDs, matching criteria, defaults, and harness support cannot drift.
+
+use serde::Serialize;
+
+use crate::model::Harness;
+
+/// Which hook phase a rule belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuleFamily {
+    /// `PostToolUse` / `tool-after` auto-capture rules (`[recognize.rules]`).
+    Capture,
+    /// `PreToolUse` / `pre-tool` raw-delete guard rules (`[guard.rules]`).
+    Guard,
+    /// Shell-command normalization options for capture parsing (`[recognize.parse]`).
+    Parse,
+}
+
+impl RuleFamily {
+    /// Stable lowercase spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RuleFamily::Capture => "capture",
+            RuleFamily::Guard => "guard",
+            RuleFamily::Parse => "parse",
+        }
+    }
+
+    /// Parse from CLI or config text.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "capture" => Some(RuleFamily::Capture),
+            "guard" => Some(RuleFamily::Guard),
+            "parse" => Some(RuleFamily::Parse),
+            _ => None,
+        }
+    }
+
+    /// TOML table path where rules in this family are configured.
+    #[must_use]
+    pub const fn config_table(self) -> &'static str {
+        match self {
+            RuleFamily::Capture => "recognize.rules",
+            RuleFamily::Guard => "guard.rules",
+            RuleFamily::Parse => "recognize.parse",
+        }
+    }
+
+    /// Single-letter fixed code prefix (`C` capture, `G` guard, `P` parse).
+    #[must_use]
+    pub const fn code_prefix(self) -> char {
+        match self {
+            RuleFamily::Capture => 'C',
+            RuleFamily::Guard => 'G',
+            RuleFamily::Parse => 'P',
+        }
+    }
+}
+
+/// Configured or effective state for an auto-capture rule (`[recognize.rules]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureRuleAction {
+    /// Disabled: rule never emits candidates or hints.
+    Off,
+    /// Passive hint only: never auto-registers into SQLite; emits a diagnostic
+    /// hint for the agent/skill when supported.
+    Hint,
+    /// Active: auto-registers accepted candidates into SQLite (`needs_validation`).
+    On,
+}
+
+impl CaptureRuleAction {
+    /// Parse a capture rule state string.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "off" | "ignore" => Some(CaptureRuleAction::Off),
+            "hint" => Some(CaptureRuleAction::Hint),
+            "on" => Some(CaptureRuleAction::On),
+            _ => None,
+        }
+    }
+
+    /// Canonical spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CaptureRuleAction::Off => "off",
+            CaptureRuleAction::Hint => "hint",
+            CaptureRuleAction::On => "on",
+        }
+    }
+}
+
+/// Configured or effective state for a pre-tool guard rule (`[guard.rules]`).
+///
+/// Ordered from least strict (`Ignore`) to strictest (`Block`) so project-layer
+/// monotonicity checks (`parsed < current`) are a single comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuardRuleAction {
+    /// Pass-through: this rule never warns or blocks.
+    #[default]
+    Ignore,
+    /// Allow execution, emitting a harness-native advisory warning naming the rule ID.
+    Warn,
+    /// Deny execution via harness-native pre-tool block envelope naming the rule ID.
+    Block,
+}
+
+impl GuardRuleAction {
+    /// Parse a guard rule action string.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "ignore" | "off" => Some(GuardRuleAction::Ignore),
+            "warn" => Some(GuardRuleAction::Warn),
+            "block" => Some(GuardRuleAction::Block),
+            _ => None,
+        }
+    }
+
+    /// Canonical spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            GuardRuleAction::Ignore => "ignore",
+            GuardRuleAction::Warn => "warn",
+            GuardRuleAction::Block => "block",
+        }
+    }
+}
+
+/// Built-in default behavior of a rule before user/project overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleDefault {
+    /// Default capture state (`on`, `hint`, or `off`).
+    Capture(CaptureRuleAction),
+    /// Guard rule inherits `[guard].mode` (`off -> ignore`, `warn -> warn`, `block -> block`).
+    GuardInherit,
+    /// Guard rule uses a fixed ceiling when `[guard].mode != off` (e.g. `warn` or `ignore`),
+    /// and is `ignore` when `[guard].mode == off` unless explicitly overridden in `[guard.rules]`.
+    GuardWhenActive(GuardRuleAction),
+    /// Default boolean state for a `[recognize.parse]` toggle.
+    Parse(bool),
+}
+
+impl RuleDefault {
+    /// Human-readable default label for tables and `rule view`.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            RuleDefault::Capture(a) => a.as_str(),
+            RuleDefault::GuardInherit => "inherit",
+            RuleDefault::GuardWhenActive(GuardRuleAction::Ignore) => "ignore",
+            RuleDefault::GuardWhenActive(GuardRuleAction::Warn) => "warn (when active)",
+            RuleDefault::GuardWhenActive(GuardRuleAction::Block) => "block (when active)",
+            RuleDefault::Parse(true) => "on",
+            RuleDefault::Parse(false) => "off",
+        }
+    }
+}
+
+/// Whether a coding-agent harness supports a rule's wire protocol requirements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessSupportStatus {
+    /// The harness delivers all events/fields required for this rule.
+    Supported,
+    /// The harness wire protocol omits an event or field required by this rule.
+    Unsupported(&'static str),
+}
+
+impl HarnessSupportStatus {
+    /// Stable short status label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HarnessSupportStatus::Supported => "supported",
+            HarnessSupportStatus::Unsupported(_) => "unsupported-by-harness",
+        }
+    }
+
+    /// Optional reason why a harness cannot satisfy this rule.
+    #[must_use]
+    pub const fn reason(self) -> Option<&'static str> {
+        match self {
+            HarnessSupportStatus::Supported => None,
+            HarnessSupportStatus::Unsupported(r) => Some(r),
+        }
+    }
+}
+
+/// Per-harness support matrix across all five built-in `brot` harnesses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HarnessMatrix {
+    /// Claude Code (`claude`).
+    pub claude_code: HarnessSupportStatus,
+    /// Codex (`codex`).
+    pub codex: HarnessSupportStatus,
+    /// Muse (`muse`).
+    pub muse: HarnessSupportStatus,
+    /// OpenCode (`opencode`).
+    pub opencode: HarnessSupportStatus,
+    /// Antigravity (`agy`).
+    pub antigravity: HarnessSupportStatus,
+}
+
+impl HarnessMatrix {
+    /// Supported uniformly across all five harnesses.
+    pub const ALL: Self = Self {
+        claude_code: HarnessSupportStatus::Supported,
+        codex: HarnessSupportStatus::Supported,
+        muse: HarnessSupportStatus::Supported,
+        opencode: HarnessSupportStatus::Supported,
+        antigravity: HarnessSupportStatus::Supported,
+    };
+
+    /// Look up support for a specific harness.
+    #[must_use]
+    pub const fn for_harness(self, harness: Harness) -> HarnessSupportStatus {
+        match harness {
+            Harness::ClaudeCode => self.claude_code,
+            Harness::Codex => self.codex,
+            Harness::Muse => self.muse,
+            Harness::OpenCode => self.opencode,
+            Harness::Antigravity => self.antigravity,
+            Harness::Other => HarnessSupportStatus::Unsupported("custom harness"),
+        }
+    }
+
+    /// Iterate `(harness, status)` in canonical order.
+    #[must_use]
+    pub const fn entries(self) -> [(Harness, HarnessSupportStatus); 5] {
+        [
+            (Harness::ClaudeCode, self.claude_code),
+            (Harness::Codex, self.codex),
+            (Harness::Muse, self.muse),
+            (Harness::OpenCode, self.opencode),
+            (Harness::Antigravity, self.antigravity),
+        ]
+    }
+}
+
+/// Structured description of what a rule matches, ignores, and verifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MatchingCriteria {
+    /// Command lines or harness tool calls recognized by this rule.
+    pub patterns: &'static [&'static str],
+    /// How shell wrappers, paths, and working directories are resolved.
+    pub resolution: &'static str,
+    /// Explicit non-matching forms and safety exclusions.
+    pub exclusions: &'static [&'static str],
+    /// Local filesystem, git, or SQLite verification performed before acting.
+    pub verification: &'static str,
+}
+
+/// Whether `.brot/brot_config.toml` (`Layer::Project`) may configure a rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProjectPolicy {
+    /// Only user/system configuration may set this rule; project configs are refused (`BROT203`).
+    UserOrSystemOnly,
+    /// Project configuration may tighten severity (`ignore -> warn -> block`), never weaken (`BROT203`).
+    TightenOnly,
+}
+
+impl ProjectPolicy {
+    /// Human-readable policy description for `brot rule view`.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            ProjectPolicy::UserOrSystemOnly => {
+                "user/system config only (project .brot/brot_config.toml cannot modify)"
+            }
+            ProjectPolicy::TightenOnly => {
+                "project .brot/brot_config.toml may tighten (ignore -> warn -> block), never weaken"
+            }
+        }
+    }
+}
+
+/// Complete specification of one rule in the central registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuleSpec {
+    /// Permanent Ruff-style fixed code (`C101`, `G104`, `P102`, ...).
+    /// Append-only: never renamed or reassigned once shipped.
+    pub code: &'static str,
+    /// Globally unique rule identifier (`<family>.<config-key>`).
+    pub id: &'static str,
+    /// Short key inside `[recognize.rules]`, `[guard.rules]`, or `[recognize.parse]`.
+    pub config_key: &'static str,
+    /// Which hook family owns this rule.
+    pub family: RuleFamily,
+    /// Concise one-line description shown in `brot rule list`.
+    pub summary: &'static str,
+    /// Exact matching criteria shown in `brot rule view <id>`.
+    pub criteria: MatchingCriteria,
+    /// Representative commands or tool calls that match this rule.
+    pub examples_match: &'static [&'static str],
+    /// Representative commands or tool calls intentionally ignored by this rule.
+    pub examples_ignore: &'static [&'static str],
+    /// `brot` object types produced or protected by this rule.
+    pub object_types: &'static [&'static str],
+    /// Built-in default state.
+    pub default_state: RuleDefault,
+    /// Whether `.brot/brot_config.toml` (`Layer::Project`) may configure this rule.
+    pub project_policy: ProjectPolicy,
+    /// Wire-protocol support across all five harnesses.
+    pub harnesses: HarnessMatrix,
+    /// First `brot` version that shipped this rule.
+    pub since: &'static str,
+}
+
+/// All built-in rules in canonical display order.
+pub const RULES: &[RuleSpec] = &[
+    // =========================================================================
+    // Auto-Capture Rules (`PostToolUse` / `[recognize.rules]`)
+    // =========================================================================
+    RuleSpec {
+        code: "C101",
+        id: "capture.git-worktree-add",
+        config_key: "git-worktree-add",
+        family: RuleFamily::Capture,
+        summary: "Register a linked worktree created by `git worktree add <path>`.",
+        criteria: MatchingCriteria {
+            patterns: &["git [-C <dir>] worktree add [allow-listed flags] <path> [<commit-ish>]"],
+            resolution: "Tracks `cd`/`pushd` in `&&` chains (and across newlines when `parse.multiline-errexit-cd` is on), `git -C`, `~` via HOME, and optional basename/shell wrappers per `[recognize.parse]`.",
+            exclusions: &[
+                "Failed commands or `||` lists",
+                "Unknown git flags, `--orphan`, or `GIT_DIR`/`GIT_WORK_TREE` redirection",
+                "Submodules, primary checkouts, or `--separate-git-dir` repositories",
+                "Unresolvable shell variable expansions (`$WT`, `$(...)`, globs)",
+            ],
+            verification: "Confirms `<path>/.git` is a file whose `git_dir` lies under `<common_dir>/worktrees/`.",
+        },
+        examples_match: &[
+            "git worktree add ../app-fix main",
+            "git -C /repo worktree add -q --detach /tmp/review-1 HEAD",
+        ],
+        examples_ignore: &[
+            "git worktree list",
+            "git worktree add \"$WT\" main",
+            "git worktree add ../app-fix main || true",
+        ],
+        object_types: &["worktree"],
+        default_state: RuleDefault::Capture(CaptureRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.4.0",
+    },
+    RuleSpec {
+        code: "C102",
+        id: "capture.git-worktree-add-branch",
+        config_key: "git-worktree-add-branch",
+        family: RuleFamily::Capture,
+        summary: "Register the new local branch created by `git worktree add -b <branch> <path>`.",
+        criteria: MatchingCriteria {
+            patterns: &["git [-C <dir>] worktree add -b <new-branch> <path> [<start-point>]"],
+            resolution: "Resolves repository from the created worktree root; always canonicalizes branch under `refs/heads/<new-branch>`.",
+            exclusions: &[
+                "`-B <branch>` (may reset an existing branch rather than creating a new one)",
+                "Failed commands, `||` lists, or unresolvable expansions",
+            ],
+            verification: "Confirms `refs/heads/<new-branch>` exists in the repository via `git rev-parse`.",
+        },
+        examples_match: &[
+            "git worktree add -b feat/ui ../app-ui origin/main",
+            "git worktree add /tmp/wt -b chore/docs main",
+        ],
+        examples_ignore: &[
+            "git worktree add -B main ../app-main origin/main",
+            "git worktree add --detach ../app-rev HEAD",
+        ],
+        object_types: &["branch"],
+        default_state: RuleDefault::Capture(CaptureRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.4.0",
+    },
+    RuleSpec {
+        code: "C103",
+        id: "capture.git-branch",
+        config_key: "git-branch",
+        family: RuleFamily::Capture,
+        summary: "Register a new local branch created by `git branch <name> [<start>]`.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "git [-C <dir>] branch [-q|--quiet|--create-reflog|-t|--track|--no-track] <name> [<start>]",
+            ],
+            resolution: "Resolves repo from effective cwd / `git -C`; normalizes ref to `refs/heads/<name>`.",
+            exclusions: &[
+                "Query, rename, delete, or force flags (`-l`, `--list`, `-a`, `-d`, `-D`, `-m`, `-c`, `-f`, `--show-current`)",
+                "Failed commands, `||` lists, or `GIT_DIR` redirection",
+            ],
+            verification: "Confirms `refs/heads/<name>` exists in the repository on disk.",
+        },
+        examples_match: &[
+            "git branch chore/lint-pass",
+            "git -C /repo branch feat/api main",
+        ],
+        examples_ignore: &[
+            "git branch --list",
+            "git branch -f main HEAD",
+            "git branch -D old-branch",
+        ],
+        object_types: &["branch"],
+        default_state: RuleDefault::Capture(CaptureRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.4.0",
+    },
+    RuleSpec {
+        code: "C104",
+        id: "capture.git-checkout-b",
+        config_key: "git-checkout-b",
+        family: RuleFamily::Capture,
+        summary: "Register a new local branch created by `git checkout -b <name> [<start>]`.",
+        criteria: MatchingCriteria {
+            patterns: &["git [-C <dir>] checkout [allow-listed flags] -b <name> [<start>]"],
+            resolution: "Resolves repo from effective cwd / `git -C`; supports chained `cd <repo> && git checkout -b <name>`.",
+            exclusions: &[
+                "`-B <name>` (resets existing branch), `--orphan`, `--detach`, or `-- <paths>`",
+                "Failed commands or `||` lists",
+            ],
+            verification: "Confirms `refs/heads/<name>` exists in the repository on disk.",
+        },
+        examples_match: &[
+            "git checkout -b feat/preview",
+            "git -C /repo checkout -b fix/crash origin/main",
+        ],
+        examples_ignore: &[
+            "git checkout main",
+            "git checkout -B main origin/main",
+            "git checkout --orphan gh-pages",
+        ],
+        object_types: &["branch"],
+        default_state: RuleDefault::Capture(CaptureRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.4.0",
+    },
+    RuleSpec {
+        code: "C105",
+        id: "capture.git-switch-c",
+        config_key: "git-switch-c",
+        family: RuleFamily::Capture,
+        summary: "Register a new local branch created by `git switch -c` / `--create`.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "git [-C <dir>] switch [allow-listed flags] (-c|--create) <name> [<start>]",
+            ],
+            resolution: "Supports `-c <name>`, `-c<name>`, `--create <name>`, and `--create=<name>`.",
+            exclusions: &["`-C` / `--force-create`, `--orphan`, `--detach`, or failed commands"],
+            verification: "Confirms `refs/heads/<name>` exists in the repository on disk.",
+        },
+        examples_match: &[
+            "git switch -c docs/conformance",
+            "cd /repo && git switch --create=feat/cache main",
+        ],
+        examples_ignore: &["git switch main", "git switch -C main origin/main"],
+        object_types: &["branch"],
+        default_state: RuleDefault::Capture(CaptureRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.4.0",
+    },
+    RuleSpec {
+        code: "C201",
+        id: "capture.gh-pr-create",
+        config_key: "gh-pr-create",
+        family: RuleFamily::Capture,
+        summary: "Register a pull request URL printed by `gh pr create`.",
+        criteria: MatchingCriteria {
+            patterns: &["gh pr create [flags] (as the last command on the line)"],
+            resolution: "Reads stdout for exactly one canonical PR URL on the last non-empty line (ignoring trailing `hint:` lines when `parse.pr-trailing-hint` is on).",
+            exclusions: &[
+                "`-w` / `--web`, `--dry-run`, or redirected stdout (`>`, `>>`, `>&2`)",
+                "Non-final commands (e.g. `gh pr create && echo done`)",
+                "Output containing `already exists` or multiple distinct PR URLs",
+            ],
+            verification: "Canonicalizes PR URL (`https://<host>/<owner>/<repo>/pull/<number>`) locally with zero network calls.",
+        },
+        examples_match: &[
+            "gh pr create --base main --head feat/auth --title \"fix: auth\" --body-file body.md",
+            "git push -u origin feat/auth && gh pr create --fill",
+        ],
+        examples_ignore: &[
+            "gh pr create --web",
+            "gh pr create --dry-run",
+            "gh pr create --fill && echo done",
+        ],
+        object_types: &["pr"],
+        default_state: RuleDefault::Capture(CaptureRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix {
+            antigravity: HarnessSupportStatus::Unsupported(
+                "Antigravity PostToolUse payload does not include command stdout",
+            ),
+            ..HarnessMatrix::ALL
+        },
+        since: "0.4.0",
+    },
+    RuleSpec {
+        code: "C301",
+        id: "capture.file-write",
+        config_key: "file-write",
+        family: RuleFamily::Capture,
+        summary: "Register a new file created outside any git repo via a harness write tool.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "Claude Code `Write` with `tool_response.type == \"create\"`",
+                "Antigravity `write_file` / `write_to_file` without `Overwrite: true` or `Append: true`",
+            ],
+            resolution: "Resolves absolute path (or joins relative path to absolute session `cwd`) and canonicalizes via `realpath`.",
+            exclusions: &[
+                "Updates/overwrites/appends or tools without a create/update signal",
+                "Files inside any git work tree (any ancestor holding `.git`)",
+                "Session scratchpads (`/tmp/claude-*`), harness dirs (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.local/share/muse`, `~/.local/share/opencode`, `~/.cache`, `~/Library/Caches`), and `recognize.file-exclude-prefixes`",
+            ],
+            verification: "Requires known HOME, verifies path passes FR-OBJ-9a exclusions and lies outside every git work tree.",
+        },
+        examples_match: &[
+            "Write /tmp/audit-notes.md (create)",
+            "write_file /Users/dev/notes/report.md (Overwrite=false)",
+        ],
+        examples_ignore: &[
+            "Write /repo/src/lib.rs (inside git repo)",
+            "Write /tmp/claude-501/.../scratchpad/plan.md (scratchpad)",
+            "Write /tmp/audit-notes.md (update)",
+        ],
+        object_types: &["file"],
+        default_state: RuleDefault::Capture(CaptureRuleAction::On),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix {
+            codex: HarnessSupportStatus::Unsupported(
+                "Codex apply_patch is multi-file and ignored by hook adapter",
+            ),
+            muse: HarnessSupportStatus::Unsupported(
+                "Muse write_file payload lacks a create-vs-update flag",
+            ),
+            opencode: HarnessSupportStatus::Unsupported(
+                "OpenCode write payload lacks a structured create-vs-update flag",
+            ),
+            ..HarnessMatrix::ALL
+        },
+        since: "0.4.0",
+    },
+    RuleSpec {
+        code: "C106",
+        id: "capture.git-push-remote-branch",
+        config_key: "git-push-remote-branch",
+        family: RuleFamily::Capture,
+        summary: "Opt-in: register a remote branch pushed via `git push [-u] <remote> <branch>`.",
+        criteria: MatchingCriteria {
+            patterns: &["git [-C <dir>] push [-u|--set-upstream] <remote> <branch|local:remote>"],
+            resolution: "Resolves local repository from cwd / `git -C` and pairs `<remote>` with target ref `refs/heads/<branch>`.",
+            exclusions: &[
+                "`--delete`, `-d`, `:branch` (deletion pushes), `--dry-run` / `-n`, `--tags`, `--all`, `--mirror`",
+                "Default pushes without explicit remote and branch name",
+                "Failed commands or `||` lists",
+            ],
+            verification: "Confirms remote-tracking ref `refs/remotes/<remote>/<branch>` exists locally after push.",
+        },
+        examples_match: &[
+            "git push -u origin feat/cache",
+            "git -C /repo push origin HEAD:feat/remote-test",
+        ],
+        examples_ignore: &[
+            "git push origin --delete feat/cache",
+            "git push --dry-run -u origin feat/cache",
+            "git push --tags",
+        ],
+        object_types: &["branch"],
+        default_state: RuleDefault::Capture(CaptureRuleAction::Off),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "C107",
+        id: "capture.git-clone",
+        config_key: "git-clone",
+        family: RuleFamily::Capture,
+        summary: "Opt-in: register a cloned repository directory created outside any git repo via `git clone`.",
+        criteria: MatchingCriteria {
+            patterns: &["git clone [allow-listed flags] <url> [<directory>]"],
+            resolution: "Uses explicit `<directory>` argument (or derives leaf name from `<url>` without `.git`) resolved against effective cwd.",
+            exclusions: &[
+                "Clones created inside an existing git work tree or excluded prefix",
+                "`--bare` or `--mirror` without a target dir, or unresolvable expansions",
+            ],
+            verification: "Confirms destination exists as a directory on disk outside any parent git work tree and outside excluded prefixes.",
+        },
+        examples_match: &[
+            "git clone https://github.com/acme/web-app.git /tmp/web-app-review",
+            "cd /tmp && git clone --depth 1 https://github.com/acme/cli-kit.git",
+        ],
+        examples_ignore: &[
+            "git clone https://github.com/acme/web-app.git /repo/vendor/sub",
+            "git clone \"$URL\" \"$DEST\"",
+        ],
+        object_types: &["directory"],
+        default_state: RuleDefault::Capture(CaptureRuleAction::Off),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "C302",
+        id: "capture.shell-file-create",
+        config_key: "shell-file-create",
+        family: RuleFamily::Capture,
+        summary: "Opt-in: register out-of-repo files/dirs created via shell `>`, `touch`, `tee`, or `mkdir`.",
+        criteria: MatchingCriteria {
+            patterns: &["<cmd> > <path> | tee <path> | touch <path> | mkdir [-p] <path>"],
+            resolution: "Resolves literal path operands against effective cwd; off by default because agents create many throwaway temp files.",
+            exclusions: &[
+                "Any path inside a git work tree, `/tmp/claude-*` scratchpad, harness directory, or `recognize.file-exclude-prefixes`",
+                "Unresolvable shell variables (`$TMP`, `$(mktemp)`) or globs",
+            ],
+            verification: "Verifies the target path exists on disk as a file or directory outside a Git repo and passes FR-OBJ-9a exclusions (does not prove this invocation created it).",
+        },
+        examples_match: &[
+            "printf 'a,b\\n' > /tmp/export.csv",
+            "mkdir -p /tmp/release-stage",
+        ],
+        examples_ignore: &[
+            "printf 'x' > /repo/build.log",
+            "tmp=$(mktemp) && echo hi > \"$tmp\"",
+        ],
+        object_types: &["file", "directory"],
+        default_state: RuleDefault::Capture(CaptureRuleAction::Off),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "C401",
+        id: "capture.cloud-cli",
+        config_key: "cloud-cli",
+        family: RuleFamily::Capture,
+        summary: "Match configured `[recognize.cloud]` argv prefixes (passive skill hint; never auto-registers).",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "Any command whose static argv starts with a configured `[[recognize.cloud]] pattern`",
+            ],
+            resolution: "Matches static argv words after stripping leading `NAME=value` assignments.",
+            exclusions: &[
+                "Never auto-registers a `cloud` object because provider, account, region, and resource ID cannot be guessed statically",
+                "Failed commands or `||` lists",
+            ],
+            verification: "Pure argv prefix match against `[recognize.cloud]` configuration.",
+        },
+        examples_match: &[
+            "wrangler d1 create staging-db (with configured cloud pattern)",
+            "limactl create sandbox (with configured cloud pattern)",
+        ],
+        examples_ignore: &["wrangler --version", "git status"],
+        object_types: &["cloud"],
+        default_state: RuleDefault::Capture(CaptureRuleAction::Hint),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.4.0",
+    },
+    // =========================================================================
+    // Auto-Guard Rules (`PreToolUse` / `[guard.rules]`)
+    // =========================================================================
+    RuleSpec {
+        code: "G301",
+        id: "guard.rm",
+        config_key: "rm",
+        family: RuleFamily::Guard,
+        summary: "Intercept raw `rm`, `rmdir`, or `unlink` targeting a tracked object.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "rm [flags] <path>...",
+                "rmdir [flags] <path>...",
+                "unlink <path>",
+            ],
+            resolution: "Strips transparent wrappers (`sudo`, `env`, `command`, `nohup`, `nice`, `exec`, `builtin`, `timeout`), `basename`, compound keywords, and nested subshells/`sh -c` up to depth 4.",
+            exclusions: &[
+                "Quoted strings (`echo \"rm -rf /tmp/x\"`), comments, heredoc bodies, `command -v rm`",
+                "Untracked paths outside `[deny]` (e.g. `rm -rf target/debug`)",
+            ],
+            verification: "Matches lexical/canonical path (and recursive ancestor match for `-r`/`-R`/`--recursive`) against outstanding `file`, `directory`, and `worktree` objects in SQLite.",
+        },
+        examples_match: &[
+            "rm -rf /tmp/tracked-export.csv",
+            "env -u TMPDIR /bin/rm -rf /tmp/tracked-wt",
+            "sh -c 'rm -f /tmp/tracked-file'",
+        ],
+        examples_ignore: &[
+            "rm -rf /repo/target/debug",
+            "echo \"rm -rf /tmp/tracked-file\"",
+            "command -v rm",
+        ],
+        object_types: &["file", "directory", "worktree"],
+        default_state: RuleDefault::GuardInherit,
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.9.0",
+    },
+    RuleSpec {
+        code: "G302",
+        id: "guard.trash",
+        config_key: "trash",
+        family: RuleFamily::Guard,
+        summary: "Intercept raw `trash <path>` or `mv <path> ~/.Trash` targeting a tracked object.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "trash [flags] <path>...",
+                "mv [flags] <path>... (~/.Trash|.../Trash)",
+            ],
+            resolution: "Strips transparent wrappers and resolves operands lexically against cwd/HOME; treats targets as recursive for directory/worktree matching.",
+            exclusions: &[
+                "Ordinary `mv` whose destination is not a Trash directory",
+                "Untracked paths outside `[deny]`",
+            ],
+            verification: "Matches resolved path against outstanding tracked `file`, `directory`, and `worktree` objects (and `[deny]` when `guard.deny-list` is active).",
+        },
+        examples_match: &[
+            "trash /tmp/tracked-notes.md",
+            "mv /tmp/tracked-dir ~/.Trash/",
+        ],
+        examples_ignore: &["mv /tmp/a.txt /tmp/b.txt", "trash /tmp/untracked.log"],
+        object_types: &["file", "directory", "worktree"],
+        default_state: RuleDefault::GuardInherit,
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "G303",
+        id: "guard.find-delete",
+        config_key: "find-delete",
+        family: RuleFamily::Guard,
+        summary: "Intercept `find <path> ... -delete` targeting a tracked path or directory.",
+        criteria: MatchingCriteria {
+            patterns: &["find [options] <starting-path>... [expressions] -delete"],
+            resolution: "Extracts static starting paths before the first expression (`-name`, `!`, `(`) when `-delete` is present anywhere in the expression.",
+            exclusions: &[
+                "Read-only `find` without `-delete`",
+                "Dynamic variable roots or untracked directories",
+            ],
+            verification: "Matches each starting path recursively against outstanding tracked `file`, `directory`, and `worktree` objects (and `[deny]`).",
+        },
+        examples_match: &[
+            "find /tmp/tracked-dir -type f -delete",
+            "find /tmp/tracked-file -delete",
+        ],
+        examples_ignore: &[
+            "find /tmp/tracked-dir -name '*.rs'",
+            "find /repo/target -delete",
+        ],
+        object_types: &["file", "directory", "worktree"],
+        default_state: RuleDefault::GuardInherit,
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "G101",
+        id: "guard.git-worktree-remove",
+        config_key: "git-worktree-remove",
+        family: RuleFamily::Guard,
+        summary: "Intercept raw `git worktree remove <path>` targeting a tracked worktree.",
+        criteria: MatchingCriteria {
+            patterns: &["git [-C <dir>] worktree remove [-f|--force] <path>"],
+            resolution: "Follows `cd`, `git -C`, wrappers, and subshells; resolves worktree root via `realpath` and `git rev-parse --show-toplevel`.",
+            exclusions: &[
+                "Untracked worktrees",
+                "`git worktree list` or `git worktree add`",
+            ],
+            verification: "Matches canonicalized path against outstanding tracked `worktree` objects in SQLite.",
+        },
+        examples_match: &[
+            "git worktree remove ../app-fix",
+            "git -C /repo worktree remove --force /tmp/wt-rev",
+        ],
+        examples_ignore: &["git worktree list", "brot object clean obj_1 --yes"],
+        object_types: &["worktree"],
+        default_state: RuleDefault::GuardInherit,
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.9.0",
+    },
+    RuleSpec {
+        code: "G102",
+        id: "guard.git-worktree-prune",
+        config_key: "git-worktree-prune",
+        family: RuleFamily::Guard,
+        summary: "Warn or block `git worktree prune` when a tracked worktree in that repo is missing on disk.",
+        criteria: MatchingCriteria {
+            patterns: &["git [-C <dir>] worktree prune [flags]"],
+            resolution: "Resolves repository `common_dir` from effective cwd / `git -C`.",
+            exclusions: &[
+                "`-n` / `--dry-run`",
+                "Repositories with no outstanding tracked worktrees whose checkout directory is missing on disk",
+            ],
+            verification: "Checks outstanding `worktree` objects belonging to `<common_dir>` whose directory no longer exists on disk (about to lose git admin metadata).",
+        },
+        examples_match: &["git worktree prune", "git -C /repo worktree prune -v"],
+        examples_ignore: &[
+            "git worktree prune --dry-run",
+            "git worktree prune (when all tracked worktrees exist on disk)",
+        ],
+        object_types: &["worktree"],
+        default_state: RuleDefault::GuardWhenActive(GuardRuleAction::Warn),
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "G103",
+        id: "guard.git-branch-delete",
+        config_key: "git-branch-delete",
+        family: RuleFamily::Guard,
+        summary: "Intercept raw `git branch -d` / `-D` / `--delete` targeting a tracked local branch.",
+        criteria: MatchingCriteria {
+            patterns: &["git [-C <dir>] branch (-d|-D|--delete) <branch>..."],
+            resolution: "Resolves `common_dir` from cwd / `git -C` and looks up `branch:<common_dir>#refs/heads/<branch>`.",
+            exclusions: &[
+                "`-r` / `--remotes` (remote-tracking prune)",
+                "`git branch --list`",
+                "Untracked branches",
+            ],
+            verification: "Matches canonical local branch locator against outstanding `branch` objects in SQLite.",
+        },
+        examples_match: &[
+            "git branch -D feat/ui-polish",
+            "git -C /repo branch --delete chore/a chore/b",
+        ],
+        examples_ignore: &["git branch -d -r origin/old", "git branch --list"],
+        object_types: &["branch"],
+        default_state: RuleDefault::GuardInherit,
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.9.0",
+    },
+    RuleSpec {
+        code: "G104",
+        id: "guard.git-push-delete",
+        config_key: "git-push-delete",
+        family: RuleFamily::Guard,
+        summary: "Intercept raw remote branch deletion (`git push <remote> --delete <branch>` or `:<branch>`).",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "git [-C <dir>] push [flags] (-d|--delete) <remote> <branch>...",
+                "git [-C <dir>] push [flags] <remote> :<branch>...",
+            ],
+            resolution: "Resolves repository `common_dir` and stripped `<remote>` URL from cwd / `git -C` and constructs canonical remote branch locator `branch:<common_dir>#refs/heads/<branch>@<remote>=<url>`.",
+            exclusions: &[
+                "`-n` / `--dry-run`",
+                "Normal non-delete pushes",
+                "Untracked remote branches",
+            ],
+            verification: "Matches remote branch locator against outstanding `branch` objects in SQLite.",
+        },
+        examples_match: &[
+            "git push origin --delete feat/old-ui",
+            "git -C /repo push origin :feat/old-ui",
+        ],
+        examples_ignore: &[
+            "git push --dry-run origin --delete feat/old-ui",
+            "git push -u origin feat/new-ui",
+        ],
+        object_types: &["branch"],
+        default_state: RuleDefault::GuardInherit,
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "G201",
+        id: "guard.gh-pr-close",
+        config_key: "gh-pr-close",
+        family: RuleFamily::Guard,
+        summary: "Intercept raw `gh pr close <url-or-number>` targeting a tracked pull request.",
+        criteria: MatchingCriteria {
+            patterns: &["gh pr close [flags] <url|number|#number> [-R|--repo <owner/repo>]"],
+            resolution: "Canonicalizes full PR URLs directly, or resolves numeric PR IDs using `-R`/`--repo` or local `remote.origin.url` (zero network calls).",
+            exclusions: &[
+                "Dynamic loop variables (`gh pr close $n`)",
+                "Untracked pull requests",
+            ],
+            verification: "Matches canonical `pr:<url>` locator against outstanding `pr` objects in SQLite.",
+        },
+        examples_match: &[
+            "gh pr close 44 -R acme/api-service --delete-branch",
+            "gh pr close https://github.com/acme/api-service/pull/44",
+        ],
+        examples_ignore: &["gh pr view 44", "for n in 1 2; do gh pr close $n; done"],
+        object_types: &["pr"],
+        default_state: RuleDefault::GuardInherit,
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.9.0",
+    },
+    RuleSpec {
+        code: "G202",
+        id: "guard.gh-pr-merge-delete-branch",
+        config_key: "gh-pr-merge-delete-branch",
+        family: RuleFamily::Guard,
+        summary: "Opt-in: intercept `gh pr merge ... --delete-branch` when the PR is tracked in `brot`.",
+        criteria: MatchingCriteria {
+            patterns: &["gh pr merge [flags] <url|number> (-d|--delete-branch)"],
+            resolution: "Resolves PR URL/number via `-R`/`--repo` or local `remote.origin.url`; off (`ignore`) by default so normal PR merging is never disrupted unless opted in.",
+            exclusions: &[
+                "`--delete-branch=false`",
+                "`gh pr merge` without `-d` / `--delete-branch`",
+                "Untracked pull requests",
+            ],
+            verification: "Matches canonical `pr:<url>` against outstanding `pr` objects in SQLite.",
+        },
+        examples_match: &[
+            "gh pr merge 44 --merge --delete-branch -R acme/api-service",
+            "gh pr merge https://github.com/acme/api-service/pull/44 -d",
+        ],
+        examples_ignore: &[
+            "gh pr merge 44 --merge --delete-branch=false",
+            "gh pr merge 44 --squash",
+        ],
+        object_types: &["pr", "branch"],
+        default_state: RuleDefault::GuardWhenActive(GuardRuleAction::Ignore),
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "G203",
+        id: "guard.gh-api-delete-ref",
+        config_key: "gh-api-delete-ref",
+        family: RuleFamily::Guard,
+        summary: "Intercept `gh api -X DELETE repos/<o>/<r>/git/refs/heads/<branch>` on tracked remote branches.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "gh api (-X|--method) DELETE [/]repos/<owner>/<repo>/git/refs/heads/<branch>",
+            ],
+            resolution: "Matches static GitHub git-ref DELETE endpoints and resolves matching repo remote (`origin`) in local git metadata.",
+            exclusions: &[
+                "Non-DELETE `gh api` calls or non-`git/refs/heads/` endpoints (such as Actions variables)",
+                "Unresolvable shell variable paths",
+            ],
+            verification: "Matches tracked remote `branch` objects whose remote URL matches `<owner>/<repo>` and ref matches `refs/heads/<branch>`.",
+        },
+        examples_match: &[
+            "gh api -X DELETE repos/acme/web-app/git/refs/heads/feat/old",
+            "gh api --method DELETE /repos/acme/web-app/git/refs/heads/perf/cache",
+        ],
+        examples_ignore: &[
+            "gh api repos/acme/web-app/pulls/44",
+            "gh api -X DELETE /repos/acme/web-app/actions/variables/FOO",
+        ],
+        object_types: &["branch"],
+        default_state: RuleDefault::GuardWhenActive(GuardRuleAction::Warn),
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "G304",
+        id: "guard.deny-list",
+        config_key: "deny-list",
+        family: RuleFamily::Guard,
+        summary: "Intercept any recognized raw path delete targeting `[deny]` paths/prefixes or `brot`-managed directories.",
+        criteria: MatchingCriteria {
+            patterns: &[
+                "Any path target from `guard.rm`, `guard.trash`, `guard.find-delete`, or `guard.git-worktree-remove`",
+            ],
+            resolution: "Evaluates written and canonicalized paths against the effective `DenyList` (`[deny].paths`, `[deny].prefixes`, `brot` data/quarantine dirs, system roots).",
+            exclusions: &["Non-path delete targets (`branch`, `pr`)"],
+            verification: "Checks `DenyList::matches_target` locally even when the path is NOT tracked in SQLite.",
+        },
+        examples_match: &[
+            "rm -rf /protected/secrets.env (when /protected is in [deny].prefixes)",
+            "rm -rf ~/.local/share/brot",
+        ],
+        examples_ignore: &["rm -rf /repo/target/debug"],
+        object_types: &["file", "directory", "worktree"],
+        default_state: RuleDefault::GuardInherit,
+        project_policy: ProjectPolicy::TightenOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.9.0",
+    },
+    // =========================================================================
+    // Parser Normalization Rules (`[recognize.parse]`)
+    // =========================================================================
+    RuleSpec {
+        code: "P101",
+        id: "parse.abs-bin-path",
+        config_key: "abs-bin-path",
+        family: RuleFamily::Parse,
+        summary: "Recognize absolute-path `git` and `gh` invocations (e.g. `/usr/bin/git`, `/opt/homebrew/bin/gh`) during auto-capture.",
+        criteria: MatchingCriteria {
+            patterns: &["/<path>/git <subcommand>...", "/<path>/gh pr create ..."],
+            resolution: "Matches `basename(argv[0])` against `git` and `gh` (matching `pre-tool` delete recognition).",
+            exclusions: &["Relative `./git` or wrapper scripts whose basename is not `git`/`gh`"],
+            verification: "Downstream candidates still undergo full `filter_candidates` disk/git checks.",
+        },
+        examples_match: &[
+            "/usr/bin/git worktree add -b fix/help /tmp/wt main",
+            "/opt/homebrew/bin/gh pr create --fill",
+        ],
+        examples_ignore: &["./scripts/my-git-helper worktree add /tmp/wt"],
+        object_types: &["worktree", "branch", "pr"],
+        default_state: RuleDefault::Parse(true),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "P102",
+        id: "parse.shell-wrapper",
+        config_key: "shell-wrapper",
+        family: RuleFamily::Parse,
+        summary: "Unwrap `sh -c '...'` / `bash -lc '...'` / `zsh -c '...'` scripts during auto-capture (up to depth 4).",
+        criteria: MatchingCriteria {
+            patterns: &["(sh|bash|zsh|dash) [-l|-e|-u|-o <opt>]* -c '<script>'"],
+            resolution: "Recursively scans static single-string `-c` payloads up to depth 4 while preserving cwd, home, and stdout.",
+            exclusions: &["Dynamic `-c \"$CMD\"` scripts or nesting deeper than 4 levels"],
+            verification: "Downstream candidates still undergo full `filter_candidates` disk/git checks.",
+        },
+        examples_match: &[
+            "bash -lc 'git worktree add -b feat/wrapped /tmp/wt main'",
+            "sh -c 'git checkout -b feat/test'",
+        ],
+        examples_ignore: &["bash -c \"$DYNAMIC_SCRIPT\""],
+        object_types: &["worktree", "branch", "pr"],
+        default_state: RuleDefault::Parse(true),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "P103",
+        id: "parse.pr-trailing-hint",
+        config_key: "pr-trailing-hint",
+        family: RuleFamily::Parse,
+        summary: "Allow trailing `hint:` lines after the PR URL in `gh pr create` stdout.",
+        criteria: MatchingCriteria {
+            patterns: &["<canonical-pr-url>\\nhint: <advisory text>"],
+            resolution: "Strips trailing lines beginning with `hint:` (case-insensitive) before checking that the last non-empty line is the sole canonical PR URL.",
+            exclusions: &[
+                "Arbitrary trailing non-hint text (e.g. `done` from another command)",
+                "Multiple distinct PR URLs or `already exists` output",
+            ],
+            verification: "Still requires `gh pr create` to be the last command on the line with unredirected stdout.",
+        },
+        examples_match: &[
+            "https://github.com/acme/api-service/pull/3\\nhint: run gh pr checks --watch",
+        ],
+        examples_ignore: &["https://github.com/acme/api-service/pull/3\\ndone"],
+        object_types: &["pr"],
+        default_state: RuleDefault::Parse(true),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+    RuleSpec {
+        code: "P104",
+        id: "parse.multiline-errexit-cd",
+        config_key: "multiline-errexit-cd",
+        family: RuleFamily::Parse,
+        summary: "Carry `cd <dir>` across newlines when `set -e` / `set -euo pipefail` is active.",
+        criteria: MatchingCriteria {
+            patterns: &["set -e[u][o pipefail]\\ncd <dir>\\ngit ..."],
+            resolution: "Tracks `errexit` enabled by `set -e` (cleared by `set +e`); when active, a failed `cd` aborts the script, so subsequent lines safely inherit the resolved `cwd`.",
+            exclusions: &[
+                "Scripts without `set -e` (where `cd` failure allows later lines to run in the previous dir)",
+                "`cd` inside `||` lists or pipelines",
+            ],
+            verification: "Downstream candidates still undergo full `filter_candidates` disk/git checks.",
+        },
+        examples_match: &["set -euo pipefail\\ncd /repo\\ngit checkout -b feat/check"],
+        examples_ignore: &["cd /repo\\ngit checkout -b feat/check (without set -e)"],
+        object_types: &["worktree", "branch", "pr"],
+        default_state: RuleDefault::Parse(true),
+        project_policy: ProjectPolicy::UserOrSystemOnly,
+        harnesses: HarnessMatrix::ALL,
+        since: "0.11.0",
+    },
+];
+
+/// Every built-in rule in the central registry.
+#[must_use]
+pub const fn all_rules() -> &'static [RuleSpec] {
+    RULES
+}
+
+/// Find a rule by fixed code (`"G104"` / `"g104"`), full ID
+/// (`"guard.git-push-delete"`), or unique short config key (`"git-push-delete"`).
+#[must_use]
+pub fn find_rule(code_or_name: &str) -> Option<&'static RuleSpec> {
+    if let Some(exact) = RULES
+        .iter()
+        .find(|r| r.code.eq_ignore_ascii_case(code_or_name) || r.id == code_or_name)
+    {
+        return Some(exact);
+    }
+    let mut matches = RULES.iter().filter(|r| r.config_key == code_or_name);
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+/// Find a rule in `family` by fixed code (`"G104"` / `"g104"`), full ID
+/// (`"guard.git-push-delete"`), or short config key (`"git-push-delete"`).
+#[must_use]
+pub fn find_by_family_key(family: RuleFamily, key_or_code: &str) -> Option<&'static RuleSpec> {
+    RULES.iter().find(|r| {
+        r.family == family
+            && (r.config_key == key_or_code
+                || r.code.eq_ignore_ascii_case(key_or_code)
+                || r.id == key_or_code)
+    })
+}
+
+/// Iterate all rules belonging to `family`.
+pub fn rules_in_family(family: RuleFamily) -> impl Iterator<Item = &'static RuleSpec> {
+    RULES.iter().filter(move |r| r.family == family)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn registry_ids_keys_and_invariants_are_well_formed() {
+        let mut codes = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        let mut family_keys = BTreeSet::new();
+        for r in RULES {
+            assert!(codes.insert(r.code), "duplicate rule code: {}", r.code);
+            let mut chars = r.code.chars();
+            assert_eq!(
+                chars.next(),
+                Some(r.family.code_prefix()),
+                "rule code {} must start with family prefix {}",
+                r.code,
+                r.family.code_prefix()
+            );
+            let digits: String = chars.collect();
+            assert_eq!(digits.len(), 3, "rule code {} must have 3 digits", r.code);
+            assert!(
+                digits.bytes().all(|b| b.is_ascii_digit()),
+                "rule code {} digits must be ASCII",
+                r.code
+            );
+            assert!(ids.insert(r.id), "duplicate rule id: {}", r.id);
+            assert!(
+                family_keys.insert((r.family, r.config_key)),
+                "duplicate (family, key): {:?}/{}",
+                r.family,
+                r.config_key
+            );
+            assert_eq!(
+                r.id,
+                format!("{}.{}", r.family.as_str(), r.config_key),
+                "rule id must equal <family>.<config_key>"
+            );
+            assert!(!r.summary.is_empty(), "empty summary on {}", r.id);
+            assert!(
+                !r.criteria.patterns.is_empty(),
+                "empty patterns on {}",
+                r.id
+            );
+            assert!(
+                !r.examples_match.is_empty(),
+                "empty match examples on {}",
+                r.id
+            );
+            assert!(
+                !r.examples_ignore.is_empty(),
+                "empty ignore examples on {}",
+                r.id
+            );
+            assert!(!r.object_types.is_empty(), "empty object_types on {}", r.id);
+            match r.family {
+                RuleFamily::Guard => assert_eq!(
+                    r.project_policy,
+                    ProjectPolicy::TightenOnly,
+                    "guard rule {} must be tighten-only in project config",
+                    r.id
+                ),
+                RuleFamily::Capture | RuleFamily::Parse => assert_eq!(
+                    r.project_policy,
+                    ProjectPolicy::UserOrSystemOnly,
+                    "capture/parse rule {} must be user/system-only",
+                    r.id
+                ),
+            }
+        }
+        assert_eq!(RULES.len(), 26);
+    }
+
+    #[test]
+    fn lookup_finds_code_full_id_and_short_key() {
+        let r = find_rule("guard.git-push-delete").expect("full id");
+        assert_eq!(r.code, "G104");
+        assert_eq!(r.config_key, "git-push-delete");
+        assert_eq!(find_rule("G104"), Some(r));
+        assert_eq!(find_rule("g104"), Some(r));
+        assert_eq!(find_rule("git-push-delete"), Some(r));
+        assert_eq!(
+            find_by_family_key(RuleFamily::Guard, "git-push-delete"),
+            Some(r)
+        );
+        assert_eq!(find_by_family_key(RuleFamily::Guard, "G104"), Some(r));
+        assert_eq!(find_by_family_key(RuleFamily::Guard, "g104"), Some(r));
+        assert_eq!(
+            find_by_family_key(RuleFamily::Guard, "guard.git-push-delete"),
+            Some(r)
+        );
+        // Cross-family lookup must reject a code from another family.
+        assert!(find_by_family_key(RuleFamily::Capture, "G104").is_none());
+        assert!(find_rule("nonexistent").is_none());
+    }
+}

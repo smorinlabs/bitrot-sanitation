@@ -507,7 +507,7 @@ fn p24_ts02_guard_mode_parsing_layer_safety_and_config_view() {
     );
 
     // Unknown key in [guard] -> BROT203, exit 2.
-    write(&s.user_config(), "[guard]\nenabled = true\n");
+    write(&s.user_config(), "[guard]\nunknown_key = true\n");
     let out = s
         .brot(&repo)
         .args(["config", "validate", "--json"])

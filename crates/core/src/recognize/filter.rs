@@ -2,7 +2,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use super::{Candidate, join_logical};
+use super::{Candidate, Rule, join_logical};
 use crate::ports::{FileKind, Ports};
 use crate::types::{Locator, TypeRegistry};
 
@@ -146,19 +146,67 @@ fn judge(
     match c.type_key {
         // The chain's exit status is not each command's: `git branch x;
         // true` exits 0 even when the branch was not made.
-        "branch" => match ports.git.ref_exists(Path::new(field("repo")), field("ref")) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(format!(
-                    "{} does not exist in {}",
-                    field("ref"),
-                    field("repo")
-                ));
+        "branch" => {
+            if c.rule == Rule::GitPushRemoteBranch && !c.raw.input.starts_with("refs/heads/") {
+                let local_ref = field("ref");
+                match ports.git.ref_exists(Path::new(field("repo")), local_ref) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(format!(
+                            "local branch {local_ref} does not exist in {} (not a branch push)",
+                            field("repo")
+                        ));
+                    }
+                    Err(e) => return Err(format!("checking {local_ref}: {e}")),
+                }
             }
-            Err(e) => return Err(format!("checking {}: {e}", field("ref"))),
-        },
+            let ref_to_check = match loc.fields.get("remote").map(String::as_str) {
+                Some(remote) if !remote.is_empty() => {
+                    let short = field("ref")
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or(field("ref"));
+                    format!("refs/remotes/{remote}/{short}")
+                }
+                _ => field("ref").to_owned(),
+            };
+            match ports
+                .git
+                .ref_exists(Path::new(field("repo")), &ref_to_check)
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(format!(
+                        "{ref_to_check} does not exist in {}",
+                        field("repo")
+                    ));
+                }
+                Err(e) => return Err(format!("checking {ref_to_check}: {e}")),
+            }
+        }
         "worktree" => linked_root(c, Path::new(field("path")), ports)?,
-        "file" => file_rules(c, Path::new(field("path")), ports, exclusions)?,
+        "file" => {
+            let p = Path::new(field("path"));
+            if c.rule == Rule::ShellFileCreate {
+                match ports.fs.lstat(p) {
+                    Ok(Some(FileKind::Dir)) => {
+                        return Err(format!("{} is a directory, not a file", p.display()));
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Err(format!("{} does not exist on disk", p.display())),
+                    Err(e) => return Err(format!("checking {}: {e}", p.display())),
+                }
+            }
+            file_rules(c, p, ports, exclusions)?;
+        }
+        "directory" => {
+            let p = Path::new(field("path"));
+            match ports.fs.lstat(p) {
+                Ok(Some(FileKind::Dir)) => {}
+                Ok(_) => return Err(format!("{} is not a directory", p.display())),
+                Err(e) => return Err(format!("checking {}: {e}", p.display())),
+            }
+            file_rules(c, p, ports, exclusions)?;
+        }
         _ => {}
     }
     Ok(loc)

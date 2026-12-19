@@ -12,6 +12,7 @@ mod db;
 mod doctor;
 mod quarantine;
 pub mod render;
+mod rule;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -39,6 +40,7 @@ pub const CAPABILITIES: &[&str] = &[
     "cleanup-policy",
     "soft-delete-modes",
     "pre-tool-guard",
+    "rule-registry",
 ];
 
 /// Build facts compiled into the binary by the facade's `build.rs`.
@@ -461,6 +463,21 @@ where
         let rendered = config::run(c, &config);
         return finish(&rendered, format, out);
     }
+    if let Command::Rule(r) = &command {
+        let home =
+            (!rt.clean.env.home.as_os_str().is_empty()).then_some(rt.clean.env.home.as_path());
+        let clean_env = home.map(|_| rt.clean.env);
+        let rendered = rule::run(
+            r,
+            &config,
+            rt.env.cwd.as_deref(),
+            home,
+            clean_env,
+            Some(rt.fs),
+        )
+        .map_err(fail)?;
+        return finish(&rendered, format, out);
+    }
     if let Command::Doctor(a) = &command {
         let scoped = g.session.is_some();
         let (report, store) =
@@ -607,6 +624,7 @@ fn auto_purge_eligibility(command: &Command) -> (bool, bool) {
     match command {
         Command::Quarantine(commands::QuarantineCmd::Purge { .. })
         | Command::Config(_)
+        | Command::Rule(_)
         | Command::Hook(_)
         | Command::Db(commands::DbCmd::Export { .. } | commands::DbCmd::Import { .. })
         | Command::Object(commands::ObjectCmd::Restore { .. }) => (false, false),
@@ -979,7 +997,7 @@ mod tests {
         let (_, json) = run_str(&["brot", "--version", "-o", "json"]);
         assert_eq!(
             json,
-            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":9,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\"]}\n"
+            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":9,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\"]}\n"
         );
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         insta::assert_json_snapshot!("version_json", value);

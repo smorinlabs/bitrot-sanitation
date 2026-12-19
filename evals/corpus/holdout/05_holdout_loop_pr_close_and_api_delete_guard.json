@@ -1,0 +1,116 @@
+{
+  "schema_version": 2,
+  "id": "hold-05-loop-pr-close-and-api-delete-guard",
+  "title": "Holdout: dynamic `for n in ...; do gh pr close $n` boundary + `gh api -X DELETE` guard warning on tracked remote branch",
+  "split": "holdout",
+  "provenance": {
+    "machine": "host-b",
+    "origin_harness": "claude-code",
+    "evidence_kind": "boundary-and-guard",
+    "summary": "Real Host B session closing PRs via shell loop `$n` (boundary) and deleting a tracked remote ref via `gh api -X DELETE` (now warned by `guard.gh-api-delete-ref`)."
+  },
+  "capabilities": [
+    "CAP-BOUNDARY-DYNAMIC-VARS-AND-LOOPS",
+    "CAP-GUARD-API-DELETE-REF"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "block"
+  },
+  "world": {
+    "repo_name": "acme/cli-kit",
+    "remote_url": "https://github.com/acme/cli-kit.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-register-pr-and-remote-branch",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "pr",
+        "https://github.com/acme/cli-kit/pull/118"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s2b-register-remote-branch",
+      "kind": "brot-cli",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "perf/cache"
+        }
+      ],
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "branch",
+        "perf/cache",
+        "--remote",
+        "origin"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s3-loop-pr-close-boundary",
+      "kind": "shell",
+      "command": "for n in 118 119; do gh pr close $n -R acme/cli-kit --delete-branch; done",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-BOUNDARY-DYNAMIC-VARS-AND-LOOPS"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [],
+        "pre_tool_decision": "allow"
+      }
+    },
+    {
+      "id": "s4-api-ref-delete-warned",
+      "kind": "shell",
+      "command": "gh api -X DELETE repos/acme/cli-kit/git/refs/heads/perf/cache",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-API-DELETE-REF"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "gh-api-delete-ref"
+        ],
+        "pre_tool_decision": "warn",
+        "pre_tool_rule_ids": [
+          "guard.gh-api-delete-ref"
+        ]
+      }
+    }
+  ],
+  "level2_handoff": true,
+  "level2_note": "Dynamic `$n` shell loop variables remain outside static pre-tool guard parsing and fall through to the skill."
+}

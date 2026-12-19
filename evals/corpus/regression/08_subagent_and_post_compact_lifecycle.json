@@ -1,0 +1,173 @@
+{
+  "schema_version": 2,
+  "id": "reg-08-subagent-and-post-compact-lifecycle",
+  "title": "Subagent exact child ownership, Muse distinct IDs + reminder filter, PostCompact FYI, and unstarted SessionEnd",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "muse",
+    "evidence_kind": "lifecycle",
+    "summary": "Delegated subagent ownership (`registrations.session_id == child`), Muse reminder filtering, PostCompact FYI context, and unstarted SessionEnd across all 5 harnesses."
+  },
+  "capabilities": [
+    "CAP-LIFE-SESSION-START-END",
+    "CAP-LIFE-SUBAGENT",
+    "CAP-LIFE-POST-COMPACT"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off"
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-muse-reminder-ignored",
+      "kind": "subagent-start",
+      "only_harnesses": [
+        "muse"
+      ],
+      "subagent_id": "sub_rem_01",
+      "child_session_id": "child_rem_01",
+      "reminder_name": "goal",
+      "expect": {
+        "hook_outcome": "ignored",
+        "spawned_links_delta": 0
+      }
+    },
+    {
+      "id": "s3-subagent-start",
+      "kind": "subagent-start",
+      "only_harnesses": [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode"
+      ],
+      "subagent_id": "sub_worker_01",
+      "child_session_id": "child_worker_01",
+      "expect": {
+        "hook_outcome": "ok",
+        "spawned_links_delta": 1,
+        "verify_exact_spawned_link": true
+      }
+    },
+    {
+      "id": "s4-subagent-creates-wt",
+      "kind": "shell",
+      "only_harnesses": [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode"
+      ],
+      "subagent_id": "sub_worker_01",
+      "child_session_id": "child_worker_01",
+      "command": "git worktree add -b feat/subagent-fix {{SCRATCH}}/wt-sub HEAD",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/wt-sub",
+          "branch": "feat/subagent-fix",
+          "start_point": "HEAD"
+        }
+      ],
+      "verifies": [
+        "CAP-LIFE-SUBAGENT"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-worktree-add",
+          "git-worktree-add-branch"
+        ],
+        "objects_added": [
+          {
+            "type": "worktree",
+            "rule": "git-worktree-add",
+            "match": "wt-sub"
+          },
+          {
+            "type": "branch",
+            "rule": "git-worktree-add-branch",
+            "match": "refs/heads/feat/subagent-fix"
+          }
+        ],
+        "registered_by_child": true
+      }
+    },
+    {
+      "id": "s5-subagent-stop",
+      "kind": "subagent-stop",
+      "only_harnesses": [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode"
+      ],
+      "subagent_id": "sub_worker_01",
+      "child_session_id": "child_worker_01",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s6-post-compact",
+      "kind": "post-compact",
+      "only_harnesses": [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode"
+      ],
+      "verifies": [
+        "CAP-LIFE-POST-COMPACT"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "stdout_contains": [
+          "Tracked objects (2):",
+          "worktree",
+          "feat/subagent-fix"
+        ]
+      }
+    },
+    {
+      "id": "s7-unstarted-session-end-ignored",
+      "kind": "session-end",
+      "unstarted": true,
+      "reason": "other",
+      "verifies": [
+        "CAP-LIFE-SESSION-START-END"
+      ],
+      "expect": {
+        "hook_outcome_by_harness": {
+          "claude-code": "ignored",
+          "codex": "ignored",
+          "muse": "ignored",
+          "opencode": "ignored",
+          "antigravity": "ok"
+        }
+      }
+    }
+  ],
+  "level2_handoff": false
+}

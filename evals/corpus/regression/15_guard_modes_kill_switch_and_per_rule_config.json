@@ -1,0 +1,182 @@
+{
+  "schema_version": 2,
+  "id": "reg-15-guard-modes-kill-switch-and-per-rule-config",
+  "title": "Guard `off`/`warn`/`block` modes, `guard.enabled = false` master kill switch, per-rule `[guard.rules]`, and `recognize.enabled = false`",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "claude-code",
+    "evidence_kind": "guard-config",
+    "summary": "Verifies harness-native warn vs block vs off pass-through, the one-line `guard.enabled = false` master kill switch, linter-style per-rule overrides, and `recognize.enabled = false`."
+  },
+  "capabilities": [
+    "CAP-GUARD-MODE-OFF-WARN-BLOCK",
+    "CAP-GUARD-KILL-SWITCH-AND-PER-RULE"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off"
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git",
+    "extra_files": [
+      {
+        "path": "{{OUTSIDE}}/guarded.txt",
+        "content": "important\n"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-register-file",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "file",
+        "{{OUTSIDE}}/guarded.txt"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s3-mode-off-passthrough",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "off"
+      },
+      "command": "rm -f {{OUTSIDE}}/guarded.txt",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "expect": {
+        "hook_outcome": "ignored",
+        "pre_tool_decision": "allow"
+      }
+    },
+    {
+      "id": "s4-mode-warn-envelope",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "warn"
+      },
+      "command": "rm -f {{OUTSIDE}}/guarded.txt",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-MODE-OFF-WARN-BLOCK"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "pre_tool_decision": "warn",
+        "pre_tool_rule_ids": [
+          "guard.rm"
+        ]
+      }
+    },
+    {
+      "id": "s5-mode-block-envelope",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "block"
+      },
+      "command": "rm -f {{OUTSIDE}}/guarded.txt",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "expect": {
+        "hook_outcome": "ok",
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.rm"
+        ]
+      }
+    },
+    {
+      "id": "s6-per-rule-override-warn-under-block",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "block",
+        "guard_rules": {
+          "rm": "warn"
+        }
+      },
+      "command": "rm -f {{OUTSIDE}}/guarded.txt",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "expect": {
+        "hook_outcome": "ok",
+        "pre_tool_decision": "warn",
+        "pre_tool_rule_ids": [
+          "guard.rm"
+        ]
+      }
+    },
+    {
+      "id": "s7-master-kill-switch-guard-enabled-false",
+      "kind": "shell",
+      "config_override": {
+        "guard_enabled": false,
+        "guard_mode": "block",
+        "guard_rules": {
+          "rm": "block"
+        }
+      },
+      "command": "rm -f {{OUTSIDE}}/guarded.txt",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-KILL-SWITCH-AND-PER-RULE"
+      ],
+      "expect": {
+        "hook_outcome": "ignored",
+        "pre_tool_decision": "allow"
+      }
+    },
+    {
+      "id": "s8-master-kill-switch-recognize-enabled-false",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "off",
+        "recognize_enabled": false
+      },
+      "command": "git branch feat/suppressed-capture",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/suppressed-capture"
+        }
+      ],
+      "verifies": [
+        "CAP-GUARD-KILL-SWITCH-AND-PER-RULE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "zero_new_objects": true
+      }
+    }
+  ],
+  "level2_handoff": false
+}

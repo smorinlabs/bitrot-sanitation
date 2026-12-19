@@ -1,0 +1,100 @@
+{
+  "schema_version": 2,
+  "id": "reg-13-parse-abs-bin-path-git-worktree",
+  "title": "`parse.abs-bin-path`: `/usr/bin/git worktree add` captured when on (default), skipped when `false`",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "claude-code",
+    "evidence_kind": "parse-rule",
+    "summary": "Real `/usr/bin/git worktree add` invocation controlled by `[recognize.parse] abs-bin-path`."
+  },
+  "capabilities": [
+    "CAP-PARSE-ABS-BIN-PATH"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off"
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-abs-git-enabled",
+      "kind": "shell",
+      "command": "/usr/bin/git worktree add -b fix/auth-help {{SCRATCH}}/wt-auth main",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/wt-auth",
+          "branch": "fix/auth-help",
+          "start_point": "main"
+        }
+      ],
+      "verifies": [
+        "CAP-PARSE-ABS-BIN-PATH"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-worktree-add",
+          "git-worktree-add-branch"
+        ],
+        "objects_added": [
+          {
+            "type": "worktree",
+            "rule": "git-worktree-add",
+            "match": "wt-auth"
+          },
+          {
+            "type": "branch",
+            "rule": "git-worktree-add-branch",
+            "match": "refs/heads/fix/auth-help"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s3-abs-git-disabled",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "off",
+        "recognize_parse": {
+          "abs-bin-path": false
+        }
+      },
+      "command": "/usr/bin/git branch fix/auth-disabled",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "fix/auth-disabled"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "zero_new_objects": true
+      }
+    }
+  ],
+  "level2_handoff": false
+}

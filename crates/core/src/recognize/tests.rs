@@ -2092,6 +2092,7 @@ fn p24_ts01_pure_shell_raw_delete_detector() {
             number: Some(42),
             repo: None,
             cwd: Some(PathBuf::from("/r/demo")),
+            rule: crate::recognize::DeleteRule::GhPrClose,
         }]
     );
     assert_eq!(
@@ -2101,6 +2102,7 @@ fn p24_ts01_pure_shell_raw_delete_detector() {
             number: Some(42),
             repo: Some("acme/demo".to_owned()),
             cwd: Some(PathBuf::from("/r/demo")),
+            rule: crate::recognize::DeleteRule::GhPrClose,
         }]
     );
     assert_eq!(
@@ -2110,6 +2112,395 @@ fn p24_ts01_pure_shell_raw_delete_detector() {
             number: Some(99),
             repo: Some("github.example.com/acme/demo".to_owned()),
             cwd: Some(PathBuf::from("/r/demo")),
+            rule: crate::recognize::DeleteRule::GhPrClose,
         }]
+    );
+}
+
+#[test]
+fn new_audit_guard_rules_detect_targets() {
+    use crate::recognize::{DeleteCall, DeleteRule, DeleteTarget, recognize_deletes};
+    let detect = |cmd: &str| {
+        recognize_deletes(&DeleteCall {
+            command: cmd,
+            cwd: Some(Path::new("/r/demo")),
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        })
+    };
+
+    // trash / gio trash / trash-put / mv ... ~/.Trash
+    assert_eq!(
+        detect("trash /tmp/scratch/foo.txt"),
+        vec![DeleteTarget::Path {
+            path: PathBuf::from("/tmp/scratch/foo.txt"),
+            cwd: Some(PathBuf::from("/r/demo")),
+            recursive: true,
+            rule: DeleteRule::Trash,
+        }]
+    );
+    assert_eq!(
+        detect("mv /tmp/scratch/a.txt ~/.Trash/"),
+        vec![DeleteTarget::Path {
+            path: PathBuf::from("/tmp/scratch/a.txt"),
+            cwd: Some(PathBuf::from("/r/demo")),
+            recursive: true,
+            rule: DeleteRule::Trash,
+        }]
+    );
+    // Regular mv to a non-Trash target is not a trash delete.
+    assert!(detect("mv /tmp/scratch/a.txt /tmp/scratch/b.txt").is_empty());
+
+    // find -delete
+    assert_eq!(
+        detect("find /tmp/scratch -name '*.tmp' -delete"),
+        vec![DeleteTarget::Path {
+            path: PathBuf::from("/tmp/scratch"),
+            cwd: Some(PathBuf::from("/r/demo")),
+            recursive: true,
+            rule: DeleteRule::FindDelete,
+        }]
+    );
+    assert!(detect("find /tmp/scratch -name '*.tmp'").is_empty());
+
+    // git worktree prune (skips --dry-run / -n)
+    assert_eq!(
+        detect("git worktree prune"),
+        vec![DeleteTarget::WorktreePrune {
+            repo_dir: Some(PathBuf::from("/r/demo")),
+        }]
+    );
+    assert!(detect("git worktree prune --dry-run").is_empty());
+    assert!(detect("git worktree prune -n").is_empty());
+
+    // git push --delete and :branch refspec
+    assert_eq!(
+        detect("git push origin --delete feat/old"),
+        vec![DeleteTarget::RemoteBranch {
+            remote: "origin".to_owned(),
+            ref_name: "refs/heads/feat/old".to_owned(),
+            short_name: "feat/old".to_owned(),
+            repo_dir: Some(PathBuf::from("/r/demo")),
+        }]
+    );
+    assert_eq!(
+        detect("git push origin :feat/old"),
+        vec![DeleteTarget::RemoteBranch {
+            remote: "origin".to_owned(),
+            ref_name: "refs/heads/feat/old".to_owned(),
+            short_name: "feat/old".to_owned(),
+            repo_dir: Some(PathBuf::from("/r/demo")),
+        }]
+    );
+    assert!(detect("git push origin --delete --dry-run feat/old").is_empty());
+
+    // gh pr merge --delete-branch / -d
+    assert_eq!(
+        detect("gh pr merge 42 --squash --delete-branch -R acme/demo"),
+        vec![DeleteTarget::Pr {
+            url: None,
+            number: Some(42),
+            repo: Some("acme/demo".to_owned()),
+            cwd: Some(PathBuf::from("/r/demo")),
+            rule: DeleteRule::GhPrMergeDeleteBranch,
+        }]
+    );
+    assert!(detect("gh pr merge 42 --squash").is_empty());
+
+    // gh api -X DELETE repos/<owner>/<repo>/git/refs/heads/<branch>
+    assert_eq!(
+        detect("gh api -X DELETE repos/acme/demo/git/refs/heads/feat/old"),
+        vec![DeleteTarget::ApiRemoteRef {
+            hostname: None,
+            owner_repo: "acme/demo".to_owned(),
+            ref_name: "refs/heads/feat/old".to_owned(),
+            cwd: Some(PathBuf::from("/r/demo")),
+        }]
+    );
+    assert_eq!(
+        detect(
+            "gh api --hostname ghe.example.com -X DELETE repos/acme/demo/git/refs/heads/feat/old"
+        ),
+        vec![DeleteTarget::ApiRemoteRef {
+            hostname: Some("ghe.example.com".to_owned()),
+            owner_repo: "acme/demo".to_owned(),
+            ref_name: "refs/heads/feat/old".to_owned(),
+            cwd: Some(PathBuf::from("/r/demo")),
+        }]
+    );
+    assert!(detect("gh api repos/acme/demo/git/refs/heads/feat/old").is_empty());
+
+    // find -name '-delete' is a predicate value, NOT the -delete action.
+    assert!(detect("find /tmp/tracked -name '-delete'").is_empty());
+    assert!(detect("find /tmp/tracked -exec echo -delete \\;").is_empty());
+    assert_eq!(detect("find /tmp/tracked -name '*.tmp' -delete").len(), 1);
+}
+
+#[test]
+fn parse_rules_and_opt_in_capture_rules_respect_config() {
+    use crate::config::{ParseConfig, RecognizeConfig};
+    use crate::recognize::{CommandCall, Rule, recognize_command_with_config};
+    use crate::rules::CaptureRuleAction;
+
+    // 1. parse.* rules enabled by default in RecognizeConfig::default(), disabled when false.
+    let on_cfg = RecognizeConfig::default();
+    let off_cfg = RecognizeConfig {
+        parse: ParseConfig::strict(),
+        ..RecognizeConfig::default()
+    };
+
+    // abs-bin-path
+    let abs_call = CommandCall {
+        command: "/usr/bin/git checkout -b feat/abs",
+        cwd: Some(Path::new("/r/demo")),
+        stdout: None,
+        failed: false,
+        home: Some(Path::new("/Users/dev")),
+        git_env: false,
+    };
+    assert_eq!(
+        recognize_command_with_config(&abs_call, &on_cfg)
+            .candidates
+            .iter()
+            .map(|c| c.rule)
+            .collect::<Vec<_>>(),
+        vec![Rule::GitCheckoutB]
+    );
+    assert!(
+        recognize_command_with_config(&abs_call, &off_cfg)
+            .candidates
+            .is_empty()
+    );
+
+    // shell-wrapper
+    let wrap_call = CommandCall {
+        command: "bash -lc 'git worktree add ../wt -b feat/wrapped'",
+        cwd: Some(Path::new("/r/demo")),
+        stdout: None,
+        failed: false,
+        home: Some(Path::new("/Users/dev")),
+        git_env: false,
+    };
+    assert_eq!(
+        recognize_command_with_config(&wrap_call, &on_cfg)
+            .candidates
+            .iter()
+            .map(|c| c.rule)
+            .collect::<Vec<_>>(),
+        vec![Rule::GitWorktreeAdd, Rule::GitWorktreeAddBranch]
+    );
+    assert!(
+        recognize_command_with_config(&wrap_call, &off_cfg)
+            .candidates
+            .is_empty()
+    );
+
+    // pr-trailing-hint
+    let pr_call = CommandCall {
+        command: "gh pr create --title t --body b",
+        cwd: Some(Path::new("/r/demo")),
+        stdout: Some("https://github.com/acme/demo/pull/42\nhint: Use gh pr view\n"),
+        failed: false,
+        home: Some(Path::new("/Users/dev")),
+        git_env: false,
+    };
+    assert_eq!(
+        recognize_command_with_config(&pr_call, &on_cfg)
+            .candidates
+            .iter()
+            .map(|c| c.rule)
+            .collect::<Vec<_>>(),
+        vec![Rule::GhPrCreate]
+    );
+    assert!(
+        recognize_command_with_config(&pr_call, &off_cfg)
+            .candidates
+            .is_empty()
+    );
+
+    // multiline-errexit-cd
+    let ml_call = CommandCall {
+        command: "set -euo pipefail\ncd /r/other\ngit switch -c feat/ml",
+        cwd: Some(Path::new("/r/demo")),
+        stdout: None,
+        failed: false,
+        home: Some(Path::new("/Users/dev")),
+        git_env: false,
+    };
+    let ml_on = recognize_command_with_config(&ml_call, &on_cfg);
+    assert_eq!(ml_on.candidates.len(), 1);
+    assert_eq!(ml_on.candidates[0].raw.cwd, Some(PathBuf::from("/r/other")));
+    assert!(
+        recognize_command_with_config(&ml_call, &off_cfg)
+            .candidates
+            .is_empty()
+    );
+
+    // 2. Opt-in capture rules (off by default, captured when set to "on").
+    let mut opt_cfg = RecognizeConfig::default();
+    opt_cfg
+        .rules
+        .insert("git-push-remote-branch".to_owned(), CaptureRuleAction::On);
+    opt_cfg
+        .rules
+        .insert("git-clone".to_owned(), CaptureRuleAction::On);
+    opt_cfg
+        .rules
+        .insert("shell-file-create".to_owned(), CaptureRuleAction::On);
+
+    let push_call = CommandCall {
+        command: "git push -u origin feat/remote",
+        cwd: Some(Path::new("/r/demo")),
+        stdout: None,
+        failed: false,
+        home: Some(Path::new("/Users/dev")),
+        git_env: false,
+    };
+    assert!(
+        recognize_command_with_config(&push_call, &on_cfg)
+            .candidates
+            .is_empty()
+    );
+    let push_res = recognize_command_with_config(&push_call, &opt_cfg);
+    assert_eq!(push_res.candidates.len(), 1);
+    assert_eq!(push_res.candidates[0].rule, Rule::GitPushRemoteBranch);
+    assert_eq!(push_res.candidates[0].raw.remote.as_deref(), Some("origin"));
+
+    let clone_call = CommandCall {
+        command: "git clone https://github.com/acme/demo.git /tmp/scratch/demo-clone",
+        cwd: Some(Path::new("/r/demo")),
+        stdout: None,
+        failed: false,
+        home: Some(Path::new("/Users/dev")),
+        git_env: false,
+    };
+    assert!(
+        recognize_command_with_config(&clone_call, &on_cfg)
+            .candidates
+            .is_empty()
+    );
+    let clone_res = recognize_command_with_config(&clone_call, &opt_cfg);
+    assert_eq!(clone_res.candidates.len(), 1);
+    assert_eq!(clone_res.candidates[0].rule, Rule::GitClone);
+    assert_eq!(clone_res.candidates[0].type_key, "directory");
+
+    let redir_call = CommandCall {
+        command: "echo hello > /tmp/scratch/out.txt",
+        cwd: Some(Path::new("/r/demo")),
+        stdout: None,
+        failed: false,
+        home: Some(Path::new("/Users/dev")),
+        git_env: false,
+    };
+    assert!(
+        recognize_command_with_config(&redir_call, &on_cfg)
+            .candidates
+            .is_empty()
+    );
+    let redir_res = recognize_command_with_config(&redir_call, &opt_cfg);
+    assert_eq!(redir_res.candidates.len(), 1);
+    assert_eq!(redir_res.candidates[0].rule, Rule::ShellFileCreate);
+    assert_eq!(redir_res.candidates[0].raw.input, "/tmp/scratch/out.txt");
+
+    // 3. Master recognize.enabled = false suppresses everything.
+    opt_cfg.enabled = false;
+    assert!(
+        recognize_command_with_config(&abs_call, &opt_cfg)
+            .candidates
+            .is_empty()
+    );
+    assert!(
+        recognize_command_with_config(&push_call, &opt_cfg)
+            .candidates
+            .is_empty()
+    );
+
+    // 4. Review regressions: attached `>`, terminal `/.git` clone, `touch -r`,
+    //    conditional `&& cd` under `set -e`, redirected `bash -c` stdout.
+    let mut reg_cfg = RecognizeConfig::default();
+    reg_cfg
+        .rules
+        .insert("shell-file-create".to_owned(), CaptureRuleAction::On);
+    reg_cfg
+        .rules
+        .insert("git-clone".to_owned(), CaptureRuleAction::On);
+
+    let attached_redir = recognize_command_with_config(
+        &CommandCall {
+            command: "echo hi>/tmp/scratch/attached.txt",
+            cwd: Some(Path::new("/r/demo")),
+            stdout: None,
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &reg_cfg,
+    );
+    assert_eq!(attached_redir.candidates.len(), 1);
+    assert_eq!(
+        attached_redir.candidates[0].raw.input,
+        "/tmp/scratch/attached.txt"
+    );
+
+    let dot_git_clone = recognize_command_with_config(
+        &CommandCall {
+            command: "git clone ../origin/normal/.git",
+            cwd: Some(Path::new("/tmp/scratch")),
+            stdout: None,
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &reg_cfg,
+    );
+    assert_eq!(dot_git_clone.candidates.len(), 1);
+    assert_eq!(dot_git_clone.candidates[0].raw.input, "normal");
+
+    let touch_ref = recognize_command_with_config(
+        &CommandCall {
+            command: "touch -r /tmp/scratch/ref.txt /tmp/scratch/new.txt",
+            cwd: Some(Path::new("/r/demo")),
+            stdout: None,
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &reg_cfg,
+    );
+    assert_eq!(touch_ref.candidates.len(), 1);
+    assert_eq!(touch_ref.candidates[0].raw.input, "/tmp/scratch/new.txt");
+
+    let cond_cd = recognize_command_with_config(
+        &CommandCall {
+            command: "set -e; false && cd /r/other; git branch topic",
+            cwd: Some(Path::new("/r/demo")),
+            stdout: None,
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &on_cfg,
+    );
+    assert!(
+        cond_cd.candidates.is_empty(),
+        "conditional `&& cd` must not carry cwd into next list: {:?}",
+        cond_cd.candidates
+    );
+
+    let redir_wrapper = recognize_command_with_config(
+        &CommandCall {
+            command: "echo https://github.com/acme/demo/pull/1 && bash -c 'gh pr create --title x' > /tmp/out",
+            cwd: Some(Path::new("/r/demo")),
+            stdout: Some("https://github.com/acme/demo/pull/1\n"),
+            failed: false,
+            home: Some(Path::new("/Users/dev")),
+            git_env: false,
+        },
+        &on_cfg,
+    );
+    assert!(
+        redir_wrapper.candidates.is_empty(),
+        "redirected bash -c wrapper must not receive outer stdout: {:?}",
+        redir_wrapper.candidates
     );
 }

@@ -1,0 +1,193 @@
+{
+  "schema_version": 2,
+  "id": "reg-17-session-lifecycle-fyi-clear-fork-and-harness-variants",
+  "title": "SessionStart FYI context, `/clear`, `resume`, `compact`, OpenCode fork, Antigravity `write_to_file` & absent `Cwd`, Muse relative `workdir`",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "antigravity",
+    "evidence_kind": "lifecycle-and-wire",
+    "summary": "Exercises SessionStart FYI output (including Antigravity injectSteps), `/clear`, `resume`, `compact`, OpenCode `session-forked`, Antigravity `write_to_file` (`TargetFile`) and absent `Cwd`, and Muse relative `workdir`."
+  },
+  "capabilities": [
+    "CAP-LIFE-SESSION-FYI-CLEAR-FORK",
+    "CAP-HARNESS-WIRE-VARIANTS"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off"
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-create-branch-wire-variant",
+      "kind": "shell",
+      "command": "git branch feat/wire-variant",
+      "cwd": "{{REPO}}",
+      "antigravity_omit_cwd": true,
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/wire-variant"
+        }
+      ],
+      "verifies": [
+        "CAP-HARNESS-WIRE-VARIANTS"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "branch",
+            "rule": "git-branch",
+            "match": "refs/heads/feat/wire-variant"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s3-agy-write-to-file-targetfile",
+      "kind": "file-write",
+      "only_harnesses": [
+        "antigravity"
+      ],
+      "path": "{{OUTSIDE}}/agy-targetfile.md",
+      "cwd": "{{REPO}}",
+      "change": "created",
+      "tool_variant": "write_to_file",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/agy-targetfile.md",
+          "content": "from write_to_file\n"
+        }
+      ],
+      "verifies": [
+        "CAP-HARNESS-WIRE-VARIANTS"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "file",
+            "rule": "file-write",
+            "match": "agy-targetfile.md"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s4-muse-relative-workdir-ignored",
+      "kind": "shell",
+      "only_harnesses": [
+        "muse"
+      ],
+      "command": "git branch feat/muse-rel-wd",
+      "cwd": "{{REPO}}",
+      "muse_relative_workdir": "subdir",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/muse-rel-wd"
+        }
+      ],
+      "verifies": [
+        "CAP-HARNESS-WIRE-VARIANTS"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "zero_new_objects": true
+      }
+    },
+    {
+      "id": "s4b-add-agent-blocker-for-session-fyi",
+      "kind": "brot-cli",
+      "args": [
+        "blocker",
+        "add",
+        "@obj:branch:feat/wire-variant",
+        "--text",
+        "Pending review"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s5-session-resume-emits-fyi",
+      "kind": "session-start",
+      "source": "resume",
+      "verifies": [
+        "CAP-LIFE-SESSION-FYI-CLEAR-FORK"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "stdout_contains": [
+          "Pending review",
+          "feat/wire-variant"
+        ]
+      }
+    },
+    {
+      "id": "s6-session-compact-source",
+      "kind": "session-start",
+      "source": "compact",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s7-session-clear-new-session",
+      "kind": "session-start",
+      "only_harnesses": [
+        "claude-code",
+        "codex",
+        "muse",
+        "opencode"
+      ],
+      "source": "clear",
+      "session_alias": "cleared",
+      "verifies": [
+        "CAP-LIFE-SESSION-FYI-CLEAR-FORK"
+      ],
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s8-opencode-fork-link",
+      "kind": "session-fork",
+      "only_harnesses": [
+        "opencode"
+      ],
+      "session_alias": "forked",
+      "verifies": [
+        "CAP-LIFE-SESSION-FYI-CLEAR-FORK"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "verify_forked_from_link": true
+      }
+    }
+  ],
+  "level2_handoff": false
+}

@@ -19,6 +19,7 @@ use crate::config::{Config, GuardMode};
 use crate::model::ObjectRow;
 use crate::ports::Ports;
 use crate::recognize::DeleteTarget;
+use crate::rules::GuardRuleAction;
 use crate::store::{StoreRead, StoreResult};
 use crate::types::{RawLocator, TypeRegistry, canonical_pr_url, display_locator};
 
@@ -31,36 +32,70 @@ const MAX_LOCATOR_CHARS: usize = 80;
 /// Hard byte cap for a single guard warning or block reason.
 const MAX_MESSAGE_BYTES: usize = 1024;
 
-/// A resolved filesystem target from `rm` / `rmdir` / `unlink`.
+/// A resolved filesystem target from `rm`, `rmdir`, `unlink`, `trash`, or `find -delete`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedPath {
     /// Normalized written and canonicalized forms to compare against stored
     /// `file`, `directory`, and `worktree` locators.
     pub forms: Vec<PathBuf>,
-    /// Whether the command passed recursive flags (`-r`, `-R`, `--recursive`).
+    /// Whether recursive deletion applies.
     pub recursive: bool,
+    /// Effective guard severity for this target's rule.
+    pub action: GuardRuleAction,
+    /// Central registry rule ID (e.g. `"guard.rm"`).
+    pub rule_id: &'static str,
 }
 
-/// A resolved worktree target from `git worktree remove`.
+/// A resolved worktree target from `git worktree remove` or stale `git worktree prune`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedWorktree {
     /// Normalized written, `realpath`, and (if needed) `toplevel` forms.
     pub forms: Vec<PathBuf>,
+    /// Canonical repository common directory when scoped to one repo (e.g. `git worktree prune`).
+    pub repo_dir: Option<PathBuf>,
+    /// Effective guard severity for this target's rule.
+    pub action: GuardRuleAction,
+    /// Central registry rule ID (e.g. `"guard.git-worktree-remove"`).
+    pub rule_id: &'static str,
+}
+
+/// A resolved canonical locator key (`branch` or `pr`) paired with its rule severity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedKey {
+    /// Canonical locator key (`branch:...` or `pr:...`).
+    pub key: String,
+    /// Effective guard severity for this target's rule.
+    pub action: GuardRuleAction,
+    /// All central registry rule IDs that targeted this key.
+    pub rule_ids: Vec<&'static str>,
+}
+
+/// A resolved deny-list hit paired with `guard.deny-list`'s effective severity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedProtected {
+    /// Target path that matched the deny list.
+    pub path: PathBuf,
+    /// Human-readable deny reason.
+    pub why: String,
+    /// Effective guard severity for `guard.deny-list`.
+    pub action: GuardRuleAction,
+    /// Always `"guard.deny-list"`.
+    pub rule_id: &'static str,
 }
 
 /// Targets resolved outside the database transaction during `gather`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PreparedGuard {
-    /// Resolved `rm` / `rmdir` / `unlink` targets.
+    /// Resolved `rm` / `rmdir` / `unlink` / `trash` / `find -delete` targets.
     pub paths: Vec<PreparedPath>,
-    /// Resolved `git worktree remove` targets.
+    /// Resolved `git worktree remove` and stale `git worktree prune` targets.
     pub worktrees: Vec<PreparedWorktree>,
-    /// Canonical `branch:<common_dir>#<ref>` locator keys to look up.
-    pub branches: Vec<String>,
+    /// Canonical `branch:<common_dir>[?remote=<r>]#<ref>` locator keys to look up.
+    pub branches: Vec<PreparedKey>,
     /// Canonical `pr:<url>` locator keys to look up.
-    pub prs: Vec<String>,
-    /// Deny-listed / brot-managed paths matched during `gather` (`path`, `why`).
-    pub protected: Vec<(PathBuf, String)>,
+    pub prs: Vec<PreparedKey>,
+    /// Deny-listed / brot-managed paths matched during `gather`.
+    pub protected: Vec<PreparedProtected>,
     /// Code-only warning for `hook.log` if an auxiliary check (such as building
     /// the deny list) failed fail-open.
     pub skipped: Option<String>,
@@ -73,13 +108,18 @@ pub struct GuardMatch {
     pub objects: Vec<ObjectRow>,
     /// Protected / deny-listed paths threatened by the command (`path`, `why`).
     pub protected: Vec<(PathBuf, String)>,
+    /// Deduplicated central registry rule IDs that matched.
+    pub rules: Vec<&'static str>,
+    /// Strictest effective action across all matched objects and protected paths.
+    pub effective_action: GuardRuleAction,
 }
 
 impl GuardMatch {
-    /// Whether nothing matched.
+    /// Whether nothing matched or every matched rule resolved to `ignore`.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.objects.is_empty() && self.protected.is_empty()
+        (self.objects.is_empty() && self.protected.is_empty())
+            || self.effective_action == GuardRuleAction::Ignore
     }
 }
 
@@ -98,9 +138,11 @@ pub fn prepare(
         return out;
     }
 
-    let needs_deny = targets
-        .iter()
-        .any(|t| matches!(t, DeleteTarget::Path { .. } | DeleteTarget::Worktree { .. }));
+    let deny_action = config.guard.effective_rule("deny-list");
+    let needs_deny = deny_action != GuardRuleAction::Ignore
+        && targets
+            .iter()
+            .any(|t| matches!(t, DeleteTarget::Path { .. } | DeleteTarget::Worktree { .. }));
     let resolved_deny = if needs_deny {
         match clean_env {
             Some(env) => match DenyList::build(env, config).and_then(|d| d.resolve(ports.fs)) {
@@ -136,6 +178,9 @@ pub fn prepare(
     };
 
     for target in targets {
+        let rule = target.rule();
+        let action = config.guard.effective_rule(rule.as_str());
+        let rule_id = rule.rule_id();
         match target {
             DeleteTarget::Path {
                 path,
@@ -147,9 +192,16 @@ pub fn prepare(
                     continue;
                 }
                 let written = deny::normalize(path);
-                if let Some(ref deny_list) = resolved_deny {
+                if deny_action != GuardRuleAction::Ignore
+                    && let Some(ref deny_list) = resolved_deny
+                {
                     match deny_list.matches_target(&written, *recursive, ports.fs) {
-                        Ok(Some(denial)) => out.protected.push((written.clone(), denial.why)),
+                        Ok(Some(denial)) => out.protected.push(PreparedProtected {
+                            path: written.clone(),
+                            why: denial.why,
+                            action: deny_action,
+                            rule_id: "guard.deny-list",
+                        }),
                         Ok(None) => {}
                         Err(e) if out.skipped.is_none() => {
                             out.skipped = Some(format!(
@@ -160,40 +212,77 @@ pub fn prepare(
                         Err(_) => {}
                     }
                 }
-                let forms = path_forms(&written, cwd.as_deref(), types, ports);
-                out.paths.push(PreparedPath {
-                    forms,
-                    recursive: *recursive,
-                });
+                if action != GuardRuleAction::Ignore {
+                    let forms = path_forms(&written, cwd.as_deref(), types, ports);
+                    out.paths.push(PreparedPath {
+                        forms,
+                        recursive: *recursive,
+                        action,
+                        rule_id,
+                    });
+                }
             }
             DeleteTarget::Worktree { path, .. } => {
                 if !path.is_absolute() {
                     continue;
                 }
                 let written = deny::normalize(path);
-                if let Some(ref deny_list) = resolved_deny
+                if deny_action != GuardRuleAction::Ignore
+                    && let Some(ref deny_list) = resolved_deny
                     && let Ok(Some(denial)) = deny_list.matches_target(&written, false, ports.fs)
                 {
-                    out.protected.push((written.clone(), denial.why));
+                    out.protected.push(PreparedProtected {
+                        path: written.clone(),
+                        why: denial.why,
+                        action: deny_action,
+                        rule_id: "guard.deny-list",
+                    });
                 }
-                let mut forms = vec![written.clone()];
-                if let Ok(real) = ports.fs.realpath(&written) {
-                    push_unique(&mut forms, real.clone());
-                    // Only invoke `git rev-parse --show-toplevel` if the target
-                    // does not directly hold `.git` (for example a subdirectory
-                    // inside a linked worktree).
-                    if matches!(ports.fs.lstat(&real.join(".git")), Ok(None))
-                        && let Ok(top) = ports.git.toplevel(&real)
-                    {
-                        let top = ports.fs.realpath(&top).unwrap_or(top);
-                        push_unique(&mut forms, top);
+                if action != GuardRuleAction::Ignore {
+                    let mut forms = vec![written.clone()];
+                    if let Ok(real) = ports.fs.realpath(&written) {
+                        push_unique(&mut forms, real.clone());
+                        // Only invoke `git rev-parse --show-toplevel` if the target
+                        // does not directly hold `.git` (for example a subdirectory
+                        // inside a linked worktree).
+                        if matches!(ports.fs.lstat(&real.join(".git")), Ok(None))
+                            && let Ok(top) = ports.git.toplevel(&real)
+                        {
+                            let top = ports.fs.realpath(&top).unwrap_or(top);
+                            push_unique(&mut forms, top);
+                        }
                     }
+                    out.worktrees.push(PreparedWorktree {
+                        forms,
+                        repo_dir: None,
+                        action,
+                        rule_id,
+                    });
                 }
-                out.worktrees.push(PreparedWorktree { forms });
+            }
+            DeleteTarget::WorktreePrune { repo_dir } => {
+                if action == GuardRuleAction::Ignore {
+                    continue;
+                }
+                let Some(dir) = repo_dir.as_deref() else {
+                    continue;
+                };
+                let common = common_for(dir);
+                for forms in missing_linked_worktrees(dir, ports) {
+                    out.worktrees.push(PreparedWorktree {
+                        forms,
+                        repo_dir: common.clone(),
+                        action,
+                        rule_id,
+                    });
+                }
             }
             DeleteTarget::Branch {
                 ref_name, repo_dir, ..
             } => {
+                if action == GuardRuleAction::Ignore {
+                    continue;
+                }
                 let Some(dir) = repo_dir.as_deref() else {
                     continue;
                 };
@@ -201,9 +290,28 @@ pub fn prepare(
                     && let Some(common_str) = common.to_str()
                 {
                     let key = format!("branch:{common_str}#{ref_name}");
-                    if !out.branches.contains(&key) {
-                        out.branches.push(key);
-                    }
+                    push_prepared_key(&mut out.branches, key, action, rule_id);
+                }
+            }
+            DeleteTarget::RemoteBranch {
+                remote,
+                ref_name,
+                repo_dir,
+                ..
+            } => {
+                if action == GuardRuleAction::Ignore {
+                    continue;
+                }
+                let Some(dir) = repo_dir.as_deref() else {
+                    continue;
+                };
+                if let Some(common) = common_for(dir)
+                    && let Ok(remote_url) = ports.git.remote_url(&common, remote)
+                    && let Some(common_str) = common.to_str()
+                {
+                    let url = crate::types::strip_credentials(&remote_url);
+                    let key = format!("branch:{common_str}#{ref_name}@{remote}={url}");
+                    push_prepared_key(&mut out.branches, key, action, rule_id);
                 }
             }
             DeleteTarget::Pr {
@@ -211,7 +319,11 @@ pub fn prepare(
                 number,
                 repo,
                 cwd,
+                ..
             } => {
+                if action == GuardRuleAction::Ignore {
+                    continue;
+                }
                 let resolved = if let Some(u) = url {
                     Some(u.clone())
                 } else if let Some(n) = *number {
@@ -221,15 +333,83 @@ pub fn prepare(
                 };
                 if let Some(u) = resolved {
                     let key = format!("pr:{u}");
-                    if !out.prs.contains(&key) {
-                        out.prs.push(key);
-                    }
+                    push_prepared_key(&mut out.prs, key, action, rule_id);
+                }
+            }
+            DeleteTarget::ApiRemoteRef {
+                hostname,
+                owner_repo,
+                ref_name,
+                cwd,
+            } => {
+                if action == GuardRuleAction::Ignore {
+                    continue;
+                }
+                let Some(dir) = cwd.as_deref() else {
+                    continue;
+                };
+                let target_host = hostname.as_deref().unwrap_or("github.com");
+                if let Some(common) = common_for(dir)
+                    && let Ok(remote_url) = ports.git.remote_url(&common, "origin")
+                    && let Some((origin_host, owner, repo)) = parse_remote_repo_url(&remote_url)
+                    && origin_host.eq_ignore_ascii_case(target_host)
+                    && format!("{owner}/{repo}").eq_ignore_ascii_case(owner_repo)
+                    && let Some(common_str) = common.to_str()
+                {
+                    let url = crate::types::strip_credentials(&remote_url);
+                    let key = format!("branch:{common_str}#{ref_name}@origin={url}");
+                    push_prepared_key(&mut out.branches, key, action, rule_id);
                 }
             }
         }
     }
 
     out
+}
+
+fn push_prepared_key(
+    list: &mut Vec<PreparedKey>,
+    key: String,
+    action: GuardRuleAction,
+    rule_id: &'static str,
+) {
+    if let Some(existing) = list.iter_mut().find(|k| k.key == key) {
+        if action > existing.action {
+            existing.action = action;
+        }
+        if !existing.rule_ids.contains(&rule_id) {
+            existing.rule_ids.push(rule_id);
+        }
+    } else {
+        list.push(PreparedKey {
+            key,
+            action,
+            rule_ids: vec![rule_id],
+        });
+    }
+}
+
+/// Find linked worktree roots whose checkout directory is already missing on
+/// disk (what `git worktree prune` is about to discard). Local git + FS only.
+fn missing_linked_worktrees(repo: &Path, ports: &Ports<'_>) -> Vec<Vec<PathBuf>> {
+    let Ok(linked) = ports.git.linked_worktrees(repo) else {
+        return Vec::new();
+    };
+    let mut missing = Vec::new();
+    for root in linked {
+        if !matches!(ports.fs.lstat(&root), Ok(None)) {
+            continue;
+        }
+        let written = deny::normalize(&root);
+        let mut forms = vec![written.clone()];
+        if let (Some(parent), Some(name)) = (written.parent(), written.file_name())
+            && let Ok(real_parent) = ports.fs.realpath(parent)
+        {
+            push_unique(&mut forms, real_parent.join(name));
+        }
+        missing.push(forms);
+    }
+    missing
 }
 
 /// Match prepared targets against outstanding tracked objects in the store
@@ -239,6 +419,17 @@ pub fn prepare(
 /// Storage read failure.
 pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<GuardMatch> {
     let mut objects: Vec<ObjectRow> = Vec::new();
+    let mut rules: Vec<&'static str> = Vec::new();
+    let mut effective_action = GuardRuleAction::Ignore;
+
+    let mut record_hit = |action: GuardRuleAction, rule_id: &'static str| {
+        if action > effective_action {
+            effective_action = action;
+        }
+        if !rules.contains(&rule_id) {
+            rules.push(rule_id);
+        }
+    };
 
     if !prepared.paths.is_empty() || !prepared.worktrees.is_empty() {
         for obj in r.objects(None)? {
@@ -249,34 +440,54 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
                 continue;
             };
             let obj_path = Path::new(obj_path_str);
-            let path_hit = prepared.paths.iter().any(|t| {
-                t.forms
+            let mut matched = false;
+            for t in &prepared.paths {
+                if t.forms
                     .iter()
                     .any(|f| f == obj_path || (t.recursive && obj_path.starts_with(f)))
-            });
-            let wt_hit = obj.type_key == "worktree"
-                && prepared
-                    .worktrees
-                    .iter()
-                    .any(|w| w.forms.iter().any(|f| f == obj_path));
-            if path_hit || wt_hit {
+                {
+                    record_hit(t.action, t.rule_id);
+                    matched = true;
+                }
+            }
+            if obj.type_key == "worktree" {
+                let stored_repo = stored_worktree_repo(&obj).map(Path::new);
+                for w in &prepared.worktrees {
+                    let repo_ok = match (&w.repo_dir, stored_repo) {
+                        (Some(expected), Some(actual)) => actual == expected.as_path(),
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    };
+                    if repo_ok && w.forms.iter().any(|f| f == obj_path) {
+                        record_hit(w.action, w.rule_id);
+                        matched = true;
+                    }
+                }
+            }
+            if matched {
                 objects.push(obj);
             }
         }
     }
 
-    for key in &prepared.branches {
-        if let Some(obj) = r.object_by_locator("branch", key)?
+    for entry in &prepared.branches {
+        if let Some(obj) = r.object_by_locator("branch", &entry.key)?
             && obj.status.is_outstanding()
         {
+            for &rid in &entry.rule_ids {
+                record_hit(entry.action, rid);
+            }
             objects.push(obj);
         }
     }
 
-    for key in &prepared.prs {
-        if let Some(obj) = r.object_by_locator("pr", key)?
+    for entry in &prepared.prs {
+        if let Some(obj) = r.object_by_locator("pr", &entry.key)?
             && obj.status.is_outstanding()
         {
+            for &rid in &entry.rule_ids {
+                record_hit(entry.action, rid);
+            }
             objects.push(obj);
         }
     }
@@ -285,20 +496,39 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
     objects.dedup_by_key(|o| o.id);
 
     let mut protected: Vec<(PathBuf, String)> = Vec::new();
-    for (p, why) in &prepared.protected {
-        if !protected.iter().any(|(existing, _)| existing == p) {
-            protected.push((p.clone(), why.clone()));
+    for p in &prepared.protected {
+        if !protected.iter().any(|(existing, _)| existing == &p.path) {
+            record_hit(p.action, p.rule_id);
+            protected.push((p.path.clone(), p.why.clone()));
         }
     }
+    rules.sort_unstable();
 
-    Ok(GuardMatch { objects, protected })
+    Ok(GuardMatch {
+        objects,
+        protected,
+        rules,
+        effective_action,
+    })
+}
+
+/// Render a bounded, sanitized warning or block message using the strictest
+/// matched rule's [`GuardRuleAction`].
+#[must_use]
+pub fn render_match(found: &GuardMatch) -> Option<(GuardRuleAction, String)> {
+    let mode = match found.effective_action {
+        GuardRuleAction::Ignore => return None,
+        GuardRuleAction::Warn => GuardMode::Warn,
+        GuardRuleAction::Block => GuardMode::Block,
+    };
+    render_message(mode, found).map(|msg| (found.effective_action, msg))
 }
 
 /// Render a bounded, sanitized warning or block message for `mode` and `found`.
 /// Returns `None` when `mode == GuardMode::Off` or nothing matched.
 #[must_use]
 pub fn render_message(mode: GuardMode, found: &GuardMatch) -> Option<String> {
-    if mode == GuardMode::Off || found.is_empty() {
+    if mode == GuardMode::Off || (found.objects.is_empty() && found.protected.is_empty()) {
         return None;
     }
     let tag = match mode {
@@ -370,8 +600,36 @@ pub fn render_message(mode: GuardMode, found: &GuardMatch) -> Option<String> {
         ));
     }
 
-    let raw = format!("brot pre-tool guard ({tag}): {}", clauses.join(" "));
-    Some(cap_bytes(&clean_text(&raw), MAX_MESSAGE_BYTES))
+    let suffix = if found.rules.is_empty() {
+        String::new()
+    } else {
+        let labeled: Vec<String> = found
+            .rules
+            .iter()
+            .map(|id| match crate::rules::find_rule(id) {
+                Some(spec) => format!("{} ({})", spec.code, spec.id),
+                None => (*id).to_owned(),
+            })
+            .collect();
+        format!(" [rules: {}]", labeled.join(", "))
+    };
+    let body = clean_text(&format!(
+        "brot pre-tool guard ({tag}): {}",
+        clauses.join(" ")
+    ));
+    let suffix = clean_text(&suffix);
+    if suffix.is_empty() || body.len() + suffix.len() <= MAX_MESSAGE_BYTES {
+        Some(cap_bytes(&format!("{body}{suffix}"), MAX_MESSAGE_BYTES))
+    } else if suffix.len() < MAX_MESSAGE_BYTES {
+        let budget = MAX_MESSAGE_BYTES - suffix.len();
+        let trimmed_body = cap_bytes(&body, budget);
+        Some(cap_bytes(
+            &format!("{trimmed_body}{suffix}"),
+            MAX_MESSAGE_BYTES,
+        ))
+    } else {
+        Some(cap_bytes(&format!("{body}{suffix}"), MAX_MESSAGE_BYTES))
+    }
 }
 
 fn path_forms(
@@ -407,6 +665,12 @@ fn stored_object_path(obj: &ObjectRow) -> Option<&str> {
             .and_then(|rest| rest.split_once("?repo=").map(|(p, _)| p)),
         _ => None,
     }
+}
+
+fn stored_worktree_repo(obj: &ObjectRow) -> Option<&str> {
+    obj.locator_key
+        .strip_prefix("worktree:")
+        .and_then(|rest| rest.split_once("?repo=").map(|(_, r)| r))
 }
 
 fn resolve_pr_number(
@@ -568,5 +832,63 @@ mod tests {
             ))
         );
         assert_eq!(parse_remote_repo_url("/local/path/repo"), None);
+    }
+
+    #[test]
+    fn push_prepared_key_retains_all_rule_ids_and_max_action() {
+        let mut keys = Vec::new();
+        push_prepared_key(
+            &mut keys,
+            "pr:https://github.com/acme/demo/pull/1".to_owned(),
+            GuardRuleAction::Warn,
+            "guard.gh-pr-merge-delete-branch",
+        );
+        push_prepared_key(
+            &mut keys,
+            "pr:https://github.com/acme/demo/pull/1".to_owned(),
+            GuardRuleAction::Block,
+            "guard.gh-pr-close",
+        );
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].action, GuardRuleAction::Block);
+        assert_eq!(
+            keys[0].rule_ids,
+            vec!["guard.gh-pr-merge-delete-branch", "guard.gh-pr-close"]
+        );
+    }
+
+    #[test]
+    fn render_message_preserves_rule_suffix_within_byte_budget() {
+        let long_path = format!("/tmp/{}", "é".repeat(400));
+        let found = GuardMatch {
+            objects: Vec::new(),
+            protected: vec![
+                (PathBuf::from(&long_path), "protected reason".to_owned()),
+                (
+                    PathBuf::from(format!("{long_path}/a")),
+                    "protected reason".to_owned(),
+                ),
+                (
+                    PathBuf::from(format!("{long_path}/b")),
+                    "protected reason".to_owned(),
+                ),
+                (
+                    PathBuf::from(format!("{long_path}/c")),
+                    "protected reason".to_owned(),
+                ),
+                (
+                    PathBuf::from(format!("{long_path}/d")),
+                    "protected reason".to_owned(),
+                ),
+            ],
+            rules: vec!["guard.deny-list"],
+            effective_action: GuardRuleAction::Block,
+        };
+        let msg = render_message(GuardMode::Block, &found).unwrap();
+        assert!(msg.len() <= MAX_MESSAGE_BYTES, "len={}", msg.len());
+        assert!(
+            msg.contains("[rules: G304 (guard.deny-list)]"),
+            "suffix lost in truncated message: {msg}"
+        );
     }
 }

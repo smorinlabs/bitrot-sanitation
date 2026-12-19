@@ -9,8 +9,9 @@ use std::io::{self, Write};
 
 use bitrot_sanitation_core::config::{
     AutoPurgeMode, CheckPrMerge, CleanPolicy, CloudRecognizer, Config, DeleteMode, GuardMode,
-    Layer, Trigger,
+    Layer, ParseConfig, Trigger,
 };
+use bitrot_sanitation_core::rules::{CaptureRuleAction, GuardRuleAction};
 use serde::Serialize;
 use serde_json::json;
 
@@ -28,20 +29,24 @@ pub struct OriginInfo {
 }
 
 impl OriginInfo {
-    fn for_key(config: &Config, key: &str) -> Self {
+    pub(crate) fn for_key(config: &Config, key: &str) -> Self {
         match config.origin_layers.get(key) {
             Some(layer) => Self {
                 layer: layer.as_str(),
                 path: config.origins.get(key).cloned(),
             },
-            None => Self {
-                layer: "default",
-                path: None,
-            },
+            None => Self::default_origin(),
         }
     }
 
-    fn format_table(&self, show_origin: bool) -> String {
+    pub(crate) fn default_origin() -> Self {
+        Self {
+            layer: "default",
+            path: None,
+        }
+    }
+
+    pub(crate) fn format_table(&self, show_origin: bool) -> String {
         if show_origin {
             match &self.path {
                 Some(p) => format!("({}: {p})", self.layer),
@@ -100,17 +105,27 @@ pub struct EvaluateSection {
 /// `[guard]` section in `config view`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GuardSection {
+    /// Effective `guard.enabled` master kill switch.
+    pub enabled: bool,
     /// Effective `guard.mode`.
     pub mode: GuardMode,
+    /// Explicit per-rule overrides under `[guard.rules]`.
+    pub rules: BTreeMap<String, GuardRuleAction>,
 }
 
 /// `[recognize]` section in `config view`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RecognizeSection {
+    /// Effective `recognize.enabled` master kill switch.
+    pub enabled: bool,
     /// Effective `recognize.file-exclude-prefixes`.
     pub file_exclude_prefixes: Vec<String>,
     /// Effective `recognize.cloud`.
     pub cloud: Vec<CloudRecognizer>,
+    /// Explicit per-rule overrides under `[recognize.rules]`.
+    pub rules: BTreeMap<String, CaptureRuleAction>,
+    /// Effective `[recognize.parse]` normalizer switches.
+    pub parse: ParseConfig,
 }
 
 /// `[liveness]` section in `config view`.
@@ -153,6 +168,8 @@ pub struct ConfigValidation {
     pub effective_policy: CleanPolicy,
     /// Layer that supplied `clean.policy` (`default`, `system`, `user`, `project`).
     pub policy_layer: &'static str,
+    /// Effective `guard.enabled` master kill switch.
+    pub effective_guard_enabled: bool,
     /// Effective `guard.mode`.
     pub effective_guard_mode: GuardMode,
     /// Layer that supplied `guard.mode` (`default`, `system`, `user`, `project`).
@@ -187,15 +204,29 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
         "deny.prefixes",
         "deny.unprotect",
         "evaluate.triggers",
+        "guard.enabled",
         "guard.mode",
+        "recognize.enabled",
         "recognize.file-exclude-prefixes",
         "recognize.cloud",
+        "recognize.parse.abs-bin-path",
+        "recognize.parse.shell-wrapper",
+        "recognize.parse.pr-trailing-hint",
+        "recognize.parse.multiline-errexit-cd",
         "liveness.stale-after",
     ] {
         origins.insert(key.to_owned(), OriginInfo::for_key(config, key));
     }
     for type_key in config.delete.mode_by_type.keys() {
         let key = format!("delete.mode-by-type.{type_key}");
+        origins.insert(key.clone(), OriginInfo::for_key(config, &key));
+    }
+    for rule_key in config.guard.rules.keys() {
+        let key = format!("guard.rules.{rule_key}");
+        origins.insert(key.clone(), OriginInfo::for_key(config, &key));
+    }
+    for rule_key in config.recognize.rules.keys() {
+        let key = format!("recognize.rules.{rule_key}");
         origins.insert(key.clone(), OriginInfo::for_key(config, &key));
     }
     ConfigView {
@@ -220,11 +251,16 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
             triggers: config.evaluate.triggers.clone(),
         },
         guard: GuardSection {
+            enabled: config.guard.enabled,
             mode: config.guard.mode,
+            rules: config.guard.rules.clone(),
         },
         recognize: RecognizeSection {
+            enabled: config.recognize.enabled,
             file_exclude_prefixes: config.recognize.file_exclude_prefixes.clone(),
             cloud: config.recognize.cloud.clone(),
+            rules: config.recognize.rules.clone(),
+            parse: config.recognize.parse,
         },
         liveness: LivenessSection {
             stale_after: config.liveness.stale_after.text.clone(),
@@ -250,6 +286,7 @@ fn build_validation(config: &Config) -> ConfigValidation {
         valid: true,
         effective_policy: config.clean.policy,
         policy_layer,
+        effective_guard_enabled: config.guard.enabled,
         effective_guard_mode: config.guard.mode,
         guard_mode_layer,
         files,
@@ -347,9 +384,25 @@ pub(crate) fn view_table(v: &ConfigView, out: &mut dyn Write) -> io::Result<()> 
     )?;
     row!(
         out,
+        "guard.enabled = {}  {}",
+        v.guard.enabled,
+        origin_tag(v, "guard.enabled")
+    )?;
+    row!(
+        out,
         "guard.mode = {}  {}",
         v.guard.mode,
         origin_tag(v, "guard.mode")
+    )?;
+    for (rule_key, action) in &v.guard.rules {
+        let key = format!("guard.rules.{rule_key}");
+        row!(out, "{key} = {}  {}", action.as_str(), origin_tag(v, &key))?;
+    }
+    row!(
+        out,
+        "recognize.enabled = {}  {}",
+        v.recognize.enabled,
+        origin_tag(v, "recognize.enabled")
     )?;
     row!(
         out,
@@ -362,6 +415,34 @@ pub(crate) fn view_table(v: &ConfigView, out: &mut dyn Write) -> io::Result<()> 
         out,
         "recognize.cloud = {cloud}  {}",
         origin_tag(v, "recognize.cloud")
+    )?;
+    for (rule_key, action) in &v.recognize.rules {
+        let key = format!("recognize.rules.{rule_key}");
+        row!(out, "{key} = {}  {}", action.as_str(), origin_tag(v, &key))?;
+    }
+    row!(
+        out,
+        "recognize.parse.abs-bin-path = {}  {}",
+        v.recognize.parse.abs_bin_path,
+        origin_tag(v, "recognize.parse.abs-bin-path")
+    )?;
+    row!(
+        out,
+        "recognize.parse.shell-wrapper = {}  {}",
+        v.recognize.parse.shell_wrapper,
+        origin_tag(v, "recognize.parse.shell-wrapper")
+    )?;
+    row!(
+        out,
+        "recognize.parse.pr-trailing-hint = {}  {}",
+        v.recognize.parse.pr_trailing_hint,
+        origin_tag(v, "recognize.parse.pr-trailing-hint")
+    )?;
+    row!(
+        out,
+        "recognize.parse.multiline-errexit-cd = {}  {}",
+        v.recognize.parse.multiline_errexit_cd,
+        origin_tag(v, "recognize.parse.multiline-errexit-cd")
     )?;
     row!(
         out,

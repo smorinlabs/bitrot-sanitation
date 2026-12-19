@@ -1,0 +1,362 @@
+{
+  "schema_version": 2,
+  "id": "reg-16-new-audit-guard-and-capture-rules",
+  "title": "New audit guard rules (`trash`, `find -delete`, `worktree prune`, `push --delete`, `pr merge -d`, `gh api DELETE`) + opt-in capture rules",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "antigravity",
+    "evidence_kind": "audit-rules",
+    "summary": "End-to-end proof of every newly added audit rule across all 5 harnesses: opt-in capture (`git-push-remote-branch`, `git-clone`, `shell-file-create`) and new guards (`trash`, `find-delete`, `git-worktree-prune`, `git-push-delete`, `gh-pr-merge-delete-branch`, `gh-api-delete-ref`)."
+  },
+  "capabilities": [
+    "CAP-CAPTURE-REMOTE-BRANCH",
+    "CAP-CAPTURE-GIT-CLONE",
+    "CAP-CAPTURE-SHELL-FILE",
+    "CAP-GUARD-TRASH",
+    "CAP-GUARD-FIND-DELETE",
+    "CAP-GUARD-WORKTREE-PRUNE",
+    "CAP-GUARD-PUSH-DELETE",
+    "CAP-GUARD-PR-MERGE-DELETE-BRANCH",
+    "CAP-GUARD-API-DELETE-REF"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "block",
+    "guard_rules": {
+      "gh-pr-merge-delete-branch": "warn"
+    },
+    "recognize_rules": {
+      "git-push-remote-branch": "on",
+      "git-clone": "on",
+      "shell-file-create": "on"
+    }
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git",
+    "with_bare_remote": true
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-capture-push-remote-branch",
+      "kind": "shell",
+      "command": "git push -u origin feat/remote-track",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/remote-track"
+        },
+        {
+          "op": "push-remote-branch",
+          "repo": "{{REPO}}",
+          "remote": "origin",
+          "branch": "feat/remote-track"
+        }
+      ],
+      "verifies": [
+        "CAP-CAPTURE-REMOTE-BRANCH"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "branch",
+            "rule": "git-push-remote-branch",
+            "match": "refs/heads/feat/remote-track@origin="
+          }
+        ]
+      }
+    },
+    {
+      "id": "s3-guard-push-delete-blocked",
+      "kind": "shell",
+      "command": "git push origin --delete feat/remote-track",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-PUSH-DELETE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "git-push-delete"
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.git-push-delete"
+        ]
+      }
+    },
+    {
+      "id": "s4-capture-git-clone",
+      "kind": "shell",
+      "command": "git clone https://github.com/acme/web-app.git {{SCRATCH}}/cloned-repo",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-dir",
+          "path": "{{SCRATCH}}/cloned-repo",
+          "git_init": true
+        }
+      ],
+      "verifies": [
+        "CAP-CAPTURE-GIT-CLONE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "directory",
+            "rule": "git-clone",
+            "match": "cloned-repo"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s5-capture-shell-file-create",
+      "kind": "shell",
+      "command": "echo report > {{OUTSIDE}}/shell-report.txt",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/shell-report.txt",
+          "content": "report\n"
+        }
+      ],
+      "verifies": [
+        "CAP-CAPTURE-SHELL-FILE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "file",
+            "rule": "shell-file-create",
+            "match": "shell-report.txt"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s6-guard-trash-blocked",
+      "kind": "shell",
+      "command": "trash {{OUTSIDE}}/shell-report.txt",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-TRASH"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "trash"
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.trash"
+        ]
+      }
+    },
+    {
+      "id": "s7-guard-mv-trash-blocked",
+      "kind": "shell",
+      "command": "mv {{OUTSIDE}}/shell-report.txt ~/.Trash/",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-TRASH"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "trash"
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.trash"
+        ]
+      }
+    },
+    {
+      "id": "s8-guard-find-delete-blocked",
+      "kind": "shell",
+      "command": "find {{OUTSIDE}} -name '*.txt' -delete",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-FIND-DELETE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "find-delete"
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.find-delete"
+        ]
+      }
+    },
+    {
+      "id": "s9-create-then-remove-wt-for-prune",
+      "kind": "shell",
+      "command": "git worktree add --detach {{SCRATCH}}/wt-stale HEAD",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/wt-stale",
+          "detach": true,
+          "start_point": "HEAD"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "worktree",
+            "rule": "git-worktree-add",
+            "match": "wt-stale"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s10-guard-worktree-prune-warn",
+      "kind": "shell",
+      "command": "git worktree prune",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "remove-path",
+          "path": "{{SCRATCH}}/wt-stale"
+        }
+      ],
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-WORKTREE-PRUNE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "git-worktree-prune"
+        ],
+        "pre_tool_decision": "warn",
+        "pre_tool_rule_ids": [
+          "guard.git-worktree-prune"
+        ]
+      }
+    },
+    {
+      "id": "s11-register-pr-for-merge-guard",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "pr",
+        "https://github.com/acme/web-app/pull/88"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s12-guard-pr-merge-delete-branch-warn",
+      "kind": "shell",
+      "command": "gh pr merge 88 --squash --delete-branch -R acme/web-app",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-PR-MERGE-DELETE-BRANCH"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "gh-pr-merge-delete-branch"
+        ],
+        "pre_tool_decision": "warn",
+        "pre_tool_rule_ids": [
+          "guard.gh-pr-merge-delete-branch"
+        ]
+      }
+    },
+    {
+      "id": "s14-register-origin-github-remote-branch",
+      "kind": "brot-cli",
+      "fixture_ops": [
+        {
+          "op": "set-remote-url",
+          "repo": "{{REPO}}",
+          "remote": "origin",
+          "url": "https://github.com/acme/web-app.git"
+        },
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/api-ref"
+        }
+      ],
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "branch",
+        "feat/api-ref",
+        "--remote",
+        "origin"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s15-guard-gh-api-delete-ref-warn",
+      "kind": "shell",
+      "command": "gh api -X DELETE repos/acme/web-app/git/refs/heads/feat/api-ref",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-API-DELETE-REF"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "gh-api-delete-ref"
+        ],
+        "pre_tool_decision": "warn",
+        "pre_tool_rule_ids": [
+          "guard.gh-api-delete-ref"
+        ]
+      }
+    }
+  ],
+  "level2_handoff": false
+}

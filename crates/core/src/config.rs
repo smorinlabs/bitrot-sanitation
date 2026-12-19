@@ -14,6 +14,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::{BrotError, ErrorCode};
+use crate::rules::{self, CaptureRuleAction, GuardRuleAction, RuleDefault, RuleFamily};
 
 /// Where a configuration table came from, lowest precedence first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -579,11 +580,70 @@ impl std::fmt::Display for GuardMode {
     }
 }
 
-/// `[guard]` (design §10, §13; P24).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// `[guard]` (design §10, §13; P24 + central rule registry).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardConfig {
-    /// `guard.mode`; default `off`.
+    /// Master kill switch (`guard.enabled`; default `true`). When `false`, ALL
+    /// pre-tool guards are unconditionally off (zero-spawn fast path), even if
+    /// `guard.mode` or `[guard.rules]` enables individual rules.
+    pub enabled: bool,
+    /// Baseline guard mode (`guard.mode`; default `off`).
     pub mode: GuardMode,
+    /// Per-rule severity overrides (`[guard.rules]`), keyed by
+    /// [`crate::rules::RuleSpec::config_key`].
+    pub rules: BTreeMap<String, GuardRuleAction>,
+}
+
+impl Default for GuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mode: GuardMode::Off,
+            rules: BTreeMap::new(),
+        }
+    }
+}
+
+impl GuardConfig {
+    /// Whether any pre-tool guard rule can fire under this configuration.
+    /// When `false`, `pre-tool` takes the zero-spawn fast path.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        self.mode != GuardMode::Off || self.rules.values().any(|a| *a != GuardRuleAction::Ignore)
+    }
+
+    /// Effective action for a guard rule identified by its short `config_key`,
+    /// fixed code (`"G104"` / `"g104"`), or full ID (`"guard.git-push-delete"`).
+    #[must_use]
+    pub fn effective_rule(&self, key_or_code: &str) -> GuardRuleAction {
+        if !self.enabled {
+            return GuardRuleAction::Ignore;
+        }
+        let spec = rules::find_by_family_key(RuleFamily::Guard, key_or_code);
+        let canonical = spec.map_or(key_or_code, |r| r.config_key);
+        if let Some(&overridden) = self.rules.get(canonical) {
+            return overridden;
+        }
+        let baseline = match self.mode {
+            GuardMode::Off => GuardRuleAction::Ignore,
+            GuardMode::Warn => GuardRuleAction::Warn,
+            GuardMode::Block => GuardRuleAction::Block,
+        };
+        match spec.map(|r| r.default_state) {
+            Some(RuleDefault::GuardInherit) | None => baseline,
+            Some(RuleDefault::GuardWhenActive(action)) => {
+                if self.mode == GuardMode::Off {
+                    GuardRuleAction::Ignore
+                } else {
+                    action
+                }
+            }
+            Some(_) => baseline,
+        }
+    }
 }
 
 /// `[evaluate]`.
@@ -631,13 +691,109 @@ pub struct CloudRecognizer {
     pub type_: String,
 }
 
-/// `[recognize]` (hook recognizers; effects arrive in P04/P06).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Shell-command normalization options (`[recognize.parse]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ParseConfig {
+    /// Recognize absolute-path `git` / `gh` invocations (`/usr/bin/git`).
+    pub abs_bin_path: bool,
+    /// Unwrap `sh -c '...'` / `bash -lc '...'` wrappers (depth <= 4).
+    pub shell_wrapper: bool,
+    /// Allow trailing `hint:` lines after `gh pr create` stdout PR URL.
+    pub pr_trailing_hint: bool,
+    /// Carry `cd <dir>` across newlines when `set -e` / `set -euo pipefail` is active.
+    pub multiline_errexit_cd: bool,
+}
+
+impl Default for ParseConfig {
+    fn default() -> Self {
+        Self {
+            abs_bin_path: true,
+            shell_wrapper: true,
+            pr_trailing_hint: true,
+            multiline_errexit_cd: true,
+        }
+    }
+}
+
+impl ParseConfig {
+    /// Strict v0.4-compatible parser options (all extended normalizers disabled).
+    #[must_use]
+    pub const fn strict() -> Self {
+        Self {
+            abs_bin_path: false,
+            shell_wrapper: false,
+            pr_trailing_hint: false,
+            multiline_errexit_cd: false,
+        }
+    }
+
+    /// Look up one parse option by its registry `config_key`, fixed code (`"P101"`), or full ID.
+    #[must_use]
+    pub fn get(&self, key_or_code: &str) -> Option<bool> {
+        let canonical = rules::find_by_family_key(RuleFamily::Parse, key_or_code)
+            .map_or(key_or_code, |r| r.config_key);
+        match canonical {
+            "abs-bin-path" => Some(self.abs_bin_path),
+            "shell-wrapper" => Some(self.shell_wrapper),
+            "pr-trailing-hint" => Some(self.pr_trailing_hint),
+            "multiline-errexit-cd" => Some(self.multiline_errexit_cd),
+            _ => None,
+        }
+    }
+}
+
+/// `[recognize]` (hook recognizers; P04/P06 + central rule registry).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecognizeConfig {
+    /// Master switch (`recognize.enabled`; default `true`). When `false`, all
+    /// auto-capture rules are turned off.
+    pub enabled: bool,
     /// `recognize.file-exclude-prefixes`.
     pub file_exclude_prefixes: Vec<String>,
     /// `recognize.cloud`.
     pub cloud: Vec<CloudRecognizer>,
+    /// Per-rule auto-capture overrides (`[recognize.rules]`).
+    pub rules: BTreeMap<String, CaptureRuleAction>,
+    /// Shell parser normalization toggles (`[recognize.parse]`).
+    pub parse: ParseConfig,
+}
+
+impl Default for RecognizeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            file_exclude_prefixes: Vec::new(),
+            cloud: Vec::new(),
+            rules: BTreeMap::new(),
+            parse: ParseConfig::default(),
+        }
+    }
+}
+
+impl RecognizeConfig {
+    /// Effective action for a capture rule identified by its short `config_key`,
+    /// fixed code (`"C101"` / `"c101"`), or full ID (`"capture.git-worktree-add"`).
+    #[must_use]
+    pub fn effective_rule(&self, key_or_code: &str) -> CaptureRuleAction {
+        if !self.enabled {
+            return CaptureRuleAction::Off;
+        }
+        let spec = rules::find_by_family_key(RuleFamily::Capture, key_or_code);
+        let canonical = spec.map_or(key_or_code, |r| r.config_key);
+        if let Some(&overridden) = self.rules.get(canonical) {
+            return overridden;
+        }
+        match spec.map(|r| r.default_state) {
+            Some(RuleDefault::Capture(action)) => action,
+            _ => CaptureRuleAction::Off,
+        }
+    }
+
+    /// Effective state for a `[recognize.parse]` toggle.
+    #[must_use]
+    pub fn effective_parse(&self, config_key: &str) -> bool {
+        self.enabled && self.parse.get(config_key).unwrap_or(false)
+    }
 }
 
 /// `[liveness]`.
@@ -1125,6 +1281,10 @@ fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
     for (k, v) in t {
         let key = format!("recognize.{k}");
         match k.as_str() {
+            "enabled" => {
+                cx.not_in_project(&key, "a cloned repository may not toggle hook recognizers")?;
+                config.recognize.enabled = cx.boolean(&key, v)?;
+            }
             "file-exclude-prefixes" => {
                 // Concatenated across layers, like `deny.prefixes`, so a
                 // project file cannot empty the user's list (P04 review).
@@ -1174,6 +1334,89 @@ fn apply_recognize(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
                 }
                 config.recognize.cloud = cloud;
             }
+            "rules" => {
+                cx.not_in_project(&key, "a cloned repository may not alter capture rules")?;
+                let table = cx.table(&key, v)?;
+                let mut seen = std::collections::BTreeSet::new();
+                for (rule_key, rv) in table {
+                    let raw_full_key = format!("{key}.{rule_key}");
+                    let Some(spec) = rules::find_by_family_key(RuleFamily::Capture, rule_key)
+                    else {
+                        return Err(cx
+                            .invalid(&raw_full_key, format!("unknown capture rule '{rule_key}'"))
+                            .with_hint("run 'brot rule list --family capture' to see valid capture rule codes and names"));
+                    };
+                    if !seen.insert(spec.config_key) {
+                        return Err(cx.invalid(
+                            &raw_full_key,
+                            format!(
+                                "duplicate configuration for capture rule {} ({}) in the same table",
+                                spec.code, spec.id
+                            ),
+                        ));
+                    }
+                    let raw = cx.string(&raw_full_key, rv)?;
+                    let action = CaptureRuleAction::parse(raw).ok_or_else(|| {
+                        cx.invalid(
+                            &raw_full_key,
+                            format!("'{raw}' is not a capture rule state (on, hint, off)"),
+                        )
+                    })?;
+                    if spec.config_key == "cloud-cli" && action == CaptureRuleAction::On {
+                        return Err(cx.invalid(
+                            &raw_full_key,
+                            format!(
+                                "capture rule {} ({}) is hint-only and does not support 'on' (use 'hint' or 'off')",
+                                spec.code, spec.id
+                            ),
+                        ));
+                    }
+                    let canonical_full = format!("{key}.{}", spec.config_key);
+                    config
+                        .recognize
+                        .rules
+                        .insert(spec.config_key.to_owned(), action);
+                    set_origin(config, cx, &canonical_full);
+                }
+                continue;
+            }
+            "parse" => {
+                cx.not_in_project(&key, "a cloned repository may not alter recognizer parsing")?;
+                let table = cx.table(&key, v)?;
+                let mut seen = std::collections::BTreeSet::new();
+                for (parse_key, pv) in table {
+                    let raw_full_key = format!("{key}.{parse_key}");
+                    let Some(spec) = rules::find_by_family_key(RuleFamily::Parse, parse_key) else {
+                        return Err(cx
+                            .invalid(&raw_full_key, format!("unknown parse rule '{parse_key}'"))
+                            .with_hint(
+                                "run 'brot rule list --family parse' to see valid parse rule codes and names",
+                            ));
+                    };
+                    if !seen.insert(spec.config_key) {
+                        return Err(cx.invalid(
+                            &raw_full_key,
+                            format!(
+                                "duplicate configuration for parse rule {} ({}) in the same table",
+                                spec.code, spec.id
+                            ),
+                        ));
+                    }
+                    let flag = cx.boolean(&raw_full_key, pv)?;
+                    match spec.config_key {
+                        "abs-bin-path" => config.recognize.parse.abs_bin_path = flag,
+                        "shell-wrapper" => config.recognize.parse.shell_wrapper = flag,
+                        "pr-trailing-hint" => config.recognize.parse.pr_trailing_hint = flag,
+                        "multiline-errexit-cd" => {
+                            config.recognize.parse.multiline_errexit_cd = flag;
+                        }
+                        _ => {}
+                    }
+                    let canonical_full = format!("{key}.{}", spec.config_key);
+                    set_origin(config, cx, &canonical_full);
+                }
+                continue;
+            }
             _ => return Err(cx.invalid(&key, "unknown key")),
         }
         set_origin(config, cx, &key);
@@ -1197,9 +1440,17 @@ fn apply_liveness(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), Br
 }
 
 fn apply_guard(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
+    let pre_layer = config.guard.clone();
     for (k, v) in t {
         let key = format!("guard.{k}");
         match k.as_str() {
+            "enabled" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not override the global guard master switch",
+                )?;
+                config.guard.enabled = cx.boolean(&key, v)?;
+            }
             "mode" => {
                 let raw = cx.string(&key, v)?;
                 let parsed = GuardMode::parse(raw).ok_or_else(|| {
@@ -1208,13 +1459,13 @@ fn apply_guard(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotE
                         format!("'{raw}' is not a guard mode (off, warn, block)"),
                     )
                 })?;
-                if cx.layer == Layer::Project && parsed < config.guard.mode {
+                if cx.layer == Layer::Project && parsed < pre_layer.mode {
                     return Err(BrotError::new(
                         ErrorCode::ConfigInvalid,
                         format!(
                             "{key} in {}: project config may not weaken guard.mode from '{}' to '{}'",
                             cx.origin,
-                            config.guard.mode.as_str(),
+                            pre_layer.mode.as_str(),
                             parsed.as_str()
                         ),
                     )
@@ -1223,6 +1474,64 @@ fn apply_guard(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotE
                     ));
                 }
                 config.guard.mode = parsed;
+            }
+            "rules" => {
+                let table = cx.table(&key, v)?;
+                let mut seen = std::collections::BTreeSet::new();
+                for (rule_key, rv) in table {
+                    let raw_full_key = format!("{key}.{rule_key}");
+                    let Some(spec) = rules::find_by_family_key(RuleFamily::Guard, rule_key) else {
+                        return Err(cx
+                            .invalid(&raw_full_key, format!("unknown guard rule '{rule_key}'"))
+                            .with_hint(
+                                "run 'brot rule list --family guard' to see valid guard rule codes and names",
+                            ));
+                    };
+                    if !seen.insert(spec.config_key) {
+                        return Err(cx.invalid(
+                            &raw_full_key,
+                            format!(
+                                "duplicate configuration for guard rule {} ({}) in the same table",
+                                spec.code, spec.id
+                            ),
+                        ));
+                    }
+                    let raw = cx.string(&raw_full_key, rv)?;
+                    let parsed = GuardRuleAction::parse(raw).ok_or_else(|| {
+                        cx.invalid(
+                            &raw_full_key,
+                            format!("'{raw}' is not a guard rule action (block, warn, ignore)"),
+                        )
+                    })?;
+                    let baseline = GuardConfig {
+                        enabled: true,
+                        ..pre_layer.clone()
+                    };
+                    let current = baseline.effective_rule(spec.config_key);
+                    if cx.layer == Layer::Project && parsed < current {
+                        return Err(BrotError::new(
+                            ErrorCode::ConfigInvalid,
+                            format!(
+                                "{raw_full_key} in {}: project config may not weaken guard rule {} ({}) from '{}' to '{}'",
+                                cx.origin,
+                                spec.code,
+                                spec.config_key,
+                                current.as_str(),
+                                parsed.as_str()
+                            ),
+                        )
+                        .with_hint(
+                            "choose a stricter or equal rule action in the project config, or set it in the user config instead",
+                        ));
+                    }
+                    let canonical_full = format!("{key}.{}", spec.config_key);
+                    config
+                        .guard
+                        .rules
+                        .insert(spec.config_key.to_owned(), parsed);
+                    set_origin(config, cx, &canonical_full);
+                }
+                continue;
             }
             _ => return Err(cx.invalid(&key, "unknown key")),
         }
@@ -1755,7 +2064,8 @@ mod tests {
             json!({ "guard": { "mode": "strict" } }),
             json!({ "guard": { "mode": "deny" } }),
             json!({ "guard": { "mode": true } }),
-            json!({ "guard": { "enabled": true } }),
+            json!({ "guard": { "enabled": "yes" } }),
+            json!({ "guard": { "unknown-key": true } }),
             json!({ "guard": "block" }),
         ] {
             invalid(&[user(bad)]);
@@ -2100,5 +2410,261 @@ mod tests {
                 e.message
             );
         }
+    }
+
+    #[test]
+    fn rule_registry_guard_master_switch_and_per_rule_monotonicity() {
+        use crate::rules::GuardRuleAction;
+
+        // Default: enabled = true, mode = off -> not active.
+        let def = Config::default();
+        assert!(def.guard.enabled);
+        assert!(!def.guard.is_active());
+        assert_eq!(def.guard.effective_rule("rm"), GuardRuleAction::Ignore);
+
+        // Master kill switch turns off ALL guards even when mode = block and rules = block.
+        let killed = resolve(&[user(json!({
+            "guard": {
+                "enabled": false,
+                "mode": "block",
+                "rules": { "rm": "block", "git-push-delete": "block" }
+            }
+        }))])
+        .unwrap();
+        assert!(!killed.guard.enabled);
+        assert!(!killed.guard.is_active());
+        assert_eq!(killed.guard.effective_rule("rm"), GuardRuleAction::Ignore);
+        assert_eq!(
+            killed.guard.effective_rule("git-push-delete"),
+            GuardRuleAction::Ignore
+        );
+        assert_eq!(
+            killed.guard.effective_rule("deny-list"),
+            GuardRuleAction::Ignore
+        );
+
+        // Project layer may NOT touch guard.enabled.
+        invalid(&[project(json!({ "guard": { "enabled": false } }))]);
+        invalid(&[
+            user(json!({ "guard": { "enabled": false } })),
+            project(json!({ "guard": { "enabled": true } })),
+        ]);
+
+        // Even if project sets mode=block, user's guard.enabled=false still keeps guards off.
+        let killed_with_proj = resolve(&[
+            user(json!({ "guard": { "enabled": false } })),
+            project(json!({ "guard": { "mode": "block", "rules": { "rm": "block" } } })),
+        ])
+        .unwrap();
+        assert!(!killed_with_proj.guard.is_active());
+        assert_eq!(
+            killed_with_proj.guard.effective_rule("rm"),
+            GuardRuleAction::Ignore
+        );
+
+        // Per-rule overrides work even when guard.mode is left at off.
+        let selective = resolve(&[user(json!({
+            "guard": { "rules": { "rm": "block", "git-push-delete": "warn" } }
+        }))])
+        .unwrap();
+        assert!(selective.guard.is_active());
+        assert_eq!(selective.guard.effective_rule("rm"), GuardRuleAction::Block);
+        assert_eq!(
+            selective.guard.effective_rule("git-push-delete"),
+            GuardRuleAction::Warn
+        );
+        assert_eq!(
+            selective.guard.effective_rule("git-branch-delete"),
+            GuardRuleAction::Ignore
+        );
+
+        // GuardWhenActive defaults: warn for git-worktree-prune & gh-api-delete-ref,
+        // ignore for gh-pr-merge-delete-branch when mode = block.
+        let blk = resolve(&[user(json!({ "guard": { "mode": "block" } }))]).unwrap();
+        assert_eq!(blk.guard.effective_rule("rm"), GuardRuleAction::Block);
+        assert_eq!(
+            blk.guard.effective_rule("git-worktree-prune"),
+            GuardRuleAction::Warn
+        );
+        assert_eq!(
+            blk.guard.effective_rule("gh-api-delete-ref"),
+            GuardRuleAction::Warn
+        );
+        assert_eq!(
+            blk.guard.effective_rule("gh-pr-merge-delete-branch"),
+            GuardRuleAction::Ignore
+        );
+
+        // Project may tighten a guard rule or keep it equal, never weaken it.
+        let tightened = resolve(&[
+            user(json!({ "guard": { "mode": "warn" } })),
+            project(json!({
+                "guard": {
+                    "mode": "block",
+                    "rules": { "rm": "warn", "git-push-delete": "block" }
+                }
+            })),
+        ])
+        .unwrap();
+        assert_eq!(tightened.guard.effective_rule("rm"), GuardRuleAction::Warn);
+        assert_eq!(
+            tightened.guard.effective_rule("git-push-delete"),
+            GuardRuleAction::Block
+        );
+
+        // Weakening below user fails with BROT203.
+        invalid(&[
+            user(json!({ "guard": { "mode": "block" } })),
+            project(json!({ "guard": { "rules": { "rm": "warn" } } })),
+        ]);
+        invalid(&[
+            user(json!({ "guard": { "rules": { "git-push-delete": "warn" } } })),
+            project(json!({ "guard": { "rules": { "git-push-delete": "ignore" } } })),
+        ]);
+
+        // Unknown guard rule fails with BROT203 + CLI hint.
+        let err = invalid(&[user(json!({ "guard": { "rules": { "rm-rf": "block" } } }))]);
+        assert!(
+            err.hint.as_deref().unwrap_or("").contains("brot rule list"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn rule_registry_recognize_master_switch_rules_and_parse() {
+        use crate::rules::CaptureRuleAction;
+
+        let def = Config::default();
+        assert!(def.recognize.enabled);
+        assert_eq!(
+            def.recognize.effective_rule("git-worktree-add"),
+            CaptureRuleAction::On
+        );
+        assert_eq!(
+            def.recognize.effective_rule("git-push-remote-branch"),
+            CaptureRuleAction::Off
+        );
+        assert_eq!(
+            def.recognize.effective_rule("cloud-cli"),
+            CaptureRuleAction::Hint
+        );
+        assert!(def.recognize.parse.abs_bin_path);
+        assert!(def.recognize.parse.shell_wrapper);
+        assert!(def.recognize.parse.pr_trailing_hint);
+        assert!(def.recognize.parse.multiline_errexit_cd);
+
+        let custom = resolve(&[user(json!({
+            "recognize": {
+                "enabled": false,
+                "rules": {
+                    "git-worktree-add": "off",
+                    "git-push-remote-branch": "on",
+                    "git-clone": "on"
+                },
+                "parse": {
+                    "shell-wrapper": false,
+                    "pr-trailing-hint": false
+                }
+            }
+        }))])
+        .unwrap();
+        assert!(!custom.recognize.enabled);
+        // Master switch forces every capture rule Off.
+        assert_eq!(
+            custom.recognize.effective_rule("git-push-remote-branch"),
+            CaptureRuleAction::Off
+        );
+        assert!(!custom.recognize.parse.shell_wrapper);
+        assert!(!custom.recognize.parse.pr_trailing_hint);
+        assert!(custom.recognize.parse.abs_bin_path);
+
+        // Project layer may not touch recognize.enabled, rules, or parse.
+        invalid(&[project(json!({ "recognize": { "enabled": false } }))]);
+        invalid(&[project(
+            json!({ "recognize": { "rules": { "git-branch": "off" } } }),
+        )]);
+        invalid(&[project(
+            json!({ "recognize": { "parse": { "shell-wrapper": false } } }),
+        )]);
+
+        // Unknown capture / parse keys rejected with BROT203.
+        invalid(&[user(json!({ "recognize": { "rules": { "nope": "on" } } }))]);
+        invalid(&[user(json!({ "recognize": { "parse": { "nope": true } } }))]);
+
+        // Fixed Ruff-style rule codes work interchangeably with names across all 3 families.
+        let by_code = resolve(&[user(json!({
+            "guard": {
+                "mode": "off",
+                "rules": { "G104": "warn", "g301": "block" }
+            },
+            "recognize": {
+                "rules": { "C106": "on", "c101": "off" },
+                "parse": { "P102": false, "p103": false }
+            }
+        }))])
+        .unwrap();
+        assert_eq!(
+            by_code.guard.effective_rule("git-push-delete"),
+            crate::rules::GuardRuleAction::Warn
+        );
+        assert_eq!(
+            by_code.guard.effective_rule("G104"),
+            crate::rules::GuardRuleAction::Warn
+        );
+        assert_eq!(
+            by_code.guard.effective_rule("rm"),
+            crate::rules::GuardRuleAction::Block
+        );
+        assert_eq!(
+            by_code.recognize.effective_rule("git-push-remote-branch"),
+            CaptureRuleAction::On
+        );
+        assert_eq!(
+            by_code.recognize.effective_rule("C101"),
+            CaptureRuleAction::Off
+        );
+        assert!(!by_code.recognize.parse.shell_wrapper);
+        assert!(!by_code.recognize.parse.pr_trailing_hint);
+
+        // Duplicate alias (code + name) in the same table -> BROT203.
+        invalid(&[user(json!({
+            "guard": { "rules": { "G104": "warn", "git-push-delete": "block" } }
+        }))]);
+        invalid(&[user(json!({
+            "recognize": { "rules": { "C101": "off", "git-worktree-add": "on" } }
+        }))]);
+        invalid(&[user(json!({
+            "recognize": { "parse": { "P101": false, "abs-bin-path": true } }
+        }))]);
+
+        // C401 (`capture.cloud-cli`) is hint-only: `on` is rejected with BROT203 naming C401.
+        let err = resolve(&[user(json!({
+            "recognize": { "rules": { "C401": "on" } }
+        }))])
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ConfigInvalid);
+        assert!(err.message.contains("C401"), "{}", err.message);
+        let c401_hint = resolve(&[user(json!({
+            "recognize": { "rules": { "C401": "hint" } }
+        }))])
+        .unwrap();
+        assert_eq!(
+            c401_hint.recognize.effective_rule("cloud-cli"),
+            CaptureRuleAction::Hint
+        );
+        let c401_off = resolve(&[user(json!({
+            "recognize": { "rules": { "C401": "off" } }
+        }))])
+        .unwrap();
+        assert_eq!(
+            c401_off.recognize.effective_rule("cloud-cli"),
+            CaptureRuleAction::Off
+        );
+
+        // Cross-alias project-layer weakening (user sets G104="block", project sets git-push-delete="warn") -> BROT203.
+        invalid(&[
+            user(json!({ "guard": { "rules": { "G104": "block" } } })),
+            project(json!({ "guard": { "rules": { "git-push-delete": "warn" } } })),
+        ]);
     }
 }

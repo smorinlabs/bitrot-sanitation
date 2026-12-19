@@ -31,6 +31,8 @@ mod hook_adapters;
 mod hook_bench;
 mod hook_context;
 mod hook_dispatch;
+#[cfg(unix)]
+mod hook_evals;
 mod hook_no_commands;
 #[cfg(unix)]
 mod hook_ports;

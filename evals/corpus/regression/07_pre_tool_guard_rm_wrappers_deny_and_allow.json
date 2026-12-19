@@ -1,0 +1,185 @@
+{
+  "schema_version": 2,
+  "id": "reg-07-pre-tool-guard-rm-wrappers-deny-and-allow",
+  "title": "Pre-tool guard blocks direct/wrapped/subshell `rm`, deny prefixes, and cleanly allows untracked targets",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "claude-code",
+    "evidence_kind": "guard",
+    "summary": "Direct `rm -rf`, `env -u ... /bin/rm`, `sh -c 'rm -rf ...'`, `[deny]` prefix protection, and untracked target allow."
+  },
+  "capabilities": [
+    "CAP-GUARD-RM",
+    "CAP-GUARD-DENY-LIST",
+    "CAP-GUARD-UNTRACKED-ALLOW"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "block",
+    "deny_prefixes": [
+      "{{DENY_DIR}}"
+    ]
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git",
+    "extra_files": [
+      {
+        "path": "{{OUTSIDE}}/tracked-export.csv",
+        "content": "a,b\n1,2\n"
+      },
+      {
+        "path": "{{DENY_DIR}}/secrets.env",
+        "content": "KEY=val\n"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-register-file",
+      "kind": "brot-cli",
+      "args": [
+        "object",
+        "register",
+        "--type",
+        "file",
+        "{{OUTSIDE}}/tracked-export.csv"
+      ],
+      "expect": {
+        "exit_code": 0
+      }
+    },
+    {
+      "id": "s3-block-direct-rm",
+      "kind": "shell",
+      "command": "rm -rf {{OUTSIDE}}/tracked-export.csv && echo done",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-RM"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "rm"
+        ],
+        "layer_a_delete_targets": [
+          {
+            "rule": "rm",
+            "target_contains": "tracked-export.csv",
+            "recursive": true
+          }
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.rm"
+        ]
+      }
+    },
+    {
+      "id": "s4-block-wrapped-rm",
+      "kind": "shell",
+      "command": "env -u TMPDIR /bin/rm -f {{OUTSIDE}}/tracked-export.csv",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-RM"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "rm"
+        ],
+        "layer_a_delete_targets": [
+          {
+            "rule": "rm",
+            "target_contains": "tracked-export.csv",
+            "recursive": false
+          }
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.rm"
+        ]
+      }
+    },
+    {
+      "id": "s5-block-subshell-rm",
+      "kind": "shell",
+      "command": "sh -c 'rm -rf {{OUTSIDE}}/tracked-export.csv'",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-RM"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "rm"
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.rm"
+        ]
+      }
+    },
+    {
+      "id": "s6-block-deny-path",
+      "kind": "shell",
+      "command": "rm -rf {{DENY_DIR}}/secrets.env",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-DENY-LIST"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "rm"
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.deny-list"
+        ]
+      }
+    },
+    {
+      "id": "s7-allow-untracked-target",
+      "kind": "shell",
+      "command": "rm -rf {{REPO}}/target/debug",
+      "cwd": "{{REPO}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-UNTRACKED-ALLOW"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "rm"
+        ],
+        "pre_tool_decision": "allow"
+      }
+    }
+  ],
+  "level2_handoff": false
+}

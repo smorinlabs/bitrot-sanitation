@@ -1,0 +1,177 @@
+{
+  "schema_version": 2,
+  "id": "reg-04-branch-rules-and-reset-negatives",
+  "title": "`git branch`, `checkout -b`, `switch -c` captured; `-B`, `-f`, and `||` rejected",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "codex",
+    "evidence_kind": "creation-and-negatives",
+    "summary": "All three local branch creation verbs plus intentional reset/force/`||` negatives."
+  },
+  "capabilities": [
+    "CAP-CREATE-BRANCH",
+    "CAP-CREATE-CHECKOUT-B",
+    "CAP-CREATE-SWITCH-C",
+    "CAP-BOUNDARY-RESET-AND-OR-FLAGS"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off"
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-git-branch",
+      "kind": "shell",
+      "command": "git branch chore/lint-pass",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "chore/lint-pass"
+        }
+      ],
+      "verifies": [
+        "CAP-CREATE-BRANCH"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-branch"
+        ],
+        "objects_added": [
+          {
+            "type": "branch",
+            "rule": "git-branch",
+            "match": "refs/heads/chore/lint-pass"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s3-checkout-b",
+      "kind": "shell",
+      "command": "git -C {{REPO}} checkout -b feat/preview-pane && ls {{REPO}}",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/preview-pane"
+        }
+      ],
+      "verifies": [
+        "CAP-CREATE-CHECKOUT-B"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-checkout-b"
+        ],
+        "objects_added": [
+          {
+            "type": "branch",
+            "rule": "git-checkout-b",
+            "match": "refs/heads/feat/preview-pane"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s4-switch-c",
+      "kind": "shell",
+      "command": "cd {{REPO}} && git switch -c docs/cli-conformance",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "docs/cli-conformance"
+        }
+      ],
+      "verifies": [
+        "CAP-CREATE-SWITCH-C"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-switch-c"
+        ],
+        "objects_added": [
+          {
+            "type": "branch",
+            "rule": "git-switch-c",
+            "match": "refs/heads/docs/cli-conformance"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s5-neg-checkout-upper-b",
+      "kind": "shell",
+      "command": "cd {{REPO}} && git checkout -B feat/reset-neg HEAD && git branch -f feat/force-neg HEAD",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/reset-neg"
+        },
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/force-neg"
+        }
+      ],
+      "verifies": [
+        "CAP-BOUNDARY-RESET-AND-OR-FLAGS"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [],
+        "zero_new_objects": true
+      }
+    },
+    {
+      "id": "s6-neg-or-list",
+      "kind": "shell",
+      "command": "git checkout -b feat/or-suppressed || true",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/or-suppressed"
+        }
+      ],
+      "verifies": [
+        "CAP-BOUNDARY-RESET-AND-OR-FLAGS"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [],
+        "zero_new_objects": true
+      }
+    }
+  ],
+  "level2_handoff": false
+}

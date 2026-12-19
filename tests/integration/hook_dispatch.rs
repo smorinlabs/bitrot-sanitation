@@ -825,17 +825,22 @@ fn an_unreadable_config_fails_the_file_write_event_and_writes_nothing() {
     let events = read(&w.store, |r| r.hook_events()).unwrap();
     assert_eq!(events[0].outcome, HookOutcome::Error);
 
-    // A shell event does not read the configuration.
+    // A shell event also reads `[recognize]` (for `recognize.enabled`,
+    // `[recognize.rules]`, and `[recognize.parse]`) and fails cleanly without
+    // writing anything when config is unreadable.
     let w2 = World {
         config_fails: true,
         ..World::new().with_repo()
     };
-    w2.fixture(
+    let r2 = w2.hook(
         Harness::ClaudeCode,
         "post-tool-use",
-        "claude-code/PostToolUse.bash-worktree.json",
+        &fixture("claude-code/PostToolUse.bash-worktree.json"),
+        &env_of("claude-code/PostToolUse.bash-worktree.json"),
     );
-    assert_eq!(w2.objects().len(), 2);
+    assert_eq!((r2.outcome, r2.recorded), (HookOutcome::Error, true));
+    assert!(w2.objects().is_empty());
+    assert!(w2.sessions().is_empty(), "the transaction rolled back");
 }
 
 impl World {
@@ -2122,6 +2127,8 @@ fn p24_guard_message_sanitizes_control_and_bidi_chars_and_bounds_length() {
             PathBuf::from("/Users/s/.ssh\nbad"),
             "deny prefix".to_owned(),
         )],
+        rules: vec!["guard.rm", "guard.deny-list"],
+        effective_action: bitrot_sanitation_core::rules::GuardRuleAction::Block,
     };
     let msg = render_message(GuardMode::Block, &found).unwrap();
     assert!(msg.len() <= 1024, "len={}", msg.len());

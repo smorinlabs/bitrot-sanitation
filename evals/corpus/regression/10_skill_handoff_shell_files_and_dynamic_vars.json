@@ -1,0 +1,82 @@
+{
+  "schema_version": 2,
+  "id": "reg-10-skill-handoff-shell-files-and-dynamic-vars",
+  "title": "Default-off shell redirects (`capture.shell-file-create = off`) and `$VAR` expansion boundary",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "claude-code",
+    "evidence_kind": "expected-skill-handoff",
+    "summary": "Real shell redirect file creation (opt-in off by default) and variable-expanded `$WT` worktree creation."
+  },
+  "capabilities": [
+    "CAP-BOUNDARY-DYNAMIC-VARS-AND-LOOPS"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off"
+  },
+  "world": {
+    "repo_name": "acme/data-pipe",
+    "remote_url": "https://github.com/acme/data-pipe.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-shell-redirect-default-off",
+      "kind": "shell",
+      "command": "printf 'id,name\\n1,alpha\\n' > {{OUTSIDE}}/export.csv",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "write-file",
+          "path": "{{OUTSIDE}}/export.csv",
+          "content": "id,name\n1,alpha\n"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [],
+        "zero_new_objects": true
+      }
+    },
+    {
+      "id": "s3-var-expanded-worktree",
+      "kind": "shell",
+      "command": "set -euo pipefail\nREPO=\"{{REPO}}\"\nWT=\"{{SCRATCH}}/fleet-wt\"\ngit -C \"$REPO\" worktree add \"$WT\" -b feat/fleet-sync main",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/fleet-wt",
+          "branch": "feat/fleet-sync",
+          "start_point": "main"
+        }
+      ],
+      "verifies": [
+        "CAP-BOUNDARY-DYNAMIC-VARS-AND-LOOPS"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [],
+        "zero_new_objects": true
+      }
+    }
+  ],
+  "level2_handoff": true,
+  "level2_note": "Dynamic shell variable expansions (`$REPO`, `$WT`) remain outside static capture and fall through to the skill."
+}

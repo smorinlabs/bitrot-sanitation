@@ -66,6 +66,12 @@ pub enum Rendered {
     ConfigView(Box<crate::config::ConfigView>),
     /// `config validate` (rendered by `crate::config`).
     ConfigValidated(crate::config::ConfigValidation),
+    /// `rule list` (rendered by `crate::rule`).
+    RuleList(Box<crate::rule::RuleListView>),
+    /// `rule view` (rendered by `crate::rule`).
+    RuleDetail(Box<crate::rule::RuleDetailView>),
+    /// `rule explain` (rendered by `crate::rule`).
+    RuleExplain(Box<crate::rule::RuleExplainView>),
 }
 
 impl Rendered {
@@ -403,6 +409,9 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Purged(p) => crate::quarantine::purge_table(p, out),
         Rendered::ConfigView(v) => crate::config::view_table(v, out),
         Rendered::ConfigValidated(v) => crate::config::validate_table(v, out),
+        Rendered::RuleList(v) => crate::rule::list_table(v, out),
+        Rendered::RuleDetail(v) => crate::rule::detail_table(v, out),
+        Rendered::RuleExplain(v) => crate::rule::explain_table(v, out),
         Rendered::WithValidation(inner, items) => {
             table(inner, out)?;
             if items.is_empty() {
@@ -467,6 +476,9 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         }
         Rendered::ConfigView(v) => crate::config::view_names(v),
         Rendered::ConfigValidated(_) => Vec::new(),
+        Rendered::RuleList(v) => crate::rule::list_names(v),
+        Rendered::RuleDetail(v) => vec![v.id.to_owned()],
+        Rendered::RuleExplain(v) => crate::rule::explain_names(v),
         Rendered::Hinted(inner, _) | Rendered::WithValidation(inner, _) => {
             return names(inner, out);
         }
@@ -509,6 +521,9 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Purged(p) => json!({ "purge": p }),
         Rendered::ConfigView(v) => crate::config::view_json(v),
         Rendered::ConfigValidated(v) => json!(v),
+        Rendered::RuleList(v) => crate::rule::list_json(v),
+        Rendered::RuleDetail(v) => json!({ "rule": v }),
+        Rendered::RuleExplain(v) => json!({ "explain": v }),
         Rendered::WithValidation(inner, items) => {
             let mut doc = json_document(inner);
             if let Some(map) = doc.as_object_mut() {
@@ -545,6 +560,7 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::Evaluations(v, _) => v.iter().try_for_each(|e| json_line(out, e)),
             Rendered::Doctor(d) => crate::doctor::jsonl(d, out),
             Rendered::Clean(c) => crate::clean::jsonl(c, out),
+            Rendered::RuleList(v) => crate::rule::list_jsonl(v, out),
             Rendered::Held(h) => {
                 for i in &h.held {
                     json_line(out, i)?;

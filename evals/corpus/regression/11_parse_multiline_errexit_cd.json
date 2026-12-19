@@ -1,0 +1,92 @@
+{
+  "schema_version": 2,
+  "id": "reg-11-parse-multiline-errexit-cd",
+  "title": "`parse.multiline-errexit-cd`: captured when on (default), skipped when `false`",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "codex",
+    "evidence_kind": "parse-rule",
+    "summary": "Real multi-line `set -euo pipefail\\ncd <repo>\\ngit checkout -b ...` script now controlled by `[recognize.parse] multiline-errexit-cd`."
+  },
+  "capabilities": [
+    "CAP-PARSE-MULTILINE-ERREXIT-CD"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off"
+  },
+  "world": {
+    "repo_name": "acme/agent-plugins",
+    "remote_url": "https://github.com/acme/agent-plugins.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-multiline-cd-enabled",
+      "kind": "shell",
+      "command": "set -euo pipefail\ncd {{REPO}}\ngit checkout -b feat/multiline-on",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/multiline-on"
+        }
+      ],
+      "verifies": [
+        "CAP-PARSE-MULTILINE-ERREXIT-CD"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-checkout-b"
+        ],
+        "objects_added": [
+          {
+            "type": "branch",
+            "rule": "git-checkout-b",
+            "match": "refs/heads/feat/multiline-on"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s3-multiline-cd-disabled",
+      "kind": "shell",
+      "config_override": {
+        "guard_mode": "off",
+        "recognize_parse": {
+          "multiline-errexit-cd": false
+        }
+      },
+      "command": "set -euo pipefail\ncd {{REPO}}\ngit checkout -b feat/multiline-off",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/multiline-off"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "zero_new_objects": true
+      }
+    }
+  ],
+  "level2_handoff": false
+}

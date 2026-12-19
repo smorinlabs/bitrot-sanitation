@@ -4,7 +4,7 @@
 
 Single Rust binary · Bundled SQLite · Zero `unsafe` · Works with **Claude Code**, **Codex**, **Muse**, **OpenCode**, and **Antigravity**
 
-[Why](#why-brot) · [See It Work](#see-it-work) · [Features](#what-brot-tracks-and-cleans) · [Setup Modes](#choose-your-setup) · [Install](#installation) · [Usage](#common-usage) · [Safety](#why-you-can-trust-it) · [Config](#configuration) · [Docs](#documentation)
+[Why](#why-brot) · [Hooks vs. Skill](#how-hooks-and-the-skill-work-together) · [See It Work](#see-it-work) · [Features](#what-brot-tracks-and-cleans) · [Setup Modes](#choose-your-setup) · [Install](#installation) · [Usage](#common-usage) · [Safety](#why-you-can-trust-it) · [Config](#configuration) · [Docs](#documentation)
 
 ---
 
@@ -29,17 +29,42 @@ Coding Agents (Hooks · Skill · Manual CLI)
 
 ---
 
+## How Hooks and the Skill Work Together
+
+`brot` splits agent integration into two deliberate layers—**deterministic hooks** (background plumbing) and the **`brot` Agent Skill** (agent judgment)—so you can install both together or use either one alone.
+
+### What the hooks do (and why they exist)
+
+Hooks (`brot hook <harness> <event>` across Claude Code, Codex, Muse, OpenCode, and Antigravity) are thin, deterministic, zero-token callbacks wired into your harness. Their purpose is to handle the mechanical tracking, continuity, and guardrails that agents forget under context pressure:
+
+1. **Auto-capture (`capture.*` / `C101`–`C401`):** Watch completed tool calls (`PostToolUse` / `tool.execute.after`) and automatically register newly created git worktrees, local branches, pull requests, and out-of-repo files (plus opt-in remote branches, clones, and shell-created files) in SQLite as `needs_validation`—normalized by `[recognize.parse]` (`P101`–`P104`).
+2. **Pre-tool auto-guard (`guard.*` / `G101`–`G304`, opt-in):** Inspect destructive shell commands *before* they execute (`PreToolUse` / `tool.execute.before`) and warn or block when a raw delete (`rm`, `trash`, `find -delete`, `git worktree remove/prune`, `git branch -d/-D`, `git push --delete`, `gh pr close`, `gh pr merge --delete-branch`, `gh api -X DELETE`, or any path under `[deny]`) targets a tracked object or protected path. Every rule is individually configurable like a linter (`block`, `warn`, or `ignore`), and `[guard] enabled = false` turns off **all** guards in one line.
+3. **Session & compaction continuity:** Maintain session lifecycle, `/clear` continuations, and subagent ownership; remind agents on `SessionStart` when blockers clear and on `PostCompact` after compaction so owned artifacts survive crashes and context resets.
+
+**What hooks intentionally do *not* do:** Hooks never delete anything, never call the network on tool paths, always fail open (`exit 0`, empty stderr, `<100 ms` budget), and never guess at dynamic shell expansions (`$WT`, loops), custom wrapper scripts, cloud-resource lifecycles, or fields a given harness does not emit.
+
+### What the `brot` skill does (and why it exists)
+
+The companion Agent Skill ([`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill)) teaches your coding agent the **judgment and safe-cleanup workflow** that static hooks cannot perform:
+
+1. **Fills hook blind spots:** Explicitly registers cloud resources (with print-only delete commands), scratch directories, custom objects, scripted/dynamic creations, and anything a harness's hook payload omits (such as Antigravity command stdout for PRs or Codex/Muse/OpenCode file writes).
+2. **Validates & attaches blockers:** Reviews hook-captured `needs_validation` objects and records machine-checked (`pr-merged-or-closed`, `branch-merged`, `path-absent`, `object-cleaned`, `cloud-gone`) or agent-checked (`--text`) blockers before cleanup.
+3. **Enforces safe cleanup & policy discipline:** Follows the iron law (*never raw-delete tracked items—even when `[guard]` is off*), checks `[clean] policy` and `brot object clean --dry-run` first, respects hard stops / deny lists / `ignored, deleted` warnings / approval gates, reports honest `brot object restore` commands, adopts orphans only with user agreement, and writes the structured end-of-session report.
+4. **Works even without hooks:** Detects when hooks are disabled or not firing (`brot doctor`) and continues registering and cleaning everything explicitly through the CLI.
+
+---
+
 ## See It Work
 
 ### 1. Guardrails & Context Survival Inside Agent Sessions
 
-With hooks enabled, set `[guard] mode` to `warn` or `block` to intercept raw deletes targeting tracked objects or protected paths.
+With hooks enabled, set `[guard] mode` to `warn` or `block` (and optionally tune individual rules under `[guard.rules]`—or disable all guards with `[guard] enabled = false`) to intercept raw deletes targeting tracked objects or protected paths.
 
 At session start or resume, `brot` reports newly cleared blockers and open agent blockers. If there are none, the agent gets no reminder. Run `brot object list` to see outstanding objects. On agents that support `post-compact`, the reminder after compaction includes those objects and their blockers.
 
 ```text
 # Pre-tool guard catches an agent running `rm -rf` or `git worktree remove` directly:
-brot pre-tool guard (blocked): raw delete targets tracked object obj_1 (worktree /work/app-fix). Use 'brot object clean obj_1' instead.
+brot pre-tool guard (blocked): raw delete targets tracked object obj_1 (worktree /work/app-fix). Use 'brot object clean obj_1' instead (or '--dry-run' first to inspect blockers and safety checks). [rules: G101 (guard.git-worktree-remove)]
 
 # Post-compaction hook reminds the agent what it still owns after /compact:
 brot: tracked objects and blockers after compaction (details: brot object list; brot blocker list --mine)
@@ -95,12 +120,12 @@ obj_1 restored to /work/app-fix
 
 | Object type | Auto-captured by hooks | Pre-clean checks | Delete modes (`--mode` / config) | Restore / behavior |
 |---|---|---|---|---|
-| `file`, `directory` | New files created outside any git repo (where reported by the harness, minus exclusions) | Sanity pass, symlink-escape check, deny list | `quarantine` *(default, 14d retention)*, `trash` *(macOS)*, `hard` | `brot object restore <id>` (quarantine) |
-| `worktree` | `git worktree add` | Uncommitted/untracked files, commits reachable from a remote | `archive` *(default, 14d retention; stale entry falls back to `backup-ref`)*, `backup-ref`, `hard` | `brot object restore <id>` (`archive` restores HEAD, patches, and non-ignored untracked files; `backup-ref` restores HEAD/private refs from `refs/brot/backup/<id>/<k>`) |
-| `branch` *(local)* | `git branch`, `git checkout -b`, `git switch -c` | Merged into base or reachable from a remote | `backup-ref` *(default, 14d retention)*, `hard` | `brot object restore <id>` (restores from `refs/brot/backup/<id>/<k>`; managed by `brot quarantine list`/`purge`) |
-| `branch` *(remote)* | Explicit registration | Default-branch hard stop (`BROT504:default-branch`), remote URL check, repo completeness (`backup-ref`), GitHub PR state via `gh` (`BROT504:pr-open` / `BROT504:pr-closed-unmerged` / `BROT504:unmerged`; auto-passes when already absent or merged PR matches exact remote SHA) | `backup-ref` *(GitHub default, 14d retention)*, `print` *(non-GitHub default)*, `hard` | Fetches exact remote SHA into `refs/brot/backup/<id>/<k>`, deletes via `--force-with-lease=refs/heads/<name>:<sha>`, and restores via `brot object restore <id>` (`print` mode prints the leased command and runs nothing) |
-| `pr` | `gh pr create` | Live PR state via `gh` (`BROT504:pr-open` if still open) | `close` *(default)* | Marks merged/closed PRs cleaned; open PRs require `--override BROT504:pr-open` and preserve the remote head branch (`preserved_branch`) |
-| `cloud` | Explicit registration | Optional human-supplied `--check-command` | Print-only | Prints stored `--delete-command`; never executes it |
+| `file`, `directory` | New files created outside any git repo (`C301`, where reported by the harness, minus exclusions; opt-in shell redirects `C302` and `git clone` `C107`) | Sanity pass, symlink-escape check, deny list | `quarantine` *(default, 14d retention)*, `trash` *(macOS)*, `hard` | `brot object restore <id>` (quarantine) |
+| `worktree` | `git worktree add` (`C101`) | Uncommitted/untracked files, commits reachable from a remote | `archive` *(default, 14d retention; stale entry falls back to `backup-ref`)*, `backup-ref`, `hard` | `brot object restore <id>` (`archive` restores HEAD, patches, and non-ignored untracked files; `backup-ref` restores HEAD/private refs from `refs/brot/backup/<id>/<k>`) |
+| `branch` *(local)* | `git branch` (`C103`), `git checkout -b` (`C104`), `git switch -c` (`C105`), `git worktree add -b` (`C102`) | Merged into base or reachable from a remote | `backup-ref` *(default, 14d retention)*, `hard` | `brot object restore <id>` (restores from `refs/brot/backup/<id>/<k>`; managed by `brot quarantine list`/`purge`) |
+| `branch` *(remote)* | Opt-in `git push` (`C106`) or explicit registration | Default-branch hard stop (`BROT504:default-branch`), remote URL check, repo completeness (`backup-ref`), GitHub PR state via `gh` (`BROT504:pr-open` / `BROT504:pr-closed-unmerged` / `BROT504:unmerged`; auto-passes when already absent or merged PR matches exact remote SHA) | `backup-ref` *(GitHub default, 14d retention)*, `print` *(non-GitHub default)*, `hard` | Fetches exact remote SHA into `refs/brot/backup/<id>/<k>`, deletes via `--force-with-lease=refs/heads/<name>:<sha>`, and restores via `brot object restore <id>` (`print` mode prints the leased command and runs nothing) |
+| `pr` | `gh pr create` (`C201`, where harness emits stdout) | Live PR state via `gh` (`BROT504:pr-open` if still open) | `close` *(default)* | Marks merged/closed PRs cleaned; open PRs require `--override BROT504:pr-open` and preserve the remote head branch (`preserved_branch`) |
+| `cloud` | Passive hint only (`C401`); explicit registration | Optional human-supplied `--check-command` | Print-only | Prints stored `--delete-command`; never executes it |
 | `custom` | Explicit (`--subtype`) | Blockers & status | Track-only | Marked cleaned via `brot object mark-cleaned <id>` |
 
 - **Machine-checked and agent blockers:** Attach checked blockers (`pr-merged-or-closed`, `branch-merged`, `path-absent`, `object-cleaned`, `cloud-gone`) that `brot` evaluates itself, or free-text agent blockers (`--text`) that agents resolve explicitly. Nothing cleans while any blocker is open.
@@ -259,6 +284,18 @@ Only then record the cleanup in the same shell. This example has no `--check-com
 brot object mark-cleaned "$cloud_id"
 ```
 
+### Inspect & Explain Hook Rules (`brot rule`)
+
+Every deterministic hook rule lives in a central registry (`26` built-in rules) with both a **Ruff-style fixed code** (`C101`–`C401` capture, `G101`–`G304` guard, `P101`–`P104` parse) and a descriptive name (`guard.git-push-delete` / `git-push-delete`). You can reference any rule interchangeably by fixed code or name in both CLI commands and `brot_config.toml`—and `brot rule` never opens or creates SQLite:
+
+```sh
+brot rule list                                  # every rule with code, family, default, effective state
+brot rule list --family guard --show-origin     # filter by family, harness, or state
+brot rule view G104                             # full description, matching criteria, examples & config
+brot rule view guard.git-push-delete            # same rule by full ID (or short key: git-push-delete)
+brot rule explain "git push origin --delete x"  # preview capture & guard matches under active config
+```
+
 ### Health, Discovery, Orphans & Database Maintenance
 
 ```sh
@@ -310,7 +347,26 @@ remote-branch = "backup-ref"      # backup-ref (GitHub default) | print (non-Git
 pr = "close"                      # close (keeps remote head branch)
 
 [guard]
+enabled = true                    # set false to turn off ALL guards in one line
 mode = "block"                    # off (default) | warn | block
+
+[guard.rules]
+# Configure individual guard rules by short name or fixed code (block | warn | ignore):
+git-push-delete = "warn"          # same as G104 = "warn"
+G202 = "warn"                     # opt-in guard for `gh pr merge --delete-branch`
+G302 = "ignore"                   # silence `trash` / `mv ... ~/.Trash` guard
+
+[recognize]
+enabled = true                    # set false to turn off all auto-capture rules
+
+[recognize.rules]
+# Configure individual capture rules by short name or fixed code (on | hint | off):
+C106 = "on"                       # opt-in capture for `git push` remote branches
+git-clone = "on"                  # same as C107 = "on"
+
+[recognize.parse]
+# Shell command normalizers used during capture (true | false):
+P102 = true                       # unwrap `bash -lc '...'` / `sh -c '...'`
 ```
 
 Inspect the effective merged settings and verify layer rules anytime:
@@ -337,6 +393,7 @@ brot config validate
 - **[`docs/hook-contract.md`](docs/hook-contract.md)** — Wire protocol, stdout envelopes, guarantees, and `brot doctor` hook detection rules
 - **[`docs/design.md`](docs/design.md)** — Architecture, SQLite schema, safe-delete pipeline, and configuration rules
 - **[`docs/requirements.md`](docs/requirements.md)** — Functional requirements and decision log
+- **[`evals/README.md`](evals/README.md)** — Level 1 deterministic hook evaluation corpus, capability matrix, and multi-harness simulation suite
 - **[`smorinlabs/bitrot-sanitation-skill`](https://github.com/smorinlabs/bitrot-sanitation-skill)** — Companion 5-harness plugin bundle and `brot` skill
 
 ## Development

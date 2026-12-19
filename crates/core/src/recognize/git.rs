@@ -32,7 +32,12 @@ const GLOBAL_FLAGS: &[&str] = &[
 ];
 
 /// Candidates from `git <args>`, run in `cwd`.
-pub(super) fn recognize(args: &[String], cwd: Option<&Path>) -> Vec<Candidate> {
+pub(super) fn recognize(
+    args: &[String],
+    cwd: Option<&Path>,
+    enable_push_remote: bool,
+    enable_clone: bool,
+) -> Vec<Candidate> {
     let mut dir = cwd.map(Path::to_path_buf);
     let mut i = 0;
     while let Some(a) = args.get(i) {
@@ -72,6 +77,8 @@ pub(super) fn recognize(args: &[String], cwd: Option<&Path>) -> Vec<Candidate> {
         Some("branch") => branch(rest, dir.as_deref()),
         Some("checkout") => checkout(rest, dir.as_deref()),
         Some("switch") => switch(rest, dir.as_deref()),
+        Some("push") if enable_push_remote => push_remote(rest, dir.as_deref()),
+        Some("clone") if enable_clone => clone_dir(rest, dir.as_deref()),
         _ => Vec::new(),
     }
 }
@@ -301,4 +308,192 @@ fn switch(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
         .and_then(|n| branch_candidate(n, dir, Rule::GitSwitchC))
         .into_iter()
         .collect()
+}
+
+/// Opt-in `capture.git-push-remote-branch`: `git push [-u] <remote> <branch|src:dst>`.
+fn push_remote(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
+    let Some(dir) = dir else {
+        return Vec::new();
+    };
+    const FLAGS: &[&str] = &[
+        "-u",
+        "--set-upstream",
+        "-f",
+        "--force",
+        "--force-with-lease",
+        "--force-if-includes",
+        "--no-verify",
+        "-q",
+        "--quiet",
+        "-v",
+        "--verbose",
+        "--progress",
+        "--no-progress",
+        "--porcelain",
+        "--atomic",
+        "--no-atomic",
+    ];
+    let mut positional: Vec<&str> = Vec::new();
+    let mut options = true;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        let a = a.as_str();
+        if !options || !a.starts_with('-') {
+            positional.push(a);
+            i += 1;
+        } else if a == "--" {
+            options = false;
+            i += 1;
+        } else if matches!(
+            a,
+            "-d" | "--delete" | "-n" | "--dry-run" | "--tags" | "--all" | "--mirror"
+        ) {
+            return Vec::new();
+        } else if a == "-o" || a == "--push-option" || a == "--repo" {
+            if args.get(i + 1).is_none() {
+                return Vec::new();
+            }
+            i += 2;
+        } else if FLAGS.contains(&a)
+            || a.starts_with("--force-with-lease=")
+            || a.starts_with("--push-option=")
+            || a.starts_with("--recurse-submodules=")
+        {
+            i += 1;
+        } else {
+            return Vec::new();
+        }
+    }
+    if positional.len() < 2 {
+        return Vec::new();
+    }
+    let remote = positional[0];
+    if remote.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for spec in &positional[1..] {
+        let spec = spec.strip_prefix('+').unwrap_or(spec);
+        // Deletion refspec `:branch` is not a creation.
+        if spec.is_empty() || spec.starts_with(':') {
+            continue;
+        }
+        let (explicit_dst, target) = match spec.split_once(':') {
+            Some((_, dst)) if !dst.is_empty() => (true, dst),
+            Some(_) => continue,
+            None => (false, spec),
+        };
+        if target == "HEAD" {
+            continue;
+        }
+        let full = if target.starts_with("refs/heads/") {
+            target.to_owned()
+        } else if target.starts_with("refs/") {
+            continue;
+        } else if explicit_dst {
+            full_ref(target)
+        } else {
+            // Keep unqualified refspecs bare so `filter_candidates` can verify
+            // that `refs/heads/<name>` actually exists locally (avoiding tag-only pushes).
+            target.to_owned()
+        };
+        let mut raw = RawLocator::with_cwd(full, Some(dir.to_path_buf()));
+        raw.remote = Some(remote.to_owned());
+        out.push(Candidate {
+            type_key: "branch",
+            raw,
+            rule: Rule::GitPushRemoteBranch,
+        });
+    }
+    out
+}
+
+/// Opt-in `capture.git-clone`: `git clone [flags] <url> [<directory>]`.
+fn clone_dir(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
+    const FLAGS_NO_VAL: &[&str] = &[
+        "-q",
+        "--quiet",
+        "-v",
+        "--verbose",
+        "--progress",
+        "--no-checkout",
+        "-n",
+        "--single-branch",
+        "--no-single-branch",
+        "--no-tags",
+        "--recurse-submodules",
+        "--recursive",
+        "--shallow-submodules",
+        "--dissociate",
+    ];
+    const FLAGS_WITH_VAL: &[&str] = &[
+        "-o",
+        "--origin",
+        "-b",
+        "--branch",
+        "--depth",
+        "--shallow-since",
+        "--shallow-exclude",
+        "--filter",
+        "-c",
+        "--config",
+        "-j",
+        "--jobs",
+        "--reference",
+        "--reference-if-able",
+        "--template",
+    ];
+    let mut positional: Vec<&str> = Vec::new();
+    let mut options = true;
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        let a = a.as_str();
+        if !options || !a.starts_with('-') {
+            positional.push(a);
+            i += 1;
+        } else if a == "--" {
+            options = false;
+            i += 1;
+        } else if matches!(a, "--bare" | "--mirror") {
+            return Vec::new();
+        } else if FLAGS_WITH_VAL.contains(&a) {
+            if args.get(i + 1).is_none() {
+                return Vec::new();
+            }
+            i += 2;
+        } else if FLAGS_NO_VAL.contains(&a)
+            || a.starts_with("--depth=")
+            || a.starts_with("--branch=")
+            || a.starts_with("--origin=")
+            || a.starts_with("--filter=")
+            || a.starts_with("--config=")
+            || a.starts_with("--jobs=")
+        {
+            i += 1;
+        } else {
+            return Vec::new();
+        }
+    }
+    let target = match positional.as_slice() {
+        [_, dest] if !dest.is_empty() => (*dest).to_owned(),
+        [url] => {
+            let trimmed = url.trim_end_matches('/');
+            let stripped = trimmed.strip_suffix("/.git").unwrap_or(trimmed);
+            let tail = stripped.rsplit(['/', ':']).next().unwrap_or("");
+            let leaf = tail.strip_suffix(".git").unwrap_or(tail);
+            if leaf.is_empty() || leaf == "." || leaf == ".." {
+                return Vec::new();
+            }
+            leaf.to_owned()
+        }
+        _ => return Vec::new(),
+    };
+    if under(dir, &target).is_none() {
+        return Vec::new();
+    }
+    vec![Candidate {
+        type_key: "directory",
+        raw: RawLocator::with_cwd(target, dir.map(Path::to_path_buf)),
+        rule: Rule::GitClone,
+    }]
 }

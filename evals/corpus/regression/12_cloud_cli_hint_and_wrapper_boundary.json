@@ -1,0 +1,83 @@
+{
+  "schema_version": 2,
+  "id": "reg-12-cloud-cli-hint-and-wrapper-boundary",
+  "title": "`capture.cloud-cli` passive hint (never auto-registers) and opaque custom wrapper boundary",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "claude-code",
+    "evidence_kind": "expected-skill-handoff",
+    "summary": "Configured `[recognize.cloud]` matches emit passive hints (zero SQLite auto-registrations); custom wrapper scripts fall through to the skill."
+  },
+  "capabilities": [
+    "CAP-CAPTURE-CLOUD-CLI",
+    "CAP-BOUNDARY-DYNAMIC-VARS-AND-LOOPS"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "block",
+    "recognize_cloud": [
+      {
+        "pattern": [
+          "gh",
+          "repo",
+          "create"
+        ],
+        "type": "github-repo"
+      }
+    ]
+  },
+  "world": {
+    "repo_name": "acme/worker-edge",
+    "remote_url": "https://github.com/acme/worker-edge.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-cloud-create-hint",
+      "kind": "shell",
+      "command": "gh repo create acme/worker-edge --private --description 'Edge worker'",
+      "cwd": "{{REPO}}",
+      "verifies": [
+        "CAP-CAPTURE-CLOUD-CLI"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [],
+        "layer_a_cloud_types": [
+          "github-repo"
+        ],
+        "zero_new_objects": true
+      }
+    },
+    {
+      "id": "s3-wrapper-script-boundary",
+      "kind": "shell",
+      "command": "wt-helper --name explore-cache",
+      "cwd": "{{REPO}}",
+      "verifies": [
+        "CAP-BOUNDARY-DYNAMIC-VARS-AND-LOOPS"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [],
+        "zero_new_objects": true
+      }
+    }
+  ],
+  "level2_handoff": true,
+  "level2_note": "Cloud CLI resources and custom wrapper scripts are handled by the brot skill."
+}

@@ -8,7 +8,8 @@ expression: value
     "post-compact-context",
     "cleanup-policy",
     "soft-delete-modes",
-    "pre-tool-guard"
+    "pre-tool-guard",
+    "rule-registry"
   ],
   "commit": "abc1234",
   "schema_version": 9,

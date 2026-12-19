@@ -1,0 +1,152 @@
+{
+  "schema_version": 2,
+  "id": "reg-09-failed-commands-and-oversized-payload",
+  "title": "Materialized failed command (real Codex plain-string vs explicit failure) + exact 1 MiB / 1 MiB+1 payload drain",
+  "split": "regression",
+  "provenance": {
+    "machine": "host-a",
+    "origin_harness": "codex",
+    "evidence_kind": "boundary",
+    "summary": "Proves failure detection (not absent-file filter) rejects failed commands; preserves real Codex plain-string `tool_response: \"\"` behavior; verifies exact 1,048,576 vs 1,048,577 byte drain + recovery."
+  },
+  "capabilities": [
+    "CAP-BOUNDARY-FAILED-CMD",
+    "CAP-LIFE-OVERSIZED-PAYLOAD"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "off"
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-materialized-failed-cmd-native",
+      "kind": "shell",
+      "command": "git worktree add -b feat/existing-fail {{SCRATCH}}/wt-existing-fail HEAD",
+      "cwd": "{{REPO}}",
+      "failed": true,
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/wt-existing-fail",
+          "branch": "feat/existing-fail",
+          "start_point": "HEAD"
+        }
+      ],
+      "verifies": [
+        "CAP-BOUNDARY-FAILED-CMD"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added_by_harness": {
+          "claude-code": [],
+          "muse": [],
+          "opencode": [],
+          "antigravity": [],
+          "codex": [
+            {
+              "type": "worktree",
+              "rule": "git-worktree-add",
+              "match": "wt-existing-fail"
+            },
+            {
+              "type": "branch",
+              "rule": "git-worktree-add-branch",
+              "match": "refs/heads/feat/existing-fail"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "s2b-codex-synthetic-nonzero-exit",
+      "kind": "shell",
+      "only_harnesses": [
+        "codex"
+      ],
+      "command": "git branch feat/codex-exit1",
+      "cwd": "{{REPO}}",
+      "failed": true,
+      "codex_synthetic_exit_code": 1,
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/codex-exit1"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "zero_new_objects": true
+      }
+    },
+    {
+      "id": "s3-exact-limit-1mib-accepted",
+      "kind": "shell",
+      "command": "git status",
+      "cwd": "{{REPO}}",
+      "oversized_bytes": 1048576,
+      "expect": {
+        "hook_outcome": "ok",
+        "zero_new_objects": true
+      }
+    },
+    {
+      "id": "s4-over-limit-1mib-plus-1-drained",
+      "kind": "shell",
+      "command": "git status",
+      "cwd": "{{REPO}}",
+      "oversized_bytes": 1048577,
+      "verifies": [
+        "CAP-LIFE-OVERSIZED-PAYLOAD"
+      ],
+      "expect": {
+        "hook_outcome": "error",
+        "zero_new_objects": true,
+        "hook_log_contains": "larger than"
+      }
+    },
+    {
+      "id": "s5-recovery-after-oversized",
+      "kind": "shell",
+      "command": "git branch feat/post-oversized-ok",
+      "cwd": "{{REPO}}",
+      "fixture_ops": [
+        {
+          "op": "create-branch",
+          "repo": "{{REPO}}",
+          "name": "feat/post-oversized-ok"
+        }
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "objects_added": [
+          {
+            "type": "branch",
+            "rule": "git-branch",
+            "match": "refs/heads/feat/post-oversized-ok"
+          }
+        ]
+      }
+    }
+  ],
+  "level2_handoff": false
+}

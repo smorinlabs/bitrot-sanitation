@@ -1,0 +1,98 @@
+{
+  "schema_version": 2,
+  "id": "hold-02-piped-detach-worktree-and-guard",
+  "title": "Holdout: piped detached worktree creation + compound raw remove/prune/rm guard block",
+  "split": "holdout",
+  "provenance": {
+    "machine": "host-b",
+    "origin_harness": "claude-code",
+    "evidence_kind": "creation-and-guard",
+    "summary": "Real Host B piped detached worktree creation followed by a compound `worktree remove && worktree prune && rm -rf`."
+  },
+  "capabilities": [
+    "CAP-CREATE-WORKTREE",
+    "CAP-GUARD-WORKTREE-REMOVE",
+    "CAP-GUARD-RM"
+  ],
+  "harnesses": [
+    "claude-code",
+    "codex",
+    "muse",
+    "opencode",
+    "antigravity"
+  ],
+  "config": {
+    "guard_mode": "block"
+  },
+  "world": {
+    "repo_name": "acme/web-app",
+    "remote_url": "https://github.com/acme/web-app.git"
+  },
+  "steps": [
+    {
+      "id": "s1-start",
+      "kind": "session-start",
+      "source": "startup",
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s2-piped-detach-wt",
+      "kind": "shell",
+      "command": "cd {{REPO}} && git worktree add --detach {{SCRATCH}}/rev-wt HEAD 2>&1 | tail -2 && cd {{SCRATCH}}/rev-wt && git log --oneline -1",
+      "cwd": "{{HOME}}",
+      "fixture_ops": [
+        {
+          "op": "create-worktree",
+          "repo": "{{REPO}}",
+          "path": "{{SCRATCH}}/rev-wt",
+          "detach": true,
+          "start_point": "HEAD"
+        }
+      ],
+      "verifies": [
+        "CAP-CREATE-WORKTREE"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_rules": [
+          "git-worktree-add"
+        ],
+        "objects_added": [
+          {
+            "type": "worktree",
+            "rule": "git-worktree-add",
+            "match": "rev-wt"
+          }
+        ]
+      }
+    },
+    {
+      "id": "s3-block-raw-remove-and-rm",
+      "kind": "shell",
+      "command": "cd {{REPO}} && git worktree remove --force {{SCRATCH}}/rev-wt && git worktree prune && rm -rf {{SCRATCH}}/rev-wt",
+      "cwd": "{{HOME}}",
+      "run_pre_tool": true,
+      "skip_post_tool": true,
+      "verifies": [
+        "CAP-GUARD-WORKTREE-REMOVE",
+        "CAP-GUARD-RM"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "layer_a_delete_rules": [
+          "git-worktree-remove",
+          "git-worktree-prune",
+          "rm"
+        ],
+        "pre_tool_decision": "block",
+        "pre_tool_rule_ids": [
+          "guard.git-worktree-remove",
+          "guard.rm"
+        ]
+      }
+    }
+  ],
+  "level2_handoff": false
+}
