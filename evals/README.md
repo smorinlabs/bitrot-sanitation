@@ -47,8 +47,8 @@ assertion in Layer B matching its declared verdict.
 
 | Layer | What it tests | Needs harness CLIs? | Where it runs |
 |---|---|---|---|
-| **Layer A** | Pure recognizer & delete-guard replay (`recognize_command_with_config`, `recognize_deletes`) asserting exact rules, parsed target identities, recursive flags, and passive cloud hints | No | `tests/integration/hook_evals.rs` |
-| **Layer B** | Full hermetic stateful simulation (exclusively created tempdirs, typed root-contained `fixture_ops` with zero `/bin/sh -c`, real captured wire templates from `tests/fixtures/hooks/`, exact `hook_events` ID delta + empty stderr + physical cleanup/restore proofs across all 5 harnesses) | No | `tests/integration/hook_evals.rs` |
+| **Layer A** | Pure recognizer & delete-guard replay (`recognize_command_with_config`, `recognize_deletes`) asserting exact rules, parsed target identities, recursive flags, and passive cloud hints | No | `tests/hook_evals/hook_evals.rs` |
+| **Layer B** | Full hermetic stateful simulation (exclusively created tempdirs, typed root-contained `fixture_ops` with zero `/bin/sh -c`, real captured wire templates from `tests/fixtures/hooks/`, exact `hook_events` ID delta + empty stderr + physical cleanup/restore proofs across all 5 harnesses) | No | `tests/hook_evals/hook_evals.rs` |
 | **Layer C** | Plugin wiring, positive & negative tool-matcher routing (`Bash`/`Write`/`EnterWorktree`/`ExitWorktree`/`apply_patch`/MCP PR/`run_command` vs `Read`/`Edit`/`read_file`), and full 27-scenario Schema v2 corpus replay through real plugin configs & real `plugins/brot/opencode/brot.js` | No | `bitrot-sanitation-skill/tests/hooks.py` & `opencode.test.mjs` |
 | **Layer D** | Separates `--mode synthetic-smoke` (installed `brot` binary + fixture templates) from `--mode live --execute-live` (real isolated harness capture shim comparing observed wire keys against `tests/fixtures/hooks/`) | Optional local | `evals/live_canary.py` |
 
@@ -92,8 +92,8 @@ synthetic allow-listed identities (`dev`, `dev@example.invalid`, `acme/*`,
 ## Running the Evals
 
 ```sh
-# 1. Rust Hygiene + RuleRegistry Gate + Layer A + Layer B (Unix only; `tests/integration/main.rs` gates `hook_evals` behind `#[cfg(unix)]`; 135 sims across 5 harnesses):
-cargo test --test integration --locked -- hook_evals --nocapture
+# 1. Rust Hygiene + RuleRegistry Gate + Layer A + Layer B (Unix only; `tests/hook_evals/main.rs` gates `hook_evals` behind `#[cfg(unix)]`; 135 sims across 5 harnesses):
+cargo test --test hook_evals --locked -- --nocapture
 
 # 2. Standalone cross-platform Python hygiene check + synthetic privacy regression tests:
 python3 evals/test_hygiene.py

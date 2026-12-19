@@ -16,8 +16,17 @@ lint:
 typecheck:
     cargo check --workspace --all-targets --locked
 
+[positional-arguments]
 test *options:
-    cargo nextest run --workspace --locked {{options}}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "$(uname -s)" = "Darwin" ] && [ "$(command -v git 2>/dev/null || true)" = "/usr/bin/git" ]; then
+        real_git=$(xcrun -f git 2>/dev/null || true)
+        if [ -n "$real_git" ] && [ "$real_git" != "/usr/bin/git" ]; then
+            export PATH="$(dirname "$real_git"):$PATH"
+        fi
+    fi
+    cargo nextest run --workspace --locked "$@"
     cargo test --workspace --doc --locked
 
 test-slow:
@@ -62,6 +71,12 @@ test-ci shard="":
     #!/usr/bin/env bash
     set -euo pipefail
     command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1 || { echo "Missing prerequisite: cargo-nextest 0.9.146 (cargo install cargo-nextest --locked)" >&2; exit 1; }
+    if [ "$(uname -s)" = "Darwin" ] && [ "$(command -v git 2>/dev/null || true)" = "/usr/bin/git" ]; then
+        real_git=$(xcrun -f git 2>/dev/null || true)
+        if [ -n "$real_git" ] && [ "$real_git" != "/usr/bin/git" ]; then
+            export PATH="$(dirname "$real_git"):$PATH"
+        fi
+    fi
     shard="{{shard}}"
     case "$(uname -s)" in
         Linux)
@@ -69,7 +84,7 @@ test-ci shard="":
                 cargo nextest run --workspace --locked --profile ci --run-ignored all --no-tests=fail --test p05 \
                     -E 'not test(/(^|::)live::/)'
             elif [ "$shard" = "integration" ]; then
-                cargo nextest run --workspace --locked --profile ci --no-tests=fail --lib --bins --test integration
+                cargo nextest run --workspace --locked --profile ci --no-tests=fail --lib --bins --test integration --test hook_evals
                 cargo test --workspace --doc --locked
             elif [ -z "$shard" ]; then
                 cargo nextest run --workspace --locked --profile ci --run-ignored all --no-tests=fail \
@@ -82,17 +97,21 @@ test-ci shard="":
             ;;
         Darwin)
             if [ "$shard" = "integration" ]; then
-                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --test integration
+                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --test integration --test hook_evals \
+                    -E 'not binary(=hook_evals) | not test(/^hook_evals::eval_layer_b_[a-d]/)'
                 cargo test --workspace --doc --locked
             elif [ "$shard" = "p05" ]; then
                 cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --test p05
             elif [ "$shard" = "unit" ]; then
-                cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --lib --bins
+                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --lib --bins --test hook_evals \
+                    -E 'not binary(=hook_evals) | test(/^hook_evals::eval_layer_b_[a-d]/)'
             elif [ -z "$shard" ]; then
-                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --test integration
+                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --test integration --test hook_evals \
+                    -E 'not binary(=hook_evals) | not test(/^hook_evals::eval_layer_b_[a-d]/)'
                 cargo test --workspace --doc --locked
                 cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --test p05
-                cargo nextest run --workspace --locked --profile ci --test-threads 6 --no-tests=fail --lib --bins
+                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --lib --bins --test hook_evals \
+                    -E 'not binary(=hook_evals) | test(/^hook_evals::eval_layer_b_[a-d]/)'
             else
                 echo "Unknown macOS test shard: $shard (expected integration, p05, or unit)" >&2
                 exit 2
