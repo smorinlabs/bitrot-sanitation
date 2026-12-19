@@ -133,11 +133,39 @@
       "id": "s6-post-compact",
       "kind": "post-compact",
       "only_harnesses": [
-        "claude-code",
         "codex",
         "muse",
         "opencode"
       ],
+      "verifies": [
+        "CAP-LIFE-POST-COMPACT"
+      ],
+      "expect": {
+        "hook_outcome": "ok",
+        "stdout_contains": [
+          "Tracked objects (2):",
+          "worktree",
+          "feat/subagent-fix"
+        ]
+      }
+    },
+    {
+      "id": "s6a-claude-post-compact-noop",
+      "kind": "post-compact",
+      "only_harnesses": [
+        "claude-code"
+      ],
+      "expect": {
+        "hook_outcome": "ok"
+      }
+    },
+    {
+      "id": "s6b-claude-session-start-compact",
+      "kind": "session-start",
+      "only_harnesses": [
+        "claude-code"
+      ],
+      "source": "compact",
       "verifies": [
         "CAP-LIFE-POST-COMPACT"
       ],

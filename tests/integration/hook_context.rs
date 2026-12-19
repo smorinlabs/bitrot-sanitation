@@ -8,6 +8,7 @@
 //! still-open `agent` blockers. An empty context prints nothing.
 #![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use bitrot_sanitation_core::config::RecognizeConfig;
@@ -17,10 +18,10 @@ use bitrot_sanitation_core::fakes::{
     FixedClock,
 };
 use bitrot_sanitation_core::hook::HookEnv;
-use bitrot_sanitation_core::hook::dispatch::{HookRequest, handle};
+use bitrot_sanitation_core::hook::dispatch::{HookReport, HookRequest, handle};
 use bitrot_sanitation_core::hook::output::{HookOutput, render};
 use bitrot_sanitation_core::model::{
-    BlockerId, ConditionKind, Harness, ObjectId, SessionId, Source, format_ts,
+    BlockerId, ConditionKind, Harness, HookOutcome, ObjectId, SessionId, Source, format_ts,
 };
 use bitrot_sanitation_core::ports::{Clock, Ports};
 use bitrot_sanitation_core::service::hook::{HookHandler, HookPorts};
@@ -40,6 +41,7 @@ struct World {
     records: FakeHarnessRecords,
     refresh: FakeRefresh,
     session_start_trigger: bool,
+    trigger_calls: Cell<usize>,
 }
 
 impl World {
@@ -62,6 +64,7 @@ impl World {
             records: FakeHarnessRecords::new(),
             refresh: FakeRefresh::new(),
             session_start_trigger: true,
+            trigger_calls: Cell::new(0),
         }
     }
 
@@ -160,12 +163,15 @@ impl World {
 
     /// Run `brot hook <harness> <event>` with `payload`; the time is the
     /// clock's, so it orders with the service writes above.
-    fn hook(&self, harness: Harness, event: &str, payload: &str) -> HookOutput {
+    fn hook_report(&self, harness: Harness, event: &str, payload: &str) -> HookReport {
         let recognize = |_: Option<&Path>| Ok(RecognizeConfig::default());
         let guard_config = |_: Option<&Path>| Ok(bitrot_sanitation_core::config::Config::default());
         let clean_env = || None;
         let on = self.session_start_trigger;
-        let trigger = move |_: Option<&Path>| on;
+        let trigger = |_: Option<&Path>| {
+            self.trigger_calls.set(self.trigger_calls.get() + 1);
+            on
+        };
         let handler = HookHandler {
             svc: self.svc(),
             ports: HookPorts {
@@ -195,7 +201,11 @@ impl World {
             },
         );
         assert_eq!(report.problem, None);
-        report.output
+        report
+    }
+
+    fn hook(&self, harness: Harness, event: &str, payload: &str) -> HookOutput {
+        self.hook_report(harness, event, payload).output
     }
 
     fn start(&self, id: &str) -> Option<String> {
@@ -206,12 +216,39 @@ impl World {
         }
     }
 
+    /// Run Claude Code's real two-hook compaction sequence: `PostCompact`
+    /// (empty output, `last_fyi_at` untouched) followed by
+    /// `SessionStart(source="compact")` (delivers `PostCompactContext`).
     fn compact(&self, id: &str) -> Option<String> {
-        let payload =
+        let before_fyi = read(&self.store, |r| {
+            r.session_by_harness(Harness::ClaudeCode, id)
+        })
+        .unwrap()
+        .and_then(|s| s.last_fyi_at);
+        let post_compact_payload =
             format!(r#"{{"session_id":"{id}","hook_event_name":"PostCompact","cwd":"/w"}}"#);
-        match self.hook(Harness::ClaudeCode, "post-compact", &payload) {
+        let pc = self.hook_report(Harness::ClaudeCode, "post-compact", &post_compact_payload);
+        assert_eq!(pc.outcome, HookOutcome::Ok);
+        assert_eq!(
+            pc.output,
+            HookOutput::Nothing,
+            "Claude Code PostCompact must emit nothing"
+        );
+        assert_eq!(
+            self.last_fyi(id),
+            before_fyi,
+            "Claude Code PostCompact must not advance last_fyi_at"
+        );
+
+        let start_payload = format!(
+            r#"{{"session_id":"{id}","hook_event_name":"SessionStart","source":"compact","cwd":"/w"}}"#
+        );
+        let ss = self.hook_report(Harness::ClaudeCode, "session-start", &start_payload);
+        assert_eq!(ss.outcome, HookOutcome::Ok);
+        match ss.output {
             HookOutput::PostCompactContext(text) => Some(text),
-            _ => None,
+            HookOutput::Nothing => None,
+            other => panic!("unexpected output for SessionStart(compact): {other:?}"),
         }
     }
 
@@ -223,12 +260,18 @@ impl World {
     }
 
     fn last_fyi(&self, id: &str) -> Option<String> {
-        read(&self.store, |r| {
-            r.session_by_harness(Harness::ClaudeCode, id)
-        })
-        .unwrap()
-        .unwrap()
-        .last_fyi_at
+        self.last_fyi_for(Harness::ClaudeCode, id)
+    }
+
+    fn last_fyi_for(&self, harness: Harness, id: &str) -> Option<String> {
+        read(&self.store, |r| r.session_by_harness(harness, id))
+            .unwrap()
+            .unwrap()
+            .last_fyi_at
+    }
+
+    fn trigger_calls(&self) -> usize {
+        self.trigger_calls.get()
     }
 
     fn refreshes(&self) -> Vec<SessionId> {
@@ -1102,18 +1145,13 @@ fn p21_ts01_post_compact_per_harness_output_snapshots() {
     let text = w.compact("A").unwrap();
     insta::assert_snapshot!("post_compact_context_text", text);
     let mut rendered = serde_json::Map::new();
-    for h in [
-        Harness::ClaudeCode,
-        Harness::Codex,
-        Harness::Muse,
-        Harness::OpenCode,
+    for (h, event) in [
+        (Harness::ClaudeCode, "session-start"),
+        (Harness::Codex, "post-compact"),
+        (Harness::Muse, "post-compact"),
+        (Harness::OpenCode, "post-compact"),
     ] {
-        let out = render(
-            h,
-            "post-compact",
-            &HookOutput::PostCompactContext(text.clone()),
-        )
-        .unwrap();
+        let out = render(h, event, &HookOutput::PostCompactContext(text.clone())).unwrap();
         rendered.insert(h.as_str().to_owned(), serde_json::from_str(&out).unwrap());
     }
     insta::assert_json_snapshot!("post_compact_context_envelopes", rendered);
@@ -1121,12 +1159,40 @@ fn p21_ts01_post_compact_per_harness_output_snapshots() {
 
 #[test]
 fn p21_ts02_post_compact_empty_or_cleaned_scope_emits_nothing_and_stamps_last_event() {
+    // Claude Code: PostCompact stamps last_event_at without advancing last_fyi_at,
+    // and SessionStart(source="compact") stamps both while emitting nothing.
+    {
+        let w = World::new();
+        let pc_payload =
+            r#"{"session_id":"cc-empty","hook_event_name":"PostCompact","trigger":"manual"}"#;
+        let pc = w.hook_report(Harness::ClaudeCode, "post-compact", pc_payload);
+        assert_eq!(pc.outcome, HookOutcome::Ok);
+        assert_eq!(pc.output, HookOutput::Nothing);
+        assert!(w.last_event(Harness::ClaudeCode, "cc-empty").is_some());
+        assert_eq!(
+            w.last_fyi("cc-empty"),
+            None,
+            "Claude Code PostCompact must not stamp last_fyi_at"
+        );
+        assert_eq!(
+            render(Harness::ClaudeCode, "post-compact", &HookOutput::Nothing),
+            None
+        );
+
+        let ss_payload =
+            r#"{"session_id":"cc-empty","hook_event_name":"SessionStart","source":"compact"}"#;
+        let ss = w.hook_report(Harness::ClaudeCode, "session-start", ss_payload);
+        assert_eq!(ss.outcome, HookOutcome::Ok);
+        assert_eq!(ss.output, HookOutput::Nothing);
+        assert!(w.last_event(Harness::ClaudeCode, "cc-empty").is_some());
+        assert!(w.last_fyi("cc-empty").is_some());
+        assert_eq!(
+            render(Harness::ClaudeCode, "session-start", &HookOutput::Nothing),
+            None
+        );
+    }
+
     let cases = [
-        (
-            Harness::ClaudeCode,
-            "cc-empty",
-            r#"{"session_id":"cc-empty","hook_event_name":"PostCompact","trigger":"manual"}"#,
-        ),
         (
             Harness::Codex,
             "cx-empty",
@@ -1154,6 +1220,10 @@ fn p21_ts02_post_compact_empty_or_cleaned_scope_emits_nothing_and_stamps_last_ev
             w.last_event(h, sid).is_some(),
             "{h}: last_event_at must be stamped"
         );
+        assert!(
+            w.last_fyi_for(h, sid).is_some(),
+            "{h}: last_fyi_at must be stamped"
+        );
         assert_eq!(
             render(h, "post-compact", &HookOutput::Nothing),
             None,
@@ -1179,4 +1249,212 @@ fn p21_ts02_post_compact_empty_or_cleaned_scope_emits_nothing_and_stamps_last_ev
     let after = w.last_event(Harness::ClaudeCode, "A");
     assert!(after.is_some());
     assert_ne!(after, before, "last_event_at must advance");
+}
+
+#[test]
+fn p21_claude_code_compaction_sequence_and_other_harnesses() {
+    // Claude Code: PostCompact stamps last_event_at only (empty stdout,
+    // last_fyi_at unchanged, no refresh), then SessionStart(source="compact")
+    // delivers post_compact_fyi via SessionStart envelope, advances last_fyi_at,
+    // and never reads evaluate.triggers or starts a background refresh.
+    let w = World::new();
+    assert_eq!(w.start("A"), None);
+    let fyi_after_start = w.last_fyi("A").unwrap();
+    let triggers_after_start = w.trigger_calls();
+    assert_eq!(triggers_after_start, 1);
+
+    let active = w.register("A", "/w/active.txt", Source::Agent);
+    let blocked = w.register("A", "/w/report.txt", Source::Hook);
+    let cleared = w.path_blocker("A", blocked, "/w/done-gate");
+    let open_checked = w.path_blocker("A", blocked, "/w/still-here");
+    let open_agent = w.agent_blocker("A", blocked, "wait for design review");
+    w.fs.remove("/w/done-gate");
+    w.evaluate("A");
+
+    let event_before_pc = w.last_event(Harness::ClaudeCode, "A");
+    let pc = w.hook_report(
+        Harness::ClaudeCode,
+        "post-compact",
+        r#"{"session_id":"A","hook_event_name":"PostCompact","trigger":"manual","cwd":"/w"}"#,
+    );
+    assert_eq!(pc.outcome, HookOutcome::Ok);
+    assert_eq!(pc.output, HookOutput::Nothing);
+    assert_eq!(
+        render(Harness::ClaudeCode, "post-compact", &pc.output),
+        None
+    );
+    assert_ne!(
+        w.last_event(Harness::ClaudeCode, "A"),
+        event_before_pc,
+        "PostCompact stamps last_event_at"
+    );
+    assert_eq!(
+        w.last_fyi("A").as_deref(),
+        Some(fyi_after_start.as_str()),
+        "PostCompact must NOT advance last_fyi_at"
+    );
+    assert!(w.refreshes().is_empty());
+    assert_eq!(w.trigger_calls(), triggers_after_start);
+
+    let ss = w.hook_report(
+        Harness::ClaudeCode,
+        "session-start",
+        r#"{"session_id":"A","hook_event_name":"SessionStart","source":"compact","cwd":"/w"}"#,
+    );
+    assert_eq!(ss.outcome, HookOutcome::Ok);
+    let HookOutput::PostCompactContext(ref text) = ss.output else {
+        panic!("expected PostCompactContext, got {:?}", ss.output);
+    };
+    assert!(
+        text.contains(&format!("- {active} file · active · /w/active.txt")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("- {blocked} file · blocked · /w/report.txt")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("- {cleared} ")),
+        "cleared blocker preserved across PostCompact -> SessionStart(compact):\n{text}"
+    );
+    assert!(text.contains(&format!("- {open_agent} ")), "{text}");
+    assert!(text.contains(&format!("- {open_checked} ")), "{text}");
+    let envelope = render(Harness::ClaudeCode, "session-start", &ss.output).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&envelope).unwrap();
+    assert_eq!(doc["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    assert_eq!(
+        doc["hookSpecificOutput"]["additionalContext"],
+        text.as_str()
+    );
+    let fyi_after_compact = w.last_fyi("A").unwrap();
+    assert!(
+        fyi_after_compact > fyi_after_start,
+        "SessionStart(compact) advances last_fyi_at"
+    );
+    assert!(
+        w.refreshes().is_empty(),
+        "SessionStart(compact) must never start a background refresh (NFR-2)"
+    );
+    assert_eq!(
+        w.trigger_calls(),
+        triggers_after_start,
+        "SessionStart(compact) must not read evaluate.triggers"
+    );
+
+    // Normal SessionStart(source="resume") still uses session_fyi (omitting active
+    // objects and open checked blockers) and starts a background refresh.
+    let resume = w.hook_report(
+        Harness::ClaudeCode,
+        "session-start",
+        r#"{"session_id":"A","hook_event_name":"SessionStart","source":"resume","cwd":"/w"}"#,
+    );
+    let HookOutput::SessionContext(ref resume_text) = resume.output else {
+        panic!("expected SessionContext on resume, got {:?}", resume.output);
+    };
+    assert!(
+        !resume_text.contains(&format!("- {active} ")),
+        "{resume_text}"
+    );
+    assert!(
+        !resume_text.contains(&format!("- {open_checked} ")),
+        "{resume_text}"
+    );
+    assert!(
+        resume_text.contains(&format!("- {open_agent} ")),
+        "{resume_text}"
+    );
+    assert_eq!(w.trigger_calls(), triggers_after_start + 1);
+    assert_eq!(w.refreshes().len(), 1);
+
+    // Muse (PostCompact-only), OpenCode (post-compact), and Codex (post-compact)
+    // remain unaffected; Codex SessionStart(compact) does not start a refresh.
+    for (h, sid, payload, expect_event) in [
+        (
+            Harness::Muse,
+            "mu-1",
+            r#"{"session_id":"mu-1","hook_event_name":"PostCompact","trigger":"manual","cwd":"/w"}"#,
+            Some("PostCompact"),
+        ),
+        (
+            Harness::Codex,
+            "cx-1",
+            r#"{"session_id":"cx-1","hook_event_name":"PostCompact","trigger":"auto","cwd":"/w"}"#,
+            Some("PostCompact"),
+        ),
+        (
+            Harness::OpenCode,
+            "oc-1",
+            r#"{"data":{"sessionID":"oc-1"}}"#,
+            None,
+        ),
+    ] {
+        let w2 = World::new();
+        let caller = Caller {
+            session: Some(SessionRef::Harness(h, sid.to_owned())),
+            source: Source::Agent,
+        };
+        w2.fs.file("/w/item.txt").file("/w/gate");
+        let obj = w2
+            .svc()
+            .register(
+                &caller,
+                &RegisterRequest {
+                    type_key: "file".to_owned(),
+                    raw: RawLocator::new("/w/item.txt", PathBuf::from("/w")),
+                    origin: "argv:brot object register /w/item.txt --type file".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id;
+        w2.svc()
+            .blocker_add(
+                &caller,
+                obj,
+                &BlockerSpec::Checked {
+                    condition: ConditionKind::PathAbsent,
+                    reference: "/w/gate".to_owned(),
+                    base: None,
+                },
+                Path::new("/w"),
+            )
+            .unwrap();
+        let rep = w2.hook_report(h, "post-compact", payload);
+        assert_eq!(rep.outcome, HookOutcome::Ok);
+        let HookOutput::PostCompactContext(ref txt) = rep.output else {
+            panic!("{h}: expected PostCompactContext, got {:?}", rep.output);
+        };
+        assert!(txt.contains(&format!("- {obj} ")), "{h}: {txt}");
+        assert!(
+            w2.last_fyi_for(h, sid).is_some(),
+            "{h}: last_fyi_at stamped"
+        );
+        assert!(w2.refreshes().is_empty(), "{h}: no refresh on post-compact");
+        let out = render(h, "post-compact", &rep.output).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        match expect_event {
+            Some(ev) => {
+                assert_eq!(v["hookSpecificOutput"]["hookEventName"], ev);
+                assert_eq!(v["hookSpecificOutput"]["additionalContext"], txt.as_str());
+            }
+            None => assert_eq!(v["context"], txt.as_str()),
+        }
+
+        if h == Harness::Codex {
+            let triggers = w2.trigger_calls();
+            let ss = w2.hook_report(
+                Harness::Codex,
+                "session-start",
+                r#"{"session_id":"cx-1","hook_event_name":"SessionStart","source":"compact","cwd":"/w"}"#,
+            );
+            assert_eq!(ss.outcome, HookOutcome::Ok);
+            assert!(
+                w2.refreshes().is_empty(),
+                "Codex SessionStart(compact) must not start a background refresh"
+            );
+            assert_eq!(w2.trigger_calls(), triggers);
+        }
+    }
 }

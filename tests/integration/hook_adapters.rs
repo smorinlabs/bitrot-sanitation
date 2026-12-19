@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use bitrot_sanitation_core::hook::output::{HookOutput, render};
+use bitrot_sanitation_core::hook::output::{HookOutput, is_post_compact, render};
 use bitrot_sanitation_core::hook::{
     EventKind, FileChange, HookEnv, IgnoreReason, Parsed, ToolUse, WritePath, parse,
 };
@@ -1016,16 +1016,37 @@ fn p21_post_compact_adapter_and_stdout_envelopes() {
     let compact = HookOutput::PostCompactContext("1 tracked object".to_owned());
     let start_ctx = HookOutput::SessionContext("1 cleared blocker".to_owned());
     let mut rendered = BTreeMap::new();
-    for h in [
-        Harness::ClaudeCode,
-        Harness::Codex,
-        Harness::Muse,
-        Harness::OpenCode,
-    ] {
+
+    // Claude Code discards PostCompact stdout and re-injects post-compaction
+    // context on the following SessionStart(source="compact").
+    assert!(!is_post_compact(Harness::ClaudeCode, "post-compact"));
+    assert!(is_post_compact(Harness::ClaudeCode, "session-start"));
+    assert_eq!(
+        render(Harness::ClaudeCode, "post-compact", &HookOutput::Nothing),
+        None
+    );
+    assert_eq!(
+        render(Harness::ClaudeCode, "post-compact", &start_ctx),
+        None,
+        "claude-code: SessionContext must not render on post-compact"
+    );
+    assert_eq!(
+        render(Harness::ClaudeCode, "post-compact", &compact),
+        None,
+        "claude-code: PostCompactContext must not render on post-compact"
+    );
+    let cc_text = render(Harness::ClaudeCode, "session-start", &compact).unwrap();
+    let cc_v: Value = serde_json::from_str(&cc_text).unwrap();
+    assert_eq!(cc_v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    rendered.insert(Harness::ClaudeCode.as_str().to_owned(), cc_v);
+
+    for h in [Harness::Codex, Harness::Muse, Harness::OpenCode] {
         let start_event = match h {
             Harness::OpenCode => "session-created",
             _ => "session-start",
         };
+        assert!(is_post_compact(h, "post-compact"));
+        assert!(!is_post_compact(h, start_event));
         assert_eq!(render(h, "post-compact", &HookOutput::Nothing), None);
         assert_eq!(
             render(h, "post-compact", &start_ctx),
@@ -1041,6 +1062,8 @@ fn p21_post_compact_adapter_and_stdout_envelopes() {
         let v: Value = serde_json::from_str(&text).unwrap();
         rendered.insert(h.as_str().to_owned(), v);
     }
+    assert!(!is_post_compact(Harness::Antigravity, "post-compact"));
+    assert!(!is_post_compact(Harness::Other, "post-compact"));
     assert_eq!(
         render(Harness::Antigravity, "post-compact", &compact),
         None,
