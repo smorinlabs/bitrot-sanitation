@@ -761,7 +761,7 @@ mod tests {
         );
     }
 
-    /// P40-TS06: `K301` advertises a real `--override` key for the
+    /// P41-TS06: `K301` advertises a real `--override` key for the
     /// targeted-clean refusal, and that key parses and is overridable.
     #[test]
     fn k301_maps_the_overridable_stateful_file_key() {

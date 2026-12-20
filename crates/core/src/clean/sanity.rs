@@ -59,7 +59,7 @@ pub struct SanityContext {
 const MAX_ESCAPING_EVIDENCE: usize = 10;
 
 /// Maximum number of paths kept in `BROT506:stateful-file` refusal evidence
-/// before appending `(+ N more)`; the message carries the full count (P40).
+/// before appending `(+ N more)`; the message carries the full count (P41).
 const MAX_STATEFUL_EVIDENCE: usize = 20;
 
 /// What steps 6a–6d found for one plan.
@@ -677,7 +677,7 @@ fn evaluate_manifests(
     Ok(report)
 }
 
-/// Step 6 for a live worktree plan (P40): every entry of the step-6a walk
+/// Step 6 for a live worktree plan (P41): every entry of the step-6a walk
 /// that git ignores, or that lies under a directory git ignores, and has a
 /// hard-forbidden stateful component (`K301`'s rule), as the path up to that
 /// component, with a trailing `/` when that component is a directory. A

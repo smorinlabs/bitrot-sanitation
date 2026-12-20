@@ -49,7 +49,7 @@ mod p31_remote_branch_cleanup;
 #[cfg(unix)]
 mod p36_status_sweep;
 #[cfg(unix)]
-mod p40_stateful_ignored;
+mod p41_stateful_ignored;
 mod quarantine;
 mod quarantine_parallel;
 mod quarantine_volumes;

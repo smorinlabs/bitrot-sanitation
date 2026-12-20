@@ -1,4 +1,4 @@
-//! P40: an explicit `brot object clean` of a live worktree refuses with the
+//! P41: an explicit `brot object clean` of a live worktree refuses with the
 //! overridable `BROT506:stateful-file` when a gitignored stateful file
 //! (`.env*`, `*.pem`, `*.db`, `*.sqlite*`, the `K301` names) would be deleted
 //! with the worktree. Ordinary ignored files still go with the worktree
@@ -75,13 +75,13 @@ fn evidence(r: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-/// P40-TS01: a validated worktree holding a gitignored `.env` plans the
+/// P41-TS01: a validated worktree holding a gitignored `.env` plans the
 /// overridable `BROT506:stateful-file` refusal (soft-risk, evidence `.env`);
 /// the clean refuses with exit 5 and leaves the worktree and `.env` alone.
 #[test]
-fn p40_ts01_an_ignored_env_refuses_and_stays_on_disk() {
-    let f = fixture("p40-ts01");
-    let lab = Lab::new("p40-ts01");
+fn p41_ts01_an_ignored_env_refuses_and_stays_on_disk() {
+    let f = fixture("p41-ts01");
+    let lab = Lab::new("p41-ts01");
     write(&f.wt.join(".env"), "SECRET=1\n");
     let id = lab.register_path(&f.wt, "worktree");
 
@@ -105,13 +105,13 @@ fn p40_ts01_an_ignored_env_refuses_and_stays_on_disk() {
     assert_eq!(lab.status(&id), "active");
 }
 
-/// P40-TS02: a stateful file inside an ignored directory that is not on
+/// P41-TS02: a stateful file inside an ignored directory that is not on
 /// `[sweep] ignored-allowlist` (git reports only `local/`) is found too, and
 /// the evidence lists every stateful path, not only the first.
 #[test]
-fn p40_ts02_a_stateful_file_inside_an_unlisted_ignored_directory_refuses() {
-    let f = fixture("p40-ts02");
-    let lab = Lab::new("p40-ts02");
+fn p41_ts02_a_stateful_file_inside_an_unlisted_ignored_directory_refuses() {
+    let f = fixture("p41-ts02");
+    let lab = Lab::new("p41-ts02");
     write(&f.wt.join(".env"), "SECRET=1\n");
     write(&f.wt.join("local/.env.production"), "SECRET=2\n");
     write(
@@ -134,13 +134,13 @@ fn p40_ts02_a_stateful_file_inside_an_unlisted_ignored_directory_refuses() {
     assert!(f.wt.join("local/.env.production").is_file());
 }
 
-/// P40-TS03: the key is a real override key: `--force-agent --override
+/// P41-TS03: the key is a real override key: `--force-agent --override
 /// BROT506:stateful-file --reason ...` clears it and the clean removes the
 /// worktree, recording the override.
 #[test]
-fn p40_ts03_the_stateful_file_key_overrides() {
-    let f = fixture("p40-ts03");
-    let lab = Lab::new("p40-ts03");
+fn p41_ts03_the_stateful_file_key_overrides() {
+    let f = fixture("p41-ts03");
+    let lab = Lab::new("p41-ts03");
     write(&f.wt.join(".env"), "SECRET=1\n");
     let id = lab.register_path(&f.wt, "worktree");
 
@@ -166,13 +166,13 @@ fn p40_ts03_the_stateful_file_key_overrides() {
     let _ = &f.x;
 }
 
-/// P40-TS04: owner decision D-B still holds for ordinary ignored files:
+/// P41-TS04: owner decision D-B still holds for ordinary ignored files:
 /// unlisted (`dist/`) and allow-listed (`node_modules/`) ignored files raise
 /// no refusal and are deleted with the worktree.
 #[test]
-fn p40_ts04_ordinary_ignored_files_still_go_with_the_worktree() {
-    let f = fixture("p40-ts04");
-    let lab = Lab::new("p40-ts04");
+fn p41_ts04_ordinary_ignored_files_still_go_with_the_worktree() {
+    let f = fixture("p41-ts04");
+    let lab = Lab::new("p41-ts04");
     write(&f.wt.join("dist/out.js"), "built\n");
     write(&f.wt.join("node_modules/pkg/index.js"), "dep\n");
     let id = lab.register_path(&f.wt, "worktree");
@@ -192,13 +192,13 @@ fn p40_ts04_ordinary_ignored_files_still_go_with_the_worktree() {
     );
 }
 
-/// P40-TS05: a stateful file written after the plan was approved (between
+/// P41-TS05: a stateful file written after the plan was approved (between
 /// the claim and the removal) stops the clean at step 10b with `BROT509`;
 /// the file stays on disk and the object goes back to `active`.
 #[test]
-fn p40_ts05_a_stateful_file_written_after_the_plan_stops_the_clean() {
-    let f = fixture("p40-ts05");
-    let lab = Lab::new("p40-ts05");
+fn p41_ts05_a_stateful_file_written_after_the_plan_stops_the_clean() {
+    let f = fixture("p41-ts05");
+    let lab = Lab::new("p41-ts05");
     let id = lab.register_path(&f.wt, "worktree");
     let resume = lab.sb.dir.join("resume-ts05");
     let run = lab.spawn(

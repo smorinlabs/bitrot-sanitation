@@ -22,9 +22,9 @@ use support::repo::git;
 /// The transcript's repository: a bare `origin`, a clone `x` whose
 /// `.gitignore` names `debug.log` and `target/`, and a linked worktree `x-fix`
 /// on branch `fix` with one commit pushed with an upstream, holding an
-/// ignored `debug.log` and `target/`. (Before P40 the ignored file was a
+/// ignored `debug.log` and `target/`. (Before P41 the ignored file was a
 /// `.env`; a gitignored stateful file now raises `BROT506:stateful-file`,
-/// which `p40_stateful_ignored.rs` covers.)
+/// which `p41_stateful_ignored.rs` covers.)
 struct Fixture {
     root: PathBuf,
     origin: PathBuf,

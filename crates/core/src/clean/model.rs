@@ -143,7 +143,7 @@ refusal_keys! {
     /// Eligible strictly-nested repositories inside a reversible directory plan (step 6d, P25).
     NestedRepository => (SanityRefused, "BROT506:nested-repository", false, false),
     /// Gitignored stateful files (`.env*`, `*.pem`, `*.db`, `*.sqlite*`)
-    /// inside a live worktree plan (step 6, P40).
+    /// inside a live worktree plan (step 6, P41).
     StatefulFile => (SanityRefused, "BROT506:stateful-file", false, false),
     /// A claiming plan's `satisfied` blocker that step 2c did not evaluate
     /// (a `cloud-gone` one), with no fresh stored answer (P06 review M1).
