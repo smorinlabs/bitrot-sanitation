@@ -13,7 +13,7 @@
 //! Only the roots are deletion sources. The quarantine destinations and
 //! the git footprint are not checked here (design §9.1 stage 6).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -25,6 +25,7 @@ use super::git::nested::{
     enclosing_ignored_dir,
 };
 use super::git::worktree_checks::dir_identity;
+use super::ignored::stateful_prefix;
 use super::model::{
     CleanPlan, Effect, NestedRepo, NestedRepoKind, Refusal, RefusalKey, Root, WalkManifest,
 };
@@ -56,6 +57,10 @@ pub struct SanityContext {
 /// Maximum number of escaping-symlink paths kept in `BROT506:escaping-symlink`
 /// refusal evidence before appending `(+ N more)`.
 const MAX_ESCAPING_EVIDENCE: usize = 10;
+
+/// Maximum number of paths kept in `BROT506:stateful-file` refusal evidence
+/// before appending `(+ N more)`; the message carries the full count (P41).
+const MAX_STATEFUL_EVIDENCE: usize = 20;
 
 /// What steps 6a–6d found for one plan.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -504,6 +509,7 @@ fn evaluate_manifests(
     let mut ignored_escaping = Vec::new();
     let mut ignored_repos: Vec<NestedRepo> = Vec::new();
     let mut dir_nested_repos: Vec<NestedRepo> = Vec::new();
+    let mut stateful: BTreeSet<String> = BTreeSet::new();
     let mut realpath_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
 
     for (root_path, manifest) in manifests {
@@ -583,6 +589,9 @@ fn evaluate_manifests(
                 escaping_links(root, m, ports, ignored_exact)?;
             escaping.extend(root_escaping);
             ignored_escaping.extend(root_ignored_escaping);
+            if let Some(ignored_exact) = ignored_exact {
+                stateful.extend(ignored_stateful_paths(m, ignored_exact));
+            }
         }
         report.manifests.push((root_path, manifest));
     }
@@ -648,12 +657,58 @@ fn evaluate_manifests(
         r.evidence = dir_nested_repos.iter().map(NestedRepo::summary).collect();
         report.refusals.push(r);
     }
+    if !stateful.is_empty() {
+        let mut r = Refusal::new(
+            RefusalKey::StatefulFile,
+            format!(
+                "{} gitignored stateful file(s) (.env*, *.pem, *.db, *.sqlite*) will be deleted \
+                 with the worktree",
+                stateful.len()
+            ),
+        );
+        r.evidence = cap_evidence(stateful.into_iter().collect(), MAX_STATEFUL_EVIDENCE);
+        report.refusals.push(r);
+    }
     report.nested_repos.extend(ignored_repos);
     report.nested_repos.extend(dir_nested_repos);
     report
         .nested_repos
         .sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.path.cmp(&b.path)));
     Ok(report)
+}
+
+/// Step 6 for a live worktree plan (P41): every entry of the step-6a walk
+/// that git ignores, or that lies under a directory git ignores, and has a
+/// hard-forbidden stateful component (`K301`'s rule), as the path up to that
+/// component, with a trailing `/` when that component is a directory. A
+/// symlink is skipped: brot unlinks the link and never touches its target.
+/// A non-UTF-8 path is skipped, as `enclosing_ignored_dir` cannot place it.
+fn ignored_stateful_paths(manifest: &WalkManifest, ignored_exact: &[Vec<u8>]) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in &manifest.entries {
+        if e.stat.kind == FileKind::Symlink {
+            continue;
+        }
+        let Some(rel) = e.rel.to_str() else {
+            continue;
+        };
+        let Some(prefix) = stateful_prefix(rel) else {
+            continue;
+        };
+        let ignored = enclosing_ignored_dir(&e.rel, ignored_exact).is_some()
+            || ignored_exact
+                .iter()
+                .any(|raw| raw.as_slice() == rel.as_bytes());
+        if !ignored {
+            continue;
+        }
+        if prefix.len() < rel.len() || e.stat.kind == FileKind::Dir {
+            out.push(format!("{prefix}/"));
+        } else {
+            out.push(prefix);
+        }
+    }
+    out
 }
 
 /// Step 6a for one root.

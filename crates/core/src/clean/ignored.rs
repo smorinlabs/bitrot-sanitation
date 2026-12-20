@@ -153,6 +153,23 @@ fn is_stateful_path(rel: &str) -> bool {
     false
 }
 
+/// The shortest prefix of `rel` (worktree-relative POSIX path) that ends in a
+/// hard-forbidden stateful component, by the same rule as [`is_stateful_path`]
+/// (including its leaf-only compiler `build.db` exemption); `None` when `rel`
+/// has no such component. `is_stateful_path(rel) == stateful_prefix(rel).is_some()`.
+pub(crate) fn stateful_prefix(rel: &str) -> Option<String> {
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    for (i, seg) in segs.iter().enumerate() {
+        if is_forbidden_stateful_name(seg) {
+            if i + 1 == segs.len() && is_compiler_build_db(rel) {
+                continue;
+            }
+            return Some(segs[..=i].join("/"));
+        }
+    }
+    None
+}
+
 /// Fail-closed `B1` verification of every gitignored entry in a live worktree.
 ///
 /// `ignored_entries` are worktree-relative paths as reported by
@@ -356,6 +373,32 @@ mod tests {
     use super::*;
     use crate::config::SweepConfig;
     use crate::fakes::FakeFs;
+
+    #[test]
+    fn stateful_prefix_stops_at_the_first_stateful_component() {
+        for (rel, want) in [
+            (".env", Some(".env")),
+            ("local/.env.production", Some("local/.env.production")),
+            (".env/lib/python3.12/site.py", Some(".env")),
+            ("certs/server.pem", Some("certs/server.pem")),
+            ("data/app.sqlite3-wal", Some("data/app.sqlite3-wal")),
+            (".build/build.db", None),
+            (
+                ".build/Build/Intermediates.noindex/XCBuildData/build.db",
+                None,
+            ),
+            ("build.db", Some("build.db")),
+            ("dist/out.js", None),
+            (
+                "node_modules/vitest/dist/chunks/startVitestModuleRunner.DB-7oCpn.js",
+                None,
+            ),
+            ("", None),
+        ] {
+            assert_eq!(stateful_prefix(rel).as_deref(), want, "{rel}");
+            assert_eq!(is_stateful_path(rel), want.is_some(), "{rel}");
+        }
+    }
 
     #[test]
     fn allowlisted_clean_cache_dir_passes() {

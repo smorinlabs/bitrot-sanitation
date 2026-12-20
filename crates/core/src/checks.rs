@@ -526,7 +526,7 @@ pub const CHECKS: &[CheckSpec] = &[
         when_block: "Worktree contains non-allowlisted ignored files, stateful files (.env*, *.sqlite*, *.db, *.pem), or nested git repos inside ignored directories.",
         when_unknown: "Recursive inspection hit unreadable entries or filesystem I/O error; fails closed.",
         when_skip: "Object is not a live worktree.",
-        block_refusals: &[],
+        block_refusals: &[RefusalKey::StatefulFile],
         block_error_code: Some(ErrorCode::SanityRefused),
         never_overridable: false,
         since: "0.12.0",
@@ -758,6 +758,28 @@ mod tests {
             CHECKS.len(),
             25,
             "K101..K108, K201..K206, K301..K306, K401..K405"
+        );
+    }
+
+    /// P41-TS06: `K301` advertises a real `--override` key for the
+    /// targeted-clean refusal, and that key parses and is overridable.
+    #[test]
+    fn k301_maps_the_overridable_stateful_file_key() {
+        let k301 = CHECKS.iter().find(|c| c.code == "K301").unwrap();
+        let key: RefusalKey = "BROT506:stateful-file"
+            .parse()
+            .expect("BROT506:stateful-file is a refusal key");
+        assert!(
+            k301.block_refusals.contains(&key),
+            "{:?}",
+            k301.block_refusals
+        );
+        assert!(!key.never_overridable());
+        assert!(!key.selects_force());
+        assert!(
+            k301.refusal_mappings().contains(&"BROT506:stateful-file"),
+            "{:?}",
+            k301.refusal_mappings()
         );
     }
 
