@@ -1943,7 +1943,7 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
 - **E3 (`P40-T01`, `P40-T05`):** `brot status` and an explicit clean now agree on stateful files. They still differ on ignored entries that are only missing from `[sweep] ignored-allowlist`: status says `Data at risk`, while an explicit clean deletes them per D-B. That stays as designed until the owner decides `P40-T05`.
 - **Blast radius (measured 2026-12-20, read-only `find`):** a Python `.venv/` holds two `cacert.pem` copies; the `node_modules/` folders sampled held almost none (one `.env.sample`); this repository's own `target/tmp/sandbox` held about 2,900 test `brot.db` files, so an explicit clean of a brot development worktree with a build in it now refuses. Whether the scan should skip allow-listed caches is `P40-T06`.
 - **E5 (partly done on `main` already):** `DEFAULT_IGNORED_ALLOWLIST` already includes `.pytest_cache/`, `.hypothesis/`, `.mypy_cache/`, `.ruff_cache/`, and `.import_linter_cache/`. What remains is `P40-T03` and `P40-T04`.
-- **Proposed owner decision D-I** (`docs/design.md` §9.0): a D-B departure. Gitignored stateful files in a live worktree become overridable `BROT506:stateful-file`; ordinary ignored files remain an accepted loss.
+- **Owner decision D-I** (confirmed 2026-12-20, `docs/design.md` §9.0): a D-B departure. Gitignored stateful files in a live worktree become overridable `BROT506:stateful-file`; ordinary ignored files remain an accepted loss.
 
 **Out of Scope**
 - Refusing explicit cleans on ignored entries that are merely missing from the allow-list (owner decision, `P40-T05`).
