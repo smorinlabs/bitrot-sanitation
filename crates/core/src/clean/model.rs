@@ -142,6 +142,9 @@ refusal_keys! {
     IgnoredRepository => (SanityRefused, "BROT506:ignored-repository", false, false),
     /// Eligible strictly-nested repositories inside a reversible directory plan (step 6d, P25).
     NestedRepository => (SanityRefused, "BROT506:nested-repository", false, false),
+    /// Gitignored stateful files (`.env*`, `*.pem`, `*.db`, `*.sqlite*`)
+    /// inside a live worktree plan (step 6, P40).
+    StatefulFile => (SanityRefused, "BROT506:stateful-file", false, false),
     /// A claiming plan's `satisfied` blocker that step 2c did not evaluate
     /// (a `cloud-gone` one), with no fresh stored answer (P06 review M1).
     UnevaluatedBlocker => (NotCleanable, "BROT503:unevaluated-blocker", false, false),
@@ -791,7 +794,7 @@ mod tests {
 
     #[test]
     fn the_catalog_matches_design_9_2() {
-        assert_eq!(RefusalKey::ALL.len(), 20);
+        assert_eq!(RefusalKey::ALL.len(), 21);
         assert_eq!(RefusalKey::PrOpen.as_str(), "BROT504:pr-open");
         assert_eq!(RefusalKey::PrOpen.code(), ErrorCode::TypeCheckRefused);
         assert!(!RefusalKey::PrOpen.never_overridable());
@@ -848,6 +851,14 @@ mod tests {
         assert!(!RefusalKey::NestedRepository.selects_force());
         assert_eq!(
             RefusalKey::NestedRepository.risk_class(false),
+            RiskClass::SoftRisk
+        );
+        assert_eq!(RefusalKey::StatefulFile.as_str(), "BROT506:stateful-file");
+        assert_eq!(RefusalKey::StatefulFile.code(), ErrorCode::SanityRefused);
+        assert!(!RefusalKey::StatefulFile.never_overridable());
+        assert!(!RefusalKey::StatefulFile.selects_force());
+        assert_eq!(
+            RefusalKey::StatefulFile.risk_class(false),
             RiskClass::SoftRisk
         );
         let never: Vec<_> = RefusalKey::ALL

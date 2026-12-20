@@ -20,9 +20,11 @@ use p05::{Lab, Out, StubCall};
 use support::repo::git;
 
 /// The transcript's repository: a bare `origin`, a clone `x` whose
-/// `.gitignore` names `.env` and `target/`, and a linked worktree `x-fix`
+/// `.gitignore` names `debug.log` and `target/`, and a linked worktree `x-fix`
 /// on branch `fix` with one commit pushed with an upstream, holding an
-/// ignored `.env` and `target/`.
+/// ignored `debug.log` and `target/`. (Before P40 the ignored file was a
+/// `.env`; a gitignored stateful file now raises `BROT506:stateful-file`,
+/// which `p40_stateful_ignored.rs` covers.)
 struct Fixture {
     root: PathBuf,
     origin: PathBuf,
@@ -37,7 +39,7 @@ fn fixture(label: &str) -> Fixture {
     let origin = root.join("origin.git");
     git(&root, &["clone", "-q", "origin.git", "x"]);
     let x = root.join("x");
-    std::fs::write(x.join(".gitignore"), ".env\ntarget/\n").unwrap();
+    std::fs::write(x.join(".gitignore"), "debug.log\ntarget/\n").unwrap();
     std::fs::write(x.join("a.txt"), "a\n").unwrap();
     git(&x, &["add", "-A"]);
     git(&x, &["commit", "-q", "-m", "base"]);
@@ -53,7 +55,7 @@ fn fixture(label: &str) -> Fixture {
     git(&wt, &["push", "-q", "-u", "origin", "fix"]);
     git(&x, &["merge", "-q", "--no-ff", "-m", "merge fix", "fix"]);
     git(&x, &["push", "-q", "origin", "main"]);
-    std::fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
+    std::fs::write(wt.join("debug.log"), "log\n").unwrap();
     std::fs::create_dir_all(wt.join("target")).unwrap();
     std::fs::write(wt.join("target/out"), "o\n").unwrap();
     let head = git(&wt, &["rev-parse", "HEAD"]);
@@ -207,7 +209,7 @@ mod slow {
         );
         assert_eq!(
             plan["ignored"],
-            serde_json::json!([".env", "target/"]),
+            serde_json::json!(["debug.log", "target/"]),
             "{plan}"
         );
         assert_eq!(
@@ -232,7 +234,7 @@ mod slow {
         for needle in [
             format!("{id} planned"),
             format!("backup ref: {backup} -> {}", f.head),
-            "ignored, deleted: .env".to_owned(),
+            "ignored, deleted: debug.log".to_owned(),
             "ignored, deleted: target/".to_owned(),
             format!("undo: brot object restore {id}"),
         ] {
@@ -240,7 +242,7 @@ mod slow {
         }
         lab.snapshot().assert_same(&before, "the dry run");
         assert_eq!(refs(&f.x), refs_before, "the dry run wrote no ref");
-        assert!(f.wt.join(".env").is_file() && f.wt.join("target/out").is_file());
+        assert!(f.wt.join("debug.log").is_file() && f.wt.join("target/out").is_file());
         let dry_calls = commands(&dry_log);
         assert!(!dry_calls.is_empty(), "the dry run went through the stub");
         assert!(

@@ -526,7 +526,7 @@ pub const CHECKS: &[CheckSpec] = &[
         when_block: "Worktree contains non-allowlisted ignored files, stateful files (.env*, *.sqlite*, *.db, *.pem), or nested git repos inside ignored directories.",
         when_unknown: "Recursive inspection hit unreadable entries or filesystem I/O error; fails closed.",
         when_skip: "Object is not a live worktree.",
-        block_refusals: &[],
+        block_refusals: &[RefusalKey::StatefulFile],
         block_error_code: Some(ErrorCode::SanityRefused),
         never_overridable: false,
         since: "0.11.0",

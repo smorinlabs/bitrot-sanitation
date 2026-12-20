@@ -1952,13 +1952,14 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
 
 ### Tests & Tasks
 - [x] [P40-TS01] Failing tests first: `tests/p05/p40_stateful_ignored.rs` covers an ignored `.env` refusing with the file kept (TS01), a stateful file inside an unlisted ignored folder with every path listed (TS02), the `--force-agent --override BROT506:stateful-file --reason` success (TS03), ordinary ignored files still deleted under D-B (TS04), and a late `.env` stopped at step 10b with `BROT509` (TS05). `crates/core/src/checks.rs` checks that `K301` maps a parseable, overridable key (TS06). TS04 and TS05 already passed on `main`; they pin behavior the fix must keep.
-- [ ] [P40-T01] Implement the step-6 scan (`crates/core/src/clean/sanity.rs`, `crates/core/src/clean/ignored.rs::stateful_prefix`), `RefusalKey::StatefulFile`, and the `K301` mapping
-- [ ] [P40-T02] Amend `FR-DEL-4`, `docs/design.md` (§9.1 step 6, §9.2, §15 D-I, traceability), and the P05 Deliverable slow test, which cleaned a worktree's ignored `.env` as the example of an accepted loss
+- [x] [P40-T01] Implement the step-6 scan (`crates/core/src/clean/sanity.rs`, `crates/core/src/clean/ignored.rs::stateful_prefix`), `RefusalKey::StatefulFile`, and the `K301` mapping
+- [x] [P40-T02] Amend `FR-DEL-4`, `docs/design.md` (§9.1 step 6, §9.2, §15 D-I, traceability), and the P05 Deliverable slow test, which cleaned a worktree's ignored `.env` as the example of an accepted loss
 - [ ] [P40-TS03] Tests for an additive allow-list key: a user `[sweep] ignored-allowlist` currently replaces the defaults, so a user who adds one cache silently drops the others
 - [ ] [P40-T03] Add `[sweep] ignored-allowlist-extra` (extends the effective list; project layer stays tighten-only)
 - [ ] [P40-T04] Decide and implement the `.hypothesis/` split: `.hypothesis/examples/` is Hypothesis's saved database of failing examples, not a pure cache. Also consider treating folders that carry a valid `CACHEDIR.TAG` as caches
 - [ ] [P40-T05] Owner decision: should explicit cleans also refuse on ignored entries missing from the allow-list (full `status`/`clean` parity, reversing D-B for ordinary ignored files)?
-- [ ] Regression Test Status
+- [~] Regression Test Status
+      2026-12-20, macOS arm64 (branched from `origin/main` `1e48a21`): `make check` and `just all` pass (1599 tests); `just test-slow-p05` passes 142 of 144. The two failures, `clean_pipeline::slow::r2n4_sigint_at_the_prompt_exits_130_at_once` and `r3_an_answer_that_is_not_yes_is_declined_and_writes_nothing` (Python pseudo-terminal prompt tests), also fail with the P40 source changes stashed. Open until `P40-T03`–`T05` land.
 
 ### Deliverable
 ```sh

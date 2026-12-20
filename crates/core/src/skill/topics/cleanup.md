@@ -133,7 +133,7 @@ key in `refusals[]`), not message prose (except distinguishing `BROT502` below):
 
 | Code / class | Meaning | Required action |
 |---|---|---|
-| Overridable checks (`soft-risk` in `refusals[]`) | Type/sanity refusals such as `BROT504:dirty-tree`, `BROT504:unpushed-commits`, `BROT504:unmerged`, `BROT504:pr-open`, `BROT504:pr-closed-unmerged`, `BROT506:escaping-symlink`, or `BROT503:unevaluated-blocker` | Re-evaluate stale blockers first; otherwise show the exact refusal key(s) from `refusals[]` and terminal command `brot object clean <obj> --force --override <key>` |
+| Overridable checks (`soft-risk` in `refusals[]`) | Type/sanity refusals such as `BROT504:dirty-tree`, `BROT504:unpushed-commits`, `BROT504:unmerged`, `BROT504:pr-open`, `BROT504:pr-closed-unmerged`, `BROT506:escaping-symlink`, `BROT506:stateful-file`, or `BROT503:unevaluated-blocker` | Re-evaluate stale blockers first; otherwise show the exact refusal key(s) from `refusals[]` and terminal command `brot object clean <obj> --force --override <key>` |
 | `hard-stop` (`BROT504:locked`, `BROT504:default-branch`, operation in progress, checked-out branch, partial clone) | Never bypassed under any policy, including `direct` | Report reason verbatim, state what clears it, and stop |
 | `BROT505` (`hard-stop`) | Deny-listed protected path | Final. Report it and show no force command |
 | `BROT503` | Open blockers, `needs_validation`, pinned `keep`, already cleaned/gone, or stale worktree with `--mode archive` | Resolve every named cause (validate, resolve blockers, change mode, or re-register) |
