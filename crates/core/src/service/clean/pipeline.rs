@@ -1366,10 +1366,25 @@ impl Run<'_, '_> {
                     .collect()
             })
             .unwrap_or_default();
+        let preserve_unverified_close = end == End::Cleaned
+            && p.approved
+                .plan
+                .effects
+                .iter()
+                .all(|e| matches!(e, Effect::MarkOnly))
+            && (t.key() == "custom" || !p.approved.cleared.is_empty());
         store::write(self.svc.store, |tx| {
             let actor = self.svc.actor(tx, self.caller, &now)?;
-            self.svc
-                .finish_tx(tx, &actor, id, end, &detail, &new_backup_refs, &now)
+            self.svc.finish_tx(
+                tx,
+                &actor,
+                id,
+                end,
+                preserve_unverified_close,
+                &detail,
+                &new_backup_refs,
+                &now,
+            )
         })?;
         ports.checkpoints.reach(Checkpoint::AfterFinish);
         let exit = outcome.exit.or_else(|| {

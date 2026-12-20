@@ -800,7 +800,7 @@ impl Services<'_> {
         };
         store::write(self.store, |tx| {
             if g.claim.is_some() {
-                self.finish_tx(tx, actor, id, end, &detail, &backup_refs, &now)?;
+                self.finish_tx(tx, actor, id, end, false, &detail, &backup_refs, &now)?;
             } else {
                 let (state, status, why) = match end {
                     End::Quarantined => (
@@ -1013,9 +1013,11 @@ impl Services<'_> {
         left
     }
 
-    /// The `--assume-lost` transaction (design §8.3): the live row
-    /// `abandoned`; the group's claim rows deleted; each member's status
-    /// from `locate`; one `doctor-fix` action with `{"assume_lost":true}`.
+    /// The `--assume-lost` transaction (design §8.3, ADR-0001 §2.2 item 5):
+    /// the live row `abandoned`; the group's claim rows deleted; members that
+    /// already owned the live slot take their status from `locate`, while
+    /// non-live (`quarantined`) lifetimes always end `Unknown / Abandoned`
+    /// (`gone`); one `doctor-fix` action with `{"assume_lost":true}`.
     /// No file is moved or deleted.
     fn assume_lost_tx(
         &self,

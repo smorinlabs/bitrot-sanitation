@@ -12,9 +12,9 @@ use crate::clean::End;
 use crate::config::DeleteMode;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, BackupRefState, CLAIM_PRIOR_STATUSES, ClaimRow, Intent, LedgerState, NewBackupRef,
-    NewQuarantineItem, ObjectId, ObservedConfidence, ObservedState, QuarantineItemId,
-    QuarantineState, Status,
+    Action, BackupRefState, CLAIM_PRIOR_STATUSES, ClaimRow, CloseMetadata, CloseVerification,
+    Intent, LedgerState, NewBackupRef, NewQuarantineItem, ObjectId, ObservedConfidence,
+    ObservedState, QuarantineItemId, QuarantineState, Status,
 };
 use crate::store::{Store, StoreTx, claim_taken};
 
@@ -116,6 +116,7 @@ impl Services<'_> {
         actor: &Actor,
         leader: ObjectId,
         end: End,
+        preserve_unverified_close: bool,
         detail: &Value,
         backup_refs: &[NewBackupRef],
         now: &str,
@@ -164,6 +165,13 @@ impl Services<'_> {
         tx.delete_claims(leader)?;
         for c in &claims {
             let o = require_object(tx, c.object_id)?;
+            let keep_unverified_close = preserve_unverified_close
+                && c.object_id == leader
+                && end == End::Cleaned
+                && o.close.verified == Some(CloseVerification::Unverified);
+            if !keep_unverified_close && !o.close.is_empty() {
+                tx.set_close_metadata(c.object_id, &CloseMetadata::NONE)?;
+            }
             let mut planes = o.planes.clone();
             planes.intent = Intent::Ephemeral;
             let reason = if c.object_id != leader {
@@ -190,10 +198,16 @@ impl Services<'_> {
                 planes.observed_at = Some(now.to_owned());
                 "cleaned by brot".to_owned()
             } else {
-                // `End::Cleaned` (`MarkOnly` / non-quarantine clean): preserve `observed_*`
-                // and never fabricate verified absence or clear `close_verified = 'unverified'`
-                // without verified absence.
+                // `End::Cleaned`: for unverified `MarkOnly`, preserve `close_verified = 'unverified'`
+                // and leave Plane 2 honest (`unknown`, never fabricating verified absence); for
+                // brot-performed or verified disposals, `close` metadata was cleared above.
                 planes.ledger_state = LedgerState::Disposed;
+                if keep_unverified_close {
+                    planes.observed_state = ObservedState::Unknown;
+                    planes.observed_confidence = None;
+                    planes.observed_reason = None;
+                    planes.observed_at = None;
+                }
                 "cleaned by brot".to_owned()
             };
             Self::refresh_planes(tx, c.object_id, planes, Some(&reason), None, true, now)?;
@@ -417,9 +431,16 @@ impl Services<'_> {
                         Some(&now),
                     )
                 }
-                ClaimOp::Finish { leader, end } => {
-                    self.finish_tx(tx, &actor, pick(*leader), *end, &json!({}), &[], &now)
-                }
+                ClaimOp::Finish { leader, end } => self.finish_tx(
+                    tx,
+                    &actor,
+                    pick(*leader),
+                    *end,
+                    false,
+                    &json!({}),
+                    &[],
+                    &now,
+                ),
                 ClaimOp::Release { leader } => {
                     self.release_tx(tx, &actor, pick(*leader), ErrorCode::TargetChanged, &now)
                 }
@@ -429,7 +450,16 @@ impl Services<'_> {
                         .live_quarantine_item(l)?
                         .is_some_and(|q| q.verified_at.is_some());
                     if verified {
-                        self.finish_tx(tx, &actor, l, End::Quarantined, &json!({}), &[], &now)
+                        self.finish_tx(
+                            tx,
+                            &actor,
+                            l,
+                            End::Quarantined,
+                            false,
+                            &json!({}),
+                            &[],
+                            &now,
+                        )
                     } else {
                         self.release_tx(tx, &actor, l, ErrorCode::Unexpected, &now)
                     }

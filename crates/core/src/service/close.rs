@@ -2223,6 +2223,7 @@ mod tests {
                 &human_actor,
                 pending_claim,
                 End::Cleaned,
+                true,
                 &json!({"mode": "mark-only"}),
                 &[],
                 now,
@@ -2235,11 +2236,145 @@ mod tests {
             .unwrap();
         assert_eq!(finished.status, Status::Cleaned);
         assert_eq!(finished.planes.ledger_state, LedgerState::Disposed);
+        assert_eq!(finished.planes.observed_state, ObservedState::Unknown);
+        assert_eq!(finished.planes.observed_confidence, None);
         assert_eq!(
             finished.close.verified,
             Some(CloseVerification::Unverified),
-            "MarkOnly finish_tx must retain unverified close guard"
+            "unverified MarkOnly finish_tx must retain unverified close guard"
         );
         assert!(finished.needs_close_verification());
+
+        // (d) Brot-performed disposals (`End::Purged`, non-mark-only `End::Cleaned`,
+        //     and non-leader members) MUST clear `close.verified = Unverified` so
+        //     `needs_close_verification()` becomes false and `object-cleaned` returns True!
+        let (pending_purge_leader, pending_purge_member, pending_forge_clean) =
+            store::write(&store, |tx| {
+                let make = |tx: &mut dyn StoreTx, t: &str, key: &str, loc: &str| {
+                    let id = tx.insert_object(&NewObject {
+                        type_key: t.to_owned(),
+                        subtype: None,
+                        locator_key: key.to_owned(),
+                        locator_json: loc.to_owned(),
+                        status: Status::Active,
+                        status_reason: "auto-closed by hook (X201)".to_owned(),
+                        needs_validation: false,
+                        now: now.to_owned(),
+                        planes: ObjectPlanes {
+                            intent: Intent::Ephemeral,
+                            observed_state: ObservedState::Absent,
+                            observed_confidence: Some(ObservedConfidence::Unverified),
+                            observed_fingerprint: None,
+                            observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                            observed_at: Some(now.to_owned()),
+                            ledger_state: LedgerState::None,
+                        },
+                    })?;
+                    tx.set_close_metadata(
+                        id,
+                        &CloseMetadata {
+                            verified: Some(CloseVerification::Unverified),
+                            rule: Some("X201".to_owned()),
+                            prior_status: Some(Status::Active),
+                            bypass: false,
+                        },
+                    )?;
+                    Ok(id)
+                };
+                let l = make(tx, "directory", "directory:/w/dir", r#"{"path":"/w/dir"}"#)?;
+                let m = make(
+                    tx,
+                    "file",
+                    "file:/w/dir/child",
+                    r#"{"path":"/w/dir/child"}"#,
+                )?;
+                let f = make(
+                    tx,
+                    "pr",
+                    "pr:https://github.com/o/r/pull/503",
+                    r#"{"url":"https://github.com/o/r/pull/503"}"#,
+                )?;
+                Ok((l, m, f))
+            })
+            .unwrap();
+        store::write(&store, |tx| {
+            let pending_q = NewQuarantineItem {
+                object_id: pending_purge_leader,
+                original_path: "/w/dir".to_owned(),
+                quarantine_path: "/q/dir".to_owned(),
+                attempt_token: "tok-p".to_owned(),
+                now: now.to_owned(),
+            };
+            svc.claim_tx(
+                tx,
+                &human_actor,
+                &ClaimSpec {
+                    leader: pending_purge_leader,
+                    members: &[pending_purge_member],
+                    mode: Some(DeleteMode::Hard),
+                    backup_ref: None,
+                    quarantine: Some(&pending_q),
+                    override_detail: None,
+                },
+                now,
+            )?;
+            svc.finish_tx(
+                tx,
+                &human_actor,
+                pending_purge_leader,
+                End::Purged,
+                false,
+                &json!({"mode": "hard"}),
+                &[],
+                now,
+            )?;
+            svc.claim_tx(
+                tx,
+                &human_actor,
+                &ClaimSpec {
+                    leader: pending_forge_clean,
+                    members: &[],
+                    mode: None,
+                    backup_ref: None,
+                    quarantine: None,
+                    override_detail: None,
+                },
+                now,
+            )?;
+            svc.finish_tx(
+                tx,
+                &human_actor,
+                pending_forge_clean,
+                End::Cleaned,
+                false,
+                &json!({"effect": "GhPrClose"}),
+                &[],
+                now,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        for id in [
+            pending_purge_leader,
+            pending_purge_member,
+            pending_forge_clean,
+        ] {
+            let row = store::read(&store, |r| r.object(id)).unwrap().unwrap();
+            assert_eq!(row.status, Status::Cleaned, "{id}");
+            assert_eq!(row.planes.ledger_state, LedgerState::Disposed, "{id}");
+            assert!(
+                row.close.is_empty(),
+                "{id}: brot-performed clean must clear unverified close metadata"
+            );
+            assert!(
+                !row.needs_close_verification(),
+                "{id}: brot-performed clean must not require close verification"
+            );
+            let tri = store::read(&store, |r| {
+                super::super::evaluate::object_cleaned(r, Some(&id.to_string()))
+            })
+            .unwrap();
+            assert_eq!(tri, crate::types::Tri::True, "{id}");
+        }
     }
 }

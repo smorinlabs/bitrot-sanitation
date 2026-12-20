@@ -518,7 +518,10 @@ impl Services<'_> {
         let now = self.now();
         store::write(self.store, |tx| {
             let current = super::require_object(tx, row.id)?;
-            if current.status != row.status || current.needs_validation != row.needs_validation {
+            if current.status != row.status
+                || current.needs_validation != row.needs_validation
+                || current.is_pending_unverified_close() != row.is_pending_unverified_close()
+            {
                 return Err(stale(format!(
                     "{} changed while it was checked; nothing was written",
                     row.id

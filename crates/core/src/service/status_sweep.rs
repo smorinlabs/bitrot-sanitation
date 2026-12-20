@@ -4182,7 +4182,11 @@ impl Services<'_> {
                 )?;
             }
             let mut detail = json!({
-                "outcome": "reconciled-absent",
+                "outcome": if confirmed_pending_close {
+                    "reconciled-pending-close"
+                } else {
+                    "reconciled-absent"
+                },
                 "via": "sweep",
             });
             if cur.needs_validation {
@@ -4225,7 +4229,8 @@ impl Services<'_> {
     /// remote: acquires an exclusive object lock, re-verifies remote URL and
     /// `ls-remote` live (failing into `Raced` if the branch reappeared), prunes
     /// any stale local tracking ref best-effort, and marks the object `cleaned`
-    /// while preserving `needs_validation` on the row (Q1/Q2).
+    /// (preserving `needs_validation` on non-pending rows per Q1/Q2, or
+    /// confirming a pending unverified close via `confirm_pending_close_tx`).
     fn reconcile_absent_remote_branch(
         &self,
         req: &SweepRequest<'_>,
@@ -4319,7 +4324,8 @@ impl Services<'_> {
                 ));
             }
             let actor = self.actor(tx, &req.status.context.caller, &now)?;
-            if cur.is_pending_unverified_close() {
+            let confirmed_pending_close = cur.is_pending_unverified_close();
+            if confirmed_pending_close {
                 Self::confirm_pending_close_tx(
                     tx,
                     &cur,
@@ -4343,7 +4349,7 @@ impl Services<'_> {
                     &StatusUpdate {
                         status: Status::Cleaned,
                         reason: "remote branch already absent; reconciled by sweep".to_owned(),
-                        // Preserve `needs_validation` on the row (Q1 invariant).
+                        // Preserve `needs_validation` on non-pending rows (Q1 invariant).
                         needs_validation: cur.needs_validation,
                         checked_at: now.clone(),
                         now: now.clone(),
@@ -4352,7 +4358,11 @@ impl Services<'_> {
                 )?;
             }
             let mut detail = json!({
-                "outcome": "reconciled-remote-absent",
+                "outcome": if confirmed_pending_close {
+                    "reconciled-pending-close"
+                } else {
+                    "reconciled-remote-absent"
+                },
                 "via": "sweep",
             });
             if cur.needs_validation {
