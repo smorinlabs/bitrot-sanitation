@@ -372,6 +372,61 @@ text_enum!(
     }
 );
 
+text_enum!(
+    /// Explicit provenance reason when `needs_validation` is set (Q1 / P36,
+    /// amending FR-OBJ-5b).
+    ValidationReason {
+        /// Auto-captured by a harness hook (`PostToolUse` / `tool-after`).
+        HookCapture => "hook-capture",
+        /// Registered outside any session and without a TTY.
+        Unattributed => "unattributed",
+        /// Loaded from another machine via `brot db import`.
+        Imported => "imported",
+        /// Recovered from an interrupted clean or inconsistent state.
+        Recovered => "recovered",
+        /// Previously `cleaned`/`gone` object revived by a low-trust registration or reappearance.
+        Revived => "revived",
+    }
+);
+
+/// Provenance and creation-time repository metadata stored on `objects` (schema v14, P36).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ObjectProvenance {
+    /// Explicit reason when `needs_validation` is true (`None` when validated
+    /// or on legacy v1-v13 rows before derivation).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validation_reason: Option<ValidationReason>,
+    /// Branch tip or worktree HEAD commit SHA recorded at capture/registration time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creation_sha: Option<String>,
+    /// Canonical absolute Git common directory containing this object, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_common_dir: Option<String>,
+    /// True when a hook capture proved new creation (`C102`/`C103`-`C105`/`C108`,
+    /// or `git worktree add -b`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub creation_proving: bool,
+}
+
+impl ObjectProvenance {
+    /// Empty provenance metadata.
+    pub const NONE: ObjectProvenance = ObjectProvenance {
+        validation_reason: None,
+        creation_sha: None,
+        repo_common_dir: None,
+        creation_proving: false,
+    };
+
+    /// Whether all provenance fields are unset.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.validation_reason.is_none()
+            && self.creation_sha.is_none()
+            && self.repo_common_dir.is_none()
+            && !self.creation_proving
+    }
+}
+
 /// Auto-close provenance and out-of-band bypass metadata stored on `objects`
 /// (schema v10).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -446,6 +501,8 @@ pub struct ObjectRow {
     /// from a live status into `cleaned`, `gone`, or `quarantined` (schema v14),
     /// used to scope hook registration coalescing to the current lifetime.
     pub lifetime: i64,
+    /// Validation provenance and creation-time repository metadata (schema v15, P36).
+    pub provenance: ObjectProvenance,
 }
 
 /// An object's stored commands (design §3.2 `objects.delete_command`,

@@ -2882,6 +2882,7 @@ mod tests {
             close: CloseMetadata::NONE,
             revision: 0,
             lifetime: 0,
+            provenance: crate::model::ObjectProvenance::NONE,
         };
         let noop_forge = crate::fakes::FakeForge::default();
         match probe_network(&rb_row, &noop_forge, Some(&git_run)) {

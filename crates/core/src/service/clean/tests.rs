@@ -94,8 +94,7 @@ impl ObjectType for Scripted {
                 .into_iter()
                 .map(|k| Refusal::new(k, "scripted"))
                 .collect(),
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         })
     }
     fn plan_clean(
@@ -366,6 +365,7 @@ impl World {
                 confirm: &confirm,
                 forge: &self.cw.forge,
                 liveness: &self.live,
+                caller_cwd: None,
             },
             &ports,
         )
@@ -2187,6 +2187,7 @@ fn p27_ts02_open_pr_refuses_and_shares_one_view_during_plan() {
                 confirm: &confirm,
                 forge: &human_world.cw.forge,
                 liveness: &human_world.live,
+                caller_cwd: None,
             },
             &ports,
         )
@@ -2319,6 +2320,7 @@ fn p27_ts02_pr_reopened_before_step_10b_refuses_brot509_and_releases() {
                 confirm: &confirm,
                 forge: &w.cw.forge,
                 liveness: &w.live,
+                caller_cwd: None,
             },
             &ports,
         )

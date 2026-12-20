@@ -120,6 +120,37 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
                 keys.join(", ")
             )));
         }
+        // P36 Q1 Step 10b re-verification: when a `needs_validation` row was
+        // admitted via shared auto-eligibility, confirm the live re-check still
+        // satisfies every gate (exact merged PR SHA / local merge / low risk).
+        if c.plan.auto_validated_proof.is_some() {
+            let reversible_effect = c.plan.is_zero_deletion
+                || !matches!(
+                    c.plan.approved.plan.mode,
+                    Some(crate::config::DeleteMode::Hard)
+                );
+            let live_decision =
+                crate::clean::eligibility::evaluate(&crate::clean::eligibility::EligibilityInput {
+                    row: &c.plan.row,
+                    validation_reason: c.plan.validation_reason,
+                    is_zero_deletion_reconcile: c.plan.is_zero_deletion,
+                    has_disposal_authority: !matches!(
+                        self.run.caller.source,
+                        crate::model::Source::Unattributed
+                    ),
+                    proof: check.proof.as_ref(),
+                    all_checks_low_risk: check.passes()
+                        && check.forge_unknown.is_none()
+                        && !check.rate_limited,
+                    reversible_effect,
+                });
+            if !live_decision.is_eligible() {
+                return Err(changed(format!(
+                    "{} no longer satisfies auto-eligibility proof on Step 10b recheck; the claim was released",
+                    c.view.id
+                )));
+            }
+        }
         let at = self.run.ports.at;
         let mounts = MountTable::read(self.run.ports.mounts);
         let manifests = &c.plan.sanity.manifests;
@@ -184,6 +215,7 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
             let ctx = crate::clean::sanity::SanityContext {
                 registered_peers: self.run.registered_peers()?,
                 dry_run_assumed_removed: Vec::new(),
+                caller_cwd: self.run.req.caller_cwd.map(Path::to_path_buf),
             };
             let now_sanity = crate::clean::sanity::reverify_with_manifests(
                 &c.plan.approved.plan,

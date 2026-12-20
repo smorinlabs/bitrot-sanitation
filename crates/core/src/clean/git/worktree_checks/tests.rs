@@ -94,6 +94,13 @@ fn script_common(w: &ContractWorld, list: &str) {
     g.on(&["worktree", "list"], GitOutput::ok(list.to_owned()));
     g.on(&["rev-parse", "--verify"], GitOutput::ok(format!("{H}\n")));
     g.on(&["for-each-ref"], GitOutput::ok(""));
+    g.on(&["config", "--get", "branch.topic.remote"], exit(1, "", ""));
+    g.on(
+        &["symbolic-ref", "-q", "HEAD"],
+        GitOutput::ok("refs/heads/main\n"),
+    );
+    g.on(&["merge-base", "--is-ancestor"], GitOutput::ok(""));
+    g.on(&["remote", "get-url"], exit(2, "", ""));
 }
 
 fn complete(_: &Path, _: &[&str], _: &CheckPorts<'_>) -> Result<Option<Refusal>, BrotError> {
@@ -240,7 +247,10 @@ fn ts11_a_failing_head_read_is_brot103_never_a_pass() {
         exit(128, "", "fatal: bad object"),
     )]);
     assert_eq!(run_check(&w).unwrap_err().code, ErrorCode::ExternalTool);
-    let w = live_with(&[(&["rev-list", "HEAD"], exit(128, "", "fatal"))]);
+    let w = live_with(&[
+        (&["merge-base", "--is-ancestor"], exit(1, "", "")),
+        (&["rev-list", "HEAD"], exit(128, "", "fatal")),
+    ]);
     assert_eq!(run_check(&w).unwrap_err().code, ErrorCode::ExternalTool);
 }
 
@@ -305,10 +315,80 @@ fn ts11_an_initialized_submodule_refuses_and_its_unpushed_commits_beside_it() {
 
 #[test]
 fn ts11_commits_on_no_remote_tracking_ref_refuse_with_unpushed_commits() {
-    let w = live_with(&[(&["rev-list", "HEAD"], GitOutput::ok(format!("{P}\n")))]);
+    let w = live_with(&[
+        (&["merge-base", "--is-ancestor"], exit(1, "", "")),
+        (&["rev-list", "HEAD"], GitOutput::ok(format!("{P}\n"))),
+    ]);
     let c = run_check(&w).unwrap();
     assert_eq!(c.keys(), [RefusalKey::UnpushedCommits]);
     assert_eq!(c.refusals[0].evidence, [P]);
+}
+
+#[test]
+fn p36_pushed_worktree_branch_with_open_pr_or_unmerged_refuses_and_merged_pr_passes() {
+    use crate::ports::{BranchPrInfo, PrState};
+
+    // 1. Pushed commits (rev-list HEAD --not --remotes is empty) + NOT merged into main + no GitHub remote -> BROT504:unmerged.
+    let w = live_with(&[(&["merge-base", "--is-ancestor"], exit(1, "", ""))]);
+    let c = run_check(&w).unwrap();
+    assert_eq!(c.keys(), [RefusalKey::Unmerged]);
+
+    // 2. Pushed commits + OPEN PR on GitHub -> BROT504:pr-open (Pushed != Done).
+    let w = live_with(&[
+        (&["merge-base", "--is-ancestor"], exit(1, "", "")),
+        (
+            &["remote", "get-url", "--", "origin"],
+            GitOutput::ok("https://github.com/o/r.git\n"),
+        ),
+    ]);
+    w.forge_effects.add_branch_pr(
+        "o/r",
+        "topic",
+        BranchPrInfo {
+            number: 99,
+            url: "https://github.com/o/r/pull/99".into(),
+            state: PrState::Open,
+            head_ref_oid: H.to_owned(),
+            merged_at: None,
+            is_cross_repository: Some(false),
+            head_repo_owner: Some("o".into()),
+        },
+    );
+    let c = run_check(&w).unwrap();
+    assert_eq!(c.keys(), [RefusalKey::PrOpen]);
+
+    // 3. Squash-merged PR matching HEAD passes even if rev-list HEAD --not --remotes is non-empty!
+    let w = live_with(&[
+        (&["merge-base", "--is-ancestor"], exit(1, "", "")),
+        (&["rev-list", "HEAD"], GitOutput::ok(format!("{H}\n"))),
+        (
+            &["remote", "get-url", "--", "origin"],
+            GitOutput::ok("https://github.com/o/r.git\n"),
+        ),
+    ]);
+    w.forge_effects.add_branch_pr(
+        "o/r",
+        "topic",
+        BranchPrInfo {
+            number: 42,
+            url: "https://github.com/o/r/pull/42".into(),
+            state: PrState::Merged,
+            head_ref_oid: H.to_owned(),
+            merged_at: Some("2026-12-19T00:00:00Z".into()),
+            is_cross_repository: Some(false),
+            head_repo_owner: Some("o".into()),
+        },
+    );
+    let c = run_check(&w).unwrap();
+    assert!(c.passes(), "{c:?}");
+    assert!(matches!(
+        c.proof,
+        Some(EndOfLifeProof::MergedPr {
+            number: 42,
+            exact_sha_match: true,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -353,6 +433,7 @@ fn ts11_every_refusal_is_collected_in_the_order_of_the_design() {
     let w = live_with(&[
         (&["worktree", "list"], GitOutput::ok(listing("locked\0"))),
         (&["status"], GitOutput::ok("? u\0")),
+        (&["merge-base", "--is-ancestor"], exit(1, "", "")),
         (&["rev-list", "HEAD"], GitOutput::ok(format!("{P}\n"))),
     ]);
     w.fs.file(format!("{ENTRY}/MERGE_HEAD"));

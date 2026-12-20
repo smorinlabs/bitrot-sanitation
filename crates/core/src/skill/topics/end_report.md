@@ -1,19 +1,22 @@
 # End-of-session report
 
 When wrapping up a session ("tie this off", "done for today", handoff), gather
-live state first:
+live state first (start with read-only `brot status` and `brot sweep --dry-run`):
 
 ```sh
+brot status -o json
+brot sweep --dry-run
 brot object list -o json
 brot object list --all -o json
 brot blocker list -o json
 brot quarantine list -o json
 ```
 
-Note: `brot object list` and `brot blocker list` may trigger background
-auto-purge (`[delete] auto-purge = "background"` by default) for expired or
-over-cap quarantine items, whereas `brot quarantine list` is notification-only.
-Report recoverability as of the check.
+Note: `brot status` and `brot sweep --dry-run` are 100% read-only and never
+trigger background auto-purge, whereas `brot object list` and `brot blocker list`
+may trigger background auto-purge (`[delete] auto-purge = "background"` by
+default) for expired or over-cap quarantine items, and `brot quarantine list` is
+notification-only. Report recoverability as of the check.
 
 ## What to include
 

@@ -497,6 +497,15 @@ impl Services<'_> {
             let actor = self.actor(tx, caller, &now)?;
             self.record_timed(tx, actor, timed, &now)?;
             let requested = (status != row.status).then_some((status, reason));
+            if needs_validation && !current.needs_validation {
+                tx.set_provenance(
+                    row.id,
+                    &crate::model::ObjectProvenance {
+                        validation_reason: Some(crate::model::ValidationReason::Revived),
+                        ..current.provenance
+                    },
+                )?;
+            }
             Self::refresh(tx, row.id, requested, Some(needs_validation), true, &now)?;
             self.log(
                 tx,

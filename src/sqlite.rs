@@ -10,9 +10,9 @@ use bitrot_sanitation_core::model::{
     Action, ActionId, ActionRow, BackupRefId, BackupRefRow, BackupRefState, BlockerId, BlockerRow,
     BlockerState, ClaimRow, CloseMetadata, Harness, HookEventRow, Liveness, NewBackupRef,
     NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow,
-    ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState,
-    QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow,
-    SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
+    ObjectProvenance, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow,
+    QuarantineState, QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd, SessionId,
+    SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
 };
 use bitrot_sanitation_core::store::{
     HookEventStats, RegistrationStats, Store, StoreRead, StoreResult, StoreTx, claim_taken,
@@ -71,13 +71,14 @@ pub fn migrations() -> Migrations<'static> {
             crate::dbio::rekey_v14_sqlite,
         )
         .foreign_key_check(),
+        M::up(include_str!("migrations/015_status_sweep_provenance.sql")),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub const fn latest_version() -> usize {
-    14
+    15
 }
 
 /// The oldest schema version whose rows fit the latest unchanged:
@@ -93,8 +94,9 @@ pub const fn latest_version() -> usize {
 /// migration 13 widens `sessions.harness` to accept `deepseek-harness`, and
 /// migration 14 adds only nullable or defaulted columns (`objects.revision`,
 /// `objects.lifetime`, `registrations.seen_count`, `registrations.last_seen_at`,
-/// `registrations.lifetime`, `hook_events.delivery_key`), so an export from
-/// v1 to v13 imports as it is (with PR keys rekeyed on import).
+/// `registrations.lifetime`, `hook_events.delivery_key`), and migration 15 adds
+/// nullable/defaulted provenance columns and an index on `objects`, so an export
+/// from v1 to v14 imports as it is (with PR keys rekeyed on import).
 pub const ROWS_FIT_FROM: i64 = 1;
 
 fn db_error(e: &rusqlite::Error) -> BrotError {
@@ -643,7 +645,8 @@ fn is_constraint(e: &rusqlite::Error, extended: std::ffi::c_int) -> bool {
 const OBJECT_COLS: &str = "id, type, subtype, locator_key, locator_json, status, orphaned, \
      needs_validation, status_checked_at, status_reason, created_at, updated_at, \
      delete_command, check_command, check_timeout_ms, \
-     close_verified, close_rule, close_prior_status, close_bypass, revision, lifetime";
+     close_verified, close_rule, close_prior_status, close_bypass, revision, lifetime, \
+     validation_reason, creation_sha, repo_common_dir, creation_proving";
 
 fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
     Ok(ObjectRow {
@@ -672,6 +675,12 @@ fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
         },
         revision: r.get(19)?,
         lifetime: r.get(20)?,
+        provenance: ObjectProvenance {
+            validation_reason: parsed_opt(r, 21)?,
+            creation_sha: r.get(22)?,
+            repo_common_dir: r.get(23)?,
+            creation_proving: r.get::<_, i64>(24)? != 0,
+        },
     })
 }
 
@@ -1437,6 +1446,7 @@ impl StoreTx for Db<'_> {
     fn set_status(&mut self, id: ObjectId, u: &StatusUpdate) -> StoreResult<()> {
         let n = self.exec(
             "UPDATE objects SET status = ?2, status_reason = ?3, needs_validation = ?4, \
+             validation_reason = CASE WHEN ?4 = 0 THEN NULL ELSE validation_reason END, \
              status_checked_at = ?6, updated_at = ?5, revision = revision + 1, \
              lifetime = CASE \
                  WHEN status NOT IN ('cleaned', 'gone', 'quarantined') \
@@ -1475,6 +1485,23 @@ impl StoreTx for Db<'_> {
                     .prior_status
                     .map(bitrot_sanitation_core::model::Status::as_str),
                 i64::from(close.bypass),
+            ],
+        )?;
+        one_row(n, || format!("no object {id}"))
+    }
+
+    fn set_provenance(&mut self, id: ObjectId, provenance: &ObjectProvenance) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE objects SET validation_reason = ?2, creation_sha = ?3, \
+             repo_common_dir = ?4, creation_proving = ?5, revision = revision + 1 WHERE id = ?1",
+            params![
+                id.0,
+                provenance
+                    .validation_reason
+                    .map(bitrot_sanitation_core::model::ValidationReason::as_str),
+                provenance.creation_sha.as_deref(),
+                provenance.repo_common_dir.as_deref(),
+                i64::from(provenance.creation_proving),
             ],
         )?;
         one_row(n, || format!("no object {id}"))

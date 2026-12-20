@@ -248,6 +248,11 @@ impl BoundedGit {
 
     /// One child under the §6.2 rules, without the version floor.
     ///
+    /// For network-facing git subcommands (`ls-remote`, `fetch`, `push`),
+    /// enforces non-interactive SSH (`SSH_ASKPASS_REQUIRE=never` and
+    /// `BatchMode=yes`) without clobbering a user's `core.sshCommand` or
+    /// custom SSH wrapper script (`P36`).
+    ///
     /// # Errors
     /// The child could not start or be waited for, or (class
     /// `Completeness`) git's `--local-env-vars` list could not be read.
@@ -257,7 +262,47 @@ impl BoundedGit {
         } else {
             Vec::new()
         };
-        let spec = child_spec(call, self.parent_env(), &local);
+        let mut spec = child_spec(call, self.parent_env(), &local);
+        if is_remote_git_command(call.args) {
+            spec.env
+                .insert("SSH_ASKPASS_REQUIRE".into(), "never".into());
+            let has_env_ssh = spec
+                .env
+                .get(OsStr::new("GIT_SSH_COMMAND"))
+                .is_some_and(|v| !v.is_empty());
+            if has_env_ssh {
+                if let Some(existing) = spec
+                    .env
+                    .get(OsStr::new("GIT_SSH_COMMAND"))
+                    .and_then(|v| v.to_str())
+                    .map(str::to_owned)
+                    && let Some(hardened) = append_batch_mode_if_ssh(&existing)
+                {
+                    spec.env.insert("GIT_SSH_COMMAND".into(), hardened.into());
+                }
+            } else {
+                match self.configured_core_ssh_command(call.cwd, call.git_dir) {
+                    None => {
+                        spec.env
+                            .insert("GIT_SSH_COMMAND".into(), "ssh -o BatchMode=yes".into());
+                    }
+                    Some(existing) => {
+                        if let Some(hardened) = append_batch_mode_if_ssh(&existing) {
+                            // Inject before the subcommand args (without touching
+                            // GIT_SSH_COMMAND when a custom wrapper script is configured).
+                            let insert_at = spec.args.len().saturating_sub(call.args.len());
+                            spec.args.splice(
+                                insert_at..insert_at,
+                                [
+                                    OsString::from("-c"),
+                                    OsString::from(format!("core.sshCommand={hardened}")),
+                                ],
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let stdout = if discards_stdout(call) {
             Keep::Discard
         } else {
@@ -270,6 +315,29 @@ impl BoundedGit {
             self.limits.for_class(call.class),
             stdout,
         )
+    }
+
+    /// Best-effort read of `git config --get core.sshCommand` in `cwd`/`git_dir`
+    /// so remote git commands never clobber a configured SSH wrapper (`P36`).
+    fn configured_core_ssh_command(&self, cwd: &Path, git_dir: Option<&Path>) -> Option<String> {
+        let probe = GitCall {
+            cwd,
+            git_dir,
+            config: &[],
+            args: &["config", "--get", "core.sshCommand"],
+            stdin: None,
+            class: GitClass::Read,
+        };
+        let spec = child_spec(&probe, self.parent_env(), &[]);
+        let out = self
+            .spawn(&spec, Some(cwd), None, self.limits.call, Keep::All)
+            .ok()?;
+        if !out.success() {
+            return None;
+        }
+        let s = String::from_utf8(out.stdout).ok()?;
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
     /// A read-only call spelled `git -C <dir> <args>`, for the semantic
@@ -435,6 +503,31 @@ pub enum Keep {
     /// Read to end of file and dropped (a read error still fails the
     /// call); the returned stdout is empty.
     Discard,
+}
+
+/// Whether `args` invokes a network-facing git subcommand that may use SSH.
+fn is_remote_git_command(args: &[&str]) -> bool {
+    matches!(
+        args.first().copied(),
+        Some("ls-remote" | "fetch" | "push" | "pull")
+    )
+}
+
+/// When `cmd` invokes `ssh` (or `/…/ssh`) directly and does not already specify
+/// `BatchMode`, append `-o BatchMode=yes` while preserving all existing flags.
+/// Returns `None` for custom scripts/wrappers (leaving them untouched).
+fn append_batch_mode_if_ssh(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().contains("batchmode") {
+        return None;
+    }
+    let first = trimmed.split_whitespace().next()?;
+    let bin = Path::new(first).file_name().and_then(OsStr::to_str)?;
+    if bin == "ssh" {
+        Some(format!("{trimmed} -o BatchMode=yes"))
+    } else {
+        None
+    }
 }
 
 /// Whether the runner drops `call`'s stdout: only the completeness walk

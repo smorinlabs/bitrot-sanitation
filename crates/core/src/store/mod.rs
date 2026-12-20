@@ -19,9 +19,9 @@ use crate::model::{
     Action, ActionId, ActionRow, BackupRefId, BackupRefRow, BackupRefState, BlockerId, BlockerRow,
     BlockerState, ClaimRow, CloseMetadata, Harness, HookEventRow, Liveness, NewBackupRef,
     NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow,
-    ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState,
-    QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow,
-    SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
+    ObjectProvenance, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow,
+    QuarantineState, QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd, SessionId,
+    SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
 };
 
 /// Action kinds that do not relate a session to an object by intent, so
@@ -358,6 +358,13 @@ pub trait StoreTx: StoreRead {
     /// # Errors
     /// Storage failure, or the object does not exist.
     fn set_close_metadata(&mut self, id: ObjectId, close: &CloseMetadata) -> StoreResult<()>;
+
+    /// Write validation provenance, creation SHA, repository common dir, and
+    /// creation-proving metadata for an object (schema v14, P36).
+    ///
+    /// # Errors
+    /// Storage failure, or the object does not exist.
+    fn set_provenance(&mut self, id: ObjectId, provenance: &ObjectProvenance) -> StoreResult<()>;
 
     /// Upsert one key in the `meta` key-value table.
     ///

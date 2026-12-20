@@ -577,10 +577,10 @@ mod slow {
         repo
     }
 
-    /// P05-TS02 (`branch` C9 fixture) and TS17: a branch pushed without an
-    /// upstream and not merged into HEAD passes brot's check and is
-    /// deleted with its backup ref; `branch.<name>` is removed; refs differ
-    /// only by the plan's footprint.
+    /// P05-TS02 (`branch` C9 fixture) + P36 Q2 (Pushed != Done): a branch
+    /// pushed without merging refuses `BROT504:unmerged`; once merged into
+    /// `main`, it passes brot's check and is deleted with its backup ref;
+    /// `branch.<name>` is removed; refs differ only by the plan's footprint.
     #[test]
     #[ignore = "slow: run with `just test-slow`"]
     fn ts17_a_pushed_branch_without_upstream_is_deleted_with_its_backup_ref() {
@@ -592,6 +592,13 @@ mod slow {
         repo.git(&["config", "branch.topic.description", "work"]);
         let real = Real::new();
         let loc = real.locator(&repo, "topic");
+        // Pushed != Done: unmerged pushed branch refuses with BROT504:unmerged.
+        assert_eq!(
+            real.check(&loc).keys(),
+            [bitrot_sanitation_core::clean::RefusalKey::Unmerged]
+        );
+        // Once merged into main, it passes and deletes with its backup ref.
+        repo.git(&["merge", "-q", "--ff-only", "topic"]);
         assert!(real.check(&loc).passes(), "{:?}", real.check(&loc));
         let before = refs_of(&repo);
         let plan = real.plan(&loc);

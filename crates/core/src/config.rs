@@ -527,6 +527,236 @@ pub struct CleanConfig {
     pub check_pr_merge: CheckPrMerge,
 }
 
+/// `sweep.remote-branches` values (P36).
+///
+/// User/system only (`BROT203` in project config). Defaults to `auto`, which
+/// enables Rung 4 hardened remote-branch cleanup during `brot sweep` unless
+/// overridden by `--local-only` or `--offline`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SweepRemoteBranches {
+    /// Default: auto-delete live merged remote branches in `brot sweep` when
+    /// every Rung 4 hardening check passes (always `backup-ref` + lease).
+    #[default]
+    Auto,
+    /// Opt out of live remote-branch deletion in `brot sweep` (still allows
+    /// read-only reconciliation of already-deleted remote branches).
+    Off,
+}
+
+impl SweepRemoteBranches {
+    /// Parse a `sweep.remote-branches` spelling.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(Self::Auto),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    /// Canonical kebab-case spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for SweepRemoteBranches {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+            .ok_or_else(|| format!("'{s}' is not a sweep.remote-branches mode (auto, off)"))
+    }
+}
+
+impl std::fmt::Display for SweepRemoteBranches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Default build-cache allow-list for gitignored worktree entries (`B1`; P36).
+///
+/// Entries ending with `/` match a directory (recursively verified for hidden
+/// nested git repos, unreadable entries, and stateful files); entries without
+/// `/` match exact basenames.
+pub const DEFAULT_IGNORED_ALLOWLIST: &[&str] = &[
+    "target/",
+    "node_modules/",
+    ".venv/",
+    "__pycache__/",
+    ".build/",
+    ".DS_Store",
+];
+
+/// Default protected branch name globs refused by Rung 4 remote-branch sweep (P36).
+pub const DEFAULT_PROTECTED_BRANCHES: &[&str] = &[
+    "main",
+    "master",
+    "develop",
+    "dev",
+    "staging",
+    "stage",
+    "prod",
+    "production",
+    "release/*",
+    "hotfix/*",
+    "trunk",
+    "gh-pages",
+];
+
+/// `[sweep]` (P36 front-door `brot status` and `brot sweep` safety controls).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweepConfig {
+    /// `sweep.remote-branches`; default `auto` (`UserOrSystemOnly`).
+    pub remote_branches: SweepRemoteBranches,
+    /// `sweep.ignored-allowlist`; default [`DEFAULT_IGNORED_ALLOWLIST`].
+    /// Project config may only tighten to a subset of the effective baseline.
+    pub ignored_allowlist: Vec<String>,
+    /// `sweep.protected-branches`; default [`DEFAULT_PROTECTED_BRANCHES`].
+    /// Extended across layers so defaults and user entries are never weakened.
+    pub protected_branches: Vec<String>,
+}
+
+impl Default for SweepConfig {
+    fn default() -> Self {
+        Self {
+            remote_branches: SweepRemoteBranches::Auto,
+            ignored_allowlist: DEFAULT_IGNORED_ALLOWLIST
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            protected_branches: DEFAULT_PROTECTED_BRANCHES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        }
+    }
+}
+
+impl SweepConfig {
+    /// Whether `branch` (short name, without `refs/heads/`) matches any
+    /// configured protected-branch glob.
+    #[must_use]
+    pub fn is_protected_branch(&self, branch: &str) -> bool {
+        let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+        self.protected_branches
+            .iter()
+            .any(|pat| glob_match(pat, short))
+    }
+
+    /// Return the first configured protected-branch glob matching `branch`.
+    #[must_use]
+    pub fn matched_protected_glob(&self, branch: &str) -> Option<&str> {
+        let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+        self.protected_branches
+            .iter()
+            .find(|pat| glob_match(pat, short))
+            .map(String::as_str)
+    }
+}
+
+/// Deterministic wildcard matcher supporting `*` (any sequence of chars) and
+/// `?` (any single char) in O(pattern * text) time with no backtracking blowup.
+#[must_use]
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Whether a single filename (basename) matches a hard-forbidden stateful file
+/// pattern that `B1` must never allow-list or silently delete (`.env*`,
+/// `*.sqlite*`, `*.db`, `*.db-*`, `*.pem`).
+#[must_use]
+pub fn is_forbidden_stateful_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.ends_with(".sqlite")
+        || lower.ends_with(".sqlite3")
+        || lower.contains(".sqlite-")
+        || lower.contains(".sqlite3-")
+        || lower.ends_with(".db")
+        || lower.ends_with(".db-wal")
+        || lower.ends_with(".db-shm")
+        || lower.ends_with(".db-journal")
+        || lower.ends_with(".pem")
+}
+
+/// Whether an ignored-allowlist pattern is invalid or attempts to allow-list a
+/// hard-forbidden stateful file or catch-all wildcard.
+fn validate_ignored_allowlist_entry(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed != raw {
+        return Err(format!("'{raw}' must be a non-empty trimmed path pattern"));
+    }
+    if raw.chars().any(char::is_control) {
+        return Err(format!("'{raw}' must not contain control characters"));
+    }
+    if raw.starts_with('/') || raw.starts_with('~') {
+        return Err(format!("'{raw}' must be relative to the worktree root"));
+    }
+    let clean = raw.trim_end_matches('/');
+    if clean.is_empty()
+        || clean == "."
+        || clean == "*"
+        || clean == "**"
+        || clean.contains('*')
+        || clean.contains('?')
+        || clean
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!(
+            "'{raw}' must be a concrete relative file or directory name without wildcards or '..'"
+        ));
+    }
+    if clean.split('/').any(is_forbidden_stateful_name) {
+        return Err(format!(
+            "'{raw}' matches a hard-forbidden stateful file pattern (.env*, *.sqlite*, *.db, *.pem)"
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn is_allowlist_subset_of(candidate: &str, baseline: &[String]) -> bool {
+    baseline.iter().any(|base| {
+        if base == candidate {
+            return true;
+        }
+        // A narrower path beneath an allow-listed directory (e.g. `target/debug/`
+        // under `target/`) is strictly tighter.
+        base.ends_with('/') && candidate.starts_with(base.as_str())
+    })
+}
+
 /// `guard.mode` values (design §10, §13; P24, FR-HOOK-16/Q-GUARD).
 ///
 /// Ordered strictly from least strict to most strict: `Off < Warn < Block`.
@@ -1175,6 +1405,8 @@ pub struct LivenessConfig {
 pub struct Config {
     /// `[clean]`.
     pub clean: CleanConfig,
+    /// `[sweep]`.
+    pub sweep: SweepConfig,
     /// `[evaluate]`.
     pub evaluate: EvaluateConfig,
     /// `[guard]`.
@@ -1237,6 +1469,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             clean: CleanConfig::default(),
+            sweep: SweepConfig::default(),
             evaluate: EvaluateConfig {
                 triggers: vec![Trigger::OnDemand, Trigger::SessionStart],
             },
@@ -1453,6 +1686,7 @@ fn apply_layer(config: &mut Config, l: &LayerTable) -> Result<(), BrotError> {
         let table = cx.table(section, v)?;
         match section.as_str() {
             "clean" => apply_clean(config, &cx, table)?,
+            "sweep" => apply_sweep(config, &cx, table)?,
             "evaluate" => apply_evaluate(config, &cx, table)?,
             "guard" => apply_guard(config, &cx, table)?,
             "close" => apply_close(config, &cx, table)?,
@@ -1527,6 +1761,71 @@ fn apply_clean(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotE
                     ));
                 }
                 config.clean.check_pr_merge = parsed;
+            }
+            _ => return Err(cx.invalid(&key, "unknown key")),
+        }
+        set_origin(config, cx, &key);
+    }
+    Ok(())
+}
+
+fn apply_sweep(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotError> {
+    let baseline_allowlist = config.sweep.ignored_allowlist.clone();
+    for (k, v) in t {
+        let key = format!("sweep.{k}");
+        match k.as_str() {
+            "remote-branches" => {
+                cx.not_in_project(
+                    &key,
+                    "a cloned repository may not alter remote-branch sweep behavior",
+                )?;
+                let raw = cx.string(&key, v)?;
+                let parsed = SweepRemoteBranches::parse(raw).ok_or_else(|| {
+                    cx.invalid(
+                        &key,
+                        format!("'{raw}' is not a sweep.remote-branches mode (auto, off)"),
+                    )
+                })?;
+                config.sweep.remote_branches = parsed;
+            }
+            "ignored-allowlist" => {
+                let raw_list = cx.strings(&key, v)?;
+                let mut next = Vec::with_capacity(raw_list.len());
+                for raw in raw_list {
+                    let entry = validate_ignored_allowlist_entry(&raw)
+                        .map_err(|why| cx.invalid(&key, why))?;
+                    if cx.layer == Layer::Project
+                        && !is_allowlist_subset_of(&entry, &baseline_allowlist)
+                    {
+                        return Err(BrotError::new(
+                            ErrorCode::ConfigInvalid,
+                            format!(
+                                "{key} in {}: project config may not widen sweep.ignored-allowlist with '{entry}'",
+                                cx.origin
+                            ),
+                        )
+                        .with_hint(
+                            "project config may only tighten sweep.ignored-allowlist to a subset; add new cache patterns in the user config instead",
+                        ));
+                    }
+                    if !next.contains(&entry) {
+                        next.push(entry);
+                    }
+                }
+                config.sweep.ignored_allowlist = next;
+            }
+            "protected-branches" => {
+                for raw in cx.strings(&key, v)? {
+                    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                        return Err(cx.invalid(
+                            &key,
+                            format!("'{raw}' must be a non-empty branch glob without whitespace"),
+                        ));
+                    }
+                    if !config.sweep.protected_branches.contains(&raw) {
+                        config.sweep.protected_branches.push(raw);
+                    }
+                }
             }
             _ => return Err(cx.invalid(&key, "unknown key")),
         }
@@ -4656,5 +4955,87 @@ mod tests {
                 .map(|s| s.text.as_str()),
             Some("7d")
         );
+    }
+
+    #[test]
+    fn p36_sweep_config_defaults_layer_guards_and_globs() {
+        let def = resolve(&[]).unwrap();
+        assert_eq!(def.sweep.remote_branches, SweepRemoteBranches::Auto);
+        assert_eq!(
+            def.sweep.ignored_allowlist,
+            DEFAULT_IGNORED_ALLOWLIST
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>()
+        );
+        assert!(def.sweep.is_protected_branch("main"));
+        assert!(def.sweep.is_protected_branch("refs/heads/develop"));
+        assert!(def.sweep.is_protected_branch("release/v1.2"));
+        assert!(!def.sweep.is_protected_branch("feat/p36-status-sweep"));
+
+        // User layer may opt out of remote branches, add build caches, and append protected globs.
+        let layered = resolve(&[
+            user(json!({
+                "sweep": {
+                    "remote-branches": "off",
+                    "ignored-allowlist": ["target/", "node_modules/", ".next/", "dist/"],
+                    "protected-branches": ["deploy/*", "canary"]
+                }
+            })),
+            // Project layer may tighten ignored-allowlist to a subset (or narrower subpath)
+            // and add more protected-branches globs.
+            project(json!({
+                "sweep": {
+                    "ignored-allowlist": ["target/debug/", ".next/"],
+                    "protected-branches": ["prod-*"]
+                }
+            })),
+        ])
+        .unwrap();
+        assert_eq!(layered.sweep.remote_branches, SweepRemoteBranches::Off);
+        assert_eq!(
+            layered.sweep.ignored_allowlist,
+            vec!["target/debug/".to_owned(), ".next/".to_owned()]
+        );
+        assert!(layered.sweep.is_protected_branch("deploy/eu"));
+        assert!(layered.sweep.is_protected_branch("prod-blue"));
+        assert!(layered.sweep.is_protected_branch("release/2026"));
+
+        // Project layer may not set sweep.remote-branches or widen ignored-allowlist.
+        assert_eq!(
+            resolve(&[project(json!({ "sweep": { "remote-branches": "off" } }))])
+                .unwrap_err()
+                .code,
+            ErrorCode::ConfigInvalid
+        );
+        assert_eq!(
+            resolve(&[project(
+                json!({ "sweep": { "ignored-allowlist": ["target/", "dist/"] } })
+            )])
+            .unwrap_err()
+            .code,
+            ErrorCode::ConfigInvalid
+        );
+
+        // Stateful patterns and wildcards are hard-forbidden in every layer.
+        for bad in [
+            ".env",
+            ".env.local",
+            "data.sqlite",
+            "app.sqlite3",
+            "cache.db",
+            "tls.pem",
+            "*",
+            "**",
+            "../target/",
+            "/target/",
+            "",
+        ] {
+            let err = resolve(&[user(json!({
+                "sweep": { "ignored-allowlist": [bad] }
+            }))])
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::ConfigInvalid, "should reject {bad:?}");
+        }
     }
 }

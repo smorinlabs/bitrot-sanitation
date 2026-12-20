@@ -51,6 +51,8 @@ fn fixture(label: &str) -> Fixture {
     git(&wt, &["add", "-A"]);
     git(&wt, &["commit", "-q", "-m", "fix"]);
     git(&wt, &["push", "-q", "-u", "origin", "fix"]);
+    git(&x, &["merge", "-q", "--no-ff", "-m", "merge fix", "fix"]);
+    git(&x, &["push", "-q", "origin", "main"]);
     std::fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
     std::fs::create_dir_all(wt.join("target")).unwrap();
     std::fs::write(wt.join("target/out"), "o\n").unwrap();
@@ -639,6 +641,11 @@ mod slow {
         git(&f.wt, &["add", "-A"]);
         git(&f.wt, &["commit", "-q", "-m", "check in .brot"]);
         git(&f.wt, &["push", "-q", "origin", "fix"]);
+        git(
+            &f.x,
+            &["merge", "-q", "--no-ff", "-m", "merge dot-brot", "fix"],
+        );
+        git(&f.x, &["push", "-q", "origin", "main"]);
         let id = lab.register_path(&f.wt, "worktree");
         // From inside the worktree: the run loads its project config.
         let before = lab.snapshot();
@@ -1020,11 +1027,17 @@ mod slow {
     #[test]
     #[ignore = "slow: real git with submodules"]
     fn r3m1_a_submodule_commit_on_no_remote_needs_its_own_key() {
-        let (_r, wt) = submodule_fixture("e2e-sub-unpushed", false);
+        let (r, wt) = submodule_fixture("e2e-sub-unpushed", false);
         let lib = wt.join("lib");
         wts::git(&lib, &["commit", "-q", "--allow-empty", "-m", "only here"]);
         wts::commit_all(&wt, "move lib");
         wts::git(&wt, &["push", "-q"]);
+        let sha = wts::git(&wt, &["rev-parse", "HEAD"]);
+        wts::git(
+            &r.main,
+            &["merge", "-q", "--no-ff", "-m", "merge move lib", &sha],
+        );
+        wts::git(&r.main, &["push", "-q", "origin", "main"]);
         let lab = Lab::new("e2e-sub-unpushed");
         let id = lab.register_path(&wt, "worktree");
         let before = lab.snapshot();
@@ -1276,6 +1289,11 @@ mod slow {
             git(&wt, &["add", "-A"]);
             git(&wt, &["commit", "-q", "-m", &format!("work {i}")]);
             git(&wt, &["push", "-q", "-u", "origin", &br]);
+            git(
+                &app,
+                &["merge", "-q", "--no-ff", "-m", &format!("merge {br}"), &br],
+            );
+            git(&app, &["push", "-q", "origin", "main"]);
             wts.push((wt, br));
         }
 
@@ -1506,6 +1524,8 @@ mod slow {
         git(&wt, &["add", "-A"]);
         git(&wt, &["commit", "-q", "-m", "rt"]);
         git(&wt, &["push", "-q", "-u", "origin", "rt"]);
+        git(&app, &["merge", "-q", "--no-ff", "-m", "merge rt", "rt"]);
+        git(&app, &["push", "-q", "origin", "main"]);
 
         // Create a real reftable nested repository inside `.build/rt-pkg`.
         let nested = wt.join(".build/rt-pkg");

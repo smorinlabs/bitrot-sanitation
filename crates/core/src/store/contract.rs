@@ -115,6 +115,7 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     blocker_evaluations_round_trip(&make());
     session_objects_ignore_evaluation_actions(&make());
     commands_round_trip(&make());
+    provenance_round_trip(&make());
     cloud::run(&make);
     hook_coalescing_and_idempotency(&make());
     reconcile_cas_aborts_on_coalesced_hook_repeat(&make());
@@ -128,6 +129,76 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
         &make(),
     );
     v13_failed_dispatcher_retry_with_same_delivery_key(&make());
+}
+
+/// P36: `set_provenance` writes the four migration-14 columns, every read and
+/// snapshot returns them, clearing `needs_validation` via `set_status` clears
+/// `validation_reason`, and a missing object is refused.
+fn provenance_round_trip(store: &dyn Store) {
+    use crate::model::{ObjectProvenance, ValidationReason};
+    let w = World::new();
+    let svc = w.services(store);
+    let o = svc
+        .register(&caller(Source::Hook, Some("s1")), &file("p"))
+        .expect("register")
+        .object
+        .id;
+    let row = read(store, |r| r.object(o)).expect("read").expect("row");
+    assert!(row.needs_validation);
+    assert_eq!(
+        row.provenance.validation_reason,
+        Some(ValidationReason::HookCapture)
+    );
+
+    let p = ObjectProvenance {
+        validation_reason: Some(ValidationReason::HookCapture),
+        creation_sha: Some("1111111111111111111111111111111111111111".to_owned()),
+        repo_common_dir: Some("/repo/.git".to_owned()),
+        creation_proving: true,
+    };
+    write(store, |tx| tx.set_provenance(o, &p)).expect("set provenance");
+    let row = read(store, |r| r.object(o)).expect("read").expect("row");
+    assert_eq!(row.provenance, p);
+    let by_loc = read(store, |r| r.object_by_locator("file", &row.locator_key))
+        .expect("read")
+        .expect("row");
+    assert_eq!(by_loc.provenance, p);
+    let snap = read(store, |r| r.snapshot()).expect("snapshot");
+    let exported = &snap.tables["objects"][0];
+    assert_eq!(exported["validation_reason"], "hook-capture");
+    assert_eq!(
+        exported["creation_sha"],
+        "1111111111111111111111111111111111111111"
+    );
+    assert_eq!(exported["repo_common_dir"], "/repo/.git");
+    assert_eq!(exported["creation_proving"], 1);
+
+    // Clearing needs_validation via set_status clears validation_reason while preserving
+    // creation_sha / repo_common_dir / creation_proving.
+    write(store, |tx| {
+        tx.set_status(
+            o,
+            &StatusUpdate {
+                status: Status::Active,
+                reason: "validated".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-12-19T10:00:01.000Z".to_owned(),
+                now: "2026-12-19T10:00:01.000Z".to_owned(),
+            },
+        )
+    })
+    .expect("validate");
+    let validated = read(store, |r| r.object(o)).expect("read").expect("row");
+    assert!(!validated.needs_validation);
+    assert_eq!(validated.provenance.validation_reason, None);
+    assert_eq!(
+        validated.provenance.creation_sha.as_deref(),
+        Some("1111111111111111111111111111111111111111")
+    );
+    assert!(validated.provenance.creation_proving);
+
+    let missing = write(store, |tx| tx.set_provenance(ObjectId(999), &p));
+    assert!(missing.is_err(), "no such object");
 }
 
 /// P06: `set_commands` writes the three command columns as given, every

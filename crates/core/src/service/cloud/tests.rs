@@ -93,6 +93,7 @@ impl World {
                 confirm: &|_| panic!("a print-only plan never prompts"),
                 forge: &forge,
                 liveness: &live,
+                caller_cwd: None,
             },
             &ports,
         )?;
@@ -1711,6 +1712,7 @@ fn a_cloud_gone_blocker_on_another_type_is_not_evaluated_either() {
                 confirm: &|_| panic!("a dry run never prompts"),
                 forge: &forge,
                 liveness: &live,
+                caller_cwd: None,
             },
             &ports,
         )
@@ -1817,6 +1819,7 @@ fn only_an_answered_evaluation_makes_an_unevaluated_blocker_fresh() {
                     confirm: &|_| panic!("a dry run never prompts"),
                     forge: &forge,
                     liveness: &live,
+                    caller_cwd: None,
                 },
                 &ports,
             )

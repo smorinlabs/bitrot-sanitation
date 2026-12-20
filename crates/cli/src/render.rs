@@ -74,6 +74,12 @@ pub enum Rendered {
     RuleDetail(Box<crate::rule::RuleDetailView>),
     /// `rule explain` (rendered by `crate::rule`).
     RuleExplain(Box<crate::rule::RuleExplainView>),
+    /// `check list` (rendered by `crate::check`).
+    CheckList(Box<crate::check::CheckListView>),
+    /// `check view` (rendered by `crate::check`).
+    CheckDetail(Box<crate::check::CheckDetailView>),
+    /// `status` and `sweep` (rendered by `crate::status_sweep`).
+    StatusSweep(Box<bitrot_sanitation_core::service::StatusSweepReport>),
     /// `skill view` (rendered by `crate::skill`).
     SkillView(Box<crate::skill::SkillViewPayload>),
     /// `skill list` (rendered by `crate::skill`).
@@ -104,6 +110,7 @@ impl Rendered {
             Rendered::Clean(c) => crate::clean::exit_error(c),
             Rendered::Purged(p) => crate::quarantine::exit_error(p),
             Rendered::Doctor(d) => crate::doctor::exit_error(d),
+            Rendered::StatusSweep(s) => crate::status_sweep::exit_error(s),
             Rendered::SkillMutation(m) => crate::skill::exit_error(m),
             _ => None,
         }
@@ -448,6 +455,9 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::RuleList(v) => crate::rule::list_table(v, out),
         Rendered::RuleDetail(v) => crate::rule::detail_table(v, out),
         Rendered::RuleExplain(v) => crate::rule::explain_table(v, out),
+        Rendered::CheckList(v) => crate::check::list_table(v, out),
+        Rendered::CheckDetail(v) => crate::check::detail_table(v, out),
+        Rendered::StatusSweep(v) => crate::status_sweep::table(v, out),
         Rendered::SkillView(v) => crate::skill::view_table(v, out),
         Rendered::SkillList(v) => crate::skill::list_table(v, out),
         Rendered::SkillStatus(v) => crate::skill::status_table(v, out),
@@ -520,6 +530,9 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::RuleList(v) => crate::rule::list_names(v),
         Rendered::RuleDetail(v) => vec![v.id.to_owned()],
         Rendered::RuleExplain(v) => crate::rule::explain_names(v),
+        Rendered::CheckList(v) => crate::check::list_names(v),
+        Rendered::CheckDetail(v) => vec![v.id.to_owned()],
+        Rendered::StatusSweep(v) => crate::status_sweep::names(v),
         Rendered::SkillView(v) => v
             .topic
             .map_or_else(|| vec![v.mode.to_owned()], |t| vec![t.to_owned()]),
@@ -572,6 +585,9 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::RuleList(v) => crate::rule::list_json(v),
         Rendered::RuleDetail(v) => json!({ "rule": v }),
         Rendered::RuleExplain(v) => json!({ "explain": v }),
+        Rendered::CheckList(v) => crate::check::list_json(v),
+        Rendered::CheckDetail(v) => json!({ "check": v }),
+        Rendered::StatusSweep(v) => crate::status_sweep::json_doc(v),
         Rendered::SkillView(v) => crate::skill::view_json(v),
         Rendered::SkillList(v) => crate::skill::list_json(v),
         Rendered::SkillStatus(v) => json!(v),
@@ -614,6 +630,8 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::Reconcile(r) => crate::reconcile::jsonl(r, out),
             Rendered::Clean(c) => crate::clean::jsonl(c, out),
             Rendered::RuleList(v) => crate::rule::list_jsonl(v, out),
+            Rendered::CheckList(v) => crate::check::list_jsonl(v, out),
+            Rendered::StatusSweep(v) => crate::status_sweep::jsonl(v, out),
             Rendered::SkillList(v) => crate::skill::list_jsonl(v, out),
             Rendered::SkillStatus(v) => crate::skill::status_jsonl(v, out),
             Rendered::SkillMutation(v) => crate::skill::mutation_jsonl(v, out),
@@ -656,6 +674,9 @@ mod tests {
                 status_checked_at: "2026-11-12T09:00:00.000Z".to_owned(),
                 orphaned: false,
                 needs_validation: true,
+                validation_reason: Some(
+                    bitrot_sanitation_core::model::ValidationReason::HookCapture,
+                ),
                 trust: Some(Source::Hook),
                 imported_by: None,
                 registrations: 1,

@@ -183,6 +183,18 @@ expression: value
       "reconcile.verify-window": {
         "layer": "default",
         "path": null
+      },
+      "sweep.ignored-allowlist": {
+        "layer": "default",
+        "path": null
+      },
+      "sweep.protected-branches": {
+        "layer": "default",
+        "path": null
+      },
+      "sweep.remote-branches": {
+        "layer": "default",
+        "path": null
       }
     },
     "recognize": {
@@ -211,6 +223,31 @@ expression: value
       "sla_by_type": {},
       "verify_after": "1m",
       "verify_window": "24h"
+    },
+    "sweep": {
+      "ignored_allowlist": [
+        "target/",
+        "node_modules/",
+        ".venv/",
+        "__pycache__/",
+        ".build/",
+        ".DS_Store"
+      ],
+      "protected_branches": [
+        "main",
+        "master",
+        "develop",
+        "dev",
+        "staging",
+        "stage",
+        "prod",
+        "production",
+        "release/*",
+        "hotfix/*",
+        "trunk",
+        "gh-pages"
+      ],
+      "remote_branches": "auto"
     }
   }
 }

@@ -8,7 +8,15 @@ use bitrot_sanitation::sqlite::{SqliteStore, latest_version};
 use bitrot_sanitation_core::ErrorCode;
 use rusqlite::Connection;
 
-/// What migration 14 adds, taken away again: turns a fresh v14 database into a
+/// What migration 15 adds, taken away again: turns a fresh v15 database into a
+/// v14 one (without provenance columns and `objects_repo_common_dir`).
+const UNDO_V15: &str = "DROP INDEX objects_repo_common_dir; \
+     ALTER TABLE objects DROP COLUMN validation_reason; \
+     ALTER TABLE objects DROP COLUMN creation_sha; \
+     ALTER TABLE objects DROP COLUMN repo_common_dir; \
+     ALTER TABLE objects DROP COLUMN creation_proving;";
+
+/// What migration 14 adds, taken away again: turns a v14 database into a
 /// v13 one (without `objects.revision`, `objects.lifetime`,
 /// `registrations.seen_count`, `registrations.last_seen_at`,
 /// `registrations.lifetime`, `hook_events.delivery_key`, and
@@ -252,6 +260,7 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -302,6 +311,7 @@ fn a_v2_database_upgrades_to_v3_with_a_backup() {
     let db = support::fresh_db("v2");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -428,6 +438,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     let db = support::fresh_db("v3");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -538,6 +549,7 @@ fn a_v4_database_upgrades_to_v5_with_a_backup() {
     let db = support::fresh_db("v4");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -582,6 +594,7 @@ fn a_v5_database_upgrades_to_v6_preserving_foreign_keys_and_allowing_antigravity
     let db = support::fresh_db("v5");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -707,6 +720,7 @@ fn a_v6_database_upgrades_to_v7_allowing_soft_delete_modes() {
     let db = support::fresh_db("v6");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -796,6 +810,7 @@ fn a_v7_database_upgrades_to_v8_adding_backup_refs() {
     let db = support::fresh_db("v7");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -875,6 +890,7 @@ fn a_v8_database_upgrades_to_v9_adding_size_bytes() {
     let db = support::fresh_db("v8");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -900,7 +916,7 @@ fn a_v8_database_upgrades_to_v9_adding_size_bytes() {
 
     drop(SqliteStore::open(&db).unwrap());
     assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
-    assert_eq!(latest_version(), 14);
+    assert_eq!(latest_version(), 15);
     let conn = Connection::open(&db).unwrap();
     let columns: Vec<String> = {
         let mut stmt = conn
@@ -962,6 +978,7 @@ fn a_v9_database_upgrades_to_v10_adding_auto_close_metadata() {
     let db = support::fresh_db("v9");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -1050,6 +1067,7 @@ fn a_v10_database_upgrades_to_v11_preserving_foreign_keys_and_allowing_borg1() {
     let db = support::fresh_db("v10");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -1190,6 +1208,7 @@ fn a_v11_database_upgrades_to_v12_preserving_foreign_keys_and_allowing_pi() {
     let db = support::fresh_db("v11");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(UNDO_V12).unwrap();
@@ -1351,6 +1370,7 @@ fn a_v12_database_upgrades_to_v13_preserving_foreign_keys_and_allowing_deepseek_
     let db = support::fresh_db("v12");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(
@@ -1405,8 +1425,8 @@ fn a_v12_database_upgrades_to_v13_preserving_foreign_keys_and_allowing_deepseek_
     drop(conn);
 
     let store = SqliteStore::open(&db).unwrap();
-    assert_eq!(user_version(&db), 14);
-    assert_eq!(latest_version(), 14);
+    assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
+    assert_eq!(latest_version(), 15);
     let dsh_id = store::write(&store as &dyn Store, |tx| {
         tx.insert_session(
             Harness::DeepSeekHarness,
@@ -1493,6 +1513,88 @@ fn a_v12_database_upgrades_to_v13_preserving_foreign_keys_and_allowing_deepseek_
             .to_str()
             .unwrap()
             .starts_with("brot-v12-")),
+        "{backups:?}"
+    );
+}
+
+/// Migration 15 (P36): a v14 database gains `objects.validation_reason`,
+/// `creation_sha`, `repo_common_dir`, `creation_proving`, and index
+/// `objects_repo_common_dir`, preserving legacy rows with NULL/0 defaults
+/// and taking a v14 backup first.
+#[test]
+fn a_v14_database_upgrades_to_v15_adding_provenance_columns() {
+    let db = support::fresh_db("v14-p36");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
+    conn.execute_batch(
+        "INSERT INTO objects (
+           id, type, subtype, locator_key, locator_json, status, orphaned,
+           needs_validation, status_checked_at, status_reason, delete_command,
+           check_command, check_timeout_ms, created_at, updated_at,
+           close_verified, close_rule, close_prior_status, close_bypass,
+           revision, lifetime
+         ) VALUES (
+           1, 'branch', NULL, 'branch:/r/.git#refs/heads/feat',
+           '{\"repo\":\"/r/.git\",\"ref\":\"refs/heads/feat\"}', 'active', 0,
+           1, '2026-12-19T00:00:00.000Z', 'registered', NULL,
+           NULL, NULL, '2026-12-19T00:00:00.000Z', '2026-12-19T00:00:00.000Z',
+           NULL, NULL, NULL, 0,
+           0, 1
+         );
+         PRAGMA user_version = 14;",
+    )
+    .unwrap();
+    drop(conn);
+
+    drop(SqliteStore::open(&db).unwrap());
+    assert_eq!(user_version(&db), 15);
+    assert_eq!(latest_version(), 15);
+    let conn = Connection::open(&db).unwrap();
+    let legacy: (Option<String>, Option<String>, Option<String>, i64) = conn
+        .query_row(
+            "SELECT validation_reason, creation_sha, repo_common_dir, creation_proving \
+             FROM objects WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(legacy, (None, None, None, 0));
+    // CHECK constraint enforces valid validation_reason values and 0/1 creation_proving.
+    assert!(
+        conn.execute(
+            "UPDATE objects SET validation_reason = 'bogus' WHERE id = 1",
+            []
+        )
+        .is_err()
+    );
+    assert!(
+        conn.execute("UPDATE objects SET creation_proving = 2 WHERE id = 1", [])
+            .is_err()
+    );
+    conn.execute(
+        "UPDATE objects SET validation_reason = 'hook-capture', creation_sha = 'abc', \
+         repo_common_dir = '/r/.git', creation_proving = 1 WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    let has_index: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'index' \
+             AND name = 'objects_repo_common_dir'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(has_index, 1);
+    let backups = support::files_in(&db.parent().unwrap().join("backups"));
+    assert!(
+        backups.iter().any(|b| b
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("brot-v14-")),
         "{backups:?}"
     );
 }
@@ -1835,6 +1937,7 @@ fn a_v12_database_upgrades_to_v13_rekeying_and_merging_prs() {
     let db = support::fresh_db("v12-rekey");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch(
@@ -1903,7 +2006,7 @@ fn a_v12_database_upgrades_to_v13_rekeying_and_merging_prs() {
 
     // Opening runs migrations 13–14 atomically with automatic v12 backup and FK check.
     let store = SqliteStore::open(&db).unwrap();
-    assert_eq!(user_version(&db), 14);
+    assert_eq!(user_version(&db), 15);
     let backups = support::files_in(&db.parent().unwrap().join("backups"));
     assert!(
         backups.iter().any(|b| b
@@ -2262,6 +2365,7 @@ fn fresh_v12_db(label: &str) -> std::path::PathBuf {
     let db = support::fresh_db(label);
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
     conn.execute_batch("PRAGMA user_version = 12;").unwrap();
@@ -2273,6 +2377,7 @@ fn fresh_v13_db(label: &str) -> std::path::PathBuf {
     let db = support::fresh_db(label);
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch("PRAGMA user_version = 13;").unwrap();
     db
@@ -2962,6 +3067,7 @@ fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
                 confirm: &confirm,
                 forge: &forge,
                 liveness: &liveness,
+                caller_cwd: None,
             },
             &clean_ports,
         )
@@ -3323,7 +3429,7 @@ fn a_v13_deepseek_database_upgrades_to_v14_preserving_sessions_and_rekeying_prs(
     }
 
     let store = SqliteStore::open(&db).unwrap();
-    assert_eq!(user_version(&db), 14);
+    assert_eq!(user_version(&db), 15);
     let (sessions, obj, regs) = read(&store, |r| {
         Ok((
             r.sessions()?,
@@ -3418,10 +3524,13 @@ fn v14_b02_terminal_human_evidence_never_clears_live_validation_and_clean_refuse
         clock: &clock,
         host: &host,
     };
+    // P36 Q1 allows zero-deletion auto-reconciliation for already-closed/merged PRs,
+    // while an OPEN PR (destructive `gh pr close`) MUST still refuse with BROT503
+    // while `needs_validation` is true — even with `BROT504:pr-open` overridden!
     let forge = FakeForge::default();
-    forge.pr("https://github.com/acme/b02/pull/9", PrState::Closed);
+    forge.pr("https://github.com/acme/b02/pull/9", PrState::Open);
     let forge_fx = FakeForgeEffects::new();
-    forge_fx.pr("https://github.com/acme/b02/pull/9", PrState::Closed);
+    forge_fx.pr("https://github.com/acme/b02/pull/9", PrState::Open);
     let git_run = FakeGitRun::new();
     let trash = FakeTrash::new();
     let locks = FakeLocks::new();
@@ -3456,6 +3565,7 @@ fn v14_b02_terminal_human_evidence_never_clears_live_validation_and_clean_refuse
         source: Source::Human,
     };
     let confirm = |_: &str| Ok(true);
+    let pr_open_override = [bitrot_sanitation_core::clean::RefusalKey::PrOpen];
 
     // `object_clean` MUST refuse with BROT503 (NotCleanable) while `needs_validation` is true!
     let err = svc
@@ -3465,26 +3575,27 @@ fn v14_b02_terminal_human_evidence_never_clears_live_validation_and_clean_refuse
                 ids: &[ObjectId(1)],
                 mode: None,
                 dry_run: false,
-                force: false,
+                force: true,
                 force_agent: false,
-                overrides: &[],
+                overrides: &pr_open_override,
                 reason: None,
                 yes: true,
                 fail_fast: false,
                 no_input: true,
-                stdin_tty: false,
+                stdin_tty: true,
                 config: &cfg,
                 confirm: &confirm,
                 forge: &forge,
                 liveness: &liveness,
+                caller_cwd: None,
             },
             &clean_ports,
         )
-        .expect_err("clean must refuse unvalidated merged PR");
+        .expect_err("clean must refuse unvalidated open PR");
     assert_eq!(
         err.code,
         ErrorCode::NotCleanable,
-        "clean must refuse unvalidated merged PR: {err:?}"
+        "clean must refuse unvalidated open PR: {err:?}"
     );
 
     // After `object_validate`, `object_clean` succeeds cleanly!
@@ -3496,18 +3607,19 @@ fn v14_b02_terminal_human_evidence_never_clears_live_validation_and_clean_refuse
                 ids: &[ObjectId(1)],
                 mode: None,
                 dry_run: false,
-                force: false,
+                force: true,
                 force_agent: false,
-                overrides: &[],
+                overrides: &pr_open_override,
                 reason: None,
                 yes: true,
                 fail_fast: false,
                 no_input: true,
-                stdin_tty: false,
+                stdin_tty: true,
                 config: &cfg,
                 confirm: &confirm,
                 forge: &forge,
                 liveness: &liveness,
+                caller_cwd: None,
             },
             &clean_ports,
         )
@@ -3911,6 +4023,7 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
                 confirm: &confirm,
                 forge: &forge,
                 liveness: &liveness,
+                caller_cwd: None,
             },
             &clean_ports,
         )
@@ -4098,6 +4211,7 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
                 confirm: &confirm,
                 forge: &forge,
                 liveness: &liveness,
+                caller_cwd: None,
             },
             &clean_ports,
         )

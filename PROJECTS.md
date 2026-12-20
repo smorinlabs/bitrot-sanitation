@@ -1859,3 +1859,50 @@ brot skill install --dry-run        # preview thin stub + clean direct hook inst
 - **Open questions:**
   - Which exact surfaces earn a pointer without adding noise (`[guard]` warn/deny → `cleanup`, `BROT502`/`BROT503`/`BROT504`/`BROT505` refusals → `cleanup`, `SessionStart`/`PostCompact` with open blockers → `blockers`, uninitialized DB → `degraded-modes`)?
   - Should pointers stay behind a short fixed footer token or only appear when `brot` detects a hook/agent context?
+
+---
+
+## [x] Project P36: Front-door `brot status`, `brot sweep`, and `brot check` registry (version not assigned)
+**Goal/Requirement**: Ship `brot status` (strictly read-only), `brot sweep` (policy-governed safe sweep with worktree→branch live re-evaluation and Rung 4 hardened remote-branch cleanup), and `brot check list|view` (read-only safety check registry `K101`–`K405`), backed by explicit validation provenance (`validation_reason`), `creation_sha`, `repo_common_dir`, Pushed ≠ Done fixes across local branches and worktrees, `B1` recursive build-cache allow-list checks, and a single shared auto-eligibility evaluator across `status`, `sweep`, and `object clean` (Stage 3 + Step 10b).
+- **Plan:** `docs/plans/2026-12-19-p36-status-sweep.md`
+- **Schema:** Migration 15 (`src/migrations/015_status_sweep_provenance.sql`, strictly additive nullable columns on `objects` + `objects_repo_common_dir` index, stacked cleanly above P34's Migration 14).
+- **CLI Standard:** CLI Design Standard v1.4.15 (`standard` tier, Standard noun-verb profile; `CONFORMANCE.md`).
+- **Locked owner design decisions (Q1–Q4 + follow-ups):**
+  - **Provenance & Validation (`Q1 = Option 2`, amending `FR-OBJ-5b`):** explicit `validation_reason` (`hook-capture | unattributed | imported | recovered | revived`); `unattributed`, `imported`, `recovered`, `revived`, and hook-captured `file`/`directory` items (no `/tmp` exemption) stay strictly gated; zero-deletion auto-reconciliation for merged/closed PRs, confirmed-absent items, and already-deleted remote branches; 5-gate auto-eligibility for hook-captured creation-proving Git artifacts (`C102`/`C103`–`C105`/`C108`, positive end-of-life proof, disposal authority, `low` risk, reversible mode) evaluated by one shared evaluator across `status`, `sweep`, and `object clean` (Stage 3 + Step 10b), recording exact proof in `action_log` without flipping `needs_validation`.
+  - **Safety Bar (`Q2 = Rung 4 Hardened + B1 + Local Merges`):** Pushed ≠ Done (`worktree_checks.rs`, `branch.rs` extended with `BROT504:pr-open` and end-of-life proof; detached HEAD and legacy branches without `creation_sha` fail safe to `review`; local merges require `tip != creation_sha && is_ancestor(tip, base)` + no open PR); caller `cwd` hard-stop (`BROT505`); worktrees swept before branches with live branch re-evaluation (`blocked by obj_X`); `B1` recursive build-cache allow-list (`target/`, `node_modules/`, `.venv/`, `__pycache__/`, `.build/`, `.DS_Store`, project config tighten-only; `.env*`/`*.sqlite*`/`*.db`/`*.pem`/unknown always block into `Data at risk`); Rung 4 remote-branch deletion hardened with default-branch stop, `>1` merged-PR guard, GitHub branch protection/rulesets check, protected-name globs, stacked-PR check, creation-proving/explicit registration gate, same-repo head identity + paginated PR lookup (refusing truncation), single `pushurl` verification, non-interactive SSH `BatchMode=yes` without clobbering `core.sshCommand`, `--local-only`, and `[sweep] remote-branches = "off"` (`UserOrSystemOnly`).
+  - **Scope & Orphans (`Q3 = Option B + 3a`):** `Scope:` diagnostic header distinguishing `NOT REGISTERED (0 evaluated)` vs `0 outstanding`; agent sees D-21 + fork hint + same-repo footer and sweeps only own session + verified continuations + ended subagents (`scope.rs` stops incidental actions upgrading `inferred`-only links; agent `--session` is view-only, `BROT402` exit 4 on `sweep`); human TTY defaults to current Git common repo (outside Git requires `--repo`/`--session`/`--all`; `--all` sweep requires TTY confirmation) and sweeps no-live-owner objects after fresh liveness pass + in-tx recheck; `Unattributed` is report-only (`BROT402` exit 4 on `sweep`); `repo_common_dir` recorded going forward and derived for legacy rows with outside-repo count + `--all` hint.
+  - **Front-Door CLI & Check Registry (`Q4`):** strictly read-only `brot status` (missing DB → exit 0; behind-schema DB → exit 5), policy-governed `brot sweep` (no `--force`/`--override`/`--force-agent`; `--offline`, `--local-only`, opt-in `--fetch` with `git fetch --no-prune`, `--fail-fast`, `raced` verdict exits 0), 4-state safety-direction checks (`pass | block | unknown | skip`) with bounded network concurrency and rate-limit circuit breaker, read-only `brot check list|view` (`K101`–`K405`), compact LLM-friendly `table` default (`--details`/`--explain <id>`) + JSON/JSONL/Name, updated `brot skill` guide, and `CAPABILITIES` tokens (`"status-sweep"`, `"check-registry"`).
+
+**Out of Scope**
+- Auto-fast-forwarding local `main` or running `git fetch` without explicit `--fetch`.
+- Making safety checks in `brot check` configurable or disableable.
+- Running cloud `--check-command` during `brot status` or `brot sweep`.
+
+### Tests & Tasks
+- [x] [P36-T00] Write `docs/plans/2026-12-19-p36-status-sweep.md` and register `Project P36` in `PROJECTS.md`
+- [x] [P36-TS01] Wave 1 TDD tests: Migration 15 (`validation_reason`, `creation_sha`, `repo_common_dir`, `creation_proving`), store contract & export/import round-trip, `scope.rs` inferred-link non-upgrade on incidental actions, `[sweep]` config parsing & project-layer tightening guards, and `context::resolve_detailed` detection sources
+- [x] [P36-T01] Implement Migration 15, provenance/creation metadata recording, `scope.rs` fix, `[sweep]` config section + `config view`, and `context::resolve_detailed`
+- [x] [P36-TS02] Wave 2 TDD tests: `CHECKS` registry invariants (unique `K1xx`–`K4xx` codes/slugs, all 4 states documented, `RefusalKey` mapping) and `brot check list|view` (`table`/`json`/`jsonl`/`name`, zero DB open, `BROT301` on unknown ID)
+- [x] [P36-T02] Implement `crates/core/src/checks.rs` (`K101`–`K405`) and `crates/cli/src/check.rs` (`brot check list|view`)
+- [x] [P36-TS03] Wave 3 TDD tests: Pushed ≠ Done (`worktree_checks.rs`, `branch.rs` open PR & local merge past `creation_sha` & offline fail-closed), caller `cwd` hard-stop, `B1` recursive ignored-file allow-list (nested repo, unreadable entry, `.env`/`*.sqlite`/`*.db`/`*.pem`/unknown), Rung 4 remote-branch hardenings (default branch, `>1` merged PR, branch protection/rulesets, protected globs, stacked PRs, same-repo + truncation, multi-pushurl, SSH `BatchMode=yes` preserving `core.sshCommand`), and shared auto-eligibility evaluator across `status`/`sweep`/`object clean` (Stage 3 + Step 10b, proof in `action_log`, `needs_validation` preserved on restore)
+- [x] [P36-T03] Implement hardened git/forge/fs checks, `B1` verifier, Rung 4 remote hardenings, and shared auto-eligibility evaluator
+- [x] [P36-TS04] Wave 4 TDD tests: `brot status` strict read-only (missing DB exit 0, behind DB exit 5, in-memory liveness, zero DB/git writes, `--details`/`--explain`, `--offline`/`--local-only`, bounded concurrency & rate-limit circuit breaker) and `brot sweep` (agent/human/unattributed scopes, `--session` rules, `--all` TTY confirmation, `[clean] policy` matrix, `--fetch`, worktree→branch live re-evaluation + `blocked by obj_X`, `raced` exit 0, mid-exec error exit 1, `--fail-fast`, rejection of `--force`/`--override`/`--force-agent`, zero hook regression)
+- [x] [P36-T04] Implement `brot status` and `brot sweep` core engine (`crates/core/src/service/status_sweep.rs`) and CLI (`crates/cli/src/status_sweep.rs`)
+- [x] [P36-TS05] Wave 5 TDD & verification: `brot skill` guide tests (budget + clap snippet check), `CAPABILITIES` + snapshots, `CONFORMANCE.md`, `docs/design.md`, `docs/requirements.md` (§17 traceability), `README.md`, and full `make check` / `just all` / `just check-no-sqlite` / `just msrv` / targeted `just test-slow`
+- [x] [P36-T05] Update `crates/core/src/skill/`, `CAPABILITIES`, documentation, and `CONFORMANCE.md`
+- [x] Regression Test Status
+      2026-12-19, macOS arm64 (branched from `origin/main` `73ac9bd`): `make check`, `just all` (`fmt-check`, `clippy --all-targets -- -D warnings`, `typecheck`, `nextest`, doctests, `cargo deny`, `no-tokio`), `just check-no-sqlite`, `just msrv` (Rust 1.96), `just test-slow-p05` (all 144 slow `p05` tests), and `hook_bench::slow::hook_latency_is_within_budget` all pass.
+
+### Deliverable
+```sh
+brot status                         # strictly read-only, Scope: header + compact [K###] rows
+brot status --explain obj_1         # expand all 4-state checks, evidence, and next action
+brot sweep --dry-run                # preview identically to brot status
+brot sweep                          # policy-governed safe sweep (reconcile -> worktrees -> branches -> remote)
+brot check list                     # read-only K101-K405 check registry
+brot check view K201                # full 4-state contract & RefusalKey mapping
+```
+
+### Automated Verification
+- `make check`, `just all`, `just check-no-sqlite`, `just msrv`, and targeted `just test-slow` pass
+

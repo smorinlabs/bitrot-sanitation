@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use bitrot_sanitation_core::BrotError;
+use bitrot_sanitation_core::checks::CheckCategory;
 use bitrot_sanitation_core::clean::RefusalKey;
 use bitrot_sanitation_core::cloud::{CommandsUpdate, parse_argv, parse_timeout};
 use bitrot_sanitation_core::config::{DeleteMode, Trigger};
@@ -167,6 +168,10 @@ impl From<ConditionArg> for ConditionKind {
 /// Top-level commands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Inspect tracked objects, safety checks, and cleanup readiness (strictly read-only)
+    Status(StatusArgs),
+    /// Clean every provably safe object in scope under the configured safety bar and policy
+    Sweep(SweepArgs),
     /// Register, list, and inspect objects
     #[command(subcommand)]
     Object(ObjectCmd),
@@ -192,6 +197,9 @@ pub enum Command {
     /// Inspect built-in auto-capture, guard, and parser rules
     #[command(subcommand)]
     Rule(RuleCmd),
+    /// Inspect fixed, read-only safety checks enforced by status, sweep, and clean
+    #[command(subcommand)]
+    Check(CheckCmd),
     /// Read the built-in agent workflow guide and manage agent integration setup
     #[command(subcommand)]
     Skill(SkillCmd),
@@ -497,6 +505,97 @@ pub enum RuleCmd {
     },
 }
 
+/// Check category filter for `brot check list --category`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CheckCategoryArg {
+    /// Local and remote Git checks (`K1xx`).
+    Git,
+    /// GitHub pull-request and branch-protection checks (`K2xx`).
+    Github,
+    /// Filesystem, ignored-file, symlink, deny-list, and cwd checks (`K3xx`).
+    Fs,
+    /// Session ownership, provenance, blocker, and sweep-gate checks (`K4xx`).
+    Session,
+}
+
+impl CheckCategoryArg {
+    /// Convert into core [`CheckCategory`].
+    #[must_use]
+    pub const fn into_category(self) -> CheckCategory {
+        match self {
+            Self::Git => CheckCategory::Git,
+            Self::Github => CheckCategory::Github,
+            Self::Fs => CheckCategory::Fs,
+            Self::Session => CheckCategory::Session,
+        }
+    }
+}
+
+/// Object type filter for `brot check list --type` (including `remote-branch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CheckTypeArg {
+    /// Local file.
+    File,
+    /// Local directory.
+    Directory,
+    /// Linked Git worktree.
+    Worktree,
+    /// Local Git branch.
+    Branch,
+    /// Remote Git branch.
+    #[value(name = "remote-branch")]
+    RemoteBranch,
+    /// GitHub pull request.
+    Pr,
+    /// Cloud resource.
+    Cloud,
+    /// Custom resource.
+    Custom,
+}
+
+impl CheckTypeArg {
+    /// Canonical type string matching [`bitrot_sanitation_core::checks::CheckSpec::applies_to`].
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Directory => "directory",
+            Self::Worktree => "worktree",
+            Self::Branch => "branch",
+            Self::RemoteBranch => "remote-branch",
+            Self::Pr => "pr",
+            Self::Cloud => "cloud",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+/// `brot check …`: read-only fixed safety check registry (`K101`–`K405`).
+#[derive(Debug, Subcommand)]
+pub enum CheckCmd {
+    /// List every fixed safety check (non-configurable)
+    #[command(
+        visible_alias = "ls",
+        after_help = "Examples:\n  brot check list\n  brot check list --category github\n  brot check list --type remote-branch -o json"
+    )]
+    List {
+        /// Filter by check category (`git`, `github`, `fs`, `session`)
+        #[arg(long, value_enum)]
+        category: Option<CheckCategoryArg>,
+        /// Filter by object type (`file`, `directory`, `worktree`, `branch`, `remote-branch`, `pr`, `cloud`, `custom`)
+        #[arg(long = "type", value_enum)]
+        type_: Option<CheckTypeArg>,
+    },
+    /// Show full four-state semantics and refusal mapping for one fixed safety check
+    #[command(
+        after_help = "Examples:\n  brot check view K101\n  brot check view github.no-open-pr\n  brot check view K301 --json"
+    )]
+    View {
+        /// Fixed code (e.g. `K101`) or descriptive slug (e.g. `git.worktree-clean`)
+        id: String,
+    },
+}
+
 const HOOK_ABOUT: &str = "Harness hook entry point (design §10). A harness plugin runs \
 `brot hook <HARNESS> <EVENT>` with the event's JSON payload (at most 1 MiB) on stdin. \
 `hook` must be the first argument.
@@ -523,6 +622,70 @@ pub struct HookArgs {
     pub harness: String,
     /// The harness event, for example session-start
     pub event: String,
+}
+
+/// `brot status` arguments (P36; 100% strictly read-only).
+#[derive(Debug, Args)]
+#[command(
+    after_help = "Examples:\n  brot status\n  brot status --details\n  brot status --explain obj_14\n  brot status --offline --json\n  brot status --all"
+)]
+pub struct StatusArgs {
+    /// Inspect tracked objects for this Git repository (defaults to cwd for humans)
+    #[arg(long, value_name = "PATH", conflicts_with = "all")]
+    pub repo: Option<PathBuf>,
+    /// Inspect tracked objects across all repositories on this machine
+    #[arg(long, conflicts_with = "repo")]
+    pub all: bool,
+    /// Make zero network calls (marks network-dependent checks unknown / fail-closed)
+    #[arg(long)]
+    pub offline: bool,
+    /// Read GitHub PR state when online, but mark live remote-branch deletions skipped
+    #[arg(long)]
+    pub local_only: bool,
+    /// Expand every individual safety check (K101–K405) for each object
+    #[arg(long)]
+    pub details: bool,
+    /// Focus on one object (obj_<n>) with its full safety check breakdown and evidence
+    #[arg(long, value_name = "ID", value_parser = object_id)]
+    pub explain: Option<ObjectId>,
+}
+
+/// `brot sweep` arguments (P36; never accepts `--force`, `--override`, or `--force-agent`).
+#[derive(Debug, Args)]
+#[command(
+    after_help = "Examples:\n  brot sweep --dry-run\n  brot sweep\n  brot sweep --fetch\n  brot sweep --local-only --yes\n  brot sweep --all"
+)]
+pub struct SweepArgs {
+    /// Sweep tracked objects for this Git repository (defaults to cwd for humans)
+    #[arg(long, value_name = "PATH", conflicts_with = "all")]
+    pub repo: Option<PathBuf>,
+    /// Sweep across all repositories on this machine (requires confirmation at a TTY unless --yes)
+    #[arg(long, conflicts_with = "repo")]
+    pub all: bool,
+    /// Preview what sweep would do without modifying storage, disk, or remotes (strictly read-only)
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Make zero network calls (marks network-dependent checks unknown / fail-closed)
+    #[arg(long, conflicts_with = "fetch")]
+    pub offline: bool,
+    /// Read GitHub PR state when online, but skip live remote-branch deletions
+    #[arg(long, conflicts_with = "fetch")]
+    pub local_only: bool,
+    /// Run a single non-interactive `git fetch --no-prune` (refs/remotes/* only) before evaluating
+    #[arg(long, conflicts_with_all = ["offline", "local_only"])]
+    pub fetch: bool,
+    /// Skip interactive confirmation prompts when allowed by `[clean] policy`
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Stop immediately on the first mid-execution git/filesystem error
+    #[arg(long)]
+    pub fail_fast: bool,
+    /// Expand every individual safety check (K101–K405) for each object
+    #[arg(long)]
+    pub details: bool,
+    /// Focus on one object (obj_<n>) with its full safety check breakdown
+    #[arg(long, value_name = "ID", value_parser = object_id)]
+    pub explain: Option<ObjectId>,
 }
 
 /// `brot doctor` arguments (design §12.1a; FR-STAT-3, 9, 10).
@@ -1313,6 +1476,24 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             return Err(BrotError::new(
                 bitrot_sanitation_core::ErrorCode::Unexpected,
                 "rule is dispatched before the store is opened",
+            ));
+        }
+        Command::Check(_) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Unexpected,
+                "check is dispatched before the store is opened",
+            ));
+        }
+        Command::Status(_) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Unexpected,
+                "status is dispatched before the store is opened",
+            ));
+        }
+        Command::Sweep(_) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Unexpected,
+                "sweep is dispatched before the store is opened",
             ));
         }
         Command::Skill(_) => {

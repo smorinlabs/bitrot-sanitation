@@ -378,6 +378,7 @@ impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
                 "invalid GitHub branch name ''".to_owned(),
             ));
         }
+        const MAX_PRS: usize = 100;
         let head_eq;
         let args: Vec<&str> = if branch.starts_with('-') {
             head_eq = format!("--head={branch}");
@@ -390,9 +391,9 @@ impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
                 "--state",
                 "all",
                 "--json",
-                "number,url,state,headRefOid,mergedAt",
+                "number,url,state,headRefOid,mergedAt,isCrossRepository,headRepositoryOwner",
                 "--limit",
-                "10",
+                "101",
             ]
         } else {
             vec![
@@ -405,6 +406,68 @@ impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
                 "--state",
                 "all",
                 "--json",
+                "number,url,state,headRefOid,mergedAt,isCrossRepository,headRepositoryOwner",
+                "--limit",
+                "101",
+            ]
+        };
+        let out = self.effect(&args)?;
+        let prs = parse_branch_prs(&out.stdout).ok_or_else(|| {
+            ForgeFailure::Tool(format!(
+                "gh pr list --repo {repo_slug} --head {branch} printed invalid PR list"
+            ))
+        })?;
+        if prs.len() > MAX_PRS {
+            return Err(ForgeFailure::Tool(format!(
+                "gh pr list --repo {repo_slug} --head {branch} returned more than {MAX_PRS} PRs \
+                 (truncated); refusing to assume complete PR history"
+            )));
+        }
+        Ok(prs)
+    }
+
+    fn open_prs_by_base(
+        &self,
+        repo_slug: &str,
+        base_branch: &str,
+    ) -> Result<Vec<bitrot_sanitation_core::ports::BranchPrInfo>, ForgeFailure> {
+        if repo_slug.is_empty() || repo_slug.starts_with('-') {
+            return Err(ForgeFailure::Tool(format!(
+                "invalid GitHub repository slug '{repo_slug}'"
+            )));
+        }
+        if base_branch.is_empty() {
+            return Err(ForgeFailure::Tool(
+                "invalid GitHub base branch name ''".to_owned(),
+            ));
+        }
+        let base_eq;
+        let args: Vec<&str> = if base_branch.starts_with('-') {
+            base_eq = format!("--base={base_branch}");
+            vec![
+                "pr",
+                "list",
+                "--repo",
+                repo_slug,
+                &base_eq,
+                "--state",
+                "open",
+                "--json",
+                "number,url,state,headRefOid,mergedAt",
+                "--limit",
+                "10",
+            ]
+        } else {
+            vec![
+                "pr",
+                "list",
+                "--repo",
+                repo_slug,
+                "--base",
+                base_branch,
+                "--state",
+                "open",
+                "--json",
                 "number,url,state,headRefOid,mergedAt",
                 "--limit",
                 "10",
@@ -413,8 +476,60 @@ impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
         let out = self.effect(&args)?;
         parse_branch_prs(&out.stdout).ok_or_else(|| {
             ForgeFailure::Tool(format!(
-                "gh pr list --repo {repo_slug} --head {branch} printed invalid PR list"
+                "gh pr list --repo {repo_slug} --base {base_branch} printed invalid PR list"
             ))
+        })
+    }
+
+    fn branch_protection(
+        &self,
+        repo_slug: &str,
+        branch: &str,
+    ) -> Result<bitrot_sanitation_core::ports::BranchProtection, ForgeFailure> {
+        if repo_slug.is_empty() || repo_slug.starts_with('-') {
+            return Err(ForgeFailure::Tool(format!(
+                "invalid GitHub repository slug '{repo_slug}'"
+            )));
+        }
+        if branch.is_empty() {
+            return Err(ForgeFailure::Tool(
+                "invalid GitHub branch name ''".to_owned(),
+            ));
+        }
+        let encoded = encode_uri_component(branch);
+        let branch_endpoint = format!("repos/{repo_slug}/branches/{encoded}");
+        let branch_out = self.effect(&["api", &branch_endpoint])?;
+        let branch_json: serde_json::Value =
+            serde_json::from_slice(&branch_out.stdout).map_err(|_| {
+                ForgeFailure::Tool(format!("gh api {branch_endpoint} printed invalid JSON"))
+            })?;
+        let protected = branch_json
+            .get("protected")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| {
+                ForgeFailure::Tool(format!(
+                    "gh api {branch_endpoint} omitted boolean 'protected' field"
+                ))
+            })?;
+
+        let rules_endpoint = format!("repos/{repo_slug}/rules/branches/{encoded}");
+        let rules_out = self.effect(&["api", &rules_endpoint])?;
+        let rules_json: serde_json::Value =
+            serde_json::from_slice(&rules_out.stdout).map_err(|_| {
+                ForgeFailure::Tool(format!("gh api {rules_endpoint} printed invalid JSON"))
+            })?;
+        let active_rulesets = rules_json
+            .as_array()
+            .ok_or_else(|| {
+                ForgeFailure::Tool(format!(
+                    "gh api {rules_endpoint} did not return a rules array"
+                ))
+            })?
+            .len();
+
+        Ok(bitrot_sanitation_core::ports::BranchProtection {
+            protected,
+            active_rulesets,
         })
     }
 
@@ -458,6 +573,16 @@ fn gh_failure(shown: &str, code: i32, stderr: &[u8]) -> ForgeFailure {
     let lower = text.to_lowercase();
     if code == 4 || lower.contains("gh auth login") || lower.contains("not logged in") {
         return ForgeFailure::Unauthenticated(message);
+    }
+    const RATE_LIMIT: [&str; 5] = [
+        "rate limit",
+        "secondary rate limit",
+        "api rate limit exceeded",
+        "http 429",
+        "abuse detection",
+    ];
+    if RATE_LIMIT.iter().any(|m| lower.contains(m)) {
+        return ForgeFailure::RateLimited(message);
     }
     const NETWORK: [&str; 10] = [
         "error connecting to",
@@ -533,15 +658,41 @@ fn parse_branch_prs(stdout: &[u8]) -> Option<Vec<bitrot_sanitation_core::ports::
             Some(serde_json::Value::String(_) | serde_json::Value::Null) | None => None,
             _ => return None,
         };
+        let is_cross_repository = v
+            .get("isCrossRepository")
+            .and_then(serde_json::Value::as_bool);
+        let head_repo_owner = v
+            .get("headRepositoryOwner")
+            .and_then(|o| o.get("login"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         out.push(bitrot_sanitation_core::ports::BranchPrInfo {
             number,
             url,
             state,
             head_ref_oid,
             merged_at,
+            is_cross_repository,
+            head_repo_owner,
         });
     }
     Some(out)
+}
+
+/// Percent-encode a single GitHub API URI path component (RFC 3986 unreserved
+/// characters stay literal; `/` and everything else are `%XX`-encoded).
+fn encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
 }
 
 impl ForgePort for GhCli {
@@ -676,6 +827,7 @@ impl Clock for SystemClock {
 #[derive(Debug, Default)]
 pub struct HookGit {
     located: std::sync::Mutex<Vec<(PathBuf, Located)>>,
+    ref_tips: std::sync::Mutex<Vec<(PathBuf, String, String)>>,
 }
 
 /// One combined `rev-parse` answer.
@@ -721,6 +873,70 @@ impl HookGit {
         }
         Some(found)
     }
+
+    fn cached_git_dir(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
+        if let Ok(cache) = self.located.lock()
+            && let Some((_, l)) = cache.iter().find(|(p, _)| p == path)
+        {
+            return Some((l.common.clone(), l.git_dir.clone()));
+        }
+        if path.join("HEAD").is_file() {
+            return Some((path.to_path_buf(), path.to_path_buf()));
+        }
+        let dot_git = path.join(".git");
+        if dot_git.is_dir() {
+            return Some((dot_git.clone(), dot_git));
+        }
+        if let Some(l) = self.locate(path) {
+            return Some((l.common, l.git_dir));
+        }
+        None
+    }
+
+    fn read_loose_or_packed_ref(common: &Path, git_dir: &Path, full_ref: &str) -> Option<String> {
+        if full_ref.contains("..") || full_ref.starts_with('/') {
+            return None;
+        }
+        let mut cur = full_ref.to_owned();
+        for _ in 0..5 {
+            let candidates = [git_dir.join(&cur), common.join(&cur)];
+            let mut followed = false;
+            for p in candidates {
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    let line = raw.trim();
+                    if let Some(target) = line.strip_prefix("ref:") {
+                        cur = target.trim().to_owned();
+                        followed = true;
+                        break;
+                    }
+                    if line.len() >= 40 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Some(line.to_owned());
+                    }
+                    return None;
+                }
+            }
+            if followed {
+                continue;
+            }
+            // Fall back to `packed-refs` in the common git dir (still 0 git spawns).
+            if let Ok(packed) = std::fs::read_to_string(common.join("packed-refs")) {
+                for line in packed.lines() {
+                    if line.starts_with('#') || line.starts_with('^') {
+                        continue;
+                    }
+                    if let Some((sha, name)) = line.split_once(' ')
+                        && name.trim() == cur
+                        && sha.len() >= 40
+                        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        return Some(sha.to_owned());
+                    }
+                }
+            }
+            return None;
+        }
+        None
+    }
 }
 
 impl GitPort for HookGit {
@@ -750,7 +966,22 @@ impl GitPort for HookGit {
     }
 
     fn ref_exists(&self, repo: &Path, full_ref: &str) -> io::Result<bool> {
-        GitCli.ref_exists(repo, full_ref)
+        // Run `show-ref --verify -- <ref>` (same 1 git spawn as `GitCli::ref_exists`)
+        // and cache its resolved tip SHA so provenance `rev_parse` needs 0 extra spawns.
+        let out = GitCli::run(repo, &["show-ref", "--verify", "--", full_ref])?;
+        if out.success() {
+            if let Ok(text) = std::str::from_utf8(&out.stdout)
+                && let Some(sha) = text.split_whitespace().next()
+                && sha.len() >= 40
+                && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                && let Ok(mut tips) = self.ref_tips.lock()
+            {
+                tips.push((repo.to_path_buf(), full_ref.to_owned(), sha.to_owned()));
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     fn is_ancestor(&self, repo: &Path, ancestor: &str, descendant: &str) -> io::Result<bool> {
@@ -758,10 +989,39 @@ impl GitPort for HookGit {
     }
 
     fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>> {
+        if !name.contains("..")
+            && !name.starts_with('/')
+            && let Some((common, git_dir)) = self.cached_git_dir(repo)
+        {
+            for p in [git_dir.join(name), common.join(name)] {
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    let line = raw.trim();
+                    if let Some(target) = line.strip_prefix("ref:") {
+                        return Ok(Some(target.trim().to_owned()));
+                    }
+                    if line.len() >= 40 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
         GitCli.symbolic_ref(repo, name)
     }
 
     fn rev_parse(&self, repo: &Path, full_ref: &str) -> io::Result<Option<String>> {
+        if let Ok(tips) = self.ref_tips.lock()
+            && let Some((_, _, sha)) = tips
+                .iter()
+                .rev()
+                .find(|(r, name, _)| r == repo && name == full_ref)
+        {
+            return Ok(Some(sha.clone()));
+        }
+        if let Some((common, git_dir)) = self.cached_git_dir(repo)
+            && let Some(sha) = Self::read_loose_or_packed_ref(&common, &git_dir, full_ref)
+        {
+            return Ok(Some(sha));
+        }
         GitCli.rev_parse(repo, full_ref)
     }
 

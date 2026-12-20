@@ -326,6 +326,18 @@ mod slow {
         git(&wt, &["add", "work.txt"]);
         git(&wt, &["commit", "-q", "-m", "work"]);
         git(&wt, &["push", "-q", "-u", "origin", "feat-default"]);
+        git(
+            &f.repo,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "merge feat-default",
+                "feat-default",
+            ],
+        );
+        git(&f.repo, &["push", "-q", "origin", "main"]);
         let head = git(&wt, &["rev-parse", "HEAD"]);
         // Also attach a private worktree ref to verify `.private/...` tracking.
         git(&wt, &["update-ref", "refs/worktree/saved", &head]);

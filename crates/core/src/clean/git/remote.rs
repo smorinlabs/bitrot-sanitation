@@ -8,13 +8,15 @@ use std::path::{Path, PathBuf};
 use super::branch::{is_symbolic, parse_github_slug, tip};
 use super::{call, completeness, refs};
 use crate::clean::model::{
-    BackupRef, CleanPlan, Effect, GitFootprint, PlanLists, Refusal, RefusalKey, TypeCheck,
+    BackupRef, CleanPlan, Effect, EndOfLifeProof, GitFootprint, PlanLists, Refusal, RefusalKey,
+    TypeCheck,
 };
-use crate::config::{CheckPrMerge, DeleteMode};
+use crate::config::{CheckPrMerge, DeleteMode, SweepConfig};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::ObjectId;
 use crate::ports::{
-    BranchPrInfo, ForgeFailure, GitCall, GitClass, GitEnd, GitOutput, GitRunPort, PrState,
+    BranchPrInfo, BranchProtection, ForgeEffects, ForgeFailure, GitCall, GitClass, GitEnd,
+    GitOutput, GitRunPort, PrState,
 };
 use crate::types::{CheckPorts, Locator, ObjectView, PlanPorts};
 
@@ -259,10 +261,128 @@ pub(crate) fn resolve_verified_remote_url(
     Ok(trimmed.to_owned())
 }
 
-/// Verify that `git remote get-url -- <remote>` still matches the stored
-/// credential-stripped locator URL before touching the network (`P31`).
-/// Refuses with `BROT507` if the remote was removed or repointed to a
-/// different repository.
+/// Verify `git remote get-url --push --all -- <remote>`: must yield exactly
+/// one push URL whose credential-stripped value matches `expected_url` (`P36`
+/// Rung 4 hardening #5). Multi-pushurl remotes and drifted push URLs are
+/// refused with `BROT507`.
+pub(crate) fn verify_push_url(
+    common_dir: &Path,
+    remote: &str,
+    expected_url: &str,
+    git: &dyn GitRunPort,
+) -> Result<(), BrotError> {
+    let args = ["remote", "get-url", "--push", "--all", "--", remote];
+    let c = call::plain(common_dir, GitClass::Read, &args);
+    let out = git.run(&c).map_err(|e| call::start_error(&c, &e))?;
+    if !out.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.to_ascii_lowercase().contains("no such remote") {
+            return Err(BrotError::new(
+                ErrorCode::TargetMoved,
+                format!(
+                    "remote {remote} no longer exists in {}; expected {expected_url}",
+                    common_dir.display()
+                ),
+            ));
+        }
+        return Err(call::failure(&c, &out));
+    }
+    let raw = String::from_utf8(out.stdout).map_err(|_| {
+        BrotError::new(
+            ErrorCode::ExternalTool,
+            format!("git remote get-url --push --all {remote} printed non-UTF-8 output"),
+        )
+    })?;
+    let urls: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if urls.len() != 1 {
+        return Err(BrotError::new(
+            ErrorCode::TargetMoved,
+            format!(
+                "remote {remote} has {} push URL(s); refusing remote-branch deletion on \
+                 multi-pushurl or empty-pushurl remote",
+                urls.len()
+            ),
+        ));
+    }
+    if !expected_url.is_empty() {
+        let actual = crate::types::strip_credentials(urls[0]);
+        if actual != expected_url {
+            return Err(BrotError::new(
+                ErrorCode::TargetMoved,
+                format!(
+                    "remote {remote} pushurl points to {actual}, not {expected_url}; refusing to \
+                     push to a different destination"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Run a single non-interactive `git fetch --no-prune` in `common_dir`
+/// updating `refs/remotes/*` only (never fast-forwarding any local branch;
+/// `P36` `brot sweep --fetch`).
+///
+/// # Errors
+/// `BROT102` on transport/timeout failure, `BROT103` on other git errors.
+pub(crate) fn fetch_no_prune(common_dir: &Path, git: &dyn GitRunPort) -> Result<(), BrotError> {
+    let args = ["fetch", "--no-prune"];
+    let c = call::plain(common_dir, GitClass::Write, &args);
+    let out = git.run(&c).map_err(|e| call::start_error(&c, &e))?;
+    if !out.success() {
+        return Err(classify_remote_git_error(&c, &out));
+    }
+    Ok(())
+}
+
+/// Rung 4 additional safety check results for live remote-branch deletion
+/// (`P36` Q2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Rung4Audit {
+    /// Matched protected-branch glob (`K107`), if any.
+    pub protected_glob: Option<String>,
+    /// Number of same-repo merged PRs ever associated with this branch name (`K205`: `> 1` blocks).
+    pub same_repo_merged_pr_count: usize,
+    /// Open stacked PRs targeting this branch as base (`K204`).
+    pub stacked_open_prs: Result<Vec<BranchPrInfo>, ForgeFailure>,
+    /// GitHub branch protection / repository ruleset verdict (`K206`).
+    pub branch_protection: Result<BranchProtection, ForgeFailure>,
+}
+
+/// Evaluate Rung 4 long-lived and stacked-PR guards for a live remote branch
+/// on GitHub (`P36` Q2).
+pub(crate) fn audit_rung4_guards(
+    slug: &str,
+    branch_name: &str,
+    same_repo_prs: &[BranchPrInfo],
+    sweep_cfg: &SweepConfig,
+    forge: &dyn ForgeEffects,
+) -> Rung4Audit {
+    let protected_glob = sweep_cfg
+        .matched_protected_glob(branch_name)
+        .map(str::to_owned);
+    let same_repo_merged_pr_count = same_repo_prs
+        .iter()
+        .filter(|p| p.state == PrState::Merged)
+        .count();
+    let stacked_open_prs = forge.open_prs_by_base(slug, branch_name);
+    let branch_protection = forge.branch_protection(slug, branch_name);
+    Rung4Audit {
+        protected_glob,
+        same_repo_merged_pr_count,
+        stacked_open_prs,
+        branch_protection,
+    }
+}
+
+/// Verify that `git remote get-url -- <remote>` and its push URL still match
+/// the stored credential-stripped locator URL before touching the network
+/// (`P31`, `P36`). Refuses with `BROT507` if the remote was removed, repointed,
+/// or configured with multiple push URLs.
 pub(crate) fn verify_remote_url(
     common_dir: &Path,
     remote: &str,
@@ -272,7 +392,8 @@ pub(crate) fn verify_remote_url(
     if expected_url.is_empty() {
         return Ok(());
     }
-    resolve_verified_remote_url(common_dir, remote, expected_url, git).map(|_| ())
+    resolve_verified_remote_url(common_dir, remote, expected_url, git)?;
+    verify_push_url(common_dir, remote, expected_url, git)
 }
 
 /// Probe remote `HEAD` symref and `full_ref` in one `git ls-remote --symref` call.
@@ -321,9 +442,16 @@ pub(crate) fn probe_remote_ref(
     Ok(parse_ls_remote(&text, full_ref)?.sha)
 }
 
-/// Evaluate GitHub PRs associated with `b` at exact remote commit `sha` (`P31`).
-fn classify_remote_prs(b: &RemoteBranch, sha: &str, prs: Vec<BranchPrInfo>) -> TypeCheck {
+/// Evaluate GitHub PRs associated with `b` at exact remote commit `sha` (`P31`, `P36`).
+/// Cross-repository fork PRs are filtered out using `slug`.
+fn classify_remote_prs(
+    b: &RemoteBranch,
+    slug: &str,
+    sha: &str,
+    prs: Vec<BranchPrInfo>,
+) -> TypeCheck {
     let full_ref = b.full_ref();
+    let prs: Vec<BranchPrInfo> = prs.into_iter().filter(|p| p.is_same_repo(slug)).collect();
 
     // 1. Any open PR always blocks deletion (`BROT504:pr-open`), even if an
     //    older PR with the same branch name was merged previously.
@@ -347,8 +475,7 @@ fn classify_remote_prs(b: &RemoteBranch, sha: &str, prs: Vec<BranchPrInfo>) -> T
                     format!("PR #{} ({}) state=open", pr.number, pr.url),
                 ],
             }],
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         };
     }
 
@@ -370,6 +497,15 @@ fn classify_remote_prs(b: &RemoteBranch, sha: &str, prs: Vec<BranchPrInfo>) -> T
                 refusals: Vec::new(),
                 stale_entry: false,
                 notes: vec![format!("merged via PR #{} ({})", pr.number, pr.url)],
+                proof: Some(EndOfLifeProof::MergedPr {
+                    number: pr.number,
+                    url: pr.url.clone(),
+                    head_ref_oid: pr.head_ref_oid.clone(),
+                    tip_sha: sha.to_owned(),
+                    exact_sha_match: true,
+                }),
+                forge_unknown: None,
+                rate_limited: false,
             };
         }
     }
@@ -404,8 +540,7 @@ fn classify_remote_prs(b: &RemoteBranch, sha: &str, prs: Vec<BranchPrInfo>) -> T
                     format!("PR #{} ({}) state=closed", pr.number, pr.url),
                 ],
             }],
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         };
     }
 
@@ -430,8 +565,7 @@ fn classify_remote_prs(b: &RemoteBranch, sha: &str, prs: Vec<BranchPrInfo>) -> T
                     format!("PR #{} ({}) head {pr_sha}", pr.number, pr.url),
                 ],
             }],
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         };
     }
 
@@ -446,8 +580,7 @@ fn classify_remote_prs(b: &RemoteBranch, sha: &str, prs: Vec<BranchPrInfo>) -> T
             ),
             evidence: vec![sha.to_owned()],
         }],
-        stale_entry: false,
-        notes: Vec::new(),
+        ..TypeCheck::default()
     }
 }
 
@@ -475,8 +608,7 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
                 ),
                 evidence: vec![target],
             }],
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         });
     }
 
@@ -502,8 +634,7 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
                 ),
                 evidence: vec![format!("{remote_head} -> {target}")],
             }],
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         });
     }
 
@@ -520,8 +651,7 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
                 ),
                 evidence: vec![format!("HEAD -> {full_ref}")],
             }],
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         });
     }
     if let Some(sym) = probe.target_symref {
@@ -535,8 +665,7 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
                 ),
                 evidence: vec![sym],
             }],
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         });
     }
 
@@ -548,6 +677,9 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
                 "{full_ref} is already absent on remote {}; will mark cleaned",
                 b.remote
             )],
+            proof: Some(EndOfLifeProof::RemoteAbsent),
+            forge_unknown: None,
+            rate_limited: false,
         });
     };
 
@@ -558,8 +690,7 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
     {
         return Ok(TypeCheck {
             refusals: vec![r],
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         });
     }
 
@@ -574,8 +705,7 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
                 ),
                 evidence: vec![sha],
             }],
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         });
     };
 
@@ -591,17 +721,22 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
                 ),
                 evidence: vec![sha],
             }],
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         });
     }
 
     match ports.forge.prs_for_branch(&slug, &b.name) {
-        Ok(prs) => Ok(classify_remote_prs(&b, &sha, prs)),
+        Ok(prs) => Ok(classify_remote_prs(&b, &slug, &sha, prs)),
         Err(failure) => {
+            let rate_limited = failure.is_rate_limited();
+            let detail = failure.message().to_owned();
             let hint = match &failure {
                 ForgeFailure::Unauthenticated(m) => format!(
                     "GitHub PR check skipped ({m}); run 'gh auth login', use --mode print, or \
+                     pass --override BROT504:unmerged"
+                ),
+                ForgeFailure::RateLimited(m) => format!(
+                    "GitHub PR check rate-limited ({m}); retry later, use --mode print, or \
                      pass --override BROT504:unmerged"
                 ),
                 ForgeFailure::Network(m) => format!(
@@ -621,6 +756,9 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
                 }],
                 stale_entry: false,
                 notes: Vec::new(),
+                proof: None,
+                forge_unknown: Some(detail),
+                rate_limited,
             })
         }
     }
@@ -872,6 +1010,10 @@ mod tests {
         let w = ContractWorld::default();
         w.fs.dir("/r/.git/objects");
         w.git_run.on(
+            &["remote", "get-url", "--push", "--all", "--", "origin"],
+            GitOutput::ok("https://github.com/o/r.git\n"),
+        );
+        w.git_run.on(
             &["remote", "get-url", "--", "origin"],
             GitOutput::ok("https://github.com/o/r.git\n"),
         );
@@ -1043,6 +1185,10 @@ mod tests {
         // Local tracking HEAD catches default branch before network.
         let w = ContractWorld::default();
         w.git_run.on(
+            &["remote", "get-url", "--push", "--all", "--", "origin"],
+            GitOutput::ok("https://github.com/o/r.git\n"),
+        );
+        w.git_run.on(
             &["remote", "get-url", "--", "origin"],
             GitOutput::ok("https://github.com/o/r.git\n"),
         );
@@ -1135,6 +1281,8 @@ mod tests {
                 state: PrState::Merged,
                 head_ref_oid: tip_sha.clone(),
                 merged_at: Some("2026-12-17T00:00:00Z".into()),
+                is_cross_repository: Some(false),
+                head_repo_owner: Some("o".into()),
             }],
         );
         let c = check(&view(&loc), &w.check_ports()).unwrap();
@@ -1155,6 +1303,8 @@ mod tests {
                 state: PrState::Merged,
                 head_ref_oid: other_sha.clone(),
                 merged_at: Some("2026-12-17T00:00:00Z".into()),
+                is_cross_repository: Some(false),
+                head_repo_owner: Some("o".into()),
             }],
         );
         let c = check(&view(&loc), &w.check_ports()).unwrap();
@@ -1174,6 +1324,8 @@ mod tests {
                     state: PrState::Merged,
                     head_ref_oid: tip_sha.clone(),
                     merged_at: Some("2026-12-01T00:00:00Z".into()),
+                    is_cross_repository: Some(false),
+                    head_repo_owner: Some("o".into()),
                 },
                 BranchPrInfo {
                     number: 77,
@@ -1181,6 +1333,8 @@ mod tests {
                     state: PrState::Open,
                     head_ref_oid: tip_sha.clone(),
                     merged_at: None,
+                    is_cross_repository: Some(false),
+                    head_repo_owner: Some("o".into()),
                 },
             ],
         );
@@ -1198,6 +1352,8 @@ mod tests {
                 state: PrState::Closed,
                 head_ref_oid: tip_sha.clone(),
                 merged_at: None,
+                is_cross_repository: Some(false),
+                head_repo_owner: Some("o".into()),
             }],
         );
         let c = check(&view(&loc), &w.check_ports()).unwrap();
@@ -1316,6 +1472,10 @@ mod tests {
         // Credential rotation on the same URL still matches after stripping.
         let w2 = ContractWorld::default();
         w2.git_run.on(
+            &["remote", "get-url", "--push", "--all", "--", "origin"],
+            GitOutput::ok("https://tok:x@github.com/o/r.git\n"),
+        );
+        w2.git_run.on(
             &["remote", "get-url", "--", "origin"],
             GitOutput::ok("https://tok:x@github.com/o/r.git\n"),
         );
@@ -1326,6 +1486,25 @@ mod tests {
             &w2.git_run,
         )
         .unwrap();
+
+        // Multi-pushurl remote is refused with BROT507 (P36 Rung 4).
+        let w3 = ContractWorld::default();
+        w3.git_run.on(
+            &["remote", "get-url", "--push", "--all", "--", "origin"],
+            GitOutput::ok("https://github.com/o/r.git\nhttps://mirror.example/o/r.git\n"),
+        );
+        w3.git_run.on(
+            &["remote", "get-url", "--", "origin"],
+            GitOutput::ok("https://github.com/o/r.git\n"),
+        );
+        let multi_err = verify_remote_url(
+            Path::new("/r/.git"),
+            "origin",
+            "https://github.com/o/r.git",
+            &w3.git_run,
+        )
+        .unwrap_err();
+        assert_eq!(multi_err.code, ErrorCode::TargetMoved);
     }
 
     #[test]
@@ -1338,6 +1517,10 @@ mod tests {
         let loc = github_locator("fix");
         let w = ContractWorld::default();
         w.fs.dir("/r/.git/objects");
+        w.git_run.on(
+            &["remote", "get-url", "--push", "--all", "--", "origin"],
+            GitOutput::ok("https://github.com/o/r.git\n"),
+        );
         w.git_run.on(
             &["remote", "get-url", "--", "origin"],
             GitOutput::ok("https://github.com/o/r.git\n"),
@@ -1364,6 +1547,8 @@ mod tests {
                 state: PrState::Merged,
                 head_ref_oid: tip,
                 merged_at: Some("2026-12-17T00:00:00Z".into()),
+                is_cross_repository: Some(false),
+                head_repo_owner: Some("o".into()),
             }],
         );
         // `backup-ref` refuses `partial-clone` (never overridable) before calling gh.

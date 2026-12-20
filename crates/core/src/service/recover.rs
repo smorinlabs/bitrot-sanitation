@@ -815,6 +815,15 @@ impl Services<'_> {
                 claims.iter().map(|c| c.object_id).collect()
             };
             for m in members {
+                if let Some(cur) = tx.object(m)? {
+                    tx.set_provenance(
+                        m,
+                        &crate::model::ObjectProvenance {
+                            validation_reason: Some(crate::model::ValidationReason::Recovered),
+                            ..cur.provenance
+                        },
+                    )?;
+                }
                 Self::refresh(
                     tx,
                     m,

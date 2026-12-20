@@ -1777,6 +1777,7 @@ R2.1 allows a domain verb when no core verb fits. Each verb below is either indu
 | `register` | `create` would imply `brot` makes the thing; `brot` records an existing thing. |
 | `clean` | **Waived R2.1** in favor of `delete`. Cleaning a PR closes it, cleaning a cloud object prints a command, and cleaning a file may quarantine it. `delete` would misdescribe three of the seven types. |
 | `mark-cleaned`, `validate`, `adopt`, `resolve`, `evaluate`, `note`, `link` | Domain actions with no core equivalent. |
+| `status`, `sweep`, `check` | Front-door read-only evaluation (`status`), zero-override safe batch cleanup (`sweep`), and read-only safety-check registry (`check list\|view`) (P36). |
 | `restore`, `purge`, `prune`, `export`, `import` | Established verbs (R2.1 names `export`/`import`). |
 
 ---
@@ -1834,11 +1835,21 @@ As built (P30): `[clean] check-pr-merge` (`auto`, `never`; default `auto`) is pa
 
 As built (P29): `delete.auto-purge` (`background` default, `notify`, `off`), `delete.quarantine-max-size` (`10GiB` default; parses `B`, `KiB`/`KB`, `MiB`/`MB`, `GiB`/`GB`, `TiB`/`TB`, decimals, `0`, and `unlimited`), and `delete.notify-when-non-tty` (`false` default) are parsed in `crates/core/src/config.rs`, forbidden in project `.brot/brot_config.toml` with `BROT203`, and exposed in `brot config view [--show-origin]`.
 
+As built (P36):
+- **Migration 15** (`src/migrations/015_status_sweep_provenance.sql`) adds `validation_reason`, `creation_sha`, `repo_common_dir`, and `creation_proving` to `objects` (strictly additive, default `NULL`/`0`).
+- **Config `[sweep]`** adds `remote-branches` (`"auto"` default, `"off"`; user/system-only), `ignored-allowlist` (default `["target/", "node_modules/", ".venv/", "__pycache__/", ".build/", ".DS_Store"]`; user/system-only, forbidding stateful patterns like `.env*`, `*.sqlite*`, `*.db`, `*.pem`), `ignored-disallow` (project-layer tightening that removes entries from the effective allow-list), and `protected-branches` (globs such as `develop`, `staging`, `release/*`; additive across layers).
+- **Read-only Check Registry (`K101`–`K405`)** lives in `crates/core/src/checks.rs` (`brot check list|view <code|id>`), never configurable and never under `brot rule`, pairing fixed codes with safety-direction slugs, 4-state semantics (`pass | block | unknown | skip`), and `RefusalKey` mappings.
+- **Shared evaluator & front-door engine** (`crates/core/src/clean/{eligibility,ignored}.rs`, `crates/core/src/service/status_sweep.rs`, `crates/cli/src/status_sweep.rs`) powers `brot status`, `brot sweep`, and `object clean` Stage 3 / Step 10b from one provenance/eligibility evaluator, bounded `std::thread::scope` concurrency (zero `tokio`), `ProbeCache` deduplication + GitHub rate-limit circuit breaker, B1 recursive gitignored cache verification, Rung 4 remote-branch hardenings, and Q3 session/repo scope diagnostics. Capabilities `"status-sweep"` and `"check-registry"` are advertised by `brot --version -o json`.
+
 ```toml
 # ~/.config/brot/brot_config.toml — every key with its default
 [clean]
 policy = "auto"                     # confirm-each | confirm-batch | auto-low-risk | auto | direct
 check-pr-merge = "auto"             # auto | never (project config may tighten auto -> never, never loosen)
+[sweep]
+remote-branches = "auto"            # auto | off (user/system config only)
+ignored-allowlist = ["target/", "node_modules/", ".venv/", "__pycache__/", ".build/", ".DS_Store"] # user/system only; projects may only tighten via ignored-disallow
+protected-branches = ["develop", "staging", "production", "prod", "release/*", "hotfix/*"] # additive globs
 [guard]
 mode = "off"                        # off | warn | block (project config may tighten, never weaken)
 [delete]
@@ -1953,7 +1964,7 @@ T4 is owned by its own session and is not edited here. These are the points its 
 
 ---
 
-## 17. Traceability (all 99 FR/NFR rows)
+## 17. Traceability (all 101 FR/NFR rows)
 
 Milestones: **P01** scaffold · **P02** core registry · **P03** status, blockers, doctor · **P04** harness hooks · **P05** safe delete · **P06** cloud checks. Where two are listed, the first delivers the requirement and the second extends it.
 
@@ -1969,7 +1980,7 @@ Milestones: **P01** scaffold · **P02** core registry · **P03** status, blocker
 | FR-OBJ-4d | §10.4 | P03 |
 | FR-OBJ-5 | §3.2 `registrations` | P02 |
 | FR-OBJ-5a | §3.4 | P02 |
-| FR-OBJ-5b | §3.4, §12 `validate` | P02 |
+| FR-OBJ-5b | §3.4, §12 `validate`, §13 (P36 migration 15 & shared eligibility evaluator) | P02, P36 |
 | FR-OBJ-5c | §8.1, §12 | P03 |
 | FR-OBJ-5d | §5, §10.1 | P04 |
 | FR-OBJ-6 | §3.2 `object_links`, `blockers` | P02 |
@@ -2014,7 +2025,7 @@ Milestones: **P01** scaffold · **P02** core registry · **P03** status, blocker
 | FR-HOOK-17 | §10.5 | P04 |
 | FR-HOOK-18 | §8.3 `--discover`, §10.1 | P03, P04 |
 | FR-HOOK-19 | §10.3 | P04 |
-| FR-STAT-1 | §8.1, §12 | P03 |
+| FR-STAT-1 | §8.1, §12, §13 (P36 strictly read-only front-door `status`) | P03, P36 |
 | FR-STAT-2 | §8.1 | P03 |
 | FR-STAT-3 | §6.1 `discover`, §8.3 | P03 |
 | FR-STAT-4 | §12.1 | P02 (every command as built) |
@@ -2024,11 +2035,13 @@ Milestones: **P01** scaffold · **P02** core registry · **P03** status, blocker
 | FR-STAT-8 | §8.2 | P03 |
 | FR-STAT-9 | §8.3 | P03 |
 | FR-STAT-10 | §8.3 | P03 |
+| FR-STAT-11 | §12, §13 (P36 zero-override front-door `sweep`) | P36 |
+| FR-STAT-12 | §12, §13 (P36 read-only `brot check` registry `K101`–`K405`) | P36 |
 | FR-DEL-1 | §9 stage 6 (steps 6a–6e), step 10b | P05 |
 | FR-DEL-2 | §9 step 6b | P05 |
 | FR-DEL-3 | §9 step 6d, §13 | P05 |
 | FR-DEL-3a | §9 steps 6c–6d, §13 | P05 |
-| FR-DEL-4 | §6.2, §9 stage 4, §9.2 | P05, P27, P30, P31 |
+| FR-DEL-4 | §6.2, §9 stage 4, §9.2, §13 (P36 Pushed≠Done, B1 ignored check, Rung 4 guards) | P05, P27, P30, P31, P36 |
 | FR-DEL-5 | §9 stage 8, §9.3, §6.3 C5 | P05 |
 | FR-DEL-6 | §9 stage 1 | P05 |
 | FR-DEL-7 | §6.2: closing a PR; backup refs for local branches, worktrees, and (P31) GitHub remote branches with repo completeness checks, leased full-ref delete (`:refs/heads/<name>`), `object restore`, and `print` mode fallback | P05; remote-branch delete restored & scoped in P31 (supersedes retired P11) |
@@ -2055,11 +2068,11 @@ Milestones: **P01** scaffold · **P02** core registry · **P03** status, blocker
 | NFR-STO-7 | §12 `db prune`, §3.2 trigger | P03 |
 | NFR-1 | §1.1 | P01 |
 | NFR-1a | §0, §16 | P01 (`bundled` build check), P02 |
-| NFR-2 | §1.2, §5, §9 "Network (NFR-2)" | P03, P05, P30, P31 (enforced by C2, hook tests, P05-TS21, P30, and P31) |
+| NFR-2 | §1.2, §5, §9 "Network (NFR-2)", §13 | P03, P05, P30, P31, P36 (enforced by C2, hook tests, P05-TS21, P30, P31, and P36) |
 | NFR-3 | §12, §13, §14, `CONFORMANCE.md` | P01 (global flags), every milestone |
 | NFR-4 | §16 | P01 |
 
-Row count check: 27 FR-OBJ + 7 FR-SES + 21 FR-HOOK + 10 FR-STAT + 15 FR-DEL + 7 FR-CLOUD + 7 NFR-STO + 5 NFR = 99. P01's automated verification runs a check that every `FR-`/`NFR-` ID in `docs/requirements.md` appears in this table.
+Row count check: 27 FR-OBJ + 7 FR-SES + 21 FR-HOOK + 12 FR-STAT + 15 FR-DEL + 7 FR-CLOUD + 7 NFR-STO + 5 NFR = 101. P01's automated verification runs a check that every `FR-`/`NFR-` ID in `docs/requirements.md` appears in this table.
 
 ---
 

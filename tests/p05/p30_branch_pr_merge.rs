@@ -179,9 +179,9 @@ fn p30_ts04_squash_merged_exact_sha_passes_dry_run_and_cleans_with_note() {
             "--state",
             "all",
             "--json",
-            "number,url,state,headRefOid,mergedAt",
+            "number,url,state,headRefOid,mergedAt,isCrossRepository,headRepositoryOwner",
             "--limit",
-            "10",
+            "101",
         ]
     );
 
@@ -330,7 +330,7 @@ fn p30_ts04_open_and_closed_unmerged_prs_still_refuse() {
         &["--repo", repo.path.to_str().unwrap()],
     );
 
-    for state in ["OPEN", "CLOSED"] {
+    for (state, expected) in [("OPEN", "BROT504:pr-open"), ("CLOSED", "BROT504:unmerged")] {
         let pr_json = json!([{
             "number": 99,
             "url": "https://github.com/o/r/pull/99",
@@ -345,7 +345,7 @@ fn p30_ts04_open_and_closed_unmerged_prs_still_refuse() {
             &[("STUB_GH_PR_LIST", &pr_json)],
             None,
         );
-        out.assert_code(5, "BROT504:unmerged");
+        out.assert_code(5, expected);
     }
 }
 

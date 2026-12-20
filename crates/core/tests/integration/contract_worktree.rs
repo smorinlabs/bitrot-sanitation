@@ -112,7 +112,18 @@ fn world(live: bool, list_extra: &str, first: &[(&[&str], GitOutput)]) -> Contra
     g.on(&["ls-files", "--others"], GitOutput::ok(""));
     // Lane C1's completeness calls and the backup-ref numbering.
     g.on(&["config", "--get", "extensions.partialclone"], exit(1, ""));
+    g.on(&["config", "--get"], exit(1, ""));
     g.on(&["config", "--type=bool"], exit(1, ""));
+    g.on(&["remote", "get-url"], exit(2, ""));
+    g.on(
+        &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
+        exit(1, ""),
+    );
+    g.on(
+        &["symbolic-ref", "-q", "HEAD"],
+        GitOutput::ok("refs/heads/main\n"),
+    );
+    g.on(&["merge-base", "--is-ancestor"], GitOutput::ok(""));
     g.on(
         &["rev-parse", "--is-shallow-repository"],
         GitOutput::ok("false\n"),

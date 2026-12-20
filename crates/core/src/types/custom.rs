@@ -59,8 +59,7 @@ impl ObjectType for CustomType {
                     obj.id
                 ),
             )],
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         })
     }
 

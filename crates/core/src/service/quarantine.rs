@@ -1935,6 +1935,15 @@ impl Services<'_> {
             let nv = newer
                 .iter()
                 .all(|s| matches!(s, Source::Hook | Source::Unattributed));
+            if nv && let Some(cur) = tx.object(row.object_id)? {
+                tx.set_provenance(
+                    row.object_id,
+                    &crate::model::ObjectProvenance {
+                        validation_reason: Some(crate::model::ValidationReason::Revived),
+                        ..cur.provenance
+                    },
+                )?;
+            }
             Self::refresh(
                 tx,
                 row.object_id,

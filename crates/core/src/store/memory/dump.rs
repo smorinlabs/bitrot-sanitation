@@ -15,8 +15,8 @@ use crate::dbio::{ID_FLOOR_PREFIX, Row, Snapshot, TABLES, Tables, id_floor};
 use crate::error::BrotError;
 use crate::model::{
     ActionId, ActionRow, BackupRefId, BackupRefRow, BlockerId, BlockerRow, ClaimRow, CloseMetadata,
-    HookEventRow, NoteRow, ObjectCommands, ObjectId, ObjectRow, QuarantineItemId, QuarantineRow,
-    RegistrationId, RegistrationRow, SessionId, SessionLinkRow, SessionRow,
+    HookEventRow, NoteRow, ObjectCommands, ObjectId, ObjectProvenance, ObjectRow, QuarantineItemId,
+    QuarantineRow, RegistrationId, RegistrationRow, SessionId, SessionLinkRow, SessionRow,
 };
 use crate::store::{StoreRead, StoreResult, StoreTx};
 
@@ -96,6 +96,10 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                     "close_bypass": i64::from(x.close.bypass),
                     "revision": x.revision,
                     "lifetime": x.lifetime,
+                    "validation_reason": opt(x.provenance.validation_reason.as_ref()),
+                    "creation_sha": x.provenance.creation_sha,
+                    "repo_common_dir": x.provenance.repo_common_dir,
+                    "creation_proving": i64::from(x.provenance.creation_proving),
                 }))
             })
             .collect(),
@@ -441,6 +445,10 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 "close_bypass",
                 "revision",
                 "lifetime",
+                "validation_reason",
+                "creation_sha",
+                "repo_common_dir",
+                "creation_proving",
             ])?;
             let id = ObjectId(c.int("id")?);
             unique(s.objects.iter().any(|x| x.id == id), table)?;
@@ -485,6 +493,12 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 },
                 revision,
                 lifetime,
+                provenance: ObjectProvenance {
+                    validation_reason: c.opt_parsed("validation_reason")?,
+                    creation_sha: c.opt_str("creation_sha")?,
+                    repo_common_dir: c.opt_str("repo_common_dir")?,
+                    creation_proving: c.bool_or_false("creation_proving")?,
+                },
             });
             Ok(())
         }

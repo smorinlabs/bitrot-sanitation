@@ -150,8 +150,9 @@ pub enum HookFacts {
     },
     /// A tool use: the creation candidates to register and/or close targets to record.
     Tool {
-        /// The accepted creation candidates, in command order.
-        accepted: Vec<Accepted>,
+        /// The accepted creation candidates, in command order, paired with
+        /// gathered `(creation_sha, repo_common_dir, creation_proving)` metadata.
+        accepted: Vec<(Accepted, Option<String>, Option<String>, bool)>,
         /// How many candidates the registration type check dropped (a
         /// directory written as a file, design §9.4): only those are lost;
         /// the others are recorded.
@@ -677,8 +678,65 @@ impl HookHandler<'_> {
                         ))
                     })
                     .collect();
+                // Gather creation_sha, repo_common_dir, and creation_proving outside
+                // the DB transaction. For `git worktree add -b`, the paired C102
+                // branch candidate proves the worktree created a new branch and
+                // shares its commit SHA without a second git spawn.
+                let c102_by_repo_wt: Vec<(Option<String>, Option<std::path::PathBuf>)> = accepted
+                    .iter()
+                    .filter(|a| a.candidate.rule == Rule::GitWorktreeAddBranch)
+                    .map(|a| {
+                        (
+                            a.locator.fields.get("repo").cloned(),
+                            a.candidate.raw.repo.clone(),
+                        )
+                    })
+                    .collect();
+                let mut branch_shas: std::collections::BTreeMap<(String, String), String> =
+                    std::collections::BTreeMap::new();
+                let mut enriched = Vec::with_capacity(accepted.len());
+                for a in accepted {
+                    let creation_proving = match a.candidate.rule {
+                        Rule::GitWorktreeAddBranch
+                        | Rule::GitBranch
+                        | Rule::GitCheckoutB
+                        | Rule::GitSwitchC
+                        | Rule::HarnessWorktree => true,
+                        Rule::GitWorktreeAdd => {
+                            let repo = a.locator.fields.get("repo");
+                            let wt_path = a.locator.fields.get("path").map(Path::new);
+                            c102_by_repo_wt.iter().any(|(r, raw_wt)| {
+                                r.as_ref() == repo
+                                    && (raw_wt.as_deref() == wt_path || repo.is_some())
+                            })
+                        }
+                        _ => false,
+                    };
+                    let (mut creation_sha, repo_common_dir) = super::gather_provenance_hints(
+                        &a.locator,
+                        event.cwd.as_deref(),
+                        &self.svc.ports,
+                        false,
+                    );
+                    if a.locator.type_key == "branch"
+                        && let (Some(repo), Some(full_ref), Some(sha)) = (
+                            a.locator.fields.get("repo"),
+                            a.locator.fields.get("ref"),
+                            creation_sha.as_ref(),
+                        )
+                    {
+                        branch_shas.insert((repo.clone(), full_ref.clone()), sha.clone());
+                    } else if a.locator.type_key == "worktree"
+                        && creation_sha.is_none()
+                        && let Some(repo) = a.locator.fields.get("repo")
+                        && let Some((_, sha)) = branch_shas.iter().find(|((r, _), _)| r == repo)
+                    {
+                        creation_sha = Some(sha.clone());
+                    }
+                    enriched.push((a, creation_sha, repo_common_dir, creation_proving));
+                }
                 HookFacts::Tool {
-                    accepted,
+                    accepted: enriched,
                     contradicted,
                     closes,
                 }
@@ -1073,7 +1131,7 @@ impl HookHandler<'_> {
             source: Source::Hook,
         };
         let mut busy = 0;
-        for a in accepted {
+        for (a, creation_sha, repo_common_dir, creation_proving) in accepted {
             let origin = a.candidate.origin(self.event_name);
             let prepared = Prepared {
                 loc: a.locator.clone(),
@@ -1081,6 +1139,9 @@ impl HookHandler<'_> {
                 note: None,
                 blockers: Vec::new(),
                 missing_on_disk: false,
+                creation_sha: creation_sha.clone(),
+                repo_common_dir: repo_common_dir.clone(),
+                creation_proving: *creation_proving,
             };
             match self.svc.record_registration(tx, who, &prepared, now) {
                 Ok(_) => {}

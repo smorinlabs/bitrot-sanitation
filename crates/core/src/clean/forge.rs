@@ -2,7 +2,7 @@
 //! state with `ForgeEffects::pr_info`, gating open PRs behind the overridable
 //! `BROT504:pr-open` refusal. Lane C1.
 
-use super::model::{CleanPlan, Effect, Refusal, RefusalKey, TypeCheck};
+use super::model::{CleanPlan, Effect, EndOfLifeProof, Refusal, RefusalKey, TypeCheck};
 use crate::error::{BrotError, ErrorCode};
 use crate::ports::{ForgeFailure, PrState};
 use crate::types::{CheckPorts, ObjectView, PlanPorts};
@@ -44,7 +44,18 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
         .pr_info(&url)
         .map_err(|f| forge_error(&format!("reading the state of {url}"), &f))?;
     match info.state {
-        PrState::Merged | PrState::Closed => Ok(TypeCheck::pass()),
+        PrState::Merged => Ok(TypeCheck {
+            proof: Some(EndOfLifeProof::PrTerminal {
+                state: "merged".to_owned(),
+            }),
+            ..TypeCheck::default()
+        }),
+        PrState::Closed => Ok(TypeCheck {
+            proof: Some(EndOfLifeProof::PrTerminal {
+                state: "closed".to_owned(),
+            }),
+            ..TypeCheck::default()
+        }),
         PrState::Open => {
             let mut evidence = vec![url.clone()];
             if let Some(branch) = info.head_ref {
@@ -60,8 +71,7 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
                     ),
                     evidence,
                 }],
-                stale_entry: false,
-                notes: Vec::new(),
+                ..TypeCheck::default()
             })
         }
     }
