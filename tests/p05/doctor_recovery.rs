@@ -57,6 +57,10 @@ fn claim(w: &Real, id: ObjectId, mode: DeleteMode) {
                 needs_validation: false,
                 checked_at: "2026-01-01T00:00:00Z".into(),
                 now: "2026-01-01T00:00:00Z".into(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    Status::Cleaning,
+                    "2026-01-01T00:00:00Z",
+                ),
             },
         )
     })

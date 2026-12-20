@@ -47,7 +47,12 @@ fn sid(i: usize) -> SessionId {
 fn seed(store: &dyn Store, g: &Graph) {
     store::write(store, |tx| {
         for i in 0..g.sessions {
-            tx.insert_session(Harness::Codex, &format!("s{i}"), StartSource::Startup, T0)?;
+            tx.insert_session(
+                &Harness::Codex.slug(),
+                &format!("s{i}"),
+                StartSource::Startup,
+                T0,
+            )?;
         }
         for j in 0..g.objects {
             tx.insert_object(&NewObject {
@@ -59,6 +64,7 @@ fn seed(store: &dyn Store, g: &Graph) {
                 needs_validation: false,
                 status_reason: "registered".to_owned(),
                 now: T0.to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::ephemeral_unknown(),
             })?;
         }
         for &(src, dst, kind, source) in &g.links {
@@ -83,7 +89,7 @@ fn seed(store: &dyn Store, g: &Graph) {
                 action: Action::ALL[a],
                 object_id: Some(ObjectId(i64::try_from(o).expect("small index") + 1)),
                 session_id: Some(sid(s)),
-                harness: Some(Harness::Codex),
+                harness: Some(Harness::Codex.slug()),
                 trust: Source::Agent,
                 hostname: "h".to_owned(),
                 machine_id: machine_id.clone(),

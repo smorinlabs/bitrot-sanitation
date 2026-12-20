@@ -12,8 +12,9 @@ use crate::clean::End;
 use crate::config::DeleteMode;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, CLAIM_PRIOR_STATUSES, ClaimRow, NewBackupRef, NewQuarantineItem, ObjectId,
-    QuarantineItemId, QuarantineState, Status,
+    Action, BackupRefState, CLAIM_PRIOR_STATUSES, ClaimRow, Intent, LedgerState, NewBackupRef,
+    NewQuarantineItem, ObjectId, ObservedConfidence, ObservedState, QuarantineItemId,
+    QuarantineState, Status,
 };
 use crate::store::{Store, StoreTx, claim_taken};
 
@@ -51,7 +52,7 @@ impl Services<'_> {
     pub(super) fn claim_tx(
         &self,
         tx: &mut dyn StoreTx,
-        actor: Actor,
+        actor: &Actor,
         spec: &ClaimSpec<'_>,
         now: &str,
     ) -> Result<Option<QuarantineItemId>, BrotError> {
@@ -85,7 +86,9 @@ impl Services<'_> {
             } else {
                 format!("cleaning with {}", spec.leader)
             };
-            Self::refresh(tx, id, Some((Status::Cleaning, &reason)), None, true, now)?;
+            let mut planes = o.planes.clone();
+            planes.ledger_state = LedgerState::Claiming;
+            Self::refresh_planes(tx, id, planes, Some(&reason), None, true, now)?;
         }
         if let Some(detail) = spec.override_detail {
             self.log(tx, actor, Action::Override, Some(spec.leader), detail, now)?;
@@ -110,7 +113,7 @@ impl Services<'_> {
     pub(super) fn finish_tx(
         &self,
         tx: &mut dyn StoreTx,
-        actor: Actor,
+        actor: &Actor,
         leader: ObjectId,
         end: End,
         detail: &Value,
@@ -156,18 +159,46 @@ impl Services<'_> {
             row.quarantine_item_id = held_item_id;
             tx.insert_backup_ref(&row)?;
         }
+        // Delete `clean_claims` rows BEFORE recomputing and writing final planes/status
+        // (ADR-0001 §2.4).
+        tx.delete_claims(leader)?;
         for c in &claims {
-            let (status, reason) = if c.object_id != leader {
-                (Status::Cleaned, format!("cleaned with {leader}"))
+            let o = require_object(tx, c.object_id)?;
+            let mut planes = o.planes.clone();
+            planes.intent = Intent::Ephemeral;
+            let reason = if c.object_id != leader {
+                planes.ledger_state = LedgerState::Disposed;
+                if matches!(end, End::Quarantined | End::Purged) {
+                    planes.observed_state = ObservedState::Absent;
+                    planes.observed_confidence = Some(ObservedConfidence::Verified);
+                    planes.observed_reason = Some(format!("cleaned with {leader}"));
+                    planes.observed_at = Some(now.to_owned());
+                }
+                format!("cleaned with {leader}")
             } else if end == End::Quarantined {
-                (Status::Quarantined, "quarantined by brot".to_owned())
+                planes.ledger_state = LedgerState::Quarantined;
+                planes.observed_state = ObservedState::Absent;
+                planes.observed_confidence = Some(ObservedConfidence::Verified);
+                planes.observed_reason = Some("quarantined by brot".to_owned());
+                planes.observed_at = Some(now.to_owned());
+                "quarantined by brot".to_owned()
+            } else if end == End::Purged {
+                planes.ledger_state = LedgerState::Disposed;
+                planes.observed_state = ObservedState::Absent;
+                planes.observed_confidence = Some(ObservedConfidence::Verified);
+                planes.observed_reason = Some("cleaned by brot".to_owned());
+                planes.observed_at = Some(now.to_owned());
+                "cleaned by brot".to_owned()
             } else {
-                (Status::Cleaned, "cleaned by brot".to_owned())
+                // `End::Cleaned` (`MarkOnly` / non-quarantine clean): preserve `observed_*`
+                // and never fabricate verified absence or clear `close_verified = 'unverified'`
+                // without verified absence.
+                planes.ledger_state = LedgerState::Disposed;
+                "cleaned by brot".to_owned()
             };
-            Self::refresh(tx, c.object_id, Some((status, &reason)), None, true, now)?;
+            Self::refresh_planes(tx, c.object_id, planes, Some(&reason), None, true, now)?;
         }
         self.log(tx, actor, Action::Clean, Some(leader), detail, now)?;
-        tx.delete_claims(leader)?;
         Ok(())
     }
 
@@ -180,7 +211,7 @@ impl Services<'_> {
     pub(super) fn release_tx(
         &self,
         tx: &mut dyn StoreTx,
-        actor: Actor,
+        actor: &Actor,
         leader: ObjectId,
         code: ErrorCode,
         now: &str,
@@ -191,21 +222,56 @@ impl Services<'_> {
                 "{leader} has no claim to release; run 'brot doctor --fix --object {leader}'"
             )));
         }
-        for c in &claims {
-            Self::refresh(
-                tx,
-                c.object_id,
-                Some((c.prior_status, &c.prior_reason)),
-                None,
-                false,
-                now,
-            )?;
-        }
         if let Some(row) = tx
             .live_quarantine_item(leader)?
             .filter(|q| q.state == QuarantineState::Pending)
         {
             tx.set_quarantine_state(row.id, QuarantineState::Abandoned, now)?;
+        }
+        // Delete `clean_claims` rows BEFORE recomputing and writing released planes/status
+        // (ADR-0001 §2.4).
+        tx.delete_claims(leader)?;
+        for c in &claims {
+            let o = require_object(tx, c.object_id)?;
+            let mut planes = o.planes.clone();
+            planes.ledger_state = LedgerState::None;
+            match c.prior_status {
+                Status::Keep => {
+                    planes.intent = Intent::Pinned;
+                }
+                Status::Gone => {
+                    planes.intent = Intent::Ephemeral;
+                    planes.observed_state = ObservedState::Absent;
+                    planes.observed_confidence = Some(ObservedConfidence::Verified);
+                    if planes.observed_reason.is_none() {
+                        planes.observed_reason = Some(c.prior_reason.clone());
+                    }
+                    if planes.observed_at.is_none() {
+                        planes.observed_at = Some(now.to_owned());
+                    }
+                }
+                _ => {
+                    planes.intent = Intent::Ephemeral;
+                    if matches!(
+                        (planes.observed_state, planes.observed_confidence),
+                        (ObservedState::Absent, Some(ObservedConfidence::Verified))
+                    ) {
+                        planes.observed_state = ObservedState::Unknown;
+                        planes.observed_confidence = None;
+                        planes.observed_reason = None;
+                        planes.observed_at = None;
+                    }
+                }
+            }
+            Self::refresh_planes(
+                tx,
+                c.object_id,
+                planes,
+                Some(&c.prior_reason),
+                None,
+                false,
+                now,
+            )?;
         }
         self.log(
             tx,
@@ -215,7 +281,6 @@ impl Services<'_> {
             &json!({ "outcome": "released", "code": code.as_str() }),
             now,
         )?;
-        tx.delete_claims(leader)?;
         Ok(())
     }
 }
@@ -326,7 +391,7 @@ impl Services<'_> {
                         quarantine: quarantine.then_some(&item),
                         override_detail: None,
                     };
-                    self.claim_tx(tx, actor, &spec, &now).map(drop)
+                    self.claim_tx(tx, &actor, &spec, &now).map(drop)
                 }
                 ClaimOp::CrashInClaim { leader, members } => {
                     let l = pick(*leader);
@@ -339,7 +404,7 @@ impl Services<'_> {
                         quarantine: None,
                         override_detail: None,
                     };
-                    self.claim_tx(tx, actor, &spec, &now)?;
+                    self.claim_tx(tx, &actor, &spec, &now)?;
                     Err(BrotError::new(ErrorCode::Io, "crash before the commit"))
                 }
                 ClaimOp::Verify { leader } => {
@@ -353,10 +418,10 @@ impl Services<'_> {
                     )
                 }
                 ClaimOp::Finish { leader, end } => {
-                    self.finish_tx(tx, actor, pick(*leader), *end, &json!({}), &[], &now)
+                    self.finish_tx(tx, &actor, pick(*leader), *end, &json!({}), &[], &now)
                 }
                 ClaimOp::Release { leader } => {
-                    self.release_tx(tx, actor, pick(*leader), ErrorCode::TargetChanged, &now)
+                    self.release_tx(tx, &actor, pick(*leader), ErrorCode::TargetChanged, &now)
                 }
                 ClaimOp::Recover { leader } => {
                     let l = pick(*leader);
@@ -364,9 +429,9 @@ impl Services<'_> {
                         .live_quarantine_item(l)?
                         .is_some_and(|q| q.verified_at.is_some());
                     if verified {
-                        self.finish_tx(tx, actor, l, End::Quarantined, &json!({}), &[], &now)
+                        self.finish_tx(tx, &actor, l, End::Quarantined, &json!({}), &[], &now)
                     } else {
-                        self.release_tx(tx, actor, l, ErrorCode::Unexpected, &now)
+                        self.release_tx(tx, &actor, l, ErrorCode::Unexpected, &now)
                     }
                 }
                 ClaimOp::Revive { object } => {
@@ -456,15 +521,65 @@ fn ids(rows: &[ClaimRow]) -> Vec<ObjectId> {
 fn assert_invariants(store: &dyn Store, step: usize, op: &ClaimOp) {
     crate::store::read(store, |r| {
         let claims = r.claims(None)?;
+        let live = r.quarantine_items(&[QuarantineState::Pending, QuarantineState::Held])?;
+        let held_refs = r.backup_refs(&[BackupRefState::Held])?;
         for o in r.objects(None)? {
             let has = claims.iter().any(|c| c.object_id == o.id);
-            assert_eq!(
-                has,
-                o.status == Status::Cleaning,
-                "step {step} ({op:?}): {} is {} with claim row {has}",
-                o.id,
-                o.status
-            );
+            match o.planes.ledger_state {
+                LedgerState::Claiming => {
+                    assert_eq!(
+                        o.status,
+                        Status::Cleaning,
+                        "step {step} ({op:?}): {} has ledger_state=claiming but status {}",
+                        o.id,
+                        o.status
+                    );
+                    assert!(
+                        has,
+                        "step {step} ({op:?}): {} has ledger_state=claiming without claim row",
+                        o.id
+                    );
+                }
+                LedgerState::Restoring => {
+                    assert_eq!(
+                        o.status,
+                        Status::Cleaning,
+                        "step {step} ({op:?}): {} has ledger_state=restoring but status {}",
+                        o.id,
+                        o.status
+                    );
+                    assert!(
+                        !has,
+                        "step {step} ({op:?}): {} has ledger_state=restoring with claim row",
+                        o.id
+                    );
+                    let has_restore_marker = live.iter().any(|q| {
+                        q.object_id == o.id
+                            && q.state == QuarantineState::Held
+                            && q.restore_started_at.is_some()
+                    }) || held_refs.iter().any(|b| {
+                        b.object_id == o.id && b.restore_started_at.is_some()
+                    });
+                    assert!(
+                        has_restore_marker,
+                        "step {step} ({op:?}): {} has ledger_state=restoring without restore_started_at",
+                        o.id
+                    );
+                }
+                other => {
+                    assert_ne!(
+                        o.status,
+                        Status::Cleaning,
+                        "step {step} ({op:?}): {} is cleaning with ledger_state={other}",
+                        o.id
+                    );
+                    assert!(
+                        !has,
+                        "step {step} ({op:?}): {} has ledger_state={other} with stray claim row",
+                        o.id
+                    );
+                }
+            }
         }
         for c in &claims {
             assert!(
@@ -476,14 +591,14 @@ fn assert_invariants(store: &dyn Store, step: usize, op: &ClaimOp) {
                 c.leader_id
             );
         }
-        let live = r.quarantine_items(&[QuarantineState::Pending, QuarantineState::Held])?;
         for q in live.iter().filter(|q| q.state == QuarantineState::Pending) {
-            let status = r.object(q.object_id)?.map(|o| o.status);
+            let obj = r.object(q.object_id)?;
             assert_eq!(
-                status,
-                Some(Status::Cleaning),
-                "step {step} ({op:?}): {} has a pending row while {status:?}",
-                q.object_id
+                obj.as_ref().map(|o| (o.status, o.planes.ledger_state)),
+                Some((Status::Cleaning, LedgerState::Claiming)),
+                "step {step} ({op:?}): {} has a pending row while {:?}",
+                q.object_id,
+                obj.as_ref().map(|o| (o.status, o.planes.ledger_state))
             );
         }
         for q in &live {

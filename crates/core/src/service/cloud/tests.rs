@@ -1061,6 +1061,10 @@ fn a_gone_cloud_object_whose_check_says_it_exists_is_active_again() {
                     needs_validation: false,
                     checked_at: "2026-11-12T09:00:00.000Z".to_owned(),
                     now: "2026-11-12T09:00:00.000Z".to_owned(),
+                    planes: crate::model::ObjectPlanes::for_initial_status(
+                        Status::Gone,
+                        "2026-11-12T09:00:00.000Z",
+                    ),
                 },
             )
         })
@@ -1143,6 +1147,10 @@ fn set_status(w: &World, id: ObjectId, status: Status) {
                 needs_validation: false,
                 checked_at: "2026-11-12T09:00:00.000Z".to_owned(),
                 now: "2026-11-12T09:00:00.000Z".to_owned(),
+                planes: crate::model::ObjectPlanes::for_initial_status(
+                    status,
+                    "2026-11-12T09:00:00.000Z",
+                ),
             },
         )
     })

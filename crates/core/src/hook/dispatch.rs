@@ -102,7 +102,7 @@ impl HookDispatcher for RecordOnly {
     ) -> StoreResult<Applied> {
         Ok(Applied {
             session: tx
-                .session_by_harness(event.harness, &event.session)?
+                .session_by_harness(&event.harness.slug(), &event.session)?
                 .map(|s| s.id),
             output: HookOutput::Nothing,
             refresh: false,
@@ -313,7 +313,7 @@ pub fn handle<D: HookDispatcher>(
     let row = |outcome, session, key| HookEventRow {
         id: None,
         session_id: session,
-        harness: req.harness,
+        harness: req.harness.slug(),
         event: bounded_event.clone(),
         outcome,
         plugin_version: req.plugin_version.clone(),
@@ -365,7 +365,7 @@ pub fn handle<D: HookDispatcher>(
         report.ignored = Some(IgnoreReason::DuplicateDelivery);
         match crate::store::write(store, |tx| {
             let sid = tx
-                .session_by_harness(event.harness, actor_session_key)?
+                .session_by_harness(&event.harness.slug(), actor_session_key)?
                 .map(|s| s.id);
             tx.insert_hook_event(&row(HookOutcome::Ignored, sid, None))
         }) {
@@ -385,7 +385,7 @@ pub fn handle<D: HookDispatcher>(
             && tx.has_delivery_key(k)?
         {
             let sid = tx
-                .session_by_harness(event.harness, actor_session_key)?
+                .session_by_harness(&event.harness.slug(), actor_session_key)?
                 .map(|s| s.id);
             tx.insert_hook_event(&row(HookOutcome::Ignored, sid, None))?;
             return Ok(Applied {
@@ -516,7 +516,12 @@ mod tests {
     fn links_an_existing_session_only() {
         let store = InMemoryStore::new();
         let s = write(&store, |tx| {
-            tx.insert_session(Harness::ClaudeCode, "c-1", StartSource::Startup, "t")
+            tx.insert_session(
+                &Harness::ClaudeCode.slug(),
+                "c-1",
+                StartSource::Startup,
+                "t",
+            )
         })
         .unwrap();
         handle(
@@ -552,7 +557,7 @@ mod tests {
             (): &(),
             now: &str,
         ) -> StoreResult<Applied> {
-            tx.insert_session(Harness::ClaudeCode, "x", StartSource::Startup, now)?;
+            tx.insert_session(&Harness::ClaudeCode.slug(), "x", StartSource::Startup, now)?;
             Err(crate::BrotError::new(crate::ErrorCode::Io, "boom"))
         }
     }

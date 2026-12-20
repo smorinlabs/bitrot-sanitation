@@ -31,8 +31,9 @@ use crate::config::ReconcileConfig;
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, BlockerState, CloseMetadata, CloseVerification, ObjectId, ObjectRow, Source, Status,
-    StatusUpdate, format_ts,
+    Action, BlockerState, CloseMetadata, CloseVerification, Intent, LedgerState, ObjectId,
+    ObjectPlanes, ObjectRow, ObservedConfidence, ObservedState, Source, Status, StatusUpdate,
+    format_ts,
 };
 use crate::ports::{ForgePort, GitRunPort, LockMode, LockName, LockPort, PrState};
 use crate::status::{StatusFacts, derive_status};
@@ -571,7 +572,7 @@ pub(crate) fn summary_in_tx(
         if o.close.bypass {
             summary.bypasses += 1;
         }
-        if o.status == Status::Cleaned && o.close.verified == Some(CloseVerification::Unverified) {
+        if o.needs_close_verification() {
             summary.unverified_closes += 1;
             let close_snap = latest_clean_hook(r, o)?;
             if let Some(age) = age_since(&close_snap.close_ts, now)
@@ -586,7 +587,7 @@ pub(crate) fn summary_in_tx(
                 }
             }
         }
-        if is_reconcilable_open(o.status) {
+        if is_reconcilable_open(o.status) && !o.is_pending_unverified_close() {
             summary.open_objects += 1;
             if is_past_sla(o, config, now) {
                 summary.past_sla += 1;
@@ -780,9 +781,7 @@ impl Services<'_> {
                 let backoff = load_backoff(r);
                 let mut snaps: BTreeMap<ObjectId, CleanHookSnapshot> = BTreeMap::new();
                 for o in &objs {
-                    if o.status == Status::Cleaned
-                        && o.close.verified == Some(CloseVerification::Unverified)
-                    {
+                    if o.needs_close_verification() {
                         snaps.insert(o.id, latest_clean_hook(r, o)?);
                     }
                 }
@@ -817,10 +816,7 @@ impl Services<'_> {
             // an unreachable lowest-ID PR cannot starve subsequent PRs under max_network_checks.
             let mut pass1_candidates: Vec<&ObjectRow> = scoped_objects
                 .iter()
-                .filter(|row| {
-                    row.status == Status::Cleaned
-                        && row.close.verified == Some(CloseVerification::Unverified)
-                })
+                .filter(|row| row.needs_close_verification())
                 .collect();
             pass1_candidates.sort_by(|a, b| {
                 let ka = backoff.get(&a.id.0).map_or("", String::as_str);
@@ -973,7 +969,9 @@ impl Services<'_> {
         if !req.verify_only {
             let mut pass2_candidates: Vec<&ObjectRow> = scoped_objects
                 .iter()
-                .filter(|row| is_reconcilable_open(row.status))
+                .filter(|row| {
+                    is_reconcilable_open(row.status) && !row.is_pending_unverified_close()
+                })
                 .collect();
             pass2_candidates.sort_by(|a, b| {
                 let ka = backoff
@@ -1251,7 +1249,7 @@ impl Services<'_> {
                                 continue;
                             };
                             // CAS guard: never apply verification to a superseded close.
-                            if cur.status != Status::Cleaned
+                            if !cur.needs_close_verification()
                                 || cur.close != row.close
                                 || cur.updated_at != row.updated_at
                                 || cur.revision != row.revision
@@ -1264,6 +1262,15 @@ impl Services<'_> {
                             let mut next_close = cur.close.clone();
                             next_close.verified = Some(CloseVerification::Verified);
                             tx.set_close_metadata(cur.id, &next_close)?;
+                            let verified_planes = ObjectPlanes {
+                                intent: Intent::Ephemeral,
+                                observed_state: ObservedState::Absent,
+                                observed_confidence: Some(ObservedConfidence::Verified),
+                                observed_fingerprint: cur.planes.observed_fingerprint.clone(),
+                                observed_reason: Some(reason.clone()),
+                                observed_at: Some(now.clone()),
+                                ledger_state: LedgerState::Disposed,
+                            };
                             tx.set_status(
                                 cur.id,
                                 &StatusUpdate {
@@ -1272,11 +1279,12 @@ impl Services<'_> {
                                     needs_validation: false,
                                     checked_at: now.clone(),
                                     now: now.clone(),
+                                    planes: verified_planes,
                                 },
                             )?;
                             self.log(
                                 tx,
-                                actor,
+                                &actor,
                                 Action::ReconcileVerify,
                                 Some(cur.id),
                                 &json!({
@@ -1306,7 +1314,7 @@ impl Services<'_> {
                                 continue;
                             };
                             // CAS guard: never reopen a superseded close.
-                            if cur.status != Status::Cleaned
+                            if !cur.needs_close_verification()
                                 || cur.close != row.close
                                 || cur.updated_at != row.updated_at
                                 || cur.revision != row.revision
@@ -1319,7 +1327,7 @@ impl Services<'_> {
                             // Never reopen a `Cleaned` legacy PR alias while a canonical
                             // sibling currently holds an active `Cleaning` claim.
                             if cur.type_key == "pr"
-                                && super::guard::has_skipped_v14_pr_collisions(tx)?
+                                && super::pr_alias::has_skipped_v14_pr_collisions(tx)?
                             {
                                 let canon_key = crate::dbio::pr_url_from_row_v14(
                                     &cur.locator_key,
@@ -1329,7 +1337,7 @@ impl Services<'_> {
                                     || cur.locator_key.clone(),
                                     |u| crate::types::pr_locator_key(&u),
                                 );
-                                if super::guard::matching_pr_objects(tx, &canon_key)?
+                                if super::pr_alias::live_pr_aliases(tx, &canon_key)?
                                     .into_iter()
                                     .any(|other| {
                                         other.id != cur.id && other.status == Status::Cleaning
@@ -1345,11 +1353,14 @@ impl Services<'_> {
                                 .filter(|b| b.state == BlockerState::Open)
                                 .count();
                             let rule_label = cur.close.rule.as_deref().unwrap_or("hook");
-                            let (restored_status, restored_reason) = restored_status_and_reason(
-                                cur.close.prior_status,
-                                open_blockers,
-                                rule_label,
-                            );
+                            let (restored_planes, restored_status, restored_reason) =
+                                restored_planes_and_status(
+                                    &cur,
+                                    open_blockers,
+                                    rule_label,
+                                    reason,
+                                    &now,
+                                );
                             let needs_validation =
                                 restored_needs_validation(tx, cur.id, *prior_needs_validation)?;
                             tx.set_status(
@@ -1360,6 +1371,7 @@ impl Services<'_> {
                                     needs_validation,
                                     checked_at: now.clone(),
                                     now: now.clone(),
+                                    planes: restored_planes,
                                 },
                             )?;
                             if needs_validation {
@@ -1371,7 +1383,7 @@ impl Services<'_> {
                             tx.set_close_metadata(cur.id, &CloseMetadata::NONE)?;
                             self.log(
                                 tx,
-                                actor,
+                                &actor,
                                 Action::ReconcileReopen,
                                 Some(cur.id),
                                 &json!({
@@ -1415,7 +1427,7 @@ impl Services<'_> {
                             }
                             if let Some(rec) = self.apply_open_reconcile_in_tx(
                                 tx,
-                                actor,
+                                &actor,
                                 row,
                                 *new_status,
                                 reason,
@@ -1451,7 +1463,13 @@ impl Services<'_> {
                                 && cur.status_checked_at == *observed_checked_at
                                 && cur.revision == *observed_revision
                                 && is_reconcilable_open(cur.status)
+                                && !cur.is_pending_unverified_close()
                             {
+                                let mut alive_planes = cur.planes.clone();
+                                alive_planes.observed_state = ObservedState::Exists;
+                                alive_planes.observed_confidence =
+                                    Some(ObservedConfidence::Verified);
+                                alive_planes.observed_at = Some(now.clone());
                                 tx.set_status(
                                     cur.id,
                                     &StatusUpdate {
@@ -1460,6 +1478,7 @@ impl Services<'_> {
                                         needs_validation: cur.needs_validation,
                                         checked_at: now.clone(),
                                         now: cur.updated_at,
+                                        planes: alive_planes,
                                     },
                                 )?;
                                 open_confirmed_alive += 1;
@@ -1577,7 +1596,7 @@ impl Services<'_> {
                     }
                     if let Some(rec) = store::write(self.store, |tx| {
                         let actor = super::doctor::observed_actor(tx, caller)?;
-                        self.apply_open_reconcile_in_tx(tx, actor, &row, new_status, &reason, &now)
+                        self.apply_open_reconcile_in_tx(tx, &actor, &row, new_status, &reason, &now)
                     })? {
                         reconciled_open.push(rec);
                         local_applied += 1;
@@ -1625,9 +1644,16 @@ impl Services<'_> {
                     if let Some(&st) = reopened_map.get(&o.id) {
                         o.status = st;
                         o.close = CloseMetadata::NONE;
+                        o.planes.ledger_state = LedgerState::None;
+                        o.planes.observed_state = ObservedState::Exists;
+                        o.planes.observed_confidence = Some(ObservedConfidence::Verified);
                         o.status_checked_at.clone_from(&now);
                     } else if verified_ids.contains(&o.id) {
+                        o.status = Status::Cleaned;
                         o.close.verified = Some(CloseVerification::Verified);
+                        o.planes.ledger_state = LedgerState::Disposed;
+                        o.planes.observed_state = ObservedState::Absent;
+                        o.planes.observed_confidence = Some(ObservedConfidence::Verified);
                         o.status_checked_at.clone_from(&now);
                     } else if closed_ids.contains(&o.id)
                         && let Some(rec) = reconciled_open.iter().find(|r| r.id == o.id)
@@ -1649,12 +1675,10 @@ impl Services<'_> {
             if o.close.bypass {
                 bypasses_total += 1;
             }
-            if o.status == Status::Cleaned
-                && o.close.verified == Some(CloseVerification::Unverified)
-            {
+            if o.needs_close_verification() {
                 unverified_closes_remaining += 1;
             }
-            if !is_reconcilable_open(o.status) {
+            if !is_reconcilable_open(o.status) || o.is_pending_unverified_close() {
                 continue;
             }
             let age = age_since(&o.created_at, now_ts).unwrap_or(jiff::SignedDuration::ZERO);
@@ -1725,7 +1749,7 @@ impl Services<'_> {
     fn apply_open_reconcile_in_tx(
         &self,
         tx: &mut dyn crate::store::StoreTx,
-        actor: super::Actor,
+        actor: &super::Actor,
         observed: &ObjectRow,
         new_status: Status,
         reason: &str,
@@ -1740,6 +1764,7 @@ impl Services<'_> {
             || cur.status_checked_at != observed.status_checked_at
             || cur.revision != observed.revision
             || !is_reconcilable_open(cur.status)
+            || cur.is_pending_unverified_close()
         {
             return Ok(None);
         }
@@ -1759,6 +1784,19 @@ impl Services<'_> {
         } else {
             format!("reconciled: {reason}")
         };
+        let next_planes = ObjectPlanes {
+            intent: Intent::Ephemeral,
+            observed_state: ObservedState::Absent,
+            observed_confidence: Some(ObservedConfidence::Verified),
+            observed_fingerprint: cur.planes.observed_fingerprint.clone(),
+            observed_reason: Some(reason.to_owned()),
+            observed_at: Some(now.to_owned()),
+            ledger_state: if new_status == Status::Cleaned {
+                LedgerState::Disposed
+            } else {
+                LedgerState::None
+            },
+        };
         tx.set_status(
             cur.id,
             &StatusUpdate {
@@ -1767,6 +1805,7 @@ impl Services<'_> {
                 needs_validation: false,
                 checked_at: now.to_owned(),
                 now: now.to_owned(),
+                planes: next_planes,
             },
         )?;
         tx.set_close_metadata(
@@ -1807,24 +1846,62 @@ impl Services<'_> {
     }
 }
 
+fn restored_planes_and_status(
+    cur: &ObjectRow,
+    open_blockers: usize,
+    rule_label: &str,
+    observed_reason: &str,
+    now: &str,
+) -> (ObjectPlanes, Status, String) {
+    let reopen_reason = format!("reopened: auto-close ({rule_label}) did not hold");
+    let intent = if cur.close.prior_status == Some(Status::Keep) {
+        Intent::Pinned
+    } else {
+        Intent::Ephemeral
+    };
+    let planes = ObjectPlanes {
+        intent,
+        observed_state: ObservedState::Exists,
+        observed_confidence: Some(ObservedConfidence::Verified),
+        observed_fingerprint: cur.planes.observed_fingerprint.clone(),
+        observed_reason: Some(observed_reason.to_owned()),
+        observed_at: Some(now.to_owned()),
+        ledger_state: LedgerState::None,
+    };
+    let (status, reason) = derive_status(&StatusFacts {
+        planes: &planes,
+        current: cur.status,
+        current_reason: &cur.status_reason,
+        requested_reason: Some(&reopen_reason),
+        open_blockers,
+    });
+    (planes, status, reason)
+}
+
 fn restored_status_and_reason(
     prior: Option<Status>,
     open_blockers: usize,
     rule_label: &str,
 ) -> (Status, String) {
     let reopen_reason = format!("reopened: auto-close ({rule_label}) did not hold");
-    if prior == Some(Status::Keep) {
-        return (Status::Keep, reopen_reason);
-    }
-    let requested = match prior {
-        Some(Status::Ready) => Status::Ready,
-        _ => Status::Active,
+    let planes = ObjectPlanes {
+        intent: if prior == Some(Status::Keep) {
+            Intent::Pinned
+        } else {
+            Intent::Ephemeral
+        },
+        observed_state: ObservedState::Exists,
+        observed_confidence: Some(ObservedConfidence::Verified),
+        observed_fingerprint: None,
+        observed_reason: Some(reopen_reason.clone()),
+        observed_at: None,
+        ledger_state: LedgerState::None,
     };
     derive_status(&StatusFacts {
+        planes: &planes,
         current: Status::Active,
         current_reason: &reopen_reason,
-        requested: Some(requested),
-        requested_reason: &reopen_reason,
+        requested_reason: Some(&reopen_reason),
         open_blockers,
     })
 }
@@ -1882,7 +1959,12 @@ mod tests {
         forge.pr(fresh_url, PrState::Merged);
 
         let (id_merged, id_open, id_fresh) = store::write(&store, |tx| {
-            let sid = tx.insert_session(Harness::Codex, "s1", StartSource::Startup, closed_at)?;
+            let sid = tx.insert_session(
+                &Harness::Codex.slug(),
+                "s1",
+                StartSource::Startup,
+                closed_at,
+            )?;
             let mut insert_pr = |url: &str, ts: &str, prior: Status, bypass: bool| {
                 let id = tx.insert_object(&NewObject {
                     type_key: "pr".to_owned(),
@@ -1893,6 +1975,7 @@ mod tests {
                     needs_validation: false,
                     status_reason: "auto-closed by hook (X202)".to_owned(),
                     now: ts.to_owned(),
+                    planes: ObjectPlanes::for_initial_status(Status::Cleaned, ts),
                 })?;
                 tx.insert_registration(id, Some(sid), Source::Hook, "hook:codex:gh-pr-create", ts)?;
                 tx.set_close_metadata(
@@ -2043,6 +2126,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "registered".to_owned(),
                 now: old_ts.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             let g = tx.insert_object(&NewObject {
                 type_key: "file".to_owned(),
@@ -2053,6 +2137,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "blocked".to_owned(),
                 now: old_ts.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             tx.insert_blocker(
                 g,
@@ -2074,6 +2159,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "registered".to_owned(),
                 now: mid_ts.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             let p2 = tx.insert_object(&NewObject {
                 type_key: "pr".to_owned(),
@@ -2084,6 +2170,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "keep".to_owned(),
                 now: mid_ts.to_owned(),
+                planes: ObjectPlanes::for_initial_status(Status::Keep, mid_ts),
             })?;
             let rb = tx.insert_object(&NewObject {
                 type_key: "branch".to_owned(),
@@ -2100,6 +2187,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "registered".to_owned(),
                 now: old_ts.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             Ok((a, g, p1, p2, rb))
         })
@@ -2273,6 +2361,7 @@ mod tests {
                     needs_validation: false,
                     status_reason: "registered".to_owned(),
                     now: old_ts.to_owned(),
+                    planes: ObjectPlanes::ephemeral_unknown(),
                 })?;
                 Ok(())
             })
@@ -2342,7 +2431,7 @@ mod tests {
 
         let (id_reopen, id_note) = store::write(&store, |tx| {
             let sid = tx.insert_session(
-                Harness::ClaudeCode,
+                &Harness::ClaudeCode.slug(),
                 "s-val",
                 StartSource::Startup,
                 "2026-12-19T10:00:00Z",
@@ -2357,6 +2446,7 @@ mod tests {
                 needs_validation: true,
                 status_reason: "1 open blocker".to_owned(),
                 now: "2026-12-19T10:00:00Z".to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             tx.insert_registration(
                 id1,
@@ -2384,6 +2474,10 @@ mod tests {
                     needs_validation: false,
                     checked_at: "2026-12-19T11:30:00Z".to_owned(),
                     now: "2026-12-19T11:30:00Z".to_owned(),
+                    planes: ObjectPlanes::for_initial_status(
+                        Status::Cleaned,
+                        "2026-12-19T11:30:00Z",
+                    ),
                 },
             )?;
             tx.set_close_metadata(
@@ -2397,8 +2491,8 @@ mod tests {
             )?;
             svc.log(
                 tx,
-                super::super::Actor {
-                    session: Some((sid, Harness::ClaudeCode)),
+                &super::super::Actor {
+                    session: Some((sid, Harness::ClaudeCode.slug())),
                     source: Source::Hook,
                 },
                 Action::CleanHook,
@@ -2418,6 +2512,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "auto-closed by hook (X201)".to_owned(),
                 now: "2026-12-17T10:00:00Z".to_owned(),
+                planes: ObjectPlanes::for_initial_status(Status::Cleaned, "2026-12-17T10:00:00Z"),
             })?;
             tx.set_close_metadata(
                 id2,
@@ -2430,8 +2525,8 @@ mod tests {
             )?;
             svc.log(
                 tx,
-                super::super::Actor {
-                    session: Some((sid, Harness::ClaudeCode)),
+                &super::super::Actor {
+                    session: Some((sid, Harness::ClaudeCode.slug())),
                     source: Source::Hook,
                 },
                 Action::CleanHook,
@@ -2448,6 +2543,10 @@ mod tests {
                     needs_validation: false,
                     checked_at: "2026-12-17T10:00:00Z".to_owned(),
                     now: "2026-12-19T11:55:00Z".to_owned(),
+                    planes: ObjectPlanes::for_initial_status(
+                        Status::Cleaned,
+                        "2026-12-19T11:55:00Z",
+                    ),
                 },
             )?;
             Ok((id1, id2))
@@ -2538,6 +2637,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "registered".to_owned(),
                 now: old_ts.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })
         })
         .unwrap();
@@ -2565,6 +2665,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "registered".to_owned(),
                 now: old_ts.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             let id2 = tx.insert_object(&NewObject {
                 type_key: "pr".to_owned(),
@@ -2575,6 +2676,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "registered".to_owned(),
                 now: old_ts.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             Ok((id1, id2))
         })
@@ -2663,6 +2765,7 @@ mod tests {
                                 needs_validation: false,
                                 checked_at: "2026-12-19T12:00:05Z".to_owned(),
                                 now: "2026-12-19T12:00:05Z".to_owned(),
+                                planes: ObjectPlanes::ephemeral_unknown(),
                             },
                         )?;
                         tx.set_status(
@@ -2673,6 +2776,10 @@ mod tests {
                                 needs_validation: false,
                                 checked_at: "2026-12-19T12:00:05Z".to_owned(),
                                 now: "2026-12-19T12:00:05Z".to_owned(),
+                                planes: ObjectPlanes::for_initial_status(
+                                    Status::Cleaned,
+                                    "2026-12-19T12:00:05Z",
+                                ),
                             },
                         )?;
                         Ok(())
@@ -2714,6 +2821,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "registered".to_owned(),
                 now: old_ts.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             // PR starts as unverified close #1; concurrent write supersedes it mid-probe.
             let pid = tx.insert_object(&NewObject {
@@ -2725,6 +2833,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "auto-closed by hook (X202)".to_owned(),
                 now: "2026-12-19T11:30:00Z".to_owned(),
+                planes: ObjectPlanes::for_initial_status(Status::Cleaned, "2026-12-19T11:30:00Z"),
             })?;
             tx.set_close_metadata(
                 pid,
@@ -2901,6 +3010,7 @@ mod tests {
             revision: 0,
             lifetime: 0,
             provenance: crate::model::ObjectProvenance::NONE,
+            planes: ObjectPlanes::ephemeral_unknown(),
         };
         let noop_forge = crate::fakes::FakeForge::default();
         match probe_network(&rb_row, &noop_forge, Some(&git_run)) {
@@ -2925,6 +3035,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "test".to_owned(),
                 now: "2026-12-18T00:00:00Z".to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             let other_id = tx.insert_object(&NewObject {
                 type_key: "pr".to_owned(),
@@ -2935,6 +3046,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "test".to_owned(),
                 now: "2026-12-18T00:00:00Z".to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             Ok((pr_id, other_id))
         })
@@ -3003,6 +3115,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "test".to_owned(),
                 now: "2026-12-18T00:00:00Z".to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })
         })
         .unwrap();

@@ -370,6 +370,10 @@ mod tests {
                     needs_validation: false,
                     checked_at: "2026-11-12T08:00:00.000Z".to_owned(),
                     now: "2026-11-12T08:00:00.000Z".to_owned(),
+                    planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                        Status::Cleaned,
+                        "2026-11-12T08:00:00.000Z",
+                    ),
                 },
             )?;
             tx.set_close_metadata(

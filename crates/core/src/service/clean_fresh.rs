@@ -19,7 +19,10 @@ use crate::clean::plan_view::NotEvaluated;
 use crate::config::Config;
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
-use crate::model::{Action, BlockerState, ConditionKind, ObjectRow, Status};
+use crate::model::{
+    Action, BlockerState, ConditionKind, Intent, LedgerState, ObjectRow, ObservedConfidence,
+    ObservedState, Status,
+};
 use crate::ports::{EvalPorts, LivenessPort, LockMode, LockName, LockPort};
 use crate::status::{StatusFacts, derive_status};
 use crate::store;
@@ -259,11 +262,15 @@ impl Services<'_> {
                 .contains(&row.id);
 
         // 2g.
+        let mut candidate_planes = row.planes.clone();
+        if let Some((target, why)) = &requested {
+            candidate_planes = candidate_planes.apply_status_transition(*target, Some(why), None);
+        }
         let (status, reason) = derive_status(&StatusFacts {
+            planes: &candidate_planes,
             current: row.status,
             current_reason: &row.status_reason,
-            requested: requested.as_ref().map(|r| r.0),
-            requested_reason: requested.as_ref().map_or("", |r| r.1.as_str()),
+            requested_reason: requested.as_ref().map(|r| r.1.as_str()),
             open_blockers: open,
         });
         if status != row.status || needs_validation != row.needs_validation {
@@ -339,7 +346,7 @@ impl Services<'_> {
             let now = self.now();
             store::write(self.store, |tx| {
                 let actor = self.actor(tx, deps.caller, &now)?;
-                self.record_timed(tx, actor, &timed, &now).map(drop)
+                self.record_timed(tx, &actor, &timed, &now).map(drop)
             })?;
         }
         Ok(Fresh {
@@ -437,7 +444,7 @@ impl Services<'_> {
                 // collisions are refused in `pipeline.rs`, MA03).
                 if t.key() == "pr"
                     && crate::store::read(self.store, |r| {
-                        super::guard::has_skipped_v14_pr_collisions(r)
+                        super::pr_alias::has_skipped_v14_pr_collisions(r)
                     })
                     .unwrap_or(false)
                     && crate::dbio::pr_url_from_row_v14(&stored.key, &stored.json())
@@ -495,8 +502,7 @@ impl Services<'_> {
                 )));
             }
             let actor = self.actor(tx, caller, &now)?;
-            self.record_timed(tx, actor, timed, &now)?;
-            let requested = (status != row.status).then_some((status, reason));
+            self.record_timed(tx, &actor, timed, &now)?;
             let revived = matches!(current.status, Status::Gone | Status::Cleaned)
                 && status != current.status;
             if needs_validation && (!current.needs_validation || revived) {
@@ -513,10 +519,43 @@ impl Services<'_> {
                     },
                 )?;
             }
-            Self::refresh(tx, row.id, requested, Some(needs_validation), true, &now)?;
+            let next_planes = if status == Status::Gone {
+                let mut p = current.planes.clone();
+                p.intent = Intent::Ephemeral;
+                p.ledger_state = LedgerState::None;
+                p.observed_state = ObservedState::Absent;
+                p.observed_confidence = Some(ObservedConfidence::Verified);
+                p.observed_reason = Some(reason.to_owned());
+                p.observed_at = Some(now.clone());
+                p
+            } else if revived {
+                let mut p = current.planes.clone();
+                p.intent = Intent::Ephemeral;
+                p.ledger_state = LedgerState::None;
+                p.observed_state = ObservedState::Exists;
+                p.observed_confidence = Some(ObservedConfidence::Verified);
+                p.observed_reason = Some(reason.to_owned());
+                p.observed_at = Some(now.clone());
+                p
+            } else if status != row.status {
+                current
+                    .planes
+                    .apply_status_transition(status, Some(reason), Some(&now))
+            } else {
+                current.planes.clone()
+            };
+            Self::refresh_planes(
+                tx,
+                row.id,
+                next_planes,
+                (status != row.status).then_some(reason),
+                Some(needs_validation),
+                true,
+                &now,
+            )?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Update,
                 Some(row.id),
                 &json!({"source": "clean-stage-2", "from": row.status, "to": status}),

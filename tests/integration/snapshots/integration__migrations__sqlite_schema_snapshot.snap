@@ -1,5 +1,6 @@
 ---
 source: tests/integration/migrations.rs
+assertion_line: 1705
 expression: "rows.join(\"\\n\\n\")"
 ---
 -- index action_log_action_id
@@ -42,11 +43,30 @@ CREATE INDEX objects_close_bypass
 CREATE INDEX objects_close_unverified
   ON objects(status, close_verified, updated_at);
 
+-- index objects_live_locator
+CREATE UNIQUE INDEX objects_live_locator
+  ON objects(type, locator_key)
+  WHERE status NOT IN ('cleaned', 'gone', 'quarantined');
+
+-- index objects_live_status
+CREATE INDEX objects_live_status
+  ON objects(status, type)
+  WHERE status NOT IN ('cleaned', 'gone', 'quarantined');
+
+-- index objects_locator_history
+CREATE INDEX objects_locator_history
+  ON objects(type, locator_key, id DESC);
+
 -- index objects_repo_common_dir
 CREATE INDEX objects_repo_common_dir ON objects(repo_common_dir);
 
 -- index objects_status
 CREATE INDEX objects_status ON objects(status);
+
+-- index objects_unverified_absent
+CREATE INDEX objects_unverified_absent
+  ON objects(observed_state, observed_confidence, updated_at)
+  WHERE observed_state = 'absent' AND observed_confidence = 'unverified' AND ledger_state = 'none';
 
 -- index quarantine_items_object_id
 CREATE INDEX quarantine_items_object_id ON quarantine_items(object_id);
@@ -64,6 +84,11 @@ CREATE INDEX registrations_object ON registrations(object_id);
 
 -- index session_links_src_kind
 CREATE INDEX session_links_src_kind ON session_links(src, kind);
+
+-- index sessions_instance_cwd
+CREATE INDEX sessions_instance_cwd
+  ON sessions(harness, instance_id, start_cwd, liveness)
+  WHERE instance_id IS NOT NULL;
 
 -- table action_log
 CREATE TABLE "action_log" (
@@ -96,7 +121,7 @@ CREATE TABLE backup_refs (
   created_at         TEXT NOT NULL,
   state              TEXT NOT NULL DEFAULT 'held' CHECK (state IN ('held','restored','purged')),
   closed_at          TEXT
-) STRICT;
+, restore_started_at TEXT) STRICT;
 
 -- table blockers
 CREATE TABLE blockers (
@@ -156,30 +181,44 @@ CREATE TABLE object_links (
 ) STRICT;
 
 -- table objects
-CREATE TABLE objects (
-  id                 INTEGER PRIMARY KEY,
-  type               TEXT NOT NULL,
-  subtype            TEXT,
-  locator_key        TEXT NOT NULL,
-  locator_json       TEXT NOT NULL,
-  status             TEXT NOT NULL CHECK (status IN ('active','blocked','ready','cleaning','quarantined','cleaned','gone','keep')),
-  orphaned           INTEGER NOT NULL DEFAULT 0 CHECK (orphaned IN (0,1)),
-  needs_validation   INTEGER NOT NULL DEFAULT 0 CHECK (needs_validation IN (0,1)),
-  status_checked_at  TEXT NOT NULL,
-  status_reason      TEXT NOT NULL,
-  delete_command     TEXT,
-  check_command      TEXT,
-  check_timeout_ms   INTEGER,
-  created_at         TEXT NOT NULL,
-  updated_at         TEXT NOT NULL, close_verified TEXT
-  CHECK (close_verified IN ('verified','unverified')), close_rule TEXT, close_prior_status TEXT
-  CHECK (close_prior_status IN ('active','blocked','ready','cleaning','quarantined','cleaned','gone','keep')), close_bypass INTEGER NOT NULL DEFAULT 0
-  CHECK (close_bypass IN (0,1)), revision INTEGER NOT NULL DEFAULT 0
-  CHECK (typeof(revision) = 'integer' AND revision >= 0), lifetime INTEGER NOT NULL DEFAULT 0
-  CHECK (typeof(lifetime) = 'integer' AND lifetime >= 0), validation_reason TEXT
-  CHECK (validation_reason IN ('hook-capture','unattributed','imported','recovered','revived')), creation_sha TEXT, repo_common_dir TEXT, creation_proving INTEGER NOT NULL DEFAULT 0
-  CHECK (creation_proving IN (0,1)),
-  UNIQUE (type, locator_key)
+CREATE TABLE "objects" (
+  id                   INTEGER PRIMARY KEY,
+  type                 TEXT NOT NULL,
+  subtype              TEXT,
+  locator_key          TEXT NOT NULL,
+  locator_json         TEXT NOT NULL,
+  status               TEXT NOT NULL CHECK (status IN ('active','blocked','cleaning','quarantined','cleaned','gone','keep')),
+  orphaned             INTEGER NOT NULL DEFAULT 0 CHECK (orphaned IN (0,1)),
+  needs_validation     INTEGER NOT NULL DEFAULT 0 CHECK (needs_validation IN (0,1)),
+  status_checked_at    TEXT NOT NULL,
+  status_reason        TEXT NOT NULL,
+  delete_command       TEXT,
+  check_command        TEXT,
+  check_timeout_ms     INTEGER,
+  created_at           TEXT NOT NULL,
+  updated_at           TEXT NOT NULL,
+  close_verified       TEXT CHECK (close_verified IN ('verified','unverified')),
+  close_rule           TEXT,
+  close_prior_status   TEXT CHECK (close_prior_status IN ('active','blocked','ready','cleaning','quarantined','cleaned','gone','keep')),
+  close_bypass         INTEGER NOT NULL DEFAULT 0 CHECK (close_bypass IN (0,1)),
+  revision             INTEGER NOT NULL DEFAULT 0 CHECK (typeof(revision) = 'integer' AND revision >= 0),
+  lifetime             INTEGER NOT NULL DEFAULT 0 CHECK (typeof(lifetime) = 'integer' AND lifetime >= 0),
+  validation_reason    TEXT CHECK (validation_reason IN ('hook-capture','unattributed','imported','recovered','revived')),
+  creation_sha         TEXT,
+  repo_common_dir      TEXT,
+  creation_proving     INTEGER NOT NULL DEFAULT 0 CHECK (creation_proving IN (0,1)),
+  intent               TEXT NOT NULL DEFAULT 'ephemeral' CHECK (intent IN ('ephemeral', 'pinned')),
+  observed_state       TEXT NOT NULL DEFAULT 'unknown' CHECK (observed_state IN ('exists', 'absent', 'unknown')),
+  observed_confidence  TEXT CHECK (
+                         (observed_state = 'unknown' AND observed_confidence IS NULL)
+                         OR (observed_state IN ('exists', 'absent')
+                             AND observed_confidence IS NOT NULL
+                             AND observed_confidence IN ('verified', 'unverified'))
+                       ),
+  observed_fingerprint TEXT,
+  observed_reason      TEXT,
+  observed_at          TEXT,
+  ledger_state         TEXT NOT NULL DEFAULT 'none' CHECK (ledger_state IN ('none', 'claiming', 'restoring', 'quarantined', 'disposed', 'abandoned'))
 ) STRICT;
 
 -- table quarantine_items
@@ -219,8 +258,9 @@ CREATE TABLE session_links (
 -- table sessions
 CREATE TABLE "sessions" (
   id                  INTEGER PRIMARY KEY,
-  harness             TEXT NOT NULL CHECK (harness IN ('claude-code','codex','opencode','muse','antigravity','borg1','pi','deepseek-harness','other')),
+  harness             TEXT NOT NULL CHECK (length(trim(harness)) > 0),
   harness_session_id  TEXT NOT NULL,
+  instance_id         TEXT,
   start_cwd           TEXT,
   start_source        TEXT CHECK (start_source IN ('startup','resume','clear','compact','fork','subagent','unknown')),
   transcript_path     TEXT,

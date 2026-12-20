@@ -586,7 +586,7 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
     }
 
     for entry in &prepared.prs {
-        for obj in matching_pr_objects(r, &entry.key)? {
+        for obj in super::pr_alias::live_pr_aliases(r, &entry.key)? {
             if obj.status.is_outstanding() {
                 for &rid in &entry.rule_ids {
                     record_hit(entry.action, rid, None);
@@ -821,50 +821,6 @@ pub(super) fn resolve_pr_number(
     let remote_url = ports.git.remote_url(&common, "origin").ok()?;
     let (host, owner, repo) = parse_remote_repo_url(&remote_url)?;
     canonical_pr_url(&format!("https://{host}/{owner}/{repo}/pull/{number}")).ok()
-}
-
-/// True when `meta['rekey.v14']` records at least one skipped PR collision,
-/// meaning non-canonical duplicate `pr` rows may still exist in `objects`.
-/// Returns `false` immediately on clean databases with zero table scans.
-pub(super) fn has_skipped_v14_pr_collisions(r: &dyn StoreRead) -> StoreResult<bool> {
-    let Some(raw) = r.meta_get(crate::dbio::REKEY_V14_META_KEY)? else {
-        return Ok(false);
-    };
-    let count = serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| v.get("skipped_collisions")?.as_u64())
-        .unwrap_or(0);
-    Ok(count > 0)
-}
-
-/// Return all `pr` rows whose canonical v14 key equals `canonical_key`.
-///
-/// On clean databases (`skipped_collisions == 0`), performs a single O(1)
-/// `object_by_locator` lookup. When v14 skipped a protected PR collision,
-/// scans `pr` rows so `guard`, `close`, `clean`, and `register` still see every
-/// non-canonical alias safely (F04, MA03).
-pub(super) fn matching_pr_objects(
-    r: &dyn StoreRead,
-    canonical_key: &str,
-) -> StoreResult<Vec<ObjectRow>> {
-    if !has_skipped_v14_pr_collisions(r)? {
-        return Ok(r
-            .object_by_locator("pr", canonical_key)?
-            .into_iter()
-            .collect());
-    }
-    let mut matches: Vec<ObjectRow> = r
-        .objects(None)?
-        .into_iter()
-        .filter(|o| {
-            o.type_key == "pr"
-                && (o.locator_key == canonical_key
-                    || crate::dbio::pr_url_from_row_v14(&o.locator_key, &o.locator_json)
-                        .is_some_and(|u| pr_locator_key(&u) == canonical_key))
-        })
-        .collect();
-    matches.sort_by_key(|o| o.id);
-    Ok(matches)
 }
 
 fn collapse_forge_host(host: &str) -> &str {

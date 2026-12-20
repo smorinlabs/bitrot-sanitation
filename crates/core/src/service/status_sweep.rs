@@ -2133,7 +2133,7 @@ impl Services<'_> {
     ) -> Result<Option<SessionId>, BrotError> {
         Ok(match sref {
             SessionRef::Id(id) => r.session(*id)?.map(|s| s.id),
-            SessionRef::Harness(h, id) => r.session_by_harness(*h, id)?.map(|s| s.id),
+            SessionRef::Harness(h, id) => r.session_by_harness(&h.slug(), id)?.map(|s| s.id),
         })
     }
 
@@ -4155,6 +4155,15 @@ impl Services<'_> {
                 ));
             }
             let actor = self.actor(tx, &req.status.context.caller, &now)?;
+            let next_planes = crate::model::ObjectPlanes {
+                intent: crate::model::Intent::Ephemeral,
+                observed_state: crate::model::ObservedState::Absent,
+                observed_confidence: Some(crate::model::ObservedConfidence::Verified),
+                observed_fingerprint: cur.planes.observed_fingerprint.clone(),
+                observed_reason: Some("confirmed absent by sweep".to_owned()),
+                observed_at: Some(now.clone()),
+                ledger_state: crate::model::LedgerState::None,
+            };
             tx.set_status(
                 item.id,
                 &StatusUpdate {
@@ -4164,6 +4173,7 @@ impl Services<'_> {
                     needs_validation: cur.needs_validation,
                     checked_at: now.clone(),
                     now: now.clone(),
+                    planes: next_planes,
                 },
             )?;
             let mut detail = json!({
@@ -4175,7 +4185,7 @@ impl Services<'_> {
                     "proof_kind": "zero-deletion-reconcile",
                 });
             }
-            self.log(tx, actor, Action::Reconcile, Some(item.id), &detail, &now)?;
+            self.log(tx, &actor, Action::Reconcile, Some(item.id), &detail, &now)?;
             Ok(())
         });
         match write_res {
@@ -4297,6 +4307,17 @@ impl Services<'_> {
                 ));
             }
             let actor = self.actor(tx, &req.status.context.caller, &now)?;
+            let next_planes = crate::model::ObjectPlanes {
+                intent: crate::model::Intent::Ephemeral,
+                observed_state: crate::model::ObservedState::Absent,
+                observed_confidence: Some(crate::model::ObservedConfidence::Verified),
+                observed_fingerprint: cur.planes.observed_fingerprint.clone(),
+                observed_reason: Some(
+                    "remote branch already absent; reconciled by sweep".to_owned(),
+                ),
+                observed_at: Some(now.clone()),
+                ledger_state: crate::model::LedgerState::Disposed,
+            };
             tx.set_status(
                 item.id,
                 &StatusUpdate {
@@ -4306,6 +4327,7 @@ impl Services<'_> {
                     needs_validation: cur.needs_validation,
                     checked_at: now.clone(),
                     now: now.clone(),
+                    planes: next_planes,
                 },
             )?;
             let mut detail = json!({
@@ -4317,7 +4339,7 @@ impl Services<'_> {
                     "proof_kind": "zero-deletion-reconcile",
                 });
             }
-            self.log(tx, actor, Action::Reconcile, Some(item.id), &detail, &now)?;
+            self.log(tx, &actor, Action::Reconcile, Some(item.id), &detail, &now)?;
             Ok(())
         });
         match write_res {

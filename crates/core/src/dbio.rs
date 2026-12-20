@@ -11,8 +11,25 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod v16;
+
+pub use v16::{
+    BackfillV16Report, IMPORTED_MIGRATION_16_MACHINE_ID, V16ActionInput, V16BackupRefInput,
+    V16BlockerInput, V16ClaimInput, V16Input, V16MigrationPlan, V16MoveBlocker, V16MoveNote,
+    V16MoveRegistration, V16NewAction, V16NewObject, V16NoteInput, V16ObjectInput,
+    V16ObjectLinkInput, V16ObjectUpdate, V16QuarantineInput, V16RegistrationInput,
+    V16RepointBlocker, V16RepointLink, V16SessionInput, V16UpdateBackupRef, backfill_v16_tables,
+    plan_v16_backfill, reconstruct_rekey_v14_collisions, validate_v16_semantic_integrity,
+};
+
 use crate::error::{BrotError, ErrorCode};
-use crate::model::ObjectId;
+use crate::model::{HarnessSlug, ObjectId, ObjectPlanes, Status};
+
+/// Current SQLite & `InMemoryStore` schema version (`Migration 16`).
+pub const CURRENT_SCHEMA_VERSION: i64 = 16;
+
+/// Oldest exported schema version supported by `db import` (`v1`–`v16`).
+pub const ROWS_FIT_FROM: i64 = 1;
 
 /// `format` in every export.
 pub const FORMAT: &str = "brot-export";
@@ -46,14 +63,16 @@ pub const PRUNE_IN_PROGRESS: &str = "prune_in_progress";
 /// an ID is never assigned twice (design §3.2, as built P03).
 pub const ID_FLOOR_PREFIX: &str = "id_floor.";
 
-/// The tables whose IDs carry a floor.
-pub const ID_TABLES: [&str; 6] = [
+/// The tables whose IDs carry a floor (`backup_refs` added in Migration 16 to
+/// prevent ABA ID reuse across detach -> purge -> `db prune`, ADR-0001 §2.3).
+pub const ID_TABLES: [&str; 7] = [
     "objects",
     "blockers",
     "sessions",
     "registrations",
     "notes",
     "action_log",
+    "backup_refs",
 ];
 
 /// The largest ID `brot` assigns: 2^53, the largest integer every JSON
@@ -1017,20 +1036,27 @@ fn member_from_row(
     })
 }
 
-/// Shared strict pre-validation of an import's rows across both SQLite and
-/// `InMemoryStore` BEFORE [`rekey_v14_tables`] transforms or merges any rows
-/// (MA02, MI01, MI03, MI04).
+/// Shared strict version-aware pre-validation of an import's rows across both
+/// SQLite and `InMemoryStore` (ADR-0001 §2.4 item 5).
 ///
-/// Rejects unknown tables/columns, wrong JSON types (such as `"2"` for an
-/// integer column), invalid enum strings, negative counters, duplicate primary
-/// keys (including composite `object_links` / `session_links` keys), original
-/// self-links, explicit `null` on `NOT NULL` columns, and `hook_events` rows
-/// carrying a `delivery_key` when `outcome != 'ok'`.
+/// - Across all versions (`v1`–`v16`): validates `sessions.harness`,
+///   `hook_events.harness`, and `action_log.harness` via [`HarnessSlug`],
+///   rejects unknown tables/columns, wrong JSON types, invalid enum strings,
+///   negative counters, duplicate primary keys, self-links, explicit `null` on
+///   `NOT NULL` columns, and `hook_events.delivery_key` with `outcome != 'ok'`.
+/// - For `schema_version < 16`: enforces table-wide `UNIQUE(type, locator_key)`
+///   and accepts historical `'ready'` in `objects.status`.
+/// - For `schema_version >= 16`: accepts the 7 three-plane columns (enforcing
+///   the M6 three-valued-logic CHECK), `sessions.instance_id`, and
+///   `backup_refs.restore_started_at`; forbids persisted `'ready'` in
+///   `objects.status`; and allows multi-lifetime duplicate `(type, locator_key)`
+///   while requiring at most one live row (`status NOT IN ('cleaned', 'gone',
+///   'quarantined')`) per `(type, locator_key)` independent of JSON row order.
 ///
 /// # Errors
 /// `BROT201` describing the first failing table/column/constraint.
 #[expect(clippy::too_many_lines, reason = "validates all 13 schema tables")]
-pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
+pub fn validate_import_tables(tables: &Tables, schema_version: i64) -> Result<(), BrotError> {
     let bad = |what: String| {
         BrotError::new(
             ErrorCode::Usage,
@@ -1109,7 +1135,7 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
             }
         };
 
-    const STATUSES: &[&str] = &[
+    const LEGACY_STATUSES: &[&str] = &[
         "active",
         "blocked",
         "ready",
@@ -1119,17 +1145,21 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
         "gone",
         "keep",
     ];
-    const HARNESSES: &[&str] = &[
-        "claude-code",
-        "codex",
-        "opencode",
-        "muse",
-        "antigravity",
-        "borg1",
-        "pi",
-        "deepseek-harness",
-        "other",
+    const V16_STATUSES: &[&str] = &[
+        "active",
+        "blocked",
+        "cleaning",
+        "quarantined",
+        "cleaned",
+        "gone",
+        "keep",
     ];
+    let is_v16 = schema_version >= 16;
+    let allowed_object_statuses = if is_v16 {
+        V16_STATUSES
+    } else {
+        LEGACY_STATUSES
+    };
     const START_SOURCES: &[&str] = &[
         "startup", "resume", "clear", "compact", "fork", "subagent", "unknown",
     ];
@@ -1169,39 +1199,62 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
     // sessions
     let mut session_ids: HashSet<i64> = HashSet::new();
     let mut session_keys: HashSet<(&str, &str)> = HashSet::new();
+    let session_cols: &[&str] = if is_v16 {
+        &[
+            "id",
+            "harness",
+            "harness_session_id",
+            "instance_id",
+            "start_cwd",
+            "start_source",
+            "transcript_path",
+            "harness_pid",
+            "harness_pid_started",
+            "liveness",
+            "liveness_checked_at",
+            "end_reason",
+            "started_at",
+            "ended_at",
+            "last_event_at",
+            "last_fyi_at",
+        ]
+    } else {
+        &[
+            "id",
+            "harness",
+            "harness_session_id",
+            "start_cwd",
+            "start_source",
+            "transcript_path",
+            "harness_pid",
+            "harness_pid_started",
+            "liveness",
+            "liveness_checked_at",
+            "end_reason",
+            "started_at",
+            "ended_at",
+            "last_event_at",
+            "last_fyi_at",
+        ]
+    };
     for row in rows_of(tables, "sessions") {
-        check_cols(
-            "sessions",
-            row,
-            &[
-                "id",
-                "harness",
-                "harness_session_id",
-                "start_cwd",
-                "start_source",
-                "transcript_path",
-                "harness_pid",
-                "harness_pid_started",
-                "liveness",
-                "liveness_checked_at",
-                "end_reason",
-                "started_at",
-                "ended_at",
-                "last_event_at",
-                "last_fyi_at",
-            ],
-        )?;
+        check_cols("sessions", row, session_cols)?;
         let id = req_int("sessions", row, "id")?;
         if !session_ids.insert(id) {
             return Err(bad(format!("duplicate sessions.id {id}")));
         }
         let harness = req_str("sessions", row, "harness")?;
-        check_enum("sessions", "harness", harness, HARNESSES)?;
+        harness
+            .parse::<HarnessSlug>()
+            .map_err(|e| bad(format!("sessions.harness: {e}")))?;
         let hsid = req_str("sessions", row, "harness_session_id")?;
         if !session_keys.insert((harness, hsid)) {
             return Err(bad(format!(
                 "duplicate sessions (harness, harness_session_id): ({harness}, {hsid})"
             )));
+        }
+        if is_v16 {
+            opt_str("sessions", row, "instance_id")?;
         }
         opt_str("sessions", row, "start_cwd")?;
         if let Some(ss) = opt_str("sessions", row, "start_source")? {
@@ -1259,38 +1312,72 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
     // objects
     let mut object_ids: HashSet<i64> = HashSet::new();
     let mut object_locators: HashSet<(&str, &str)> = HashSet::new();
+    let object_cols: &[&str] = if is_v16 {
+        &[
+            "id",
+            "type",
+            "subtype",
+            "locator_key",
+            "locator_json",
+            "status",
+            "orphaned",
+            "needs_validation",
+            "status_checked_at",
+            "status_reason",
+            "delete_command",
+            "check_command",
+            "check_timeout_ms",
+            "created_at",
+            "updated_at",
+            "close_verified",
+            "close_rule",
+            "close_prior_status",
+            "close_bypass",
+            "revision",
+            "lifetime",
+            "validation_reason",
+            "creation_sha",
+            "repo_common_dir",
+            "creation_proving",
+            "intent",
+            "observed_state",
+            "observed_confidence",
+            "observed_fingerprint",
+            "observed_reason",
+            "observed_at",
+            "ledger_state",
+        ]
+    } else {
+        &[
+            "id",
+            "type",
+            "subtype",
+            "locator_key",
+            "locator_json",
+            "status",
+            "orphaned",
+            "needs_validation",
+            "status_checked_at",
+            "status_reason",
+            "delete_command",
+            "check_command",
+            "check_timeout_ms",
+            "created_at",
+            "updated_at",
+            "close_verified",
+            "close_rule",
+            "close_prior_status",
+            "close_bypass",
+            "revision",
+            "lifetime",
+            "validation_reason",
+            "creation_sha",
+            "repo_common_dir",
+            "creation_proving",
+        ]
+    };
     for row in rows_of(tables, "objects") {
-        check_cols(
-            "objects",
-            row,
-            &[
-                "id",
-                "type",
-                "subtype",
-                "locator_key",
-                "locator_json",
-                "status",
-                "orphaned",
-                "needs_validation",
-                "status_checked_at",
-                "status_reason",
-                "delete_command",
-                "check_command",
-                "check_timeout_ms",
-                "created_at",
-                "updated_at",
-                "close_verified",
-                "close_rule",
-                "close_prior_status",
-                "close_bypass",
-                "revision",
-                "lifetime",
-                "validation_reason",
-                "creation_sha",
-                "repo_common_dir",
-                "creation_proving",
-            ],
-        )?;
+        check_cols("objects", row, object_cols)?;
         let id = req_int("objects", row, "id")?;
         if !object_ids.insert(id) {
             return Err(bad(format!("duplicate objects.id {id}")));
@@ -1299,13 +1386,22 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
         opt_str("objects", row, "subtype")?;
         let key = req_str("objects", row, "locator_key")?;
         req_str("objects", row, "locator_json")?;
-        if !object_locators.insert((ty, key)) {
+        let status = req_str("objects", row, "status")?;
+        check_enum("objects", "status", status, allowed_object_statuses)?;
+        let parsed_status: Status = status
+            .parse()
+            .map_err(|e: String| bad(format!("objects.status: {e}")))?;
+        if !is_v16 {
+            if !object_locators.insert((ty, key)) {
+                return Err(bad(format!(
+                    "duplicate objects (type, locator_key): ({ty}, {key})"
+                )));
+            }
+        } else if parsed_status.is_live_locator() && !object_locators.insert((ty, key)) {
             return Err(bad(format!(
-                "duplicate objects (type, locator_key): ({ty}, {key})"
+                "duplicate live objects (type, locator_key): ({ty}, {key})"
             )));
         }
-        let status = req_str("objects", row, "status")?;
-        check_enum("objects", "status", status, STATUSES)?;
         bool_or_zero("objects", row, "orphaned")?;
         bool_or_zero("objects", row, "needs_validation")?;
         req_str("objects", row, "status_checked_at")?;
@@ -1317,7 +1413,7 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
         }
         opt_str("objects", row, "close_rule")?;
         if let Some(cps) = opt_str("objects", row, "close_prior_status")? {
-            check_enum("objects", "close_prior_status", cps, STATUSES)?;
+            check_enum("objects", "close_prior_status", cps, LEGACY_STATUSES)?;
         }
         bool_or_zero("objects", row, "close_bypass")?;
         if int_or("objects", row, "revision", 0)? < 0 {
@@ -1343,6 +1439,66 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
         opt_str("objects", row, "creation_sha")?;
         opt_str("objects", row, "repo_common_dir")?;
         bool_or_zero("objects", row, "creation_proving")?;
+        if is_v16 {
+            let intent = str_or("objects", row, "intent", "ephemeral")?;
+            check_enum("objects", "intent", &intent, &["ephemeral", "pinned"])?;
+            let obs_state = str_or("objects", row, "observed_state", "unknown")?;
+            check_enum(
+                "objects",
+                "observed_state",
+                &obs_state,
+                &["exists", "absent", "unknown"],
+            )?;
+            let obs_conf = opt_str("objects", row, "observed_confidence")?;
+            if let Some(c) = obs_conf {
+                check_enum(
+                    "objects",
+                    "observed_confidence",
+                    c,
+                    &["verified", "unverified"],
+                )?;
+            }
+            let obs_fp = opt_str("objects", row, "observed_fingerprint")?;
+            let obs_reason = opt_str("objects", row, "observed_reason")?;
+            let obs_at = opt_str("objects", row, "observed_at")?;
+            let ledger = str_or("objects", row, "ledger_state", "none")?;
+            check_enum(
+                "objects",
+                "ledger_state",
+                &ledger,
+                &[
+                    "none",
+                    "claiming",
+                    "restoring",
+                    "quarantined",
+                    "disposed",
+                    "abandoned",
+                ],
+            )?;
+            let planes = ObjectPlanes {
+                intent: intent
+                    .parse()
+                    .map_err(|e: String| bad(format!("objects.intent: {e}")))?,
+                observed_state: obs_state
+                    .parse()
+                    .map_err(|e: String| bad(format!("objects.observed_state: {e}")))?,
+                observed_confidence: obs_conf
+                    .map(|c| {
+                        c.parse()
+                            .map_err(|e: String| bad(format!("objects.observed_confidence: {e}")))
+                    })
+                    .transpose()?,
+                observed_fingerprint: obs_fp.map(str::to_owned),
+                observed_reason: obs_reason.map(str::to_owned),
+                observed_at: obs_at.map(str::to_owned),
+                ledger_state: ledger
+                    .parse()
+                    .map_err(|e: String| bad(format!("objects.ledger_state: {e}")))?,
+            };
+            planes
+                .validate()
+                .map_err(|e| bad(format!("objects {id}: {e}")))?;
+        }
     }
 
     // registrations
@@ -1551,22 +1707,34 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
 
     // backup_refs
     let mut b_ids: HashSet<i64> = HashSet::new();
+    let backup_ref_cols: &[&str] = if is_v16 {
+        &[
+            "id",
+            "object_id",
+            "quarantine_item_id",
+            "repo_common_dir",
+            "ref_name",
+            "sha",
+            "created_at",
+            "state",
+            "closed_at",
+            "restore_started_at",
+        ]
+    } else {
+        &[
+            "id",
+            "object_id",
+            "quarantine_item_id",
+            "repo_common_dir",
+            "ref_name",
+            "sha",
+            "created_at",
+            "state",
+            "closed_at",
+        ]
+    };
     for row in rows_of(tables, "backup_refs") {
-        check_cols(
-            "backup_refs",
-            row,
-            &[
-                "id",
-                "object_id",
-                "quarantine_item_id",
-                "repo_common_dir",
-                "ref_name",
-                "sha",
-                "created_at",
-                "state",
-                "closed_at",
-            ],
-        )?;
+        check_cols("backup_refs", row, backup_ref_cols)?;
         let id = req_int("backup_refs", row, "id")?;
         if !b_ids.insert(id) {
             return Err(bad(format!("duplicate backup_refs.id {id}")));
@@ -1585,6 +1753,9 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
             &["held", "restored", "purged"],
         )?;
         opt_str("backup_refs", row, "closed_at")?;
+        if is_v16 {
+            opt_str("backup_refs", row, "restore_started_at")?;
+        }
     }
 
     // clean_claims
@@ -1662,7 +1833,10 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
             return Err(bad(format!("duplicate hook_events.id {id}")));
         }
         opt_int("hook_events", row, "session_id")?;
-        req_str("hook_events", row, "harness")?;
+        let he_harness = req_str("hook_events", row, "harness")?;
+        he_harness
+            .parse::<HarnessSlug>()
+            .map_err(|e| bad(format!("hook_events.harness: {e}")))?;
         req_str("hook_events", row, "event")?;
         let outcome = req_str("hook_events", row, "outcome")?;
         check_enum(
@@ -1715,7 +1889,10 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
         check_enum("action_log", "action", action, ACTIONS)?;
         opt_int("action_log", row, "object_id")?;
         opt_int("action_log", row, "session_id")?;
-        opt_str("action_log", row, "harness")?;
+        if let Some(h) = opt_str("action_log", row, "harness")? {
+            h.parse::<HarnessSlug>()
+                .map_err(|e| bad(format!("action_log.harness: {e}")))?;
+        }
         req_str("action_log", row, "trust")?;
         req_str("action_log", row, "hostname")?;
         req_str("action_log", row, "machine_id")?;
@@ -1760,7 +1937,7 @@ fn raise_table_floor(tables: &mut Tables, table: &str, floor: i64) {
 /// overflow.
 #[expect(clippy::too_many_lines, reason = "full v14 rekey and merge parity")]
 pub fn rekey_v14_tables(tables: &mut Tables) -> Result<RekeyV14Report, BrotError> {
-    validate_import_tables(tables)?;
+    validate_import_tables(tables, 13)?;
 
     // Backfill legacy (pre-v14) object rows lacking `lifetime` to 1, matching
     // migration 14 SQL (`UPDATE objects SET lifetime = 1;`) so pre-upgrade

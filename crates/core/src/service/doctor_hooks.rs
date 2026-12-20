@@ -589,7 +589,7 @@ mod tests {
         HookEventRow {
             id: None,
             session_id: None,
-            harness: h,
+            harness: h.slug(),
             event: name.to_owned(),
             outcome,
             plugin_version: Some("0.4.0".to_owned()),
@@ -935,6 +935,7 @@ mod tests {
             needs_validation: false,
             status_reason: "registered".to_owned(),
             now: "2026-11-10T00:00:00.000Z".to_owned(),
+            planes: crate::model::ObjectPlanes::ephemeral_unknown(),
         }
     }
 
@@ -945,7 +946,7 @@ mod tests {
         let store = InMemoryStore::new();
         write(&store, |tx| {
             let claude = tx.insert_session(
-                Harness::ClaudeCode,
+                &Harness::ClaudeCode.slug(),
                 "c",
                 StartSource::Startup,
                 "2026-11-10T00:00:00.000Z",

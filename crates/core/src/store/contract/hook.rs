@@ -22,7 +22,7 @@ fn row(session: Option<SessionId>, event: &str, outcome: HookOutcome) -> HookEve
     HookEventRow {
         id: None,
         session_id: session,
-        harness: Harness::ClaudeCode,
+        harness: Harness::ClaudeCode.slug(),
         event: event.to_owned(),
         outcome,
         plugin_version: None,
@@ -35,7 +35,7 @@ fn row(session: Option<SessionId>, event: &str, outcome: HookOutcome) -> HookEve
 fn seed(store: &dyn Store) -> SessionId {
     write(store, |tx| {
         let s = tx.insert_session(
-            Harness::ClaudeCode,
+            &Harness::ClaudeCode.slug(),
             "c-1",
             StartSource::Startup,
             "2026-11-14T08:59:00.000Z",
@@ -43,7 +43,7 @@ fn seed(store: &dyn Store) -> SessionId {
         tx.insert_hook_event(&row(Some(s), "session-start", HookOutcome::Ok))?;
         tx.insert_hook_event(&row(None, "pre-tool", HookOutcome::Ignored))?;
         let mut err = row(None, "post-tool-use", HookOutcome::Error);
-        err.harness = Harness::Muse;
+        err.harness = Harness::Muse.slug();
         err.plugin_version = Some("0.4.0".to_owned());
         tx.insert_hook_event(&err)?;
         Ok(s)

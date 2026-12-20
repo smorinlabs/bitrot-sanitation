@@ -398,55 +398,633 @@ fn an_import_row_that_breaks_the_schema_is_brot201() {
     assert_eq!(v["error"]["code"], "BROT201");
 }
 
-/// An export from an older schema whose rows still fit (v1–v11: migrations
-/// 2, 3 and 5 add only a trigger and indexes, migration 4 a table and
-/// nullable columns, migration 6 widens `sessions.harness` to allow
-/// `antigravity`, migration 7 widens `clean_claims.mode` to allow
-/// `archive`, `backup-ref`, and `close`, migration 8 adds `backup_refs`,
-/// migration 9 adds nullable `size_bytes` and an index on `quarantine_items`,
-/// migration 10 adds nullable/defaulted auto-close metadata on `objects` and
-/// widens `action_log.action`, migration 11 widens `sessions.harness` to
-/// allow `borg1`, migration 12 widens `sessions.harness` to allow `pi`,
-/// migration 13 widens `sessions.harness` to allow `deepseek-harness`, and
-/// migration 14 adds nullable/defaulted registration idempotency columns, and
-/// migration 15 adds nullable/defaulted provenance columns and an index on
-/// `objects`) imports into the current one; a newer one is refused.
+/// Build an authentic export fixture whose tables and columns match `version`
+/// (`1..=15`) with no synthetic relabeling of a v16 export.
+fn authentic_legacy_export(version: u32) -> Value {
+    let mut obj_live = serde_json::json!({
+        "id": 1,
+        "type": "file",
+        "subtype": null,
+        "locator_key": "file:/tmp/legacy-live.txt",
+        "locator_json": "{\"path\":\"/tmp/legacy-live.txt\"}",
+        "status": if version >= 10 { "ready" } else { "active" },
+        "orphaned": 0,
+        "needs_validation": 0,
+        "status_checked_at": "2026-11-01T00:00:00.000Z",
+        "status_reason": "registered",
+        "delete_command": null,
+        "check_command": null,
+        "check_timeout_ms": null,
+        "created_at": "2026-11-01T00:00:00.000Z",
+        "updated_at": "2026-11-01T00:00:00.000Z",
+    });
+    let mut obj_cleaned = serde_json::json!({
+        "id": 2,
+        "type": "file",
+        "subtype": null,
+        "locator_key": "file:/tmp/legacy-cleaned.txt",
+        "locator_json": "{\"path\":\"/tmp/legacy-cleaned.txt\"}",
+        "status": "cleaned",
+        "orphaned": 0,
+        "needs_validation": 0,
+        "status_checked_at": "2026-11-01T01:00:00.000Z",
+        "status_reason": "cleaned",
+        "delete_command": null,
+        "check_command": null,
+        "check_timeout_ms": null,
+        "created_at": "2026-11-01T00:00:00.000Z",
+        "updated_at": "2026-11-01T01:00:00.000Z",
+    });
+    if version >= 10 {
+        for o in [&mut obj_live, &mut obj_cleaned] {
+            let m = o.as_object_mut().unwrap();
+            m.insert("close_verified".to_owned(), Value::Null);
+            m.insert("close_rule".to_owned(), Value::Null);
+            m.insert("close_prior_status".to_owned(), Value::Null);
+            m.insert("close_bypass".to_owned(), Value::from(0));
+        }
+    }
+    if version >= 14 {
+        for o in [&mut obj_live, &mut obj_cleaned] {
+            let m = o.as_object_mut().unwrap();
+            m.insert("revision".to_owned(), Value::from(1));
+            m.insert("lifetime".to_owned(), Value::from(1));
+        }
+    }
+    if version >= 15 {
+        for o in [&mut obj_live, &mut obj_cleaned] {
+            let m = o.as_object_mut().unwrap();
+            m.insert("validation_reason".to_owned(), Value::Null);
+            m.insert("creation_sha".to_owned(), Value::Null);
+            m.insert("repo_common_dir".to_owned(), Value::Null);
+            m.insert("creation_proving".to_owned(), Value::from(0));
+        }
+    }
+
+    let mut reg = serde_json::json!({
+        "id": 1,
+        "object_id": 1,
+        "session_id": 1,
+        "source": "agent",
+        "origin": "argv:brot object register",
+        "created_at": "2026-11-01T00:00:00.000Z",
+    });
+    if version >= 14 {
+        let m = reg.as_object_mut().unwrap();
+        m.insert("seen_count".to_owned(), Value::from(1));
+        m.insert("last_seen_at".to_owned(), Value::Null);
+        m.insert("lifetime".to_owned(), Value::from(1));
+    }
+
+    let mut qrow = serde_json::json!({
+        "id": 1,
+        "object_id": 2,
+        "original_path": "/tmp/legacy-cleaned.txt",
+        "quarantine_path": "/tmp/q/2",
+        "method": "rename",
+        "state": "purged",
+        "created_at": "2026-11-01T00:30:00.000Z",
+        "moved_at": "2026-11-01T00:31:00.000Z",
+        "closed_at": "2026-11-01T01:00:00.000Z",
+    });
+    if version >= 4 {
+        let m = qrow.as_object_mut().unwrap();
+        m.insert("attempt_token".to_owned(), Value::from("tok-1"));
+        m.insert("area_id".to_owned(), Value::from("area-1"));
+        m.insert(
+            "capture_started_at".to_owned(),
+            Value::from("2026-11-01T00:30:01.000Z"),
+        );
+        m.insert(
+            "verified_at".to_owned(),
+            Value::from("2026-11-01T00:30:02.000Z"),
+        );
+        m.insert(
+            "destroy_started_at".to_owned(),
+            Value::from("2026-11-01T00:59:00.000Z"),
+        );
+        m.insert("restore_started_at".to_owned(), Value::Null);
+    }
+    if version >= 9 {
+        qrow.as_object_mut()
+            .unwrap()
+            .insert("size_bytes".to_owned(), Value::from(128));
+    }
+
+    let mut hev = serde_json::json!({
+        "id": 1,
+        "session_id": 1,
+        "harness": "claude-code",
+        "event": "SessionStart",
+        "outcome": "ok",
+        "plugin_version": "0.4.0",
+        "received_at": "2026-11-01T00:00:00.000Z",
+    });
+    if version >= 14 {
+        hev.as_object_mut()
+            .unwrap()
+            .insert("delivery_key".to_owned(), Value::Null);
+    }
+
+    let mut tbls = serde_json::Map::new();
+    tbls.insert(
+        "sessions".to_owned(),
+        serde_json::json!([{
+            "id": 1,
+            "harness": "claude-code",
+            "harness_session_id": "s-legacy",
+            "start_cwd": "/tmp",
+            "start_source": "startup",
+            "transcript_path": null,
+            "harness_pid": null,
+            "harness_pid_started": null,
+            "liveness": "active",
+            "liveness_checked_at": null,
+            "end_reason": null,
+            "started_at": "2026-11-01T00:00:00.000Z",
+            "ended_at": null,
+            "last_event_at": null,
+            "last_fyi_at": null,
+        }]),
+    );
+    tbls.insert(
+        "objects".to_owned(),
+        serde_json::json!([obj_live, obj_cleaned]),
+    );
+    tbls.insert("registrations".to_owned(), serde_json::json!([reg]));
+    tbls.insert("quarantine_items".to_owned(), serde_json::json!([qrow]));
+    tbls.insert("hook_events".to_owned(), serde_json::json!([hev]));
+    if version >= 4 {
+        tbls.insert("clean_claims".to_owned(), serde_json::json!([]));
+    }
+    if version >= 8 {
+        tbls.insert(
+            "backup_refs".to_owned(),
+            serde_json::json!([{
+                "id": 1,
+                "object_id": 2,
+                "quarantine_item_id": 1,
+                "repo_common_dir": "/tmp/.git",
+                "ref_name": "refs/brot/backup/2/1",
+                "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "created_at": "2026-11-01T00:30:05.000Z",
+                "state": "purged",
+                "closed_at": "2026-11-01T01:00:00.000Z",
+            }]),
+        );
+    }
+
+    serde_json::json!({
+        "format": "brot-export",
+        "format_version": 1,
+        "schema_version": version,
+        "brot_version": "0.11.0",
+        "exported_at": "2026-11-02T00:00:00.000Z",
+        "machine_id": "src-legacy",
+        "tables": tbls,
+    })
+}
+
+/// Authentic exports from every older schema (`v1`..=`v15`) import into both
+/// `SqliteStore` (through the CLI) and `InMemoryStore`, upgrading cleanly to
+/// schema v16 (`ROWS_FIT_FROM = 1`, ADR-0001 §2.4 item 5). Schema `0` and
+/// newer schemas (`17`) are refused with `BROT201`.
 #[test]
 fn an_older_export_imports_and_a_newer_one_is_refused() {
+    use bitrot_sanitation_core::context::Caller;
+    use bitrot_sanitation_core::dbio::Dump;
+    use bitrot_sanitation_core::fakes::{FakeFs, FakeGit, FixedClock};
+    use bitrot_sanitation_core::model::{ObjectId, Source, Status};
+    use bitrot_sanitation_core::ports::Ports;
+    use bitrot_sanitation_core::service::{HostFacts, Services};
+    use bitrot_sanitation_core::store::{InMemoryStore, read};
+
     let s = Sandbox::new("db-versions");
     s.seed("a", 1);
     let export: Value = serde_json::from_slice(&s.ok("a", &["db", "export"])).unwrap();
-    assert_eq!(export["schema_version"], 15);
-    for (version, ok) in [
-        (14, true),
-        (13, true),
-        (12, true),
-        (11, true),
-        (10, true),
-        (9, true),
-        (8, true),
-        (7, true),
-        (6, true),
-        (5, true),
-        (4, true),
-        (3, true),
-        (2, true),
-        (1, true),
-        (16, false),
-    ] {
-        let mut old = export.clone();
-        old["schema_version"] = Value::from(version);
+    assert_eq!(export["schema_version"], 16);
+
+    let fs = FakeFs::new();
+    let git = FakeGit::new();
+    let clock = FixedClock::default_start();
+    let types = bitrot_sanitation_core::types::builtin_registry();
+    let host = HostFacts {
+        hostname: "h".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.12.0".to_owned(),
+    };
+    let human = Caller {
+        session: None,
+        source: Source::Human,
+    };
+
+    for version in 1..=15_u32 {
+        let fixture = authentic_legacy_export(version);
+        let bytes = serde_json::to_vec(&fixture).unwrap();
         let target = format!("v{version}");
-        let assert = s
-            .brot(&target)
+        s.brot(&target)
             .args(["db", "import", "--file", "-"])
-            .write_stdin(serde_json::to_vec(&old).unwrap())
-            .assert();
-        if ok {
-            assert.success();
-        } else {
-            assert.code(2);
+            .write_stdin(bytes.clone())
+            .assert()
+            .success();
+        let reexport: Value = serde_json::from_slice(&s.ok(&target, &["db", "export"])).unwrap();
+        assert_eq!(reexport["schema_version"], 16, "v{version}");
+        let objs = reexport["tables"]["objects"].as_array().unwrap();
+        assert_eq!(objs.len(), 2, "v{version}");
+        assert_eq!(
+            objs[0]["status"], "active",
+            "v{version}: legacy ready/active normalizes to active"
+        );
+        assert_eq!(objs[0]["ledger_state"], "none", "v{version}");
+        assert_eq!(objs[1]["status"], "cleaned", "v{version}");
+        assert_eq!(objs[1]["ledger_state"], "disposed", "v{version}");
+
+        // Same authentic fixture imports identically into `InMemoryStore`.
+        let dump = Dump::from_json(&bytes).unwrap();
+        let mem = InMemoryStore::new();
+        Services {
+            store: &mem,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
         }
+        .db_import(&human, &dump)
+        .unwrap();
+        let o1 = read(&mem, |r| r.object(ObjectId(1))).unwrap().unwrap();
+        assert_eq!(o1.status, Status::Active, "mem v{version}");
+        let o2 = read(&mem, |r| r.object(ObjectId(2))).unwrap().unwrap();
+        assert_eq!(o2.status, Status::Cleaned, "mem v{version}");
+    }
+
+    // Schema 0 (below ROWS_FIT_FROM=1) and schema 17 (future) are refused.
+    for bad_ver in [0_u32, 17_u32] {
+        let mut bad = export.clone();
+        bad["schema_version"] = Value::from(bad_ver);
+        let bytes = serde_json::to_vec(&bad).unwrap();
+        s.brot(&format!("bad-v{bad_ver}"))
+            .args(["db", "import", "--file", "-"])
+            .write_stdin(bytes.clone())
+            .assert()
+            .code(2);
+        let dump = Dump::from_json(&bytes).unwrap();
+        let mem = InMemoryStore::new();
+        let err = Services {
+            store: &mem,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        }
+        .db_import(&human, &dump)
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            bitrot_sanitation_core::ErrorCode::Usage,
+            "mem v{bad_ver}"
+        );
+    }
+}
+
+/// Schema v16 multi-lifetime export (cleaned + live + quarantined rows sharing
+/// one `(type, locator_key)` in arbitrary row order, with `sessions.instance_id`,
+/// an arbitrary future `HarnessSlug`, and `backup_refs.restore_started_at`)
+/// round-trips losslessly on both `SqliteStore` and `InMemoryStore`.
+#[test]
+fn v16_multi_lifetime_export_round_trips_on_both_stores() {
+    use bitrot_sanitation_core::context::Caller;
+    use bitrot_sanitation_core::dbio::Dump;
+    use bitrot_sanitation_core::fakes::{FakeFs, FakeGit, FixedClock};
+    use bitrot_sanitation_core::model::{LedgerState, ObjectId, Source, Status};
+    use bitrot_sanitation_core::ports::Ports;
+    use bitrot_sanitation_core::service::{HostFacts, Services};
+    use bitrot_sanitation_core::store::{InMemoryStore, read};
+
+    let s = Sandbox::new("db-v16-multi");
+    // Arbitrary row order: cleaned (id=1), live active (id=3), quarantined (id=2).
+    let v16_dump = serde_json::json!({
+        "format": "brot-export",
+        "format_version": 1,
+        "schema_version": 16,
+        "brot_version": "0.12.0",
+        "exported_at": "2026-12-20T00:00:00.000Z",
+        "machine_id": "src-v16",
+        "tables": {
+            "sessions": [{
+                "id": 1,
+                "harness": "future-agent-harness",
+                "harness_session_id": "fah-1",
+                "instance_id": "pane-42",
+                "start_cwd": "/w",
+                "start_source": "startup",
+                "liveness": "active",
+                "started_at": "2026-12-19T00:00:00.000Z"
+            }],
+            "objects": [
+                {
+                    "id": 1, "type": "file", "subtype": null,
+                    "locator_key": "file:/w/reused.txt",
+                    "locator_json": "{\"path\":\"/w/reused.txt\"}",
+                    "status": "cleaned", "orphaned": 0, "needs_validation": 0,
+                    "status_checked_at": "2026-12-19T01:00:00.000Z",
+                    "status_reason": "cleaned",
+                    "created_at": "2026-12-19T00:00:00.000Z",
+                    "updated_at": "2026-12-19T01:00:00.000Z",
+                    "revision": 2, "lifetime": 1,
+                    "intent": "ephemeral", "observed_state": "absent",
+                    "observed_confidence": "verified", "observed_fingerprint": null,
+                    "observed_reason": "cleaned", "observed_at": "2026-12-19T01:00:00.000Z",
+                    "ledger_state": "disposed"
+                },
+                {
+                    "id": 3, "type": "file", "subtype": null,
+                    "locator_key": "file:/w/reused.txt",
+                    "locator_json": "{\"path\":\"/w/reused.txt\"}",
+                    "status": "active", "orphaned": 0, "needs_validation": 0,
+                    "status_checked_at": "2026-12-19T03:00:00.000Z",
+                    "status_reason": "registered",
+                    "created_at": "2026-12-19T03:00:00.000Z",
+                    "updated_at": "2026-12-19T03:00:00.000Z",
+                    "revision": 0, "lifetime": 0,
+                    "intent": "ephemeral", "observed_state": "exists",
+                    "observed_confidence": "verified", "observed_fingerprint": "fp-3",
+                    "observed_reason": "registered", "observed_at": "2026-12-19T03:00:00.000Z",
+                    "ledger_state": "none"
+                },
+                {
+                    "id": 2, "type": "file", "subtype": null,
+                    "locator_key": "file:/w/reused.txt",
+                    "locator_json": "{\"path\":\"/w/reused.txt\"}",
+                    "status": "quarantined", "orphaned": 0, "needs_validation": 0,
+                    "status_checked_at": "2026-12-19T02:00:00.000Z",
+                    "status_reason": "quarantined",
+                    "created_at": "2026-12-19T01:30:00.000Z",
+                    "updated_at": "2026-12-19T02:00:00.000Z",
+                    "revision": 1, "lifetime": 1,
+                    "intent": "ephemeral", "observed_state": "absent",
+                    "observed_confidence": "verified", "observed_fingerprint": null,
+                    "observed_reason": "quarantined", "observed_at": "2026-12-19T02:00:00.000Z",
+                    "ledger_state": "quarantined"
+                }
+            ],
+            "quarantine_items": [{
+                "id": 10, "object_id": 2,
+                "original_path": "/w/reused.txt", "quarantine_path": "/q/2",
+                "method": "rename", "state": "held",
+                "created_at": "2026-12-19T01:50:00.000Z",
+                "verified_at": "2026-12-19T01:59:00.000Z",
+                "moved_at": "2026-12-19T02:00:00.000Z"
+            }],
+            "backup_refs": [{
+                "id": 11, "object_id": 2, "quarantine_item_id": 10,
+                "repo_common_dir": "/w/.git", "ref_name": "refs/brot/backup/2/1",
+                "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "created_at": "2026-12-19T01:55:00.000Z",
+                "state": "held", "closed_at": null,
+                "restore_started_at": null
+            }]
+        }
+    });
+    let bytes = serde_json::to_vec(&v16_dump).unwrap();
+
+    // SQLite CLI round-trip.
+    s.brot("dst")
+        .args(["db", "import", "--file", "-"])
+        .write_stdin(bytes.clone())
+        .assert()
+        .success();
+    let exported: Value = serde_json::from_slice(&s.ok("dst", &["db", "export"])).unwrap();
+    assert_eq!(exported["schema_version"], 16);
+    assert_eq!(exported["tables"]["objects"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        exported["tables"]["sessions"][0]["harness"],
+        "future-agent-harness"
+    );
+    assert_eq!(exported["tables"]["sessions"][0]["instance_id"], "pane-42");
+
+    // InMemoryStore round-trip + live-first lookup parity.
+    let dump = Dump::from_json(&bytes).unwrap();
+    let mem = InMemoryStore::new();
+    let fs = FakeFs::new();
+    let git = FakeGit::new();
+    let clock = FixedClock::default_start();
+    let types = bitrot_sanitation_core::types::builtin_registry();
+    let host = HostFacts {
+        hostname: "h".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.12.0".to_owned(),
+    };
+    let human = Caller {
+        session: None,
+        source: Source::Human,
+    };
+    Services {
+        store: &mem,
+        types: &types,
+        ports: Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    }
+    .db_import(&human, &dump)
+    .unwrap();
+    let live = read(&mem, |r| r.object_by_locator("file", "file:/w/reused.txt"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(live.id, ObjectId(3));
+    assert_eq!(live.status, Status::Active);
+    let all = read(&mem, |r| {
+        r.objects_by_locator_all("file", "file:/w/reused.txt")
+    })
+    .unwrap();
+    assert_eq!(
+        all.iter()
+            .map(|o| (o.id, o.planes.ledger_state))
+            .collect::<Vec<_>>(),
+        vec![
+            (ObjectId(3), LedgerState::None),
+            (ObjectId(2), LedgerState::Quarantined),
+            (ObjectId(1), LedgerState::Disposed),
+        ]
+    );
+}
+
+/// Schema v16 semantic integrity checks reject corrupted exports cleanly with
+/// `BROT201` on BOTH `SqliteStore` and `InMemoryStore`, leaving the target
+/// database completely empty.
+#[test]
+fn v16_import_rejects_semantically_corrupted_exports_on_both_stores() {
+    use bitrot_sanitation_core::context::Caller;
+    use bitrot_sanitation_core::dbio::Dump;
+    use bitrot_sanitation_core::fakes::{FakeFs, FakeGit, FixedClock};
+    use bitrot_sanitation_core::model::Source;
+    use bitrot_sanitation_core::ports::Ports;
+    use bitrot_sanitation_core::service::{HostFacts, Services};
+    use bitrot_sanitation_core::store::{InMemoryStore, read};
+
+    let s = Sandbox::new("db-v16-corrupt");
+    let fs = FakeFs::new();
+    let git = FakeGit::new();
+    let clock = FixedClock::default_start();
+    let types = bitrot_sanitation_core::types::builtin_registry();
+    let host = HostFacts {
+        hostname: "h".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.12.0".to_owned(),
+    };
+    let human = Caller {
+        session: None,
+        source: Source::Human,
+    };
+
+    let base_obj = |id: i64, lk: &str| {
+        serde_json::json!({
+            "id": id, "type": "file", "subtype": null,
+            "locator_key": lk, "locator_json": "{\"path\":\"/w/x\"}",
+            "status": "active", "orphaned": 0, "needs_validation": 0,
+            "status_checked_at": "2026-12-19T00:00:00.000Z", "status_reason": "registered",
+            "created_at": "2026-12-19T00:00:00.000Z", "updated_at": "2026-12-19T00:00:00.000Z",
+            "revision": 0, "lifetime": 0,
+            "intent": "ephemeral", "observed_state": "unknown",
+            "observed_confidence": null, "observed_fingerprint": null,
+            "observed_reason": null, "observed_at": null,
+            "ledger_state": "none"
+        })
+    };
+    let wrap = |version: u32, tables: Value| {
+        serde_json::json!({
+            "format": "brot-export", "format_version": 1,
+            "schema_version": version, "brot_version": "0.12.0",
+            "exported_at": "2026-12-20T00:00:00.000Z", "machine_id": "src-bad",
+            "tables": tables
+        })
+    };
+
+    // 1. M6 violation: observed_state=unknown with non-null confidence.
+    let mut m6_unknown = base_obj(1, "file:/w/a");
+    m6_unknown["observed_confidence"] = Value::from("verified");
+
+    // 2. M6 violation: observed_state=exists with null confidence.
+    let mut m6_exists = base_obj(1, "file:/w/a");
+    m6_exists["observed_state"] = Value::from("exists");
+
+    // 3. derive_status mismatch: intent=pinned but status=active.
+    let mut derive_bad = base_obj(1, "file:/w/a");
+    derive_bad["intent"] = Value::from("pinned");
+
+    // 4. Persisted Status::Ready forbidden in v16.
+    let mut ready_bad = base_obj(1, "file:/w/a");
+    ready_bad["status"] = Value::from("ready");
+
+    // 5. Duplicate live locator (two active rows sharing (type, locator_key)).
+    let dup_live = serde_json::json!({
+        "objects": [base_obj(1, "file:/w/dup"), base_obj(2, "file:/w/dup")]
+    });
+
+    // 6. Cross-table mismatch: ledger_state=claiming without a clean_claims row.
+    let mut claim_missing = base_obj(1, "file:/w/a");
+    claim_missing["status"] = Value::from("cleaning");
+    claim_missing["ledger_state"] = Value::from("claiming");
+
+    // 7. Cross-table mismatch: ledger_state=quarantined without held quarantine/backup_ref.
+    let mut quar_missing = base_obj(1, "file:/w/a");
+    quar_missing["status"] = Value::from("quarantined");
+    quar_missing["ledger_state"] = Value::from("quarantined");
+
+    // 8. Cross-table mismatch: ledger_state=restoring without restore_started_at.
+    let mut restoring_missing = base_obj(1, "file:/w/a");
+    restoring_missing["status"] = Value::from("cleaning");
+    restoring_missing["ledger_state"] = Value::from("restoring");
+
+    // 9. Missing plane columns in a v16 export.
+    let mut missing_planes = base_obj(1, "file:/w/a");
+    missing_planes
+        .as_object_mut()
+        .unwrap()
+        .remove("ledger_state");
+
+    // 10. Pre-v16 export smuggling v16-only plane columns.
+    let mut smuggled_v15 = base_obj(1, "file:/w/a");
+    smuggled_v15["status"] = Value::from("active");
+
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "m6-unknown-non-null",
+            wrap(16, serde_json::json!({"objects": [m6_unknown]})),
+        ),
+        (
+            "m6-exists-null",
+            wrap(16, serde_json::json!({"objects": [m6_exists]})),
+        ),
+        (
+            "derive-mismatch",
+            wrap(16, serde_json::json!({"objects": [derive_bad]})),
+        ),
+        (
+            "persisted-ready",
+            wrap(16, serde_json::json!({"objects": [ready_bad]})),
+        ),
+        ("dup-live-locator", wrap(16, dup_live)),
+        (
+            "claiming-no-claim",
+            wrap(16, serde_json::json!({"objects": [claim_missing]})),
+        ),
+        (
+            "quarantined-no-hold",
+            wrap(16, serde_json::json!({"objects": [quar_missing]})),
+        ),
+        (
+            "restoring-no-marker",
+            wrap(16, serde_json::json!({"objects": [restoring_missing]})),
+        ),
+        (
+            "v16-missing-plane",
+            wrap(16, serde_json::json!({"objects": [missing_planes]})),
+        ),
+        (
+            "v15-smuggled-plane",
+            wrap(15, serde_json::json!({"objects": [smuggled_v15]})),
+        ),
+    ];
+
+    for (label, payload) in cases {
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        // CLI / SqliteStore refusal (BROT201 -> exit code 2).
+        let out = s
+            .brot(label)
+            .args(["db", "import", "--file", "-", "--json"])
+            .write_stdin(bytes.clone())
+            .assert()
+            .code(2)
+            .get_output()
+            .stderr
+            .clone();
+        let err_json: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            err_json["error"]["code"], "BROT201",
+            "sqlite {label}: {err_json}"
+        );
+
+        // InMemoryStore refusal (ErrorCode::Usage), leaving target empty.
+        let dump = Dump::from_json(&bytes).unwrap();
+        let mem = InMemoryStore::new();
+        let err = Services {
+            store: &mem,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        }
+        .db_import(&human, &dump)
+        .expect_err(label);
+        assert_eq!(
+            err.code,
+            bitrot_sanitation_core::ErrorCode::Usage,
+            "mem {label}: {err:?}"
+        );
+        assert!(
+            read(&mem, |r| r.snapshot()).unwrap().is_empty(),
+            "mem target must stay empty: {label}"
+        );
     }
 }
 

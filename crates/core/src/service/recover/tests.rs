@@ -275,7 +275,7 @@ impl World {
             let actor = svc.actor(tx, &human(), &now)?;
             svc.claim_tx(
                 tx,
-                actor,
+                &actor,
                 &ClaimSpec {
                     leader: id,
                     members: &[],
@@ -314,7 +314,7 @@ impl World {
                 if let Some(end) = outcome.end {
                     store::write(&self.store, |tx| {
                         let actor = svc.actor(tx, &human(), &now)?;
-                        svc.finish_tx(tx, actor, id, end, &outcome.detail, &[], &now)
+                        svc.finish_tx(tx, &actor, id, end, &outcome.detail, &[], &now)
                     })
                     .unwrap();
                 }
@@ -322,7 +322,7 @@ impl World {
             Err(f) if !f.keep_claim => {
                 store::write(&self.store, |tx| {
                     let actor = svc.actor(tx, &human(), &now)?;
-                    svc.release_tx(tx, actor, id, f.error.code, &now)
+                    svc.release_tx(tx, &actor, id, f.error.code, &now)
                 })
                 .unwrap();
             }
@@ -344,6 +344,10 @@ impl World {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: crate::model::ObjectPlanes::for_initial_status(
+                    status,
+                    "2026-01-01T00:00:00Z",
+                ),
             })
         })
         .unwrap()
@@ -1750,6 +1754,24 @@ impl crate::types::ObjectType for Seq {
         } else {
             a.remove(0)
         })
+    }
+    fn check(
+        &self,
+        _: &crate::types::ObjectView<'_>,
+        _: &crate::types::CheckPorts<'_>,
+    ) -> Result<crate::clean::TypeCheck, BrotError> {
+        Ok(crate::clean::TypeCheck::pass())
+    }
+    fn plan_clean(
+        &self,
+        _: &crate::types::ObjectView<'_>,
+        _: DeleteMode,
+        _: &crate::types::PlanPorts<'_>,
+    ) -> Result<crate::clean::CleanPlan, BrotError> {
+        Err(BrotError::new(
+            ErrorCode::Unexpected,
+            "seq test double does not implement plan_clean",
+        ))
     }
 }
 

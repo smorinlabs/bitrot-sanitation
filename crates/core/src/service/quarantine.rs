@@ -728,7 +728,7 @@ impl Services<'_> {
             )?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Restore,
                 Some(id),
                 &json!({ "item": row.id.0, "from": item_path.to_string_lossy(), "to": row.original_path }),
@@ -830,7 +830,7 @@ impl Services<'_> {
             )?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Restore,
                 Some(id),
                 &json!({
@@ -1035,7 +1035,7 @@ impl Services<'_> {
             )?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Restore,
                 Some(id),
                 &json!({
@@ -1195,7 +1195,7 @@ impl Services<'_> {
             )?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Restore,
                 Some(id),
                 &json!({
@@ -1339,7 +1339,7 @@ impl Services<'_> {
             )?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Restore,
                 Some(id),
                 &json!({
@@ -1455,7 +1455,7 @@ impl Services<'_> {
         store::write(self.store, |tx| {
             let actor = self.actor(tx, caller, &now)?;
             if tx.claims(Some(id))?.iter().any(|c| c.object_id == id) {
-                self.release_tx(tx, actor, id, ErrorCode::TargetChanged, &now)?;
+                self.release_tx(tx, &actor, id, ErrorCode::TargetChanged, &now)?;
             } else {
                 tx.set_quarantine_state(row.id, QuarantineState::Abandoned, &now)?;
                 Self::refresh(
@@ -1472,7 +1472,7 @@ impl Services<'_> {
             }
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Restore,
                 Some(id),
                 &json!({ "item": row.id.0, "crashed_clean": true, "to": row.original_path }),
@@ -1775,7 +1775,7 @@ impl Services<'_> {
             tx.set_backup_ref_state(current.id, BackupRefState::Purged, &now)?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Purge,
                 Some(id),
                 &json!({
@@ -1958,7 +1958,7 @@ impl Services<'_> {
         }
         self.log(
             tx,
-            actor,
+            &actor,
             Action::Purge,
             Some(row.object_id),
             &json!({ "item": row.id.0, "quarantine_path": row.quarantine_path }),

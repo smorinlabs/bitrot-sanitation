@@ -28,8 +28,9 @@ use crate::clean::{Checkpoint, End};
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, BackupRefId, BackupRefRow, BackupRefState, ClaimRow, NewBackupRef, ObjectId, ObjectRow,
-    QuarantineMarker, QuarantineRow, QuarantineState, Status,
+    Action, BackupRefId, BackupRefRow, BackupRefState, ClaimRow, Intent, LedgerState, NewBackupRef,
+    ObjectId, ObjectPlanes, ObjectRow, ObservedConfidence, ObservedState, QuarantineMarker,
+    QuarantineRow, QuarantineState, Status,
 };
 use crate::ports::{CleanPorts, FsPort, LockMode, LockName};
 use crate::store::{self, StoreTx};
@@ -428,7 +429,7 @@ impl Services<'_> {
         let done = if decided.changes_nothing() {
             decided
         } else {
-            self.execute(caller, actor, &g, decided, ports, &mut notes)?
+            self.execute(caller, &actor, &g, decided, ports, &mut notes)?
         };
         let changed = !done.changes_nothing();
         if changed {
@@ -480,7 +481,7 @@ impl Services<'_> {
     fn execute(
         &self,
         caller: &Caller,
-        actor: Actor,
+        actor: &Actor,
         g: &Gathered,
         a: Act,
         ports: &CleanPorts<'_>,
@@ -694,7 +695,7 @@ impl Services<'_> {
     fn fixed(
         &self,
         tx: &mut dyn StoreTx,
-        actor: Actor,
+        actor: &Actor,
         id: ObjectId,
         a: Act,
         row: Option<&QuarantineRow>,
@@ -714,7 +715,7 @@ impl Services<'_> {
     /// "Release": with a claim row, §9's release path; without one, the
     /// `pending` row `abandoned` and the object `active` with
     /// `needs_validation`.
-    fn release(&self, actor: Actor, g: &Gathered, to: ReleaseTo, a: Act) -> Result<(), BrotError> {
+    fn release(&self, actor: &Actor, g: &Gathered, to: ReleaseTo, a: Act) -> Result<(), BrotError> {
         let id = g.object.id;
         let now = self.now();
         store::write(self.store, |tx| {
@@ -748,7 +749,7 @@ impl Services<'_> {
     /// the same final state written directly.
     fn finish(
         &self,
-        actor: Actor,
+        actor: &Actor,
         g: &Gathered,
         end: End,
         a: Act,
@@ -803,7 +804,7 @@ impl Services<'_> {
     /// End the claim group as `active` with `needs_validation`.
     fn end_needs_validation(
         &self,
-        actor: Actor,
+        actor: &Actor,
         g: &Gathered,
         reason: &str,
         a: Act,
@@ -817,6 +818,15 @@ impl Services<'_> {
             } else {
                 claims.iter().map(|c| c.object_id).collect()
             };
+            if let Some(r) = tx
+                .live_quarantine_item(id)?
+                .filter(|r| r.state == QuarantineState::Pending)
+            {
+                tx.set_quarantine_state(r.id, QuarantineState::Abandoned, &now)?;
+            }
+            if !claims.is_empty() {
+                tx.delete_claims(id)?;
+            }
             for m in members {
                 if let Some(cur) = tx.object(m)? {
                     tx.set_provenance(
@@ -836,12 +846,6 @@ impl Services<'_> {
                     &now,
                 )?;
             }
-            if let Some(r) = tx
-                .live_quarantine_item(id)?
-                .filter(|r| r.state == QuarantineState::Pending)
-            {
-                tx.set_quarantine_state(r.id, QuarantineState::Abandoned, &now)?;
-            }
             if !claims.is_empty() {
                 self.log(
                     tx,
@@ -851,7 +855,6 @@ impl Services<'_> {
                     &json!({ "outcome": "recovered", "needs_validation": true, "reason": reason }),
                     &now,
                 )?;
-                tx.delete_claims(id)?;
             }
             self.fixed(tx, actor, id, a, g.row.as_ref(), &now)
         })
@@ -1033,21 +1036,39 @@ impl Services<'_> {
             if let Some(r) = tx.live_quarantine_item(id)? {
                 tx.set_quarantine_state(r.id, QuarantineState::Abandoned, &now)?;
             }
+            tx.delete_claims(id)?;
             for (m, present) in &found {
                 if *present {
-                    Self::refresh(tx, *m, Some((Status::Active, &why)), Some(true), true, &now)?;
+                    let planes = ObjectPlanes {
+                        intent: Intent::Ephemeral,
+                        observed_state: ObservedState::Exists,
+                        observed_confidence: Some(ObservedConfidence::Verified),
+                        observed_fingerprint: None,
+                        observed_reason: Some(why.clone()),
+                        observed_at: Some(now.clone()),
+                        ledger_state: LedgerState::None,
+                    };
+                    Self::refresh_planes(tx, *m, planes, Some(&why), Some(true), true, &now)?;
                     let mut prov = tx.object(*m)?.map(|o| o.provenance).unwrap_or_default();
                     prov.validation_reason = Some(crate::model::ValidationReason::Recovered);
                     tx.set_provenance(*m, &prov)?;
                 } else {
-                    Self::refresh(tx, *m, Some((Status::Gone, &why)), None, true, &now)?;
+                    let planes = ObjectPlanes {
+                        intent: Intent::Ephemeral,
+                        observed_state: ObservedState::Unknown,
+                        observed_confidence: None,
+                        observed_fingerprint: None,
+                        observed_reason: None,
+                        observed_at: None,
+                        ledger_state: LedgerState::Abandoned,
+                    };
+                    Self::refresh_planes(tx, *m, planes, Some(&why), None, true, &now)?;
                 }
             }
-            tx.delete_claims(id)?;
             // An explicit write: the caller's session is created or revived
             // and recorded (coordinator's decision), unlike plain recovery.
             let actor = self.actor(tx, caller, &now)?;
-            self.log(tx, actor, Action::DoctorFix, Some(id), &detail, &now)
+            self.log(tx, &actor, Action::DoctorFix, Some(id), &detail, &now)
                 .map(drop)
         })?;
         let mut notes = vec![explain(id, reported)];

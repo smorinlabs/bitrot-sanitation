@@ -950,7 +950,7 @@ mod tests {
 
     fn add_session(tx: &mut dyn StoreTx) -> StoreResult<()> {
         tx.insert_session(
-            Harness::Codex,
+            &Harness::Codex.slug(),
             "t1",
             StartSource::Unknown,
             "2026-11-13T00:00:00Z",
@@ -1014,7 +1014,7 @@ mod tests {
         let err = store
             .write(&mut |tx| {
                 tx.insert_session(
-                    Harness::Codex,
+                    &Harness::Codex.slug(),
                     "t2",
                     StartSource::Unknown,
                     "2026-11-13T00:00:00Z",

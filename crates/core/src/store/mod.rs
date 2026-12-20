@@ -17,7 +17,7 @@ use crate::dbio::{Snapshot, Tables};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, ActionId, ActionRow, BackupRefId, BackupRefRow, BackupRefState, BlockerId, BlockerRow,
-    BlockerState, ClaimRow, CloseMetadata, Harness, HookEventRow, Liveness, NewBackupRef,
+    BlockerState, ClaimRow, CloseMetadata, HarnessSlug, HookEventRow, Liveness, NewBackupRef,
     NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow,
     ObjectProvenance, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow,
     QuarantineState, QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd, SessionId,
@@ -46,8 +46,8 @@ pub type StoreResult<T> = Result<T, BrotError>;
 /// [`StoreRead::hook_event_stats`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookEventStats {
-    /// The harness.
-    pub harness: Harness,
+    /// The harness slug.
+    pub harness: HarnessSlug,
     /// Its newest row, whenever it was received.
     pub last: HookEventRow,
     /// The plugin version of its newest row that carries one.
@@ -79,11 +79,11 @@ pub fn origin_names_session_flag(origin: &str) -> bool {
 pub struct RegistrationStats {
     /// `unattributed` ones: no session was resolved, so no harness is known.
     pub unattributed: usize,
-    /// Explicit `agent` and `agent-requested` ones, per harness of the
+    /// Explicit `agent` and `agent-requested` ones, per harness slug of the
     /// session they resolved to, in harness text order; harnesses with none
     /// are absent. Those whose command line named the session with
     /// `--session` are left out ([`origin_names_session_flag`]).
-    pub resolved: Vec<(Harness, usize)>,
+    pub resolved: Vec<(HarnessSlug, usize)>,
 }
 
 /// Reads, inside a read or write transaction.
@@ -100,7 +100,8 @@ pub trait StoreRead {
     /// Storage failure.
     fn object(&self, id: ObjectId) -> StoreResult<Option<ObjectRow>>;
 
-    /// The object with this (type, locator), if registered (FR-OBJ-8).
+    /// The unique live locator owner for `(type, locator)` (`status NOT IN
+    /// ('cleaned', 'gone', 'quarantined')`), if any (ADR-0001 §2.3).
     ///
     /// # Errors
     /// Storage failure.
@@ -109,6 +110,17 @@ pub trait StoreRead {
         type_key: &str,
         locator_key: &str,
     ) -> StoreResult<Option<ObjectRow>>;
+
+    /// All objects (live and historical) matching `(type, locator)`, ordered
+    /// newest first (`id DESC`; ADR-0001 §2.3).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn objects_by_locator_all(
+        &self,
+        type_key: &str,
+        locator_key: &str,
+    ) -> StoreResult<Vec<ObjectRow>>;
 
     /// Objects ordered by ID: all of them, or (D-7 base) those with at least
     /// one action-log entry from `session` whose action is not in
@@ -173,7 +185,7 @@ pub trait StoreRead {
     /// Storage failure.
     fn session_by_harness(
         &self,
-        harness: Harness,
+        harness: &HarnessSlug,
         harness_session_id: &str,
     ) -> StoreResult<Option<SessionRow>>;
 
@@ -406,11 +418,21 @@ pub trait StoreTx: StoreRead {
     /// Storage failure or constraint violation.
     fn insert_session(
         &mut self,
-        harness: Harness,
+        harness: &HarnessSlug,
         harness_session_id: &str,
         start_source: StartSource,
         now: &str,
     ) -> StoreResult<SessionId>;
+
+    /// Write or clear a session's `instance_id` (schema v16, ADR-0001 §2.4).
+    ///
+    /// # Errors
+    /// Storage failure, or the session does not exist.
+    fn set_session_instance_id(
+        &mut self,
+        id: SessionId,
+        instance_id: Option<&str>,
+    ) -> StoreResult<()>;
 
     /// Append a note.
     ///
@@ -652,6 +674,17 @@ pub trait StoreTx: StoreRead {
         id: BackupRefId,
         state: BackupRefState,
         at: &str,
+    ) -> StoreResult<()>;
+
+    /// Set (`Some`) or clear (`None`) `backup_refs.restore_started_at`
+    /// (schema v16, ADR-0001 §2.3).
+    ///
+    /// # Errors
+    /// No such row, or storage failure.
+    fn set_backup_ref_restore_started(
+        &mut self,
+        id: BackupRefId,
+        at: Option<&str>,
     ) -> StoreResult<()>;
 }
 

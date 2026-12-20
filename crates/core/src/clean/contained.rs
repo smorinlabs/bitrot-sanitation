@@ -489,6 +489,7 @@ mod tests {
                     needs_validation: false,
                     status_reason: "registered".to_owned(),
                     now: T0.to_owned(),
+                    planes: crate::model::ObjectPlanes::ephemeral_unknown(),
                 })?;
                 tx.insert_registration(id, None, Source::Human, "test", T0)?;
                 Self::status(tx, id, status, false)?;
@@ -511,6 +512,7 @@ mod tests {
                     needs_validation: nv,
                     checked_at: T0.to_owned(),
                     now: T0.to_owned(),
+                    planes: crate::model::ObjectPlanes::for_initial_status(status, T0),
                 },
             )
         }
@@ -663,7 +665,7 @@ mod tests {
             (Status::Keep, false),
             (Status::Blocked, false),
             (Status::Active, true),
-            (Status::Ready, false),
+            (Status::Active, false),
         ] {
             let w = World::new();
             let l = leader(&w);

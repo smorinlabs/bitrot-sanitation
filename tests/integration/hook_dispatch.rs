@@ -182,7 +182,7 @@ impl World {
     }
 
     fn session(&self, harness: Harness, id: &str) -> SessionRow {
-        read(&self.store, |r| r.session_by_harness(harness, id))
+        read(&self.store, |r| r.session_by_harness(&harness.slug(), id))
             .unwrap()
             .unwrap_or_else(|| panic!("no session {id}"))
     }
@@ -303,8 +303,12 @@ fn muse_session_start_records_the_versioned_muse_binary() {
     w.fixture(Harness::Muse, "session-start", "muse/SessionStart.json");
     let s = &w.sessions()[0];
     assert_eq!(
-        (s.harness, s.start_source, s.harness_pid),
-        (Harness::Muse, Some(StartSource::Startup), Some(59430))
+        (&s.harness, s.start_source, s.harness_pid),
+        (
+            &Harness::Muse.slug(),
+            Some(StartSource::Startup),
+            Some(59430)
+        )
     );
     assert_eq!(s.start_cwd.as_deref(), Some(DEMO));
     assert_eq!(s.transcript_path, None, "Muse sends null (D6)");
@@ -637,6 +641,10 @@ fn a_hook_revival_of_a_cleaned_object_needs_validation_again() {
                 needs_validation: false,
                 checked_at: "2026-11-14T09:30:00.000Z".to_owned(),
                 now: "2026-11-14T09:30:00.000Z".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    Status::Cleaned,
+                    "2026-11-14T09:30:00.000Z",
+                ),
             },
         )
     })
@@ -800,6 +808,10 @@ fn a_candidate_being_cleaned_drops_only_that_candidate() {
                 needs_validation: true,
                 checked_at: "2026-11-14T09:30:00.000Z".to_owned(),
                 now: "2026-11-14T09:30:00.000Z".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    Status::Cleaning,
+                    "2026-11-14T09:30:00.000Z",
+                ),
             },
         )
     })
@@ -1938,7 +1950,7 @@ fn missed_session_start_backfills_transcript_and_start_cwd_without_overwriting()
     let w_pre = World::new();
     write(&w_pre.store, |tx| {
         tx.insert_session(
-            Harness::Antigravity,
+            &Harness::Antigravity.slug(),
             CC_ID,
             StartSource::Unknown,
             "2026-11-14T08:00:00.000Z",
@@ -2951,6 +2963,10 @@ fn p24_ts03_pre_tool_dispatcher_matches_tracked_objects_deny_list_and_ignores_sa
                 needs_validation: false,
                 checked_at: "t".to_owned(),
                 now: "t".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    Status::Cleaned,
+                    "t",
+                ),
             },
         )
     })
@@ -3008,6 +3024,7 @@ fn p24_guard_message_sanitizes_control_and_bidi_chars_and_bounds_length() {
             revision: 0,
             lifetime: 0,
             provenance: bitrot_sanitation_core::model::ObjectProvenance::NONE,
+            planes: bitrot_sanitation_core::model::ObjectPlanes::ephemeral_unknown(),
         });
     }
     let found = GuardMatch {
@@ -4192,6 +4209,10 @@ fn v13_delivery_key_muse_stability_pending_exclusion_and_call_id_reuse() {
                 needs_validation: false,
                 checked_at: "2026-11-14T10:00:00.000Z".to_owned(),
                 now: "2026-11-14T10:00:00.000Z".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    Status::Cleaned,
+                    "2026-11-14T10:00:00.000Z",
+                ),
             },
         )
     })
@@ -4246,7 +4267,7 @@ fn v13_duplicate_delivery_suppresses_after_commit_on_both_fast_and_in_tx_paths()
                     tx.insert_hook_event(&HookEventRow {
                         id: None,
                         session_id: None,
-                        harness: Harness::ClaudeCode,
+                        harness: Harness::ClaudeCode.slug(),
                         event: "post-tool-use".to_owned(),
                         outcome: HookOutcome::Ok,
                         plugin_version: None,
