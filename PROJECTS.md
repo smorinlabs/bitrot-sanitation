@@ -1919,3 +1919,16 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
   - Should deferred work live in a bounded SQLite queue drained by `reconcile` / subsequent hooks, or per-candidate sub-receipts on `hook_events`?
   - What TTL or retry cap prevents stale deferred entries from resurrecting work after an operator has already intervened?
 
+---
+
+## [?] Project P38: Evaluate narrow `K301` policy for vendored `.venv/.../certifi/cacert.pem` CA bundles (version not assigned)
+**Goal/Requirement**: Decide whether `B1` (`K301`, `fs.ignored-files-safe`) should keep `.venv/lib/python*/site-packages/certifi/cacert.pem` blocked under the hard-forbidden `*.pem` rule or add a tightly bounded regular-file exemption (analogous to `is_compiler_build_db` for SwiftPM/Xcode `.build/**/build.db` in `crates/core/src/clean/ignored.rs`).
+- **Origin:** Live P36 dogfooding follow-up from PR #89 (`crates/core/src/config.rs::is_forbidden_stateful_name` matches `lower.ends_with(".pem")`; `crates/core/src/clean/ignored.rs::is_stateful_path` currently has no `.pem` exemption inside `.venv/`).
+- **Scope candidates:**
+  - Keep global `*.pem` hard-forbidden across user files, secrets, TLS keys, and arbitrary `.venv/` entries.
+  - Evaluate whether a regular-file-only (`FileKind::File`, `O_NOFOLLOW`) path exemption for `.venv/lib/python*/site-packages/certifi/cacert.pem` (or similar well-known vendored public CA trust stores) meets `brot`'s fail-closed data-safety bar, or whether `*.pem` should stay unconditionally forbidden with an explicit user override / manual clean path.
+- **Open questions:**
+  - Is matching the path shape `.venv/lib/python*/site-packages/certifi/cacert.pem` sufficient, or should an exemption also verify file contents contain only public `BEGIN CERTIFICATE` blocks (refusing any `PRIVATE KEY` header)?
+  - Should other Python venv layouts (such as Windows `Lib/site-packages`, `venv/`, or `conda` environments) and other vendored CA bundles (`pip/_vendor/certifi/cacert.pem`) be covered or intentionally excluded?
+  - How frequently do real local Python worktrees hit `certifi/cacert.pem` in `brot status` / `brot sweep`?
+
