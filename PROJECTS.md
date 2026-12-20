@@ -1932,3 +1932,16 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
   - Should other Python venv layouts (such as Windows `Lib/site-packages`, `venv/`, or `conda` environments) and other vendored CA bundles (`pip/_vendor/certifi/cacert.pem`) be covered or intentionally excluded?
   - How frequently do real local Python worktrees hit `certifi/cacert.pem` in `brot status` / `brot sweep`?
 
+---
+
+## [?] Project P39: Refresh dependents' stored status when a blocker object is cleaned (version not assigned)
+**Goal/Requirement**: After `brot object clean <prereq>` succeeds, objects blocked by it through an `object-cleaned` blocker keep their stored `blocked` status, so the next `brot object clean <dependent> --dry-run` refuses with `BROT502` (stale status) until `brot blocker evaluate` runs or a real clean writes the correction. Remove that extra step without weakening FR-OBJ-4c.
+- **Origin:** L8 `S02` closeout of the brot completion chain (2026-12-17, `brot 0.9.0`). After worktree `obj_57` was cleaned, `brot object clean obj_58 --dry-run` printed `error[BROT502]: obj_58: the stored status blocked is stale; it is active (no open blockers); dry run: nothing was written`. `brot blocker evaluate && brot object clean obj_58 --yes` then succeeded.
+- **Current behavior is by design:** `docs/design.md` §9.1 ("A stale status refuses in a dry run too") and the dry-run branch of `crates/core/src/service/clean_fresh.rs`, which returns `BROT502` without writing. A code read of `origin/main` (`1e48a21`) found no step in `crates/core/src/service/clean*` that re-evaluates dependents' `object-cleaned` blockers after a clean. Not yet reproduced on `brot 0.11.0`.
+- **Scope candidates:**
+  - At the end of a successful clean, satisfy every open `object-cleaned` blocker that references the cleaned object and recompute its owner's stored status in the same transaction.
+  - Or keep the clean narrow and let `--dry-run` plan against the freshly derived status, reporting the correction a real clean would write, instead of refusing.
+- **Open questions:**
+  - Does satisfying dependents' blockers inside the clean transaction conflict with the `close_verified = 'unverified'` rule that keeps dependents blocked until background verification confirms a close?
+  - Should the fix cover only `object-cleaned` blockers, or every blocker kind the clean itself makes true (such as `path-absent`)?
+  - Is refusing a `--dry-run` with `BROT502` still the right contract when brot's own clean caused the stale status, as opposed to an outside change?
