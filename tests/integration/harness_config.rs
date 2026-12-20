@@ -21,7 +21,7 @@ const SECRET: &str = "fixture-secret-do-not-print";
 
 /// Copy the fixture tree to a fresh temp dir, with `{{ROOT}}` replaced by
 /// each harness's directory there.
-fn fixture_tree(label: &str) -> PathBuf {
+fn fixture_tree(label: &str) -> support::TempDirGuard {
     fn copy(from: &Path, to: &Path, root: &Path) {
         std::fs::create_dir_all(to).unwrap();
         for e in std::fs::read_dir(from).unwrap() {
@@ -532,7 +532,8 @@ fn copied_values_are_bounded_tokens() {
 
 /// Whether this process can read a mode-000 file (root can).
 fn nix_root() -> bool {
-    let probe = support::temp_dir("hc-root-probe").join("f");
+    let dir = support::temp_dir("hc-root-probe");
+    let probe = dir.join("f");
     std::fs::write(&probe, "x").unwrap();
     std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).unwrap();
     std::fs::read(&probe).is_ok()
@@ -788,7 +789,7 @@ fn codex_plugin_home(
     manifest_hooks: Option<&str>,
     hook_file: &str,
     config: &str,
-) -> PathBuf {
+) -> support::TempDirGuard {
     let dir = support::temp_dir(label);
     let codex = dir.join("codex");
     let root = codex

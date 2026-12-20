@@ -120,14 +120,26 @@ impl Repo {
             git(&repo, &["add", "--", "README"]);
             git(&repo, &["commit", "-q", "-m", "init"]);
         });
-        let root = super::temp_dir(label);
+        let guard = Arc::new(super::temp_dir(label));
+        let root = guard.to_path_buf();
         let path = root.join("repo");
         super::copy_dir_all(&template.join("repo"), &path);
-        let guard = Arc::new(super::TempDirGuard::new(root.clone()));
         Self {
             root,
             path,
             _root_guard: Some(guard),
+            _version: VersionOnFailure,
+        }
+    }
+
+    /// A repository the test made by other means at `path` (inside
+    /// `root`), taking ownership of `root`'s RAII cleanup guard.
+    pub fn at_guarded(root: super::TempDirGuard, path: &Path) -> Self {
+        let root_path = root.to_path_buf();
+        Self {
+            root: root_path,
+            path: std::fs::canonicalize(path).expect("canonicalize repo"),
+            _root_guard: Some(Arc::new(root)),
             _version: VersionOnFailure,
         }
     }

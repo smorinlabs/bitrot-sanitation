@@ -532,12 +532,21 @@ pub struct NestedRepo {
     /// repository's `modules/` directory.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub submodules: Vec<String>,
+    /// Accounted self-contained linked worktrees in the same enclosing
+    /// gitignored directory (live worktree plans only), relative to the plan
+    /// root.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub worktrees: Vec<String>,
     /// Filesystem identity of the repository root directory (Step 10b drift guard).
     #[serde(skip)]
     pub id: Option<FileId>,
     /// Filesystem identity of the repository's git directory (`<repo>/.git` or `<repo>`).
     #[serde(skip)]
     pub git_dir_id: Option<FileId>,
+    /// Filesystem identities of the accounted self-contained linked worktrees
+    /// and their administrative entries (Step 10b drift guard).
+    #[serde(skip)]
+    pub worktree_ids: Vec<FileId>,
 }
 
 impl NestedRepo {
@@ -550,6 +559,9 @@ impl NestedRepo {
         }
         if !self.submodules.is_empty() {
             meta.push(format!("submodules: {}", self.submodules.join(", ")));
+        }
+        if !self.worktrees.is_empty() {
+            meta.push(format!("worktrees: {}", self.worktrees.join(", ")));
         }
         format!("{} ({})", self.rel_path, meta.join(", "))
     }

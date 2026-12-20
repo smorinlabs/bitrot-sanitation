@@ -17,7 +17,7 @@ use rusqlite::Connection;
 const API: &str = "gcp/my-proj/us-central1/run.service/api";
 
 struct Env {
-    dir: PathBuf,
+    dir: support::TempDirGuard,
     db: PathBuf,
 }
 

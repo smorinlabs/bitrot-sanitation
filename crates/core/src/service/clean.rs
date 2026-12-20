@@ -11,7 +11,7 @@ mod tests;
 
 pub(super) use pipeline::stage1;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -50,6 +50,9 @@ pub struct CleanRequest<'a> {
     pub no_input: bool,
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
+    /// The caller's current working directory, if known (used for non-blocking
+    /// plan notes such as warning when cleaning the worktree containing cwd).
+    pub cwd: Option<&'a Path>,
     /// The effective configuration.
     pub config: &'a Config,
     /// Stage 9: show the plan on stderr and read a yes or no; `Ok(false)`

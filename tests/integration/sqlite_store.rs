@@ -4,13 +4,39 @@ use crate::support;
 
 use bitrot_sanitation::sqlite::SqliteStore;
 use bitrot_sanitation_core::store::contract::assert_store_contract;
-use bitrot_sanitation_core::store::{self, Store};
+use bitrot_sanitation_core::store::{self, Store, StoreRead, StoreResult, StoreTx};
 use rusqlite::Connection;
+
+struct GuardedStore {
+    inner: SqliteStore,
+    _db: support::TempDb,
+}
+
+impl Store for GuardedStore {
+    fn read(&self, f: &mut dyn FnMut(&dyn StoreRead) -> StoreResult<()>) -> StoreResult<()> {
+        self.inner.read(f)
+    }
+
+    fn write(&self, f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>) -> StoreResult<()> {
+        self.inner.write(f)
+    }
+
+    fn write_record(
+        &self,
+        f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>,
+    ) -> StoreResult<()> {
+        self.inner.write_record(f)
+    }
+}
 
 /// P02-TS01: the shared contract, one fresh pre-migrated database file per case.
 #[test]
 fn sqlite_store_meets_the_store_contract() {
-    assert_store_contract(|| SqliteStore::open(&support::fresh_migrated_db("contract")).unwrap());
+    assert_store_contract(|| {
+        let db = support::fresh_migrated_db("contract");
+        let inner = SqliteStore::open(&db).unwrap();
+        GuardedStore { inner, _db: db }
+    });
 }
 
 /// P02-TS01: the triggers refuse raw UPDATE and DELETE on `action_log`

@@ -51,7 +51,7 @@ fn ref_exists(repo: &Path, full_ref: &str) -> bool {
         .success()
 }
 
-fn init_repo(label: &str) -> (PathBuf, PathBuf) {
+fn init_repo(label: &str) -> (support::TempDirGuard, PathBuf) {
     const PLACEHOLDER: &str = "__BROT_P29_ORIGIN__";
     let template = support::ensure_template_dir("p29-auto-purge-repo-v1", |staging| {
         git(

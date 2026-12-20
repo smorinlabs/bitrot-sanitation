@@ -75,6 +75,7 @@ pub(crate) fn run(
             fail_fast: a.fail_fast,
             no_input,
             stdin_tty: rt.env.stdin_tty,
+            cwd: rt.env.cwd.as_deref(),
             config,
             confirm: rt.prompt,
             forge: rt.forge,

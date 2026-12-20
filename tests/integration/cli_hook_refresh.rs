@@ -17,7 +17,7 @@ const PR: &str = "https://github.com/o/x/pull/12";
 const GH_DELAY_S: u64 = 3;
 
 struct Env {
-    dir: PathBuf,
+    dir: support::TempDirGuard,
     db: PathBuf,
     config_home: PathBuf,
 }

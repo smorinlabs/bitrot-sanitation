@@ -19,6 +19,7 @@ mod slow {
 
     /// The logs of one run.
     struct Logs {
+        _dir: support::TempDirGuard,
         git: PathBuf,
         gh: PathBuf,
     }
@@ -29,6 +30,7 @@ mod slow {
         let logs = Logs {
             git: dir.join("git.log"),
             gh: dir.join("gh.log"),
+            _dir: dir,
         };
         let path = p05::path_with(&p05::stub_bin());
         let real = p05::real_git();

@@ -24,7 +24,7 @@ use support::repo::git;
 /// on branch `fix` with one commit pushed with an upstream, holding an
 /// ignored `.env` and `target/`.
 struct Fixture {
-    root: PathBuf,
+    root: support::TempDirGuard,
     origin: PathBuf,
     x: PathBuf,
     wt: PathBuf,
@@ -179,7 +179,7 @@ mod slow {
             lab: &lab,
             id: id.clone(),
             repo: f.x.clone(),
-            logs: logs.clone(),
+            logs: logs.to_path_buf(),
         };
         let n = p05::num(&id);
         let backup = format!("refs/brot/backup/{n}/1");
@@ -337,7 +337,8 @@ mod slow {
         let tracking = git(&f.x, &["rev-parse", "refs/remotes/origin/fix"]);
         assert_eq!(tracking, f.head);
         let (clone_refs, remote_refs) = (refs(&f.x), refs(&f.origin));
-        let log = support::temp_dir("e2e-rb-logs").join("rb.log");
+        let log_dir = support::temp_dir("e2e-rb-logs");
+        let log = log_dir.join("rb.log");
         let out = logged(&lab, &["object", "clean", &id, "-o", "json"], &log);
         assert_eq!(out.code, Some(0), "{}", out.text());
         let v = out.json();

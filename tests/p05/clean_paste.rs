@@ -16,7 +16,7 @@ use std::time::Duration;
 use assert_cmd::cargo::cargo_bin_cmd;
 
 struct Env {
-    dir: PathBuf,
+    dir: support::TempDirGuard,
     db: PathBuf,
     stub: String,
     out: PathBuf,

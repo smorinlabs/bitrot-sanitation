@@ -279,6 +279,7 @@ mod real_git {
     /// A throwaway repository on `main` with one commit, plus the
     /// `branch-merged` machinery against `feat` and base `main`.
     struct Repo {
+        _root: support::TempDirGuard,
         dir: std::path::PathBuf,
     }
 
@@ -292,9 +293,10 @@ mod real_git {
                 git(&dir, &["add", "-A"]);
                 git(&dir, &["commit", "-q", "-m", "init"]);
             });
-            let dir = support::temp_dir(label).join("x");
+            let root = support::temp_dir(label);
+            let dir = root.join("x");
             support::copy_dir_all(&template.join("x"), &dir);
-            Self { dir }
+            Self { _root: root, dir }
         }
 
         fn git(&self, args: &[&str]) {
@@ -615,7 +617,6 @@ mod real_git {
     #[test]
     fn ensure_template_dir_rebuilds_when_nested_dotgit_is_stripped() {
         let root = support::temp_dir("tmpl-corrupt");
-        let _guard = support::TempDirGuard::new(root.clone());
         let mut builds = 0usize;
 
         let build = |staging: &Path, count: &mut usize| {

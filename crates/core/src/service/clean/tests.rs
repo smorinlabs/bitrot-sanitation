@@ -203,6 +203,7 @@ struct Flags {
     no_input: bool,
     tty: bool,
     reason: Option<&'static str>,
+    cwd: Option<PathBuf>,
 }
 
 impl Default for Flags {
@@ -214,6 +215,7 @@ impl Default for Flags {
             no_input: false,
             tty: false,
             reason: Some("finished"),
+            cwd: None,
         }
     }
 }
@@ -362,6 +364,7 @@ impl World {
                 fail_fast: false,
                 no_input: f.no_input,
                 stdin_tty: f.tty,
+                cwd: f.cwd.as_deref(),
                 config: &self.config,
                 confirm: &confirm,
                 forge: &self.cw.forge,
@@ -2183,6 +2186,7 @@ fn p27_ts02_open_pr_refuses_and_shares_one_view_during_plan() {
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: true,
+                cwd: None,
                 config: &human_world.config,
                 confirm: &confirm,
                 forge: &human_world.cw.forge,
@@ -2315,6 +2319,7 @@ fn p27_ts02_pr_reopened_before_step_10b_refuses_brot509_and_releases() {
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: false,
+                cwd: None,
                 config: &w.config,
                 confirm: &confirm,
                 forge: &w.cw.forge,
@@ -2332,4 +2337,148 @@ fn p27_ts02_pr_reopened_before_step_10b_refuses_brot509_and_releases() {
     assert_eq!(w.row(id).status, Status::Active);
     assert_eq!(*forge.closes.lock().unwrap(), 0);
     assert_eq!(w.claims(), 0, "claim must be released");
+}
+
+#[test]
+fn cwd_inside_live_worktree_adds_non_blocking_plan_note() {
+    let w = World::new();
+    w.cw.fs
+        .dir("/w/repo/.git")
+        .dir("/w/wt/sub")
+        .dir("/w/wt2")
+        .symlink("/w/alias", "/w/wt");
+    let id = w.scripted(Status::Active);
+
+    let set_plan = |common_dir: &str, stale_entry: bool| {
+        let mut plan = CleanPlan::only(Effect::GitWorktreeRemove {
+            common_dir: PathBuf::from(common_dir),
+            path: PathBuf::from("/w/wt"),
+            force: false,
+            stale_entry,
+        });
+        plan.roots = vec![Root {
+            path: PathBuf::from("/w/wt"),
+            must_be_absent: stale_entry,
+        }];
+        w.script().plan = plan;
+    };
+
+    // 1. cwd == worktree root, standard `.git` common_dir -> note with `cd <primary>`.
+    set_plan("/w/repo/.git", false);
+    let r = w
+        .clean_one(
+            id,
+            &Flags {
+                dry_run: true,
+                cwd: Some(PathBuf::from("/w/wt")),
+                ..Flags::default()
+            },
+        )
+        .unwrap();
+    assert!(r.error.is_none());
+    let notes = &r.plan.as_ref().unwrap().notes;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("inside the worktree being removed")
+            && notes[0].contains("(e.g. cd /w/repo)"),
+        "{}",
+        notes[0]
+    );
+
+    // 2. cwd inside subdirectory of worktree -> emits note.
+    let r = w
+        .clean_one(
+            id,
+            &Flags {
+                dry_run: true,
+                cwd: Some(PathBuf::from("/w/wt/sub")),
+                ..Flags::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(r.plan.as_ref().unwrap().notes.len(), 1);
+
+    // 3. cwd reached through a symlink pointing into worktree -> emits note.
+    let r = w
+        .clean_one(
+            id,
+            &Flags {
+                dry_run: true,
+                cwd: Some(PathBuf::from("/w/alias/sub")),
+                ..Flags::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(r.plan.as_ref().unwrap().notes.len(), 1);
+
+    // 4. Sibling prefix `/w/wt2` and outside `/w/repo` -> NO note.
+    for outside in ["/w/wt2", "/w/repo", "/"] {
+        let r = w
+            .clean_one(
+                id,
+                &Flags {
+                    dry_run: true,
+                    cwd: Some(PathBuf::from(outside)),
+                    ..Flags::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            r.plan.as_ref().unwrap().notes.is_empty(),
+            "outside {outside}: {:?}",
+            r.plan.as_ref().unwrap().notes
+        );
+    }
+
+    // 5. Bare common_dir (not ending in `.git`) -> omits `(e.g. cd ...)`.
+    set_plan("/w/bare.git", false);
+    let r = w
+        .clean_one(
+            id,
+            &Flags {
+                dry_run: true,
+                cwd: Some(PathBuf::from("/w/wt")),
+                ..Flags::default()
+            },
+        )
+        .unwrap();
+    let notes = &r.plan.as_ref().unwrap().notes;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("inside the worktree being removed"));
+    assert!(!notes[0].contains("e.g. cd"), "{}", notes[0]);
+
+    // 6. Stale entry (`stale_entry: true`) -> NO note.
+    w.cw.fs.remove("/w/wt");
+    set_plan("/w/repo/.git", true);
+    let r = w
+        .clean_one(
+            id,
+            &Flags {
+                dry_run: true,
+                cwd: Some(PathBuf::from("/w/wt")),
+                ..Flags::default()
+            },
+        )
+        .unwrap();
+    assert!(r.plan.as_ref().unwrap().notes.is_empty());
+
+    // 7. Non-blocking on a real run: clean still succeeds AND plan carries the note!
+    w.cw.fs.dir("/w/wt/sub");
+    set_plan("/w/repo/.git", false);
+    w.script().exec = Exec::End(End::Cleaned);
+    let r = w
+        .clean_one(
+            id,
+            &Flags {
+                yes: true,
+                cwd: Some(PathBuf::from("/w/wt/sub")),
+                ..Flags::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(r.outcome, "cleaned");
+    assert!(r.error.is_none());
+    let notes = &r.plan.as_ref().unwrap().notes;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("(e.g. cd /w/repo)"), "{}", notes[0]);
 }

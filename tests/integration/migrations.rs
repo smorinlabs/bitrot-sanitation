@@ -1807,7 +1807,8 @@ fn the_unmigrated_open_finds_side_files_through_a_symlink() {
     other.execute_batch("SELECT count(*) FROM meta;").unwrap();
     drop(other);
     assert_eq!(side_files(&real), ["-wal", "-shm"]);
-    let link = support::temp_dir("unmigrated-link-dir").join("brot.db");
+    let link_dir = support::temp_dir("unmigrated-link-dir");
+    let link = link_dir.join("brot.db");
     std::os::unix::fs::symlink(&real, &link).unwrap();
     match SqliteStore::open_unmigrated(&link, std::time::Duration::from_millis(100), never).unwrap()
     {
@@ -2258,7 +2259,7 @@ fn importing_a_v12_export_rekeys_and_merges_legacy_prs() {
 }
 
 /// Helper: seed a v12 database from fresh v14 schema minus `UNDO_V14` + `UNDO_V13`.
-fn fresh_v12_db(label: &str) -> std::path::PathBuf {
+fn fresh_v12_db(label: &str) -> support::TempDb {
     let db = support::fresh_db(label);
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
@@ -2269,7 +2270,7 @@ fn fresh_v12_db(label: &str) -> std::path::PathBuf {
 }
 
 /// Helper: seed a v13 (DeepSeek Harness) database from fresh v14 schema minus `UNDO_V14`.
-fn fresh_v13_db(label: &str) -> std::path::PathBuf {
+fn fresh_v13_db(label: &str) -> support::TempDb {
     let db = support::fresh_db(label);
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
@@ -2958,6 +2959,7 @@ fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
                 fail_fast: false,
                 no_input: true,
                 stdin_tty: false,
+                cwd: None,
                 config: &cfg,
                 confirm: &confirm,
                 forge: &forge,
@@ -3430,7 +3432,7 @@ fn v14_b02_terminal_human_evidence_never_clears_live_validation_and_clean_refuse
     let checkpoints = FakeCheckpoints::new();
     let env = CleanEnv {
         db_dir: db.parent().unwrap().to_path_buf(),
-        db_file: db.clone(),
+        db_file: db.to_path_buf(),
         uid: 501,
         home: std::path::PathBuf::from("/Users/dev"),
         data_dir: db.parent().unwrap().to_path_buf(),
@@ -3473,6 +3475,7 @@ fn v14_b02_terminal_human_evidence_never_clears_live_validation_and_clean_refuse
                 fail_fast: false,
                 no_input: true,
                 stdin_tty: false,
+                cwd: None,
                 config: &cfg,
                 confirm: &confirm,
                 forge: &forge,
@@ -3504,6 +3507,7 @@ fn v14_b02_terminal_human_evidence_never_clears_live_validation_and_clean_refuse
                 fail_fast: false,
                 no_input: true,
                 stdin_tty: false,
+                cwd: None,
                 config: &cfg,
                 confirm: &confirm,
                 forge: &forge,
@@ -3840,7 +3844,7 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
     let checkpoints = FakeCheckpoints::new();
     let env = CleanEnv {
         db_dir: db.parent().unwrap().to_path_buf(),
-        db_file: db.clone(),
+        db_file: db.to_path_buf(),
         uid: 501,
         home: std::path::PathBuf::from("/Users/dev"),
         data_dir: db.parent().unwrap().to_path_buf(),
@@ -3907,6 +3911,7 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
                 fail_fast: false,
                 no_input: true,
                 stdin_tty: false,
+                cwd: None,
                 config: &cfg,
                 confirm: &confirm,
                 forge: &forge,
@@ -4094,6 +4099,7 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
                 fail_fast: false,
                 no_input: true,
                 stdin_tty: false,
+                cwd: None,
                 config: &cfg,
                 confirm: &confirm,
                 forge: &forge,

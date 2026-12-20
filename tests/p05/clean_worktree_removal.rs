@@ -993,7 +993,12 @@ mod slow {
     /// Returns (common directory, primary checkout, worktree).
     fn separate_git_dir(
         label: &str,
-    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    ) -> (
+        super::support::TempDirGuard,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
         let root = super::support::temp_dir(label);
         git(&root, &["init", "-q", "--bare", "origin.git"]);
         git(
@@ -1024,7 +1029,8 @@ mod slow {
         write(&wt, "t.txt", "t\n");
         commit_all(&wt, "topic");
         git(&wt, &["push", "-q", "-u", "origin", "topic"]);
-        (root.join("store.git"), work, wt)
+        let common = root.join("store.git");
+        (root, common, work, wt)
     }
 
     #[test]
@@ -1034,7 +1040,7 @@ mod slow {
         use bitrot_sanitation::git_run::GitRunner;
         use bitrot_sanitation_core::clean::git::{Listing, worktree_listing};
         let _v = GitVersionOnFailure;
-        let (common, _work, wt) = separate_git_dir("r2-separate");
+        let (_root, common, _work, wt) = separate_git_dir("r2-separate");
         let w = World::default();
         let loc = w.locator(&wt);
         assert_eq!(loc.fields["repo"], common.display().to_string());
@@ -1056,7 +1062,7 @@ mod slow {
     #[ignore = "slow"]
     fn r2_a_separate_git_dir_removal_stopped_after_the_effect_is_recovered_as_cleaned() {
         let _v = GitVersionOnFailure;
-        let (_common, _work, wt) = separate_git_dir("r2-recover");
+        let (_root, _common, _work, wt) = separate_git_dir("r2-recover");
         let sandbox = super::support::brot::Sandbox::new("r2-recover-db");
         let brot = |args: &[&str]| {
             let mut c = sandbox.cmd(args);

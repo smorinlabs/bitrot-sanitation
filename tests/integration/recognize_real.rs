@@ -37,7 +37,7 @@ fn git(dir: &Path, args: &[&str]) {
 
 #[test]
 fn only_a_linked_worktree_root_is_a_worktree() {
-    let root = std::fs::canonicalize(support::temp_dir("recognize-real")).unwrap();
+    let root = support::temp_dir("recognize-real");
     let lib = root.join("lib");
     std::fs::create_dir(&lib).unwrap();
     git(&lib, &["init", "-q", "-b", "main"]);

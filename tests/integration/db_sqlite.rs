@@ -30,7 +30,7 @@ INSERT INTO action_log VALUES (1,'2026-11-01T00:00:00.000Z','register',1,1,'clau
 INSERT INTO action_log VALUES (2,'2026-11-01T00:00:00.000Z','doctor',NULL,NULL,NULL,'human','h','m','u','0.3.0','{}');
 "#;
 
-fn seeded(label: &str) -> (std::path::PathBuf, SqliteStore) {
+fn seeded(label: &str) -> (support::TempDb, SqliteStore) {
     let db = support::fresh_db(label);
     let store = SqliteStore::open(&db).unwrap();
     Connection::open(&db).unwrap().execute_batch(SEED).unwrap();
@@ -109,7 +109,8 @@ fn every_table_and_column_round_trips() {
 
 #[test]
 fn import_refuses_unknown_columns_without_running_their_sql() {
-    let to = SqliteStore::open(&support::fresh_db("rt-inject")).unwrap();
+    let to_db = support::fresh_db("rt-inject");
+    let to = SqliteStore::open(&to_db).unwrap();
     let mut tables = Tables::new();
     let row = serde_json::json!({ "id\") VALUES (1); DROP TABLE objects; --": 1 });
     tables.insert("objects".to_owned(), vec![row.as_object().unwrap().clone()]);
@@ -267,7 +268,8 @@ fn import_carries_the_floors_and_accepts_an_export_without_them() {
     // An export that predates floors: no meta rows at all.
     let mut old = tables.clone();
     old.remove("meta");
-    let plain = SqliteStore::open(&support::fresh_db("floor-old")).unwrap();
+    let plain_db = support::fresh_db("floor-old");
+    let plain = SqliteStore::open(&plain_db).unwrap();
     store::write(&plain, |tx| tx.import_tables(&old)).unwrap();
     // With the floors: the pruned ID stays retired in the new database.
     tables.insert("meta".to_owned(), floors);

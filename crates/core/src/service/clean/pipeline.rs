@@ -4,6 +4,7 @@
 //! claim, verify, execute, finish (10).
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -20,7 +21,7 @@ use crate::clean::policy::{self, PolicyContext, PolicyDecision};
 use crate::clean::quarantine::sweep::{self, SweepScope};
 use crate::clean::sanity::{self, SanityContext, SanityReport};
 use crate::clean::{
-    ApprovedPlan, Checkpoint, End, Refusal, RefusalKey, RiskClass, TypeCheck, mode,
+    ApprovedPlan, Checkpoint, Effect, End, Refusal, RefusalKey, RiskClass, TypeCheck, mode,
 };
 use crate::config::DeleteMode;
 use crate::context::Caller;
@@ -30,13 +31,64 @@ use crate::model::{
     QuarantineItemId, QuarantineState, Source, Status,
 };
 use crate::ports::{
-    BranchPrInfo, CleanPorts, EvalPorts, ForgeEffects, ForgeFailure, FsAtPort, GitCall, GitClass,
-    GitOutput, GitRunPort, LockMode, LockName, PrInfo, PrState,
+    BranchPrInfo, CleanPorts, EvalPorts, ForgeEffects, ForgeFailure, FsAtPort, FsPort, GitCall,
+    GitClass, GitOutput, GitRunPort, LockMode, LockName, PrInfo, PrState,
 };
 use crate::service::clean_tx::ClaimSpec;
 use crate::service::{CleanRequest, Fresh, FreshDeps, Services, require_object};
 use crate::store::{self, StoreRead};
 use crate::types::{CheckPorts, ClaimedItem, ExecCx, Locator, ObjectType, ObjectView, PlanPorts};
+
+fn cwd_in_worktree_notes(cwd: Option<&Path>, effects: &[Effect], fs: &dyn FsPort) -> Vec<String> {
+    let Some(cwd) = cwd else {
+        return Vec::new();
+    };
+    let cwd_norm = crate::clean::deny::normalize(cwd);
+    let cwd_real = fs.realpath(&cwd_norm).ok();
+    let mut notes = Vec::new();
+    for effect in effects {
+        let Effect::GitWorktreeRemove {
+            common_dir,
+            path,
+            stale_entry: false,
+            ..
+        } = effect
+        else {
+            continue;
+        };
+        let path_norm = crate::clean::deny::normalize(path);
+        let path_real = fs.realpath(&path_norm).ok();
+        let inside = cwd_norm.starts_with(&path_norm)
+            || cwd_real
+                .as_deref()
+                .zip(path_real.as_deref())
+                .is_some_and(|(c, p)| c.starts_with(p));
+        if !inside {
+            continue;
+        }
+        let primary = (common_dir.file_name() == Some(OsStr::new(".git")))
+            .then(|| common_dir.parent())
+            .flatten()
+            .filter(|p| !p.as_os_str().is_empty());
+        let note = match primary {
+            Some(p) => format!(
+                "your current working directory ({}) is inside the worktree being removed; \
+                 run from outside it (e.g. cd {}) so your shell is not left in a deleted directory",
+                cwd.display(),
+                p.display()
+            ),
+            None => format!(
+                "your current working directory ({}) is inside the worktree being removed; \
+                 run from outside it so your shell is not left in a deleted directory",
+                cwd.display()
+            ),
+        };
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    notes
+}
 
 /// The stage-7 flags of one command.
 pub(super) fn flags<'a>(caller: &Caller, req: &CleanRequest<'a>) -> OverrideFlags<'a> {
@@ -681,6 +733,11 @@ impl Run<'_, '_> {
             &sanity.manifests,
             self.req.config.sources.project.as_deref(),
         ));
+        for note in cwd_in_worktree_notes(self.req.cwd, &approved.plan.effects, self.svc.ports.fs) {
+            if !view.notes.contains(&note) {
+                view.notes.push(note);
+            }
+        }
         if let Some(note) = self.batch_order_note {
             view.notes.push(note.to_owned());
         }

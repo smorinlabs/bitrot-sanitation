@@ -20,7 +20,7 @@ use p05::Lab;
 use support::repo::git;
 
 struct GitFixture {
-    _root: PathBuf,
+    _root: support::TempDirGuard,
     repo: PathBuf,
 }
 

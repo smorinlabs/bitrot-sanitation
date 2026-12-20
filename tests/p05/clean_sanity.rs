@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
 use crate::support;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use bitrot_sanitation::adapters::{GitCli, SystemFs};
@@ -23,7 +23,7 @@ use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::types::CheckPorts;
 
 struct World {
-    base: PathBuf,
+    base: support::TempDirGuard,
     env: CleanEnv,
     at: SystemFsAt,
     forge: FakeForgeEffects,
@@ -65,12 +65,6 @@ impl World {
             env: &self.env,
         };
         run(plan, &ports, &DenyList::build(&self.env, config).unwrap())
-    }
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        support::cleanup_temp_dir(&self.base);
     }
 }
 
@@ -647,4 +641,515 @@ fn ignored_venv_escaping_symlinks_in_worktree_clean_without_override() {
     assert_eq!(c, 0, "stdout={out}\nstderr={err}");
     assert!(!wt.exists());
     assert!(std::path::Path::new("/usr/bin/env").exists());
+}
+
+/// Spin-off 1 real-git e2e: self-contained gitignored repo + linked worktrees
+/// (both standard absolute paths and Git 2.48+ relative paths) become
+/// `BROT506:ignored-repository` and clean cleanly with `--override
+/// BROT506:ignored-repository`, while every escape/hazard (external repo,
+/// outer repo, mixed internal+external, locked, stale/missing, paused rebase,
+/// symlinked `.git`, symlink-escaped `commondir`, and `ReversibleDirectory`
+/// plans) stays hard `BROT505`.
+#[test]
+fn self_contained_ignored_linked_worktrees_real_git_e2e() {
+    use support::brot::Sandbox;
+
+    let sb = Sandbox::new("sanity-self-contained-wt");
+    let origin = sb.dir.join("origin.git");
+    let app = sb.dir.join("app");
+    let wt = sb.dir.join("wt");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+    repo(&app);
+    std::fs::write(app.join(".gitignore"), "target/\n").unwrap();
+    git(&app, &["add", ".gitignore"]);
+    git(&app, &["commit", "-q", "-m", "ignore target"]);
+    git(&app, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&app, &["push", "-q", "-u", "origin", "main"]);
+    git(
+        &app,
+        &["worktree", "add", "-q", "-b", "topic", wt.to_str().unwrap()],
+    );
+    git(&wt, &["push", "-q", "-u", "origin", "topic"]);
+
+    // Inside `wt/target/sandbox/`, create a self-contained test repo + linked worktree.
+    let sandbox = wt.join("target/sandbox");
+    let inner_repo = sandbox.join("repo");
+    let inner_wt = sandbox.join("linked");
+    repo(&inner_repo);
+    git(
+        &inner_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "inner-feat",
+            inner_wt.to_str().unwrap(),
+        ],
+    );
+
+    let brot = |args: &[&str]| {
+        let out = sb
+            .cmd(args)
+            .env("CLAUDE_CODE_SESSION_ID", "s-self-contained-wt")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (c, _, err) = brot(&[
+        "object",
+        "register",
+        wt.to_str().unwrap(),
+        "--type",
+        "worktree",
+    ]);
+    assert_eq!(c, 0, "{err}");
+
+    // 1. Dry-run without override -> BROT506:ignored-repository, inventory lists worktrees.
+    let (c, out, err) = brot(&["object", "clean", "obj_1", "--dry-run", "-o", "json"]);
+    assert_eq!(c, 5, "stdout={out}\nstderr={err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let plan = &v["clean"]["objects"][0]["plan"];
+    assert_eq!(
+        plan["refusals"][0]["key"], "BROT506:ignored-repository",
+        "{v}"
+    );
+    let nested = plan["nested_repositories"]
+        .as_array()
+        .expect("nested repos");
+    assert_eq!(nested.len(), 1, "{nested:?}");
+    assert_eq!(nested[0]["rel_path"], "target/sandbox/repo");
+    assert_eq!(
+        nested[0]["worktrees"],
+        serde_json::json!(["target/sandbox/linked"])
+    );
+
+    // 2. Dry-run with `--override BROT506:ignored-repository` -> exit 0!
+    let (c, out, err) = brot(&[
+        "object",
+        "clean",
+        "obj_1",
+        "--dry-run",
+        "--force-agent",
+        "--override",
+        "BROT506:ignored-repository",
+        "--reason",
+        "test preview",
+    ]);
+    assert_eq!(c, 0, "stdout={out}\nstderr={err}");
+    assert!(out.contains("worktrees: target/sandbox/linked"), "{out}");
+
+    // 3. Relative `gitdir` / `commondir` paths (Git 2.48+ `worktree.useRelativePaths` style).
+    let inner_wt_rel = sandbox.join("linked-rel");
+    git(
+        &inner_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "inner-rel",
+            inner_wt_rel.to_str().unwrap(),
+        ],
+    );
+    let rel_entry = inner_repo.join(".git/worktrees/linked-rel");
+    std::fs::write(
+        inner_wt_rel.join(".git"),
+        "gitdir: ../repo/.git/worktrees/linked-rel\n",
+    )
+    .unwrap();
+    std::fs::write(rel_entry.join("gitdir"), "../../../../linked-rel/.git\n").unwrap();
+    std::fs::write(rel_entry.join("commondir"), "../..\n").unwrap();
+    let (c, out, err) = brot(&[
+        "object",
+        "clean",
+        "obj_1",
+        "--dry-run",
+        "--force-agent",
+        "--override",
+        "BROT506:ignored-repository",
+        "--reason",
+        "relative paths",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(c, 0, "stdout={out}\nstderr={err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["clean"]["objects"][0]["plan"]["nested_repositories"][0]["worktrees"],
+        serde_json::json!(["target/sandbox/linked", "target/sandbox/linked-rel"])
+    );
+
+    // Helper: assert `--dry-run` with `--override BROT506:ignored-repository` fails with BROT505.
+    let assert_hard_505 = |label: &str| {
+        let (c, out, err) = brot(&[
+            "object",
+            "clean",
+            "obj_1",
+            "--dry-run",
+            "--force-agent",
+            "--override",
+            "BROT506:ignored-repository",
+            "--reason",
+            label,
+            "-o",
+            "json",
+        ]);
+        assert_eq!(c, 5, "{label}: stdout={out}\nstderr={err}");
+        let env: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(env["error"]["code"], "BROT505", "{label}: {env}");
+    };
+
+    // 4. Locked self-contained linked worktree -> BROT505.
+    git(
+        &inner_repo,
+        &["worktree", "lock", inner_wt.to_str().unwrap()],
+    );
+    assert_hard_505("locked");
+    git(
+        &inner_repo,
+        &["worktree", "unlock", inner_wt.to_str().unwrap()],
+    );
+
+    // 5. Paused rebase in self-contained linked worktree -> BROT505.
+    let linked_entry = inner_repo.join(".git/worktrees/linked");
+    std::fs::create_dir_all(linked_entry.join("rebase-merge")).unwrap();
+    assert_hard_505("paused-rebase");
+    std::fs::remove_dir(linked_entry.join("rebase-merge")).unwrap();
+
+    // 6. Symlinked `.git` file on self-contained linked worktree -> BROT505.
+    let orig_gitfile = std::fs::read(inner_wt.join(".git")).unwrap();
+    let real_gitfile = sandbox.join("real-gitfile");
+    std::fs::write(&real_gitfile, &orig_gitfile).unwrap();
+    std::fs::remove_file(inner_wt.join(".git")).unwrap();
+    std::os::unix::fs::symlink(&real_gitfile, inner_wt.join(".git")).unwrap();
+    assert_hard_505("symlink-dot-git");
+    std::fs::remove_file(inner_wt.join(".git")).unwrap();
+    std::fs::write(inner_wt.join(".git"), &orig_gitfile).unwrap();
+    std::fs::remove_file(&real_gitfile).unwrap();
+
+    // 7. Symlinked `commondir` -> BROT505.
+    let orig_commondir = std::fs::read(linked_entry.join("commondir")).unwrap();
+    let real_commondir = sandbox.join("real-commondir");
+    std::fs::write(&real_commondir, &orig_commondir).unwrap();
+    std::fs::remove_file(linked_entry.join("commondir")).unwrap();
+    std::os::unix::fs::symlink(&real_commondir, linked_entry.join("commondir")).unwrap();
+    assert_hard_505("symlink-commondir");
+    std::fs::remove_file(linked_entry.join("commondir")).unwrap();
+    std::fs::write(linked_entry.join("commondir"), &orig_commondir).unwrap();
+    std::fs::remove_file(&real_commondir).unwrap();
+
+    // 8. Ignored repo with one internal + one external worktree -> BROT505.
+    let outside_wt = sb.dir.join("outside-wt");
+    git(
+        &inner_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "outside-branch",
+            outside_wt.to_str().unwrap(),
+        ],
+    );
+    assert_hard_505("mixed-internal-and-external");
+    git(
+        &inner_repo,
+        &["worktree", "remove", outside_wt.to_str().unwrap()],
+    );
+
+    // 9. Stale/missing worktree entry -> BROT505.
+    let stale_wt = sandbox.join("stale-wt");
+    git(
+        &inner_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "stale-branch",
+            stale_wt.to_str().unwrap(),
+        ],
+    );
+    std::fs::remove_dir_all(&stale_wt).unwrap();
+    assert_hard_505("stale-worktree");
+    git(&inner_repo, &["worktree", "prune"]);
+
+    // 10. Linked worktree inside `target/` pointing to an external repo -> BROT505.
+    let ext_repo = sb.dir.join("ext-repo");
+    repo(&ext_repo);
+    let ext_in_target = sandbox.join("ext-linked");
+    git(
+        &ext_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "ext-feat",
+            ext_in_target.to_str().unwrap(),
+        ],
+    );
+    assert_hard_505("external-repo-worktree");
+    git(
+        &ext_repo,
+        &["worktree", "remove", ext_in_target.to_str().unwrap()],
+    );
+
+    // 11. Linked worktree inside `target/` pointing to the outer repo -> BROT505.
+    let outer_in_target = sandbox.join("outer-linked");
+    git(
+        &app,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "outer-nested",
+            outer_in_target.to_str().unwrap(),
+        ],
+    );
+    assert_hard_505("outer-repo-worktree");
+    git(
+        &app,
+        &["worktree", "remove", outer_in_target.to_str().unwrap()],
+    );
+
+    // 12. `ReversibleDirectory` plan on `wt/target` STILL refuses with BROT505!
+    //     Use a separate sandbox DB so `obj_2` does not stay registered inside
+    //     `sb` and trip step 6e when cleaning `obj_1` in step 13.
+    {
+        let sb_dir = Sandbox::new("sanity-self-contained-dir-plan");
+        let brot_dir = |args: &[&str]| {
+            let out = sb_dir
+                .cmd(args)
+                .env("CLAUDE_CODE_SESSION_ID", "s-self-contained-dir-plan")
+                .output()
+                .unwrap();
+            (
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let target_dir = wt.join("target");
+        let (c, out, err) = brot_dir(&[
+            "object",
+            "register",
+            target_dir.to_str().unwrap(),
+            "--type",
+            "directory",
+        ]);
+        assert_eq!(c, 0, "stdout={out}\nstderr={err}");
+        let (c, _out, err) = brot_dir(&[
+            "object",
+            "clean",
+            "obj_1",
+            "--dry-run",
+            "--force-agent",
+            "--override",
+            "BROT506:nested-repository",
+            "--reason",
+            "dir plan must refuse linked wt",
+            "-o",
+            "json",
+        ]);
+        assert_eq!(c, 5, "stderr={err}");
+        let env: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(env["error"]["code"], "BROT505", "{env}");
+    }
+
+    // 13. Real clean of `obj_1` with `--override BROT506:ignored-repository` succeeds!
+    let (c, out, err) = brot(&[
+        "object",
+        "clean",
+        "obj_1",
+        "--force-agent",
+        "--override",
+        "BROT506:ignored-repository",
+        "--reason",
+        "clean self-contained test worktrees",
+        "--yes",
+    ]);
+    assert_eq!(c, 0, "stdout={out}\nstderr={err}");
+    assert!(!wt.exists(), "outer worktree removed cleanly");
+}
+
+/// Spin-off 1 Part 3 real-git e2e: running `brot object clean` when `cwd` is
+/// inside the worktree being removed emits a non-blocking plan note (with
+/// `(e.g. cd <primary>)`) in both `--dry-run` and real runs, while a sibling
+/// prefix (`/wt2`) or outside directory emits no note.
+#[test]
+fn cwd_inside_vs_sibling_vs_outside_worktree_plan_note_e2e() {
+    use support::brot::Sandbox;
+
+    let sb = Sandbox::new("sanity-cwd-note");
+    let origin = sb.dir.join("origin.git");
+    let app = sb.dir.join("app");
+    let wt = sb.dir.join("wt");
+    let wt2 = sb.dir.join("wt2");
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-q", "--bare", "-b", "main"]);
+    repo(&app);
+    git(&app, &["remote", "add", "origin", origin.to_str().unwrap()]);
+    git(&app, &["push", "-q", "-u", "origin", "main"]);
+    git(
+        &app,
+        &["worktree", "add", "-q", "-b", "topic", wt.to_str().unwrap()],
+    );
+    git(&wt, &["push", "-q", "-u", "origin", "topic"]);
+    let sub = wt.join("nested");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&wt2).unwrap();
+
+    let run_in = |cwd: &Path, args: &[&str]| {
+        let out = sb
+            .cmd_in(Some(cwd))
+            .args(args)
+            .env("CLAUDE_CODE_SESSION_ID", "s-cwd-note")
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (c, _, err) = run_in(
+        &app,
+        &[
+            "object",
+            "register",
+            wt.to_str().unwrap(),
+            "--type",
+            "worktree",
+        ],
+    );
+    assert_eq!(c, 0, "{err}");
+
+    // 1. Inside worktree root -> note present in table and JSON dry-run.
+    let (c, out, err) = run_in(&wt, &["object", "clean", "obj_1", "--dry-run"]);
+    assert_eq!(c, 0, "stdout={out}\nstderr={err}");
+    assert!(
+        out.contains("inside the worktree being removed")
+            && out.contains(&format!("(e.g. cd {})", app.display())),
+        "{out}"
+    );
+
+    // 2. Inside subdirectory of worktree -> note present in JSON dry-run.
+    let (c, out, err) = run_in(
+        &sub,
+        &["object", "clean", "obj_1", "--dry-run", "-o", "json"],
+    );
+    assert_eq!(c, 0, "stdout={out}\nstderr={err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let notes = v["clean"]["objects"][0]["plan"]["notes"]
+        .as_array()
+        .expect("notes array");
+    assert!(
+        notes.iter().any(|n| n
+            .as_str()
+            .is_some_and(|s| s.contains("inside the worktree being removed"))),
+        "{notes:?}"
+    );
+
+    // 3. Sibling `/wt2` and outside `/app` -> NO cwd note.
+    for outside in [&wt2, &app] {
+        let (c, out, err) = run_in(
+            outside,
+            &["object", "clean", "obj_1", "--dry-run", "-o", "json"],
+        );
+        assert_eq!(c, 0, "stdout={out}\nstderr={err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            v["clean"]["objects"][0]["plan"].get("notes").is_none(),
+            "outside {}: {v}",
+            outside.display()
+        );
+    }
+
+    // 4. Real run from inside the worktree still succeeds (non-blocking) and emits the note!
+    let (c, out, err) = run_in(&sub, &["object", "clean", "obj_1", "--yes"]);
+    assert_eq!(c, 0, "stdout={out}\nstderr={err}");
+    assert!(
+        out.contains("inside the worktree being removed")
+            && out.contains(&format!("(e.g. cd {})", app.display())),
+        "{out}"
+    );
+    assert!(!wt.exists(), "worktree was removed");
+}
+
+/// Spin-off 1 Part 2: `TempDirGuard` and `TempDb` remove their directories on
+/// normal drop (including read-only contents) and preserve them when the
+/// current thread is panicking.
+#[test]
+fn raii_temp_dir_and_temp_db_cleanup_on_drop_and_preserve_on_panic() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Normal drop removes TempDirGuard (even with read-only subdir/file).
+    let dir_path = {
+        let guard = support::temp_dir("raii-drop-dir");
+        let ro_dir = guard.join("ro");
+        std::fs::create_dir(&ro_dir).unwrap();
+        let ro_file = ro_dir.join("file.txt");
+        std::fs::write(&ro_file, "x").unwrap();
+        std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let p = guard.to_path_buf();
+        assert!(p.is_dir());
+        p
+    };
+    assert!(
+        !dir_path.exists(),
+        "TempDirGuard must clean up on normal drop: {}",
+        dir_path.display()
+    );
+
+    // 2. Normal drop removes TempDb and its enclosing directory.
+    let db_dir = {
+        let db = support::fresh_migrated_db("raii-drop-db");
+        assert!(db.path().is_file());
+        db.dir().to_path_buf()
+    };
+    assert!(
+        !db_dir.exists(),
+        "TempDb must clean up its enclosing directory on normal drop: {}",
+        db_dir.display()
+    );
+
+    // 3. Panic drop preserves both TempDirGuard and TempDb on disk.
+    let preserved_dir = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let preserved_db_dir = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let d1 = std::sync::Arc::clone(&preserved_dir);
+    let d2 = std::sync::Arc::clone(&preserved_db_dir);
+    let res = std::panic::catch_unwind(move || {
+        let g = support::temp_dir("raii-panic-dir");
+        let db = support::fresh_db("raii-panic-db");
+        *d1.lock().unwrap() = Some(g.to_path_buf());
+        *d2.lock().unwrap() = Some(db.dir().to_path_buf());
+        panic!("intentional test panic to verify preservation");
+    });
+    assert!(res.is_err());
+    let p_dir = preserved_dir.lock().unwrap().take().unwrap();
+    let p_db_dir = preserved_db_dir.lock().unwrap().take().unwrap();
+    assert!(
+        p_dir.is_dir(),
+        "TempDirGuard must be preserved on panic: {}",
+        p_dir.display()
+    );
+    assert!(
+        p_db_dir.is_dir(),
+        "TempDb dir must be preserved on panic: {}",
+        p_db_dir.display()
+    );
+    // Clean up the intentionally preserved panic fixtures so the sandbox stays spotless.
+    support::cleanup_temp_dir(&p_dir);
+    support::cleanup_temp_dir(&p_db_dir);
+    assert!(!p_dir.exists());
+    assert!(!p_db_dir.exists());
 }

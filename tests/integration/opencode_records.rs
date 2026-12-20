@@ -100,7 +100,8 @@ fn names(l: &Listing) -> Vec<&str> {
 
 #[test]
 fn a_path_with_uri_characters_is_read() {
-    let dir = support::temp_dir("opencode-uri").join("a?b#c%d");
+    let base = support::temp_dir("opencode-uri");
+    let dir = base.join("a?b#c%d");
     std::fs::create_dir_all(&dir).unwrap();
     let (db, conn) = opencode_db(&dir);
     drop(conn);

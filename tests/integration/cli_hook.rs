@@ -13,7 +13,7 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use rusqlite::Connection;
 
 struct Env {
-    dir: PathBuf,
+    dir: support::TempDirGuard,
     db: PathBuf,
 }
 
@@ -659,7 +659,7 @@ fn an_unreadable_config_fails_a_file_write_open_and_logs_no_paths() {
     std::fs::write(&file, "x").unwrap();
     let payload = serde_json::json!({
         "session_id": "s-1",
-        "cwd": env.dir,
+        "cwd": env.dir.path(),
         "tool_name": "Write",
         "tool_input": {"file_path": file},
         "tool_response": {"type": "create"},
@@ -2536,7 +2536,7 @@ fn borg1_hook_e2e_context_compact_monitor_guard_and_shell_attribution() {
     std::fs::write(&cfg_path, "[guard]\nmode = \"block\"\n").unwrap();
     let monitor_payload = serde_json::json!({
         "session_id": b1_id,
-        "cwd": env.dir,
+        "cwd": env.dir.path(),
         "hook_event_name": "PreToolUse",
         "tool_name": "Monitor",
         "tool_input": { "command": format!("rm -f {}", note_file.display()) }

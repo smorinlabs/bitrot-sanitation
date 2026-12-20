@@ -228,6 +228,7 @@ impl Run {
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: false,
+                cwd: None,
                 config: &config,
                 confirm: &confirm,
                 forge: &self.cw.forge,
@@ -935,6 +936,7 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: false,
+                cwd: None,
                 config: &config,
                 confirm: &confirm,
                 forge: &cw.forge,
@@ -1085,6 +1087,7 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: true,
+                cwd: None,
                 config: &config,
                 confirm: &confirm,
                 forge: &cw.forge,
@@ -1217,6 +1220,7 @@ fn p25_review_quarantined_borrower_directory_blocks_provider_clean() {
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: false,
+                cwd: None,
                 config: &config,
                 confirm: &confirm,
                 forge: &cw.forge,
@@ -1265,4 +1269,84 @@ fn p25_review_quarantined_borrower_directory_blocks_provider_clean() {
         "{}",
         err_p.message
     );
+}
+
+/// Spin-off 1: Step 10b (and post-backup repeat) TOCTOU drift on a
+/// self-contained gitignored linked worktree (locked or swapped inode between
+/// Stage 6 and Stage 10) refuses with `BROT509`, releases the claim, and never
+/// invokes `git worktree remove`.
+#[test]
+fn self_contained_worktree_step10b_toctou_drift_releases_with_brot509() {
+    let inner_repo = format!("{WT}/.build/sandbox/repo");
+    let inner_wt = format!("{WT}/.build/sandbox/linked");
+    let inner_git = format!("{inner_repo}/.git");
+    let inner_entry = format!("{inner_git}/worktrees/linked");
+
+    for (cp, mutate_kind) in [
+        (Checkpoint::AfterClaim, "lock"),
+        (Checkpoint::AfterClaim, "swap"),
+        (Checkpoint::AfterRefTransaction, "lock"),
+    ] {
+        let seqs: Vec<(&[&str], Vec<GitOutput>)> =
+            vec![(&["status"], vec![GitOutput::ok("! .build/\0")])];
+        let r = Run::with_repos(
+            true,
+            &seqs,
+            10,
+            &[FakeRepo {
+                common_dir: std::path::PathBuf::from(&inner_git),
+                worktrees: vec![
+                    std::path::PathBuf::from(&inner_repo),
+                    std::path::PathBuf::from(&inner_wt),
+                ],
+                ..FakeRepo::default()
+            }],
+        );
+        r.cw.fs
+            .write(format!("{inner_git}/HEAD"), b"ref: refs/heads/main\n")
+            .dir(format!("{inner_git}/objects"))
+            .dir(format!("{inner_git}/refs"))
+            .write(format!("{inner_entry}/HEAD"), b"ref: refs/heads/feat\n")
+            .write(format!("{inner_entry}/commondir"), b"../..\n")
+            .write(
+                format!("{inner_entry}/gitdir"),
+                format!("{inner_wt}/.git\n").as_bytes(),
+            )
+            .write(
+                format!("{inner_wt}/.git"),
+                format!("gitdir: {inner_entry}\n").as_bytes(),
+            );
+
+        let fs = Arc::clone(&r.cw.fs);
+        let entry_path = inner_entry.clone();
+        let wt_path = inner_wt.clone();
+        r.cw.checkpoints.at(cp, move || match mutate_kind {
+            "lock" => {
+                fs.write(format!("{entry_path}/locked"), b"hold\n");
+            }
+            "swap" => {
+                fs.remove(&wt_path).write(
+                    format!("{wt_path}/.git"),
+                    format!("gitdir: {entry_path}\n").as_bytes(),
+                );
+            }
+            _ => unreachable!(),
+        });
+
+        let e = r
+            .clean(&[RefusalKey::IgnoredRepository])
+            .expect_err("Step 10b drift on self-contained worktree must refuse BROT509");
+        assert_eq!(
+            e.code.as_str(),
+            "BROT509",
+            "{cp:?}/{mutate_kind}: {}",
+            e.message
+        );
+        let ran = r.ran();
+        assert!(
+            !ran.iter().any(|a| a.contains("worktree remove")),
+            "{cp:?}/{mutate_kind}: worktree remove must NOT run: {ran:?}"
+        );
+        assert_ne!(r.status(), Status::Cleaning, "{cp:?}/{mutate_kind}");
+    }
 }
