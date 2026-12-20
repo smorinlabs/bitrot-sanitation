@@ -166,6 +166,8 @@ mod real_git {
             .args(args)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
+            // Never ascend into the host checkout if a fixture lacks `.git`.
+            .env("GIT_CEILING_DIRECTORIES", support::sandbox_root())
             // Never the user's or system git config (commit.gpgsign, hooks, …).
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -608,5 +610,37 @@ mod real_git {
                 if why.contains("no longer exists") && why.contains("brot blocker resolve")),
             "{got:?}"
         );
+    }
+
+    #[test]
+    fn ensure_template_dir_rebuilds_when_nested_dotgit_is_stripped() {
+        let root = support::temp_dir("tmpl-corrupt");
+        let _guard = support::TempDirGuard::new(root.clone());
+        let mut builds = 0usize;
+
+        let build = |staging: &Path, count: &mut usize| {
+            *count += 1;
+            let repo = staging.join("repo");
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            std::fs::write(repo.join("README.md"), "ok\n").unwrap();
+            std::fs::write(repo.join(".git/config"), "[core]\n").unwrap();
+        };
+
+        let payload = support::ensure_template_dir_in(&root, "repo-v1", |s| build(s, &mut builds));
+        assert_eq!(builds, 1);
+        assert!(payload.join("repo/.git/config").is_file());
+
+        // Intact template is reused without rebuilding.
+        let payload2 = support::ensure_template_dir_in(&root, "repo-v1", |s| build(s, &mut builds));
+        assert_eq!(builds, 1);
+        assert_eq!(payload2, payload);
+
+        // Simulate CI cache restoring non-dot files while stripping `.git/`.
+        std::fs::remove_dir_all(payload.join("repo/.git")).unwrap();
+        assert!(!payload.join("repo/.git/config").exists());
+
+        let payload3 = support::ensure_template_dir_in(&root, "repo-v1", |s| build(s, &mut builds));
+        assert_eq!(builds, 2, "corrupted template must be rebuilt");
+        assert!(payload3.join("repo/.git/config").is_file());
     }
 }
