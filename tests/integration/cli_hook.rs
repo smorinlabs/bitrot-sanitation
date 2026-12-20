@@ -2735,8 +2735,8 @@ fn p36_t06_masked_compound_branch_stays_needs_validation_e2e() {
     // Advance and fast-forward merge BOTH `feat/pre-existing` (masked) and
     // `feat/brand-new` (exit-proved) into `main` so both satisfy local EOL
     // checks; `brot status --offline --json` MUST keep `feat/pre-existing` in
-    // `needs-validation` (Gate 1 blocked) while promoting `feat/brand-new` to
-    // `ready` (Gate 1 satisfied).
+    // `needs-review` (Gate 1 / K402 blocked, `needs_validation = true`) while
+    // promoting `feat/brand-new` to `ready` (Gate 1 satisfied).
     for (br, file) in [
         ("feat/pre-existing", "work-pre.txt"),
         ("feat/brand-new", "work-new.txt"),
@@ -2777,8 +2777,16 @@ fn p36_t06_masked_compound_branch_stays_needs_validation_e2e() {
     };
     let pre_item = find_status_item("feat/pre-existing");
     assert_eq!(
-        pre_item["bucket"], "needs-validation",
-        "masked pre-existing branch MUST stay in needs-validation even after merge: {pre_item}"
+        pre_item["bucket"], "needs-review",
+        "masked pre-existing branch MUST stay in needs-review even after merge: {pre_item}"
+    );
+    assert_eq!(
+        pre_item["needs_validation"], true,
+        "masked pre-existing branch MUST keep needs_validation=true: {pre_item}"
+    );
+    assert_eq!(
+        pre_item["deciding_check"]["code"], "K402",
+        "masked pre-existing branch MUST be blocked by K402: {pre_item}"
     );
     let new_item = find_status_item("feat/brand-new");
     assert_eq!(
