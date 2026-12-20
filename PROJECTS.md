@@ -2009,7 +2009,7 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
 - [ ] [P41-T05] Owner decision: should explicit cleans also refuse on ignored entries missing from the allow-list (full `status`/`clean` parity, reversing D-B for ordinary ignored files)?
 - [ ] [P41-T06] Owner decision: should the step-6 scan skip allow-listed caches (`target/`, `node_modules/`, `.venv/`, …)? Skipping removes the `target/` test-database and `cacert.pem` refusals, but misses a real secret dropped inside a cache, which `K301` in `brot status` still flags
 - [~] Regression Test Status
-      2026-12-20, macOS arm64 (branched from `origin/main` `1e48a21`): `make check`, `just all` (1599 tests), `just check-no-sqlite`, and `just msrv` (Rust 1.96) pass; `just test-slow-p05` passes 142 of 144. The two failures, `clean_pipeline::slow::r2n4_sigint_at_the_prompt_exits_130_at_once` and `r3_an_answer_that_is_not_yes_is_declined_and_writes_nothing` (Python pseudo-terminal prompt tests), also fail with the P41 source changes stashed. Open until `P41-T03`–`T06` land.
+      2026-12-20, macOS arm64, re-run after merging `v0.12.0` (`c184805`): `make check`, `just all` (1601 tests), `just check-no-sqlite`, and `just msrv` (Rust 1.96) pass; `just test-slow-p05` passes 142 of 144. The two failures, `clean_pipeline::slow::r2n4_sigint_at_the_prompt_exits_130_at_once` and `r3_an_answer_that_is_not_yes_is_declined_and_writes_nothing` (Python pseudo-terminal prompt tests), also fail with the P41 source changes stashed. Open until `P41-T03`–`T06` land.
 
 ### Deliverable
 ```sh
