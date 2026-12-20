@@ -127,7 +127,18 @@ fn world(
     g.on(&["diff"], GitOutput::ok(""));
     g.on(&["ls-files", "--others"], GitOutput::ok(""));
     g.on(&["config", "--get", "extensions.partialclone"], exit(1, ""));
+    g.on(&["config", "--get"], exit(1, ""));
     g.on(&["config", "--type=bool"], exit(1, ""));
+    g.on(&["remote", "get-url"], exit(2, ""));
+    g.on(
+        &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
+        exit(1, ""),
+    );
+    g.on(
+        &["symbolic-ref", "-q", "HEAD"],
+        GitOutput::ok("refs/heads/main\n"),
+    );
+    g.on(&["merge-base", "--is-ancestor"], GitOutput::ok(""));
     g.on(
         &["rev-parse", "--is-shallow-repository"],
         GitOutput::ok("false\n"),
@@ -232,6 +243,9 @@ impl Run {
                 confirm: &confirm,
                 forge: &self.cw.forge,
                 liveness: &live,
+                caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &self.cw.clean_ports(),
         )
@@ -851,7 +865,18 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
         g.on(&["rev-list", "HEAD"], GitOutput::ok(""));
         g.on(&["rev-list", "--all"], GitOutput::ok(""));
         g.on(&["config", "--get", "extensions.partialclone"], exit(1, ""));
+        g.on(&["config", "--get"], exit(1, ""));
         g.on(&["config", "--type=bool"], exit(1, ""));
+        g.on(&["remote", "get-url"], exit(2, ""));
+        g.on(
+            &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
+            exit(1, ""),
+        );
+        g.on(
+            &["symbolic-ref", "-q", "HEAD"],
+            GitOutput::ok("refs/heads/main\n"),
+        );
+        g.on(&["merge-base", "--is-ancestor"], GitOutput::ok(""));
         g.on(
             &["rev-parse", "--is-shallow-repository"],
             GitOutput::ok("false\n"),
@@ -939,6 +964,9 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
                 confirm: &confirm,
                 forge: &cw.forge,
                 liveness: &live,
+                caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &cw.clean_ports(),
         )
@@ -1089,6 +1117,9 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
                 confirm: &confirm,
                 forge: &cw.forge,
                 liveness: &live,
+                caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &cw.clean_ports(),
         )
@@ -1221,6 +1252,9 @@ fn p25_review_quarantined_borrower_directory_blocks_provider_clean() {
                 confirm: &confirm,
                 forge: &cw.forge,
                 liveness: &live,
+                caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &cw.clean_ports(),
         )

@@ -234,7 +234,7 @@ pub const INFO: BuildInfo = BuildInfo {
     version: "0.2.0",
     commit: "abc1234",
     built: "2026-11-13T00:00:00Z",
-    schema_version: 13,
+    schema_version: 15,
     capabilities: crate::CAPABILITIES,
 };
 

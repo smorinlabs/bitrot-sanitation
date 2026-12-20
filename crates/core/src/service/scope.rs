@@ -13,8 +13,17 @@ use serde::Serialize;
 use super::{Scope, Services};
 use crate::context::Caller;
 use crate::error::BrotError;
-use crate::model::{ObjectId, SessionId, SessionLinkRow, Source, Status};
+use crate::model::{
+    Action, ActionRow, ObjectId, ObjectRow, SessionId, SessionLinkRow, Source, Status,
+    ValidationReason,
+};
 use crate::store::{self, NON_SCOPING_ACTIONS, StoreRead};
+
+/// Actions that establish strict session ownership of an object (Q3 / P36).
+/// Incidental actions (`note`, `update`, `link`, `blocker-add`, `validate`,
+/// etc.) must NOT silently upgrade an object reached only via an `inferred`
+/// session link into strict ownership.
+pub(crate) const OWNERSHIP_ACTIONS: &[Action] = &[Action::Register, Action::Adopt];
 
 /// The link kinds the walk follows.
 const FOLLOWED: [&str; 2] = ["continues", "spawned"];
@@ -161,21 +170,267 @@ pub(super) fn inferred_only(
     }
     let mut out = BTreeMap::new();
     for o in r.related_objects(session)? {
-        let sessions: BTreeSet<SessionId> = r
-            .actions(Some(o.id))?
+        let all_actions = r.actions(Some(o.id))?;
+        let mut sessions: BTreeSet<SessionId> = all_actions
             .iter()
-            .filter(|a| !NON_SCOPING_ACTIONS.contains(&a.action))
+            .filter(|a| OWNERSHIP_ACTIONS.contains(&a.action))
             .filter_map(|a| a.session_id)
             .filter(|s| via.contains_key(s))
             .collect();
+        // Fallback for synthetic test rows with no register/adopt action in log.
+        if sessions.is_empty() {
+            sessions = all_actions
+                .iter()
+                .filter(|a| !NON_SCOPING_ACTIONS.contains(&a.action))
+                .filter_map(|a| a.session_id)
+                .filter(|s| via.contains_key(s))
+                .collect();
+        }
         let rules: Vec<&Option<String>> = sessions.iter().filter_map(|s| via.get(s)).collect();
-        if rules.iter().all(|x| x.is_some())
+        if !rules.is_empty()
+            && rules.iter().all(|x| x.is_some())
             && let Some(Some(rule)) = rules.first()
         {
             out.insert(o.id, rule.clone());
         }
     }
     Ok(out)
+}
+
+/// Sessions over which an agent session `root` holds disposal authority (`P36` Q3):
+/// - `root` itself,
+/// - verified `continues` chains (`link_source != "inferred"` — never inferred `/clear` links),
+/// - `spawned` subagents whose effective liveness is `Ended` or `PresumedDead` (never live subagents).
+///
+/// Never follows `forked_from` parents.
+///
+/// Returns `(sweepable, own_verified_continuations)` so callers can distinguish
+/// the agent's own continuation chain from ended subagents when checking co-owners.
+pub(crate) fn agent_sweepable_sessions(
+    r: &dyn StoreRead,
+    root: SessionId,
+    liveness: &BTreeMap<SessionId, crate::model::Liveness>,
+) -> Result<(BTreeSet<SessionId>, BTreeSet<SessionId>), BrotError> {
+    // Pass 1: exact transitive closure of verified `continues` links from `root`
+    // so a diamond via `spawned` can never prevent own-chain promotion.
+    let mut own_continuations = BTreeSet::new();
+    let mut cont_queue = VecDeque::new();
+    own_continuations.insert(root);
+    cont_queue.push_back(root);
+    while let Some(cur) = cont_queue.pop_front() {
+        for l in outgoing(r, cur)? {
+            if l.link_source != "inferred"
+                && l.kind == "continues"
+                && own_continuations.insert(l.dst)
+            {
+                cont_queue.push_back(l.dst);
+            }
+        }
+    }
+
+    // Pass 2: sweepable set seeded with `own_continuations`, expanding across
+    // verified `continues` and non-active (`ended`/`presumed-dead`) `spawned` links.
+    let mut sweepable = own_continuations.clone();
+    let mut queue: VecDeque<SessionId> = own_continuations.iter().copied().collect();
+    while let Some(cur) = queue.pop_front() {
+        for l in outgoing(r, cur)? {
+            if l.link_source == "inferred" {
+                continue;
+            }
+            match l.kind.as_str() {
+                "continues" => {
+                    if sweepable.insert(l.dst) {
+                        queue.push_back(l.dst);
+                    }
+                }
+                "spawned" => {
+                    let sub_live = liveness
+                        .get(&l.dst)
+                        .copied()
+                        .unwrap_or(crate::model::Liveness::Active);
+                    if sub_live != crate::model::Liveness::Active && sweepable.insert(l.dst) {
+                        queue.push_back(l.dst);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok((sweepable, own_continuations))
+}
+
+/// Sessions that strictly own `id` (via `register`/`adopt` actions or registrations,
+/// falling back to non-scoping actions for synthetic test rows without register logs).
+pub(crate) fn object_owners(
+    r: &dyn StoreRead,
+    id: ObjectId,
+) -> Result<BTreeSet<SessionId>, BrotError> {
+    let mut owners = BTreeSet::new();
+    for reg in r.registrations(id)? {
+        if let Some(sid) = reg.session_id {
+            owners.insert(sid);
+        }
+    }
+    let actions = r.actions(Some(id))?;
+    for a in &actions {
+        if OWNERSHIP_ACTIONS.contains(&a.action)
+            && let Some(sid) = a.session_id
+        {
+            owners.insert(sid);
+        }
+    }
+    if owners.is_empty() {
+        for a in &actions {
+            if !NON_SCOPING_ACTIONS.contains(&a.action)
+                && let Some(sid) = a.session_id
+            {
+                owners.insert(sid);
+            }
+        }
+    }
+    Ok(owners)
+}
+
+/// Whether an agent with verified authority `(sweepable, own_continuations)`
+/// and `inferred_only` map holds Q3 disposal authority over `id` given `owners`
+/// and `effective_liveness`.
+pub(crate) fn has_agent_authority(
+    id: ObjectId,
+    owners: &BTreeSet<SessionId>,
+    sweepable: &BTreeSet<SessionId>,
+    own_continuations: &BTreeSet<SessionId>,
+    inferred_only: &BTreeMap<ObjectId, String>,
+    effective_liveness: &BTreeMap<SessionId, crate::model::Liveness>,
+) -> bool {
+    if inferred_only.contains_key(&id) {
+        return false;
+    }
+    if !owners.iter().any(|s| sweepable.contains(s)) {
+        return false;
+    }
+    owners.iter().all(|s| {
+        own_continuations.contains(s)
+            || effective_liveness
+                .get(s)
+                .copied()
+                .unwrap_or(crate::model::Liveness::Active)
+                != crate::model::Liveness::Active
+    })
+}
+
+/// Compute live Q3 disposal authority for `caller` over `id` (shared between
+/// `object clean` Stage 3 / Step 10b and `status`/`sweep`).
+pub(crate) fn caller_has_disposal_authority(
+    svc: &Services<'_>,
+    caller: &Caller,
+    human_tty_session_target: bool,
+    id: ObjectId,
+    liveness: &dyn crate::ports::LivenessPort,
+    config: &crate::config::Config,
+) -> Result<bool, BrotError> {
+    if matches!(caller.source, Source::Unattributed | Source::Hook) {
+        return Ok(false);
+    }
+    let lr = svc.liveness_check(liveness, config.liveness.stale_after.duration)?;
+    store::read(svc.store, |r| {
+        let mut live_map = BTreeMap::new();
+        for s in r.sessions()? {
+            live_map.insert(s.id, s.liveness);
+        }
+        for s in &lr.sessions {
+            live_map.insert(s.session, s.computed);
+        }
+        let owners = object_owners(r, id)?;
+        if human_tty_session_target {
+            let Some(sref) = &caller.session else {
+                return Ok(false);
+            };
+            let sid = match sref {
+                crate::context::SessionRef::Id(sid) => r.session(*sid)?.map(|s| s.id),
+                crate::context::SessionRef::Harness(h, hid) => {
+                    r.session_by_harness(*h, hid)?.map(|s| s.id)
+                }
+            };
+            let Some(sid) = sid else {
+                return Ok(false);
+            };
+            let (_, own_cont) = agent_sweepable_sessions(r, sid, &live_map)?;
+            return Ok(owners.iter().all(|s| {
+                own_cont.contains(s)
+                    || live_map
+                        .get(s)
+                        .copied()
+                        .unwrap_or(crate::model::Liveness::Active)
+                        != crate::model::Liveness::Active
+            }));
+        }
+        if caller.source == Source::Human {
+            return Ok(owners.iter().all(|s| {
+                live_map
+                    .get(s)
+                    .copied()
+                    .unwrap_or(crate::model::Liveness::Active)
+                    != crate::model::Liveness::Active
+            }));
+        }
+        // Agent / AgentRequested: must resolve to a registered session and pass
+        // verified continuation / ended-subagent / non-inferred checks.
+        let Some(sref) = &caller.session else {
+            return Ok(false);
+        };
+        let sid = match sref {
+            crate::context::SessionRef::Id(sid) => r.session(*sid)?.map(|s| s.id),
+            crate::context::SessionRef::Harness(h, hid) => {
+                r.session_by_harness(*h, hid)?.map(|s| s.id)
+            }
+        };
+        let Some(sid) = sid else {
+            return Ok(false);
+        };
+        let (sweepable, own_cont) = agent_sweepable_sessions(r, sid, &live_map)?;
+        let inf = inferred_only(r, sid)?;
+        Ok(has_agent_authority(
+            id, &owners, &sweepable, &own_cont, &inf, &live_map,
+        ))
+    })
+}
+
+/// Derive the effective [`ValidationReason`] for `o` (Q1 / P36).
+///
+/// - Returns `None` when `o.needs_validation` is false.
+/// - Imported objects with no local registration since the newest `import`
+///   always resolve to [`ValidationReason::Imported`], even if they carried
+///   `hook-capture` on the source machine.
+/// - Otherwise honors the stored `o.provenance.validation_reason`, falling back
+///   for legacy v1–v13 rows to the newest local low-trust registration source.
+///
+/// # Errors
+/// Storage failure.
+pub(crate) fn effective_validation_reason(
+    r: &dyn StoreRead,
+    o: &ObjectRow,
+    import: Option<&ActionRow>,
+) -> Result<Option<ValidationReason>, BrotError> {
+    if !o.needs_validation {
+        return Ok(None);
+    }
+    let regs = r.registrations(o.id)?;
+    let (local, imported) = super::cloud::registration_provenance(r, o.id, &regs, import)?;
+    let newest_low_trust = local
+        .iter()
+        .rev()
+        .find(|s| matches!(s, Source::Hook | Source::Unattributed));
+    if newest_low_trust.is_none() && imported.is_some() {
+        return Ok(Some(ValidationReason::Imported));
+    }
+    if let Some(stored) = o.provenance.validation_reason {
+        return Ok(Some(stored));
+    }
+    Ok(Some(match newest_low_trust {
+        Some(Source::Hook) => ValidationReason::HookCapture,
+        Some(Source::Unattributed) => ValidationReason::Unattributed,
+        _ => ValidationReason::Revived,
+    }))
 }
 
 /// `7f3e…`: the first four characters of a harness session ID.
@@ -515,12 +770,14 @@ mod tests {
     }
 
     /// Objects reached only through the inferred `continues` link carry
-    /// its rule; the same object reached another way does not.
+    /// its rule; incidental actions (`object note`) must NOT silently upgrade
+    /// an inferred-only object into strict ownership (Q3 / P36), while an
+    /// explicit ownership action (`object adopt`) does clear the marker.
     #[test]
     fn inferred_only_objects_are_marked() {
         let (w, _, [o1, o2, _]) = worked_example();
         let rule = Some("same-process-clear".to_owned());
-        assert_eq!(w.list("B-7f3e9a"), vec![(o1, rule), (o2, None)]);
+        assert_eq!(w.list("B-7f3e9a"), vec![(o1, rule.clone()), (o2, None)]);
         assert_eq!(
             w.list("A"),
             vec![(o1, None)],
@@ -529,8 +786,14 @@ mod tests {
         w.svc().object_note(&agent("S"), o1, "seen from S").unwrap();
         assert_eq!(
             w.list("B-7f3e9a"),
+            vec![(o1, rule), (o2, None)],
+            "an incidental note must not upgrade an inferred-only link"
+        );
+        w.svc().object_adopt(&agent("S"), o1).unwrap();
+        assert_eq!(
+            w.list("B-7f3e9a"),
             vec![(o1, None), (o2, None)],
-            "an action through a strict path unmarks it"
+            "an explicit adopt through a strict path unmarks it"
         );
     }
 

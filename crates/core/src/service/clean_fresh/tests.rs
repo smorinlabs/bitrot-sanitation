@@ -61,8 +61,7 @@ impl ObjectType for Scripted {
                 .iter()
                 .map(|k| Refusal::new(*k, "scripted"))
                 .collect(),
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         })
     }
 }

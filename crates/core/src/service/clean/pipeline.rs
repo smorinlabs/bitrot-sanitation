@@ -13,6 +13,7 @@ use super::CleanResult;
 use super::host::PipelineHost;
 use crate::clean::contained::{self, Contained};
 use crate::clean::deny::DenyList;
+use crate::clean::eligibility::{self, AutoValidatedProof, EligibilityDecision, EligibilityInput};
 use crate::clean::git::nested::RegisteredPeer;
 use crate::clean::overrides::{self, Gate, OverrideFlags};
 use crate::clean::plan_view::{self, NotEvaluated, PlanView, ViewInput};
@@ -20,18 +21,18 @@ use crate::clean::policy::{self, PolicyContext, PolicyDecision};
 use crate::clean::quarantine::sweep::{self, SweepScope};
 use crate::clean::sanity::{self, SanityContext, SanityReport};
 use crate::clean::{
-    ApprovedPlan, Checkpoint, End, Refusal, RefusalKey, RiskClass, TypeCheck, mode,
+    ApprovedPlan, Checkpoint, Effect, End, Refusal, RefusalKey, RiskClass, TypeCheck, mode,
 };
 use crate::config::DeleteMode;
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     BlockerId, BlockerState, NewBackupRef, NewQuarantineItem, ObjectId, ObjectRow,
-    QuarantineItemId, QuarantineState, Source, Status,
+    QuarantineItemId, QuarantineState, Source, Status, ValidationReason,
 };
 use crate::ports::{
-    BranchPrInfo, CleanPorts, EvalPorts, ForgeEffects, ForgeFailure, FsAtPort, GitCall, GitClass,
-    GitOutput, GitRunPort, LockMode, LockName, PrInfo, PrState,
+    BranchPrInfo, BranchProtection, CleanPorts, EvalPorts, ForgeEffects, ForgeFailure, FsAtPort,
+    GitCall, GitClass, GitOutput, GitRunPort, LockMode, LockName, PrInfo, PrState,
 };
 use crate::service::clean_tx::ClaimSpec;
 use crate::service::{CleanRequest, Fresh, FreshDeps, Services, require_object};
@@ -55,9 +56,15 @@ fn not_cleanable(message: String) -> BrotError {
 }
 
 /// Stage 3: one refusal naming every gate that applies, so a user does not
-/// discover them one at a time. The first gate keeps its own text; a
-/// needs-validation gate behind an open blocker is appended as a clause.
-fn gate_refusal(id: ObjectId, fresh: &Fresh) -> Option<BrotError> {
+/// discover them one at a time. Hook-captured Git artifacts and PRs that may
+/// satisfy the shared P36 Q1 auto-eligibility / auto-reconciliation rules are
+/// deferred past Stage 4–6 so `eligibility::evaluate` decides on live proof.
+fn gate_refusal(
+    id: ObjectId,
+    row: &ObjectRow,
+    validation_reason: Option<ValidationReason>,
+    fresh: &Fresh,
+) -> Option<BrotError> {
     if fresh.status == Status::Blocked {
         // An open blocker step 2c left out (design §9.3) is named, so a
         // dry run says it was not evaluated even though no plan exists.
@@ -84,13 +91,15 @@ fn gate_refusal(id: ObjectId, fresh: &Fresh) -> Option<BrotError> {
         }
         return Some(e);
     }
-    if fresh.needs_validation {
+    if fresh.status == Status::Keep {
+        return Some(not_cleanable(format!("{id} is pinned keep")));
+    }
+    if fresh.needs_validation
+        && !eligibility::may_auto_qualify(row, validation_reason, fresh.status == Status::Gone)
+    {
         return Some(not_cleanable(format!(
             "{id} needs validation; run 'brot object validate {id}' first"
         )));
-    }
-    if fresh.status == Status::Keep {
-        return Some(not_cleanable(format!("{id} is pinned keep")));
     }
     None
 }
@@ -207,6 +216,14 @@ pub(super) struct Planned {
     /// `unevaluated-blocker` cleared, as the `override` action records
     /// them; step 10b honours the override for these only (P09 review m5).
     pub cleared_unevaluated: Vec<BlockerId>,
+    /// Effective provenance reason resolved for `row` (`P36` Q1).
+    pub validation_reason: Option<ValidationReason>,
+    /// Exact proof recorded in `action_log` when a `needs_validation` row
+    /// passed via P36 Q1 shared auto-eligibility / zero-deletion auto-reconcile
+    /// (without flipping `objects.needs_validation` on the row).
+    pub auto_validated_proof: Option<AutoValidatedProof>,
+    /// Whether the planned clean performs zero deletion (reconcile only).
+    pub is_zero_deletion: bool,
 }
 
 /// Shares one `pr_info` read between stage 2 (`check`) and stage 5
@@ -265,6 +282,22 @@ impl ForgeEffects for PlanForgeCache<'_> {
         branch: &str,
     ) -> Result<Vec<BranchPrInfo>, ForgeFailure> {
         self.inner.prs_for_branch(repo_slug, branch)
+    }
+
+    fn open_prs_by_base(
+        &self,
+        repo_slug: &str,
+        base_branch: &str,
+    ) -> Result<Vec<BranchPrInfo>, ForgeFailure> {
+        self.inner.open_prs_by_base(repo_slug, base_branch)
+    }
+
+    fn branch_protection(
+        &self,
+        repo_slug: &str,
+        branch: &str,
+    ) -> Result<BranchProtection, ForgeFailure> {
+        self.inner.branch_protection(repo_slug, branch)
     }
 
     fn pr_close(&self, url: &str) -> Result<(), ForgeFailure> {
@@ -577,9 +610,13 @@ impl Run<'_, '_> {
             locks: self.ports.locks,
         };
         let fresh = svc.fresh_status(&row, &deps, self.req.dry_run)?;
+        let validation_reason = store::read(svc.store, |r| {
+            let import = r.newest_action(crate::model::Action::Import)?;
+            crate::service::scope::effective_validation_reason(r, &row, import.as_ref())
+        })?;
 
         // Stage 3.
-        if let Some(e) = gate_refusal(id, &fresh) {
+        if let Some(e) = gate_refusal(id, &row, validation_reason, &fresh) {
             return Err(e);
         }
 
@@ -633,6 +670,7 @@ impl Run<'_, '_> {
                 // Non-empty only during `--dry-run` or `confirm-batch` pre-execution
                 // staging; Step 10b (`PipelineHost::verify_at`) ALWAYS uses `Vec::new()`.
                 dry_run_assumed_removed: self.dry_run_assumed_removed.to_vec(),
+                caller_cwd: self.req.caller_cwd.map(Path::to_path_buf),
             };
             let sanity = sanity::run_with_context(&plan, &self.check_ports(), &deny, &ctx)?;
             let contained = store::read(svc.store, |r| {
@@ -662,6 +700,104 @@ impl Run<'_, '_> {
             Vec::new()
         };
         let stale_entry = fresh.check.stale_entry;
+        // P36 B1: enforce fail-closed recursive gitignored worktree verification
+        // whenever invoked from `brot sweep` OR when auto-qualifying a
+        // `needs_validation` worktree (closing TOCTOU windows and matching
+        // `status`/`sweep` identically).
+        if t.key() == "worktree"
+            && !stale_entry
+            && (self.req.from_sweep || fresh.needs_validation)
+            && let Err(reason) =
+                verify_worktree_b1_ignored(&stored, self.req.config, self.ports.git, self.ports.at)
+        {
+            return Err(BrotError::new(ErrorCode::SanityRefused, reason));
+        }
+
+        // P36 Q2: when invoked from `brot sweep` OR auto-qualifying a
+        // `needs_validation` branch/worktree, verify local-only merges against
+        // GitHub open-PR / offline rules and `tip != creation_sha`.
+        let effective_proof = if (self.req.from_sweep || fresh.needs_validation)
+            && matches!(
+                fresh.check.proof,
+                Some(crate::clean::EndOfLifeProof::LocalAncestor { .. })
+            ) {
+            verify_local_merge_q2(
+                &row,
+                &stored,
+                fresh.check.proof.as_ref(),
+                &self.check_ports_with(plan_git, plan_forge, mode),
+                svc.ports.fs,
+            )?
+        } else {
+            fresh.check.proof.clone()
+        };
+
+        // P36 Q3: when invoked from `brot sweep`, verify caller disposal
+        // authority over the leader AND every same-path claim-group member
+        // (even for validated objects) so sweep never sweeps a co-owned or
+        // same-path object outside the caller's authority.
+        if self.req.from_sweep {
+            for member_id in std::iter::once(id).chain(contained.joining.iter().copied()) {
+                if !crate::service::scope::caller_has_disposal_authority(
+                    svc,
+                    self.caller,
+                    self.req.human_tty_session_target,
+                    member_id,
+                    self.req.liveness,
+                    self.req.config,
+                )? {
+                    return Err(BrotError::new(
+                        ErrorCode::TargetChanged,
+                        format!("{member_id} is outside caller disposal authority during sweep"),
+                    ));
+                }
+            }
+        }
+
+        let is_zero_deletion = approved
+            .plan
+            .effects
+            .iter()
+            .all(|e| matches!(e, Effect::MarkOnly | Effect::GitTrackingRefPrune { .. }));
+        let reversible_effect =
+            is_zero_deletion || !matches!(approved.plan.mode, Some(DeleteMode::Hard));
+        // Shared P36 Q1 auto-eligibility gate for rows that still carry `needs_validation`:
+        // enforces all 5 gates (creation-proving hook Git artifact, positive end-of-life proof,
+        // disposal authority, low-risk checks with no unknown/overrides, reversible mode) or
+        // zero-deletion auto-reconcile.
+        let auto_validated_proof = if fresh.needs_validation {
+            let has_disposal_authority = crate::service::scope::caller_has_disposal_authority(
+                svc,
+                self.caller,
+                self.req.human_tty_session_target,
+                id,
+                self.req.liveness,
+                self.req.config,
+            )?;
+            let all_checks_low_risk = collected.is_empty()
+                && fresh.check.forge_unknown.is_none()
+                && !fresh.check.rate_limited;
+            match eligibility::evaluate(&EligibilityInput {
+                row: &row,
+                validation_reason,
+                is_zero_deletion_reconcile: is_zero_deletion,
+                has_disposal_authority,
+                proof: effective_proof.as_ref(),
+                all_checks_low_risk,
+                reversible_effect,
+            }) {
+                EligibilityDecision::Validated => None,
+                EligibilityDecision::AutoReconcile { proof }
+                | EligibilityDecision::HookGitAutoEligible { proof } => Some(proof),
+                EligibilityDecision::Gated { reason } => {
+                    return Err(not_cleanable(format!(
+                        "{id} needs validation ({reason}); run 'brot object validate {id}' first"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
         let mut view = plan_view::build(&ViewInput {
             object: id,
             plan: &approved.plan,
@@ -718,6 +854,9 @@ impl Run<'_, '_> {
             plan_mode: mode.unwrap_or(DeleteMode::Quarantine),
             machine_id,
             cleared_unevaluated,
+            validation_reason,
+            auto_validated_proof,
+            is_zero_deletion,
         })
     }
 
@@ -921,8 +1060,26 @@ impl Run<'_, '_> {
                 .iter()
                 .filter(|b| b.state == BlockerState::Open)
                 .count();
+            let validation_disallowed = if cur.needs_validation {
+                match &p.auto_validated_proof {
+                    None => true,
+                    Some(_) => {
+                        let import = tx.newest_action(crate::model::Action::Import)?;
+                        let cur_reason = crate::service::scope::effective_validation_reason(
+                            tx,
+                            &cur,
+                            import.as_ref(),
+                        )?;
+                        cur_reason != Some(ValidationReason::HookCapture)
+                            || cur.provenance.creation_proving != p.row.provenance.creation_proving
+                            || cur.provenance.creation_sha != p.row.provenance.creation_sha
+                    }
+                }
+            } else {
+                false
+            };
             if cur.status != p.row.status
-                || cur.needs_validation
+                || validation_disallowed
                 || cur.status == Status::Keep
                 || open > 0
             {
@@ -1177,6 +1334,9 @@ impl Run<'_, '_> {
         if let Some(branch) = &p.approved.plan.lists.preserved_branch {
             detail.insert("preserved_branch".to_owned(), json!(branch));
         }
+        if let Some(proof) = &p.auto_validated_proof {
+            detail.insert("auto_validated_proof".to_owned(), json!(proof));
+        }
         detail.entry("backup_refs").or_insert_with(|| {
             json!(
                 p.approved
@@ -1372,4 +1532,148 @@ fn stage4(check: &TypeCheck) -> Result<(), BrotError> {
         ErrorCode::TypeCheckRefused,
         format!("refused: {}", found.join("; ")),
     ))
+}
+
+/// Fail-closed `B1` gitignored worktree verification shared between Stage 6
+/// (`pipeline.rs`) and Step 10b (`host.rs`) when invoked from `brot sweep` or
+/// when auto-qualifying a `needs_validation` worktree (`P36`).
+pub(super) fn verify_worktree_b1_ignored(
+    stored: &Locator,
+    config: &crate::config::Config,
+    git: &dyn GitRunPort,
+    at: &dyn FsAtPort,
+) -> Result<(), String> {
+    let Some(path_str) = stored.fields.get("path") else {
+        return Err("missing worktree path for B1 ignored-file verification".to_owned());
+    };
+    let wt_path = Path::new(path_str);
+    let entries = crate::clean::git::worktree_checks::list_ignored_entries(git, wt_path)
+        .map_err(|e| format!("could not list gitignored files: {}", e.message))?;
+    match crate::clean::ignored::verify_worktree_ignored(
+        wt_path,
+        &entries,
+        &config.sweep.ignored_allowlist,
+        at,
+    ) {
+        crate::clean::ignored::IgnoredVerdict::Clean { .. } => Ok(()),
+        crate::clean::ignored::IgnoredVerdict::Blocked { findings } => Err(format!(
+            "worktree {} has ignored file(s) at risk: {}",
+            wt_path.display(),
+            findings[0].describe()
+        )),
+        crate::clean::ignored::IgnoredVerdict::Unknown { reason } => Err(format!(
+            "worktree {} ignored files could not be verified: {reason}",
+            wt_path.display()
+        )),
+    }
+}
+
+/// Fail-closed `P36` Q2 local-only merge verification shared between Stage 6
+/// (`pipeline.rs`) and Step 10b (`host.rs`) when invoked from `brot sweep` or
+/// when auto-qualifying a `needs_validation` branch/worktree:
+/// 1. On GitHub remotes, verifies zero same-repo open PRs (failing closed when
+///    offline / `check-pr-merge = never` / forge errors) and upgrades to
+///    `MergedPr` when an exact merged PR exists.
+/// 2. When still `LocalAncestor`, requires `creation_sha` recorded and
+///    `tip_sha != creation_sha`.
+pub(super) fn verify_local_merge_q2(
+    row: &ObjectRow,
+    stored: &Locator,
+    proof: Option<&crate::clean::EndOfLifeProof>,
+    check_ports: &CheckPorts<'_>,
+    fs: &dyn crate::ports::FsPort,
+) -> Result<Option<crate::clean::EndOfLifeProof>, BrotError> {
+    let Some(crate::clean::EndOfLifeProof::LocalAncestor { base, tip_sha }) = proof else {
+        return Ok(proof.cloned());
+    };
+    let Some(repo_str) = stored.fields.get("repo") else {
+        return Err(BrotError::new(
+            ErrorCode::TypeCheckRefused,
+            "missing repository path for local-merge verification",
+        ));
+    };
+    let common = Path::new(repo_str);
+    let full_ref: Option<String> = if row.type_key == "branch" {
+        stored.fields.get("ref").cloned()
+    } else if row.type_key == "worktree" {
+        let wt_path = Path::new(stored.fields.get("path").map_or("", String::as_str));
+        let norm_wt = crate::clean::deny::normalize(wt_path);
+        let real_wt = fs.realpath(wt_path).ok();
+        let list = crate::clean::git::worktree_checks::list_worktrees(check_ports.git, common)?;
+        list.into_iter()
+            .find(|l| {
+                let lp = Path::new(&l.path);
+                crate::clean::deny::normalize(lp) == norm_wt
+                    || real_wt
+                        .as_deref()
+                        .is_some_and(|rw| fs.realpath(lp).ok().as_deref() == Some(rw))
+            })
+            .and_then(|l| l.branch)
+    } else {
+        None
+    };
+
+    if let Some(full_ref) = full_ref.as_deref()
+        && let Some(slug) =
+            crate::clean::git::branch::github_slug_for_ref(common, full_ref, check_ports.git)?
+    {
+        if check_ports.check_pr_merge == crate::config::CheckPrMerge::Never {
+            return Err(BrotError::new(
+                ErrorCode::TypeCheckRefused,
+                "GitHub open-PR check disabled (check-pr-merge = never); failing closed on local merge",
+            ));
+        }
+        let branch_name = full_ref.strip_prefix("refs/heads/").unwrap_or(full_ref);
+        let prs = check_ports
+            .forge
+            .prs_for_branch(&slug, branch_name)
+            .map_err(|f| {
+                BrotError::new(
+                    ErrorCode::TypeCheckRefused,
+                    format!("GitHub open-PR check unavailable: {}", f.message()),
+                )
+            })?;
+        let same_repo: Vec<BranchPrInfo> =
+            prs.into_iter().filter(|p| p.is_same_repo(&slug)).collect();
+        if let Some(open_pr) = same_repo.iter().find(|p| p.state == PrState::Open) {
+            return Err(BrotError::new(
+                ErrorCode::TypeCheckRefused,
+                format!(
+                    "BROT504:pr-open: open PR #{} ({}) blocks local-merge cleanup",
+                    open_pr.number, open_pr.url
+                ),
+            ));
+        }
+        if let Some(m) = same_repo
+            .iter()
+            .find(|p| p.state == PrState::Merged && p.head_ref_oid.eq_ignore_ascii_case(tip_sha))
+        {
+            return Ok(Some(crate::clean::EndOfLifeProof::MergedPr {
+                number: m.number,
+                url: m.url.clone(),
+                head_ref_oid: m.head_ref_oid.clone(),
+                tip_sha: tip_sha.clone(),
+                exact_sha_match: true,
+            }));
+        }
+    }
+
+    // Local-only merge qualifies ONLY when `creation_sha` is present and
+    // `tip_sha != creation_sha` (Q2).
+    match row.provenance.creation_sha.as_deref() {
+        Some(created) if !created.is_empty() && created != tip_sha.as_str() => {
+            Ok(Some(crate::clean::EndOfLifeProof::LocalAncestor {
+                base: base.clone(),
+                tip_sha: tip_sha.clone(),
+            }))
+        }
+        Some(_) => Err(BrotError::new(
+            ErrorCode::TypeCheckRefused,
+            format!("branch tip {tip_sha} has not advanced past creation_sha"),
+        )),
+        None => Err(BrotError::new(
+            ErrorCode::TypeCheckRefused,
+            "local-only merge has no creation_sha recorded (legacy branch fails safe to review)",
+        )),
+    }
 }

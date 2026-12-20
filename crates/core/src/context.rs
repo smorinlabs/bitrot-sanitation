@@ -58,6 +58,62 @@ pub struct Caller {
     pub source: Source,
 }
 
+/// How the calling context was detected (P36 `Scope:` diagnostic header).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectionSource {
+    /// Explicit `--session <id>` on the command line.
+    SessionFlag,
+    /// Ambient session environment variable (`BROT_SESSION`, `CLAUDE_CODE_SESSION_ID`, etc.).
+    EnvVar(&'static str),
+    /// `--as-human` at a terminal.
+    AsHumanFlag,
+    /// Interactive terminal with no session variable.
+    Tty,
+    /// Neither a session nor a terminal.
+    Unattributed,
+}
+
+impl DetectionSource {
+    /// Concise human- and machine-readable label (`--session`, `CLAUDE_CODE_SESSION_ID`, `tty`, ...).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DetectionSource::SessionFlag => "--session",
+            DetectionSource::EnvVar(name) => name,
+            DetectionSource::AsHumanFlag => "--as-human",
+            DetectionSource::Tty => "tty",
+            DetectionSource::Unattributed => "no session, no tty",
+        }
+    }
+}
+
+/// Full context resolution result including detection source and whether an
+/// ambient agent session was present alongside an explicit `--session` flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedContext {
+    /// The resolved caller (`session` + `source`).
+    pub caller: Caller,
+    /// Where the session or caller identity came from.
+    pub via: DetectionSource,
+    /// True when `--session` was explicitly provided on the CLI (as opposed to
+    /// `BROT_SESSION` or harness env vars).
+    pub explicit_session_flag: bool,
+    /// True when an ambient harness env var or `BROT_SESSION` was present in
+    /// the calling environment (even if overridden by `--session`).
+    pub has_ambient_agent_env: bool,
+    /// Whether stdin was a terminal.
+    pub stdin_tty: bool,
+}
+
+impl ResolvedContext {
+    /// Whether this invocation represents a human at a terminal targeting an
+    /// explicit `--session <id>` (no ambient agent session env var, TTY stdin).
+    #[must_use]
+    pub const fn is_human_tty_session_target(&self) -> bool {
+        self.explicit_session_flag && !self.has_ambient_agent_env && self.stdin_tty
+    }
+}
+
 /// The raw inputs to [`resolve`]. Empty strings count as unset.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContextInputs {
@@ -108,23 +164,67 @@ fn set(v: Option<&String>) -> Option<&str> {
 ///   `user`, `--on-behalf-of` without a session, or both trust flags.
 /// - `BROT402` for `--as-human` without a TTY on stdin.
 pub fn resolve(inputs: &ContextInputs) -> Result<Caller, BrotError> {
-    let session = if let Some(v) = set(inputs.flag.as_ref()) {
-        Some(SessionRef::parse(v)?)
+    resolve_detailed(inputs).map(|r| r.caller)
+}
+
+/// Resolve the calling context along with its [`DetectionSource`] and ambient
+/// agent environment metadata (P36 `Scope:` header and `--session` enforcement).
+///
+/// # Errors
+/// Same as [`resolve`].
+pub fn resolve_detailed(inputs: &ContextInputs) -> Result<ResolvedContext, BrotError> {
+    let harness_vars: [(&'static str, Harness, &Option<String>); 8] = [
+        (
+            "CLAUDE_CODE_SESSION_ID",
+            Harness::ClaudeCode,
+            &inputs.claude_code_session_id,
+        ),
+        ("CODEX_THREAD_ID", Harness::Codex, &inputs.codex_thread_id),
+        ("MUSE_SESSION_ID", Harness::Muse, &inputs.muse_session_id),
+        (
+            "OPENCODE_SESSION_ID",
+            Harness::OpenCode,
+            &inputs.opencode_session_id,
+        ),
+        (
+            "ANTIGRAVITY_CONVERSATION_ID",
+            Harness::Antigravity,
+            &inputs.antigravity_conversation_id,
+        ),
+        ("BORG1_SESSION_ID", Harness::Borg1, &inputs.borg1_session_id),
+        ("PI_SESSION_ID", Harness::Pi, &inputs.pi_session_id),
+        (
+            "DSH_SESSION_ID",
+            Harness::DeepSeekHarness,
+            &inputs.dsh_session_id,
+        ),
+    ];
+    let has_ambient_agent_env = set(inputs.brot_session.as_ref()).is_some()
+        || harness_vars
+            .iter()
+            .any(|(_, _, v)| set(v.as_ref()).is_some());
+    let explicit_session_flag = set(inputs.flag.as_ref()).is_some();
+
+    let (session, session_via) = if let Some(v) = set(inputs.flag.as_ref()) {
+        (
+            Some(SessionRef::parse(v)?),
+            Some(DetectionSource::SessionFlag),
+        )
     } else if let Some(v) = set(inputs.brot_session.as_ref()) {
-        Some(SessionRef::parse(v)?)
-    } else {
-        [
-            (Harness::ClaudeCode, &inputs.claude_code_session_id),
-            (Harness::Codex, &inputs.codex_thread_id),
-            (Harness::Muse, &inputs.muse_session_id),
-            (Harness::OpenCode, &inputs.opencode_session_id),
-            (Harness::Antigravity, &inputs.antigravity_conversation_id),
-            (Harness::Borg1, &inputs.borg1_session_id),
-            (Harness::Pi, &inputs.pi_session_id),
-            (Harness::DeepSeekHarness, &inputs.dsh_session_id),
-        ]
+        (
+            Some(SessionRef::parse(v)?),
+            Some(DetectionSource::EnvVar("BROT_SESSION")),
+        )
+    } else if let Some((var_name, h, id)) = harness_vars
         .into_iter()
-        .find_map(|(h, v)| set(v.as_ref()).map(|id| SessionRef::Harness(h, id.to_owned())))
+        .find_map(|(name, h, v)| set(v.as_ref()).map(|id| (name, h, id)))
+    {
+        (
+            Some(SessionRef::Harness(h, id.to_owned())),
+            Some(DetectionSource::EnvVar(var_name)),
+        )
+    } else {
+        (None, None)
     };
 
     if inputs.as_human && inputs.on_behalf_of.is_some() {
@@ -140,9 +240,15 @@ pub fn resolve(inputs: &ContextInputs) -> Result<Caller, BrotError> {
                 "--as-human is accepted only with a terminal on stdin",
             ));
         }
-        return Ok(Caller {
-            session: None,
-            source: Source::Human,
+        return Ok(ResolvedContext {
+            caller: Caller {
+                session: None,
+                source: Source::Human,
+            },
+            via: DetectionSource::AsHumanFlag,
+            explicit_session_flag: false,
+            has_ambient_agent_env,
+            stdin_tty: inputs.stdin_tty,
         });
     }
     if let Some(who) = &inputs.on_behalf_of {
@@ -159,17 +265,32 @@ pub fn resolve(inputs: &ContextInputs) -> Result<Caller, BrotError> {
             )
             .with_hint("set --session or BROT_SESSION"));
         }
-        return Ok(Caller {
-            session,
-            source: Source::AgentRequested,
+        return Ok(ResolvedContext {
+            caller: Caller {
+                session,
+                source: Source::AgentRequested,
+            },
+            via: session_via.unwrap_or(DetectionSource::SessionFlag),
+            explicit_session_flag,
+            has_ambient_agent_env,
+            stdin_tty: inputs.stdin_tty,
         });
     }
-    let source = match (&session, inputs.stdin_tty) {
-        (Some(_), _) => Source::Agent,
-        (None, true) => Source::Human,
-        (None, false) => Source::Unattributed,
+    let (source, via) = match (&session, inputs.stdin_tty) {
+        (Some(_), _) => (
+            Source::Agent,
+            session_via.unwrap_or(DetectionSource::SessionFlag),
+        ),
+        (None, true) => (Source::Human, DetectionSource::Tty),
+        (None, false) => (Source::Unattributed, DetectionSource::Unattributed),
     };
-    Ok(Caller { session, source })
+    Ok(ResolvedContext {
+        caller: Caller { session, source },
+        via,
+        explicit_session_flag,
+        has_ambient_agent_env,
+        stdin_tty: inputs.stdin_tty,
+    })
 }
 
 #[cfg(test)]
@@ -393,5 +514,61 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_detailed_tracks_detection_source_and_human_tty_session_target() {
+        // Human at a TTY passing `--session ses_4` without agent env targets that session.
+        let human_flag = resolve_detailed(&ContextInputs {
+            flag: s("ses_4"),
+            stdin_tty: true,
+            ..ContextInputs::default()
+        })
+        .unwrap();
+        assert_eq!(human_flag.via, DetectionSource::SessionFlag);
+        assert!(human_flag.explicit_session_flag);
+        assert!(!human_flag.has_ambient_agent_env);
+        assert!(human_flag.is_human_tty_session_target());
+
+        // Agent (ambient CLAUDE_CODE_SESSION_ID) passing `--session ses_4` is NOT a human TTY target.
+        let agent_flag = resolve_detailed(&ContextInputs {
+            flag: s("ses_4"),
+            claude_code_session_id: s("own"),
+            stdin_tty: true,
+            ..ContextInputs::default()
+        })
+        .unwrap();
+        assert_eq!(agent_flag.via, DetectionSource::SessionFlag);
+        assert!(agent_flag.explicit_session_flag);
+        assert!(agent_flag.has_ambient_agent_env);
+        assert!(!agent_flag.is_human_tty_session_target());
+
+        // Ambient env var alone reports the exact env var name.
+        let env_agent = resolve_detailed(&ContextInputs {
+            claude_code_session_id: s("abc"),
+            stdin_tty: false,
+            ..ContextInputs::default()
+        })
+        .unwrap();
+        assert_eq!(
+            env_agent.via,
+            DetectionSource::EnvVar("CLAUDE_CODE_SESSION_ID")
+        );
+        assert!(!env_agent.explicit_session_flag);
+        assert!(env_agent.has_ambient_agent_env);
+
+        // Plain human TTY without session flags.
+        let human_tty = resolve_detailed(&ContextInputs {
+            stdin_tty: true,
+            ..ContextInputs::default()
+        })
+        .unwrap();
+        assert_eq!(human_tty.via, DetectionSource::Tty);
+        assert_eq!(human_tty.caller.source, Source::Human);
+
+        // Unattributed non-TTY without session.
+        let unattr = resolve_detailed(&ContextInputs::default()).unwrap();
+        assert_eq!(unattr.via, DetectionSource::Unattributed);
+        assert_eq!(unattr.caller.source, Source::Unattributed);
     }
 }

@@ -4,6 +4,7 @@
 //! boundary (signals, exit status, crash sink) lives in the facade's `main`.
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+mod check;
 mod clean;
 mod cloud;
 pub mod commands;
@@ -15,6 +16,7 @@ mod reconcile;
 pub mod render;
 mod rule;
 mod skill;
+mod status_sweep;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -29,7 +31,8 @@ use bitrot_sanitation_core::store::Store;
 use bitrot_sanitation_core::types::TypeRegistry;
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 use clap::error::{ContextKind, ContextValue};
-use clap::{ArgAction, Args, CommandFactory, Parser, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, ValueEnum};
 use serde::Serialize;
 
 use crate::commands::{Call, Command};
@@ -49,6 +52,8 @@ pub const CAPABILITIES: &[&str] = &[
     "ignored-nested-repositories",
     "cli-skill-guide",
     "skill-setup",
+    "status-sweep",
+    "check-registry",
 ];
 
 /// Build facts compiled into the binary by the facade's `build.rs`.
@@ -428,8 +433,8 @@ where
     T: Into<OsString> + Clone,
 {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    let cli = match Cli::try_parse_from(&args) {
-        Ok(cli) => cli,
+    let matches = match Cli::command().try_get_matches_from(&args) {
+        Ok(m) => m,
         Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => {
             return write!(out, "{}", e.render()).map_err(CliError::Stdout);
         }
@@ -458,6 +463,16 @@ where
             });
         }
     };
+    let session_from_cli = matches.value_source("session") == Some(ValueSource::CommandLine);
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(e) => {
+            return Err(CliError::Failure {
+                error: usage_error(&e, &help_path(&Cli::command(), &args)),
+                format: prescan_format(&args),
+            });
+        }
+    };
 
     (rt.init_logging)(cli.global.log_level());
     let format = cli.global.format();
@@ -471,9 +486,13 @@ where
     };
     let fail = |error| CliError::Failure { error, format };
     let g = &cli.global;
-    let caller = context::resolve(&ContextInputs {
-        flag: g.session.clone(),
-        brot_session: rt.env.brot_session.clone(),
+    let resolved_ctx = context::resolve_detailed(&ContextInputs {
+        flag: session_from_cli.then(|| g.session.clone()).flatten(),
+        brot_session: rt
+            .env
+            .brot_session
+            .clone()
+            .or_else(|| (!session_from_cli).then(|| g.session.clone()).flatten()),
         claude_code_session_id: rt.env.claude_code_session_id.clone(),
         codex_thread_id: rt.env.codex_thread_id.clone(),
         muse_session_id: rt.env.muse_session_id.clone(),
@@ -487,6 +506,11 @@ where
         on_behalf_of: g.on_behalf_of.clone(),
     })
     .map_err(fail)?;
+    let caller = resolved_ctx.caller.clone();
+    if let Command::Check(c) = &command {
+        let rendered = check::run(c).map_err(fail)?;
+        return finish(&rendered, format, out);
+    }
     let explicit = g.config.as_deref().or(rt.env.brot_config.as_deref());
     if let Command::Skill(s) = &command {
         let rendered = skill::run(s, rt, &caller, explicit, g.no_input).map_err(fail)?;
@@ -552,11 +576,38 @@ where
     }
     let needs_clean = matches!(
         &command,
-        Command::Object(commands::ObjectCmd::Clean(_) | commands::ObjectCmd::Restore { .. })
+        Command::Status(_)
+            | Command::Sweep(_)
+            | Command::Object(commands::ObjectCmd::Clean(_) | commands::ObjectCmd::Restore { .. })
             | Command::Quarantine(_)
     );
     if let (true, Some(e)) = (needs_clean, rt.clean_error) {
         return Err(fail(e.clone()));
+    }
+    if let Command::Status(a) = &command {
+        // Strictly read-only: never creates/migrates DB and never spawns background workers.
+        let rendered = status_sweep::run_status(a, rt, &resolved_ctx, &config).map_err(fail)?;
+        return finish(&rendered, format, out);
+    }
+    if let Command::Sweep(a) = &command {
+        let (rendered, store) =
+            status_sweep::run_sweep(a, rt, &resolved_ctx, &config, g.no_input).map_err(fail)?;
+        finish(&rendered, format, out)?;
+        if let Some(store) = store {
+            maybe_auto_purge(
+                store.as_ref(),
+                rt,
+                &config,
+                explicit,
+                bitrot_sanitation_core::service::AutoPurgeEvalOptions {
+                    allow_background: true,
+                    allow_notify: true,
+                    quiet: g.quiet,
+                    stderr_tty: rt.env.stderr_tty,
+                },
+            );
+        }
+        return Ok(());
     }
     if let Command::Reconcile(a) = &command {
         // Parse flags and open read-only for `--dry-run` before touching storage
@@ -794,8 +845,9 @@ fn finish(
             error,
             format,
             exit: status,
-            emit_stderr: format == OutputFormat::Name
-                && matches!(result, render::Rendered::SkillMutation(_)),
+            emit_stderr: matches!(result, render::Rendered::StatusSweep(_))
+                || (format == OutputFormat::Name
+                    && matches!(result, render::Rendered::SkillMutation(_))),
         }),
         None => Ok(()),
     }
@@ -1096,7 +1148,7 @@ mod tests {
         version: "0.1.0",
         commit: "abc1234",
         built: "2026-11-13T00:00:00Z",
-        schema_version: 13,
+        schema_version: 15,
         capabilities: CAPABILITIES,
     };
 
@@ -1124,7 +1176,7 @@ mod tests {
         let (_, json) = run_str(&["brot", "--version", "-o", "json"]);
         assert_eq!(
             json,
-            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":13,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\",\"ignored-nested-repositories\",\"cli-skill-guide\",\"skill-setup\"]}\n"
+            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":15,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\",\"ignored-nested-repositories\",\"cli-skill-guide\",\"skill-setup\",\"status-sweep\",\"check-registry\"]}\n"
         );
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         insta::assert_json_snapshot!("version_json", value);

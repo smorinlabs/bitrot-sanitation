@@ -15,8 +15,8 @@ use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, CloseMetadata,
     CloseVerification, ConditionKind, Harness, Liveness, NewBlocker, NewObject, NoteRow, ObjectId,
-    ObjectRow, RegistrationId, SessionId, SessionRow, Source, StartSource, Status, StatusUpdate,
-    format_ts, trust_of,
+    ObjectProvenance, ObjectRow, RegistrationId, SessionId, SessionRow, Source, StartSource,
+    Status, StatusUpdate, ValidationReason, format_ts, trust_of,
 };
 use crate::ports::{Clock, Ports};
 use crate::status::{StatusFacts, derive_status};
@@ -41,6 +41,7 @@ mod quarantine;
 pub mod reconcile;
 mod recover;
 mod scope;
+pub mod status_sweep;
 
 pub use clean::{CleanReport, CleanRequest, Restored};
 pub use clean_fresh::{Fresh, FreshDeps};
@@ -72,6 +73,11 @@ pub use recover::Recovered;
 pub use scope::{
     CleanupState, Hint, IMPORTED_LABEL, RECHECK_LABEL, UNATTRIBUTED_LABEL, VALIDATION_LABEL,
     ValidationItem,
+};
+pub use status_sweep::{
+    DecidingCheck, PlannedAction, ScopeDiagnostic, StatusBucket, StatusRequest, StatusSweepItem,
+    StatusSweepReport, StatusSweepSummary, SweepRequest, SweepVerdict, enforce_sweep_auth,
+    preflight_missing_db,
 };
 
 /// Facts about this machine and binary, recorded on every action
@@ -211,6 +217,9 @@ pub struct ObjectSummary {
     pub orphaned: bool,
     /// Needs-validation flag.
     pub needs_validation: bool,
+    /// Explicit reason when `needs_validation` is set (Q1 / P36); absent when false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validation_reason: Option<ValidationReason>,
     /// Highest registration trust (FR-OBJ-5a), of the registrations made
     /// on this machine: one that came in with `db import` is no evidence
     /// (P09-T09), so an object every registration of which was imported
@@ -544,6 +553,7 @@ fn summary_with(
         .iter()
         .filter(|b| b.state == BlockerState::Open)
         .count();
+    let validation_reason = scope::effective_validation_reason(r, o, import)?;
     Ok(ObjectSummary {
         id: o.id,
         type_key: o.type_key.clone(),
@@ -554,6 +564,7 @@ fn summary_with(
         status_checked_at: o.status_checked_at.clone(),
         orphaned: o.orphaned,
         needs_validation: o.needs_validation,
+        validation_reason,
         trust: trust_of(local),
         imported_by,
         registrations: regs.len(),
@@ -661,6 +672,102 @@ struct Prepared<'r> {
     blockers: Vec<NewBlocker>,
     /// The path did not exist when it was registered.
     missing_on_disk: bool,
+    /// Branch tip or worktree HEAD SHA recorded at capture/registration (P36).
+    creation_sha: Option<String>,
+    /// Canonical absolute common git dir containing this object, if any (P36).
+    repo_common_dir: Option<String>,
+    /// Whether this registration came from a creation-proving hook rule (P36).
+    creation_proving: bool,
+}
+
+/// Extract `<owner>/<repo>` from a canonical GitHub pull request URL.
+pub(crate) fn github_pr_slug(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("http://github.com/"))?;
+    let mut parts = rest.split('/');
+    let owner = parts.next().filter(|s| !s.is_empty())?;
+    let repo = parts.next().filter(|s| !s.is_empty())?;
+    let kind = parts.next()?;
+    if kind != "pull" {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+/// Gather `creation_sha` and `repo_common_dir` outside any DB transaction (P36).
+pub(crate) fn gather_provenance_hints(
+    loc: &Locator,
+    raw_cwd: Option<&Path>,
+    ports: &Ports<'_>,
+    probe_path_repo: bool,
+) -> (Option<String>, Option<String>) {
+    let repo_common_dir = if let Some(repo) = loc.fields.get("repo") {
+        Some(repo.clone())
+    } else if loc.type_key == "pr" {
+        loc.fields
+            .get("url")
+            .and_then(|u| github_pr_slug(u))
+            .and_then(|pr_slug| {
+                let cwd = raw_cwd?;
+                let common = ports.git.common_dir(cwd).ok()?;
+                let real_common = ports.fs.realpath(&common).unwrap_or(common);
+                let origin_url = ports.git.remote_url(&real_common, "origin").ok()?;
+                let origin_slug = crate::clean::git::branch::parse_github_slug(&origin_url)?;
+                origin_slug
+                    .eq_ignore_ascii_case(&pr_slug)
+                    .then(|| real_common.to_str().map(str::to_owned))
+                    .flatten()
+            })
+    } else if probe_path_repo && matches!(loc.type_key, "file" | "directory") {
+        loc.fields.get("path").and_then(|p| {
+            let path = Path::new(p);
+            let probe = if loc.type_key == "directory" {
+                path
+            } else {
+                path.parent().unwrap_or(path)
+            };
+            let common = ports.git.common_dir(probe).ok()?;
+            let real_common = ports.fs.realpath(&common).unwrap_or(common);
+            real_common.to_str().map(str::to_owned)
+        })
+    } else {
+        None
+    };
+
+    let creation_sha = match loc.type_key {
+        "branch" => {
+            let repo = loc.fields.get("repo").map(Path::new);
+            let full_ref = loc.fields.get("ref").map(String::as_str);
+            match (repo, full_ref, loc.fields.get("remote")) {
+                (Some(repo), Some(full_ref), None) => {
+                    ports.git.rev_parse(repo, full_ref).ok().flatten()
+                }
+                (Some(repo), Some(full_ref), Some(remote)) => {
+                    let name = full_ref.strip_prefix("refs/heads/").unwrap_or(full_ref);
+                    let tracking = format!("refs/remotes/{remote}/{name}");
+                    ports.git.rev_parse(repo, &tracking).ok().flatten()
+                }
+                _ => None,
+            }
+        }
+        "worktree" => {
+            let wt = loc.fields.get("path").map(Path::new);
+            let repo = loc.fields.get("repo").map(Path::new);
+            match (wt, repo) {
+                (Some(wt), Some(repo)) => ports
+                    .git
+                    .symbolic_ref(wt, "HEAD")
+                    .ok()
+                    .flatten()
+                    .and_then(|branch_ref| ports.git.rev_parse(repo, &branch_ref).ok().flatten()),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+
+    (creation_sha, repo_common_dir)
 }
 
 /// The acting session, resolved inside a write transaction.
@@ -894,6 +1001,8 @@ impl Services<'_> {
         let t = self.types.get(&req.type_key)?;
         let loc = t.canonicalize(&req.raw, &self.ports)?;
         let on_disk = crate::clean::deny::check_registration_type(&loc, &self.ports)?;
+        let (creation_sha, repo_common_dir) =
+            gather_provenance_hints(&loc, req.raw.cwd.as_deref(), &self.ports, true);
         Ok(Prepared {
             missing_on_disk: on_disk == crate::clean::deny::OnDisk::Missing,
             loc,
@@ -904,6 +1013,9 @@ impl Services<'_> {
                 .iter()
                 .map(|b| self.new_blocker(b, req.raw.cwd.as_deref()))
                 .collect::<Result<Vec<_>, _>>()?,
+            creation_sha,
+            repo_common_dir,
+            creation_proving: false,
         })
     }
 
@@ -1075,7 +1187,11 @@ impl Services<'_> {
             });
         }
 
-        let (id, created, nv, revive) = match existing {
+        let low_trust_reason = match actor.source {
+            Source::Hook => ValidationReason::HookCapture,
+            _ => ValidationReason::Unattributed,
+        };
+        let (id, created, nv, revive, provenance) = match existing {
             Some(o) => {
                 let revive = matches!(o.status, Status::Cleaned | Status::Gone);
                 let nv = if explicit {
@@ -1083,7 +1199,48 @@ impl Services<'_> {
                 } else {
                     revive || o.needs_validation
                 };
-                (o.id, false, nv, revive)
+                // Resolve effective prior provenance BEFORE updating so legacy
+                // `validation_reason = NULL` or imported rows cannot silently
+                // downgrade into `hook-capture` on a later low-trust touch (Q1).
+                let import = tx.newest_action(Action::Import)?;
+                let prior_reason = scope::effective_validation_reason(tx, &o, import.as_ref())?;
+                let was_imported = prior_reason == Some(ValidationReason::Imported);
+                let validation_reason = if !nv {
+                    None
+                } else if revive {
+                    Some(ValidationReason::Revived)
+                } else {
+                    prior_reason.or(Some(low_trust_reason))
+                };
+                let creation_sha = if revive {
+                    req.creation_sha.clone()
+                } else {
+                    o.provenance
+                        .creation_sha
+                        .clone()
+                        .or_else(|| req.creation_sha.clone())
+                };
+                let repo_common_dir = req
+                    .repo_common_dir
+                    .clone()
+                    .or_else(|| o.provenance.repo_common_dir.clone());
+                let creation_proving = if revive || was_imported {
+                    req.creation_proving
+                } else {
+                    o.provenance.creation_proving || req.creation_proving
+                };
+                (
+                    o.id,
+                    false,
+                    nv,
+                    revive,
+                    ObjectProvenance {
+                        validation_reason,
+                        creation_sha,
+                        repo_common_dir,
+                        creation_proving,
+                    },
+                )
             }
             None => {
                 let id = tx.insert_object(&NewObject {
@@ -1096,9 +1253,21 @@ impl Services<'_> {
                     status_reason: "registered".to_owned(),
                     now: now.clone(),
                 })?;
-                (id, true, !explicit, false)
+                (
+                    id,
+                    true,
+                    !explicit,
+                    false,
+                    ObjectProvenance {
+                        validation_reason: (!explicit).then_some(low_trust_reason),
+                        creation_sha: req.creation_sha.clone(),
+                        repo_common_dir: req.repo_common_dir.clone(),
+                        creation_proving: req.creation_proving,
+                    },
+                )
             }
         };
+        tx.set_provenance(id, &provenance)?;
         let reg = tx.insert_registration(id, actor.session_id(), actor.source, req.origin, &now)?;
         self.log(
             tx,
@@ -1603,6 +1772,16 @@ impl Services<'_> {
             // A revival by an unattributed caller needs validation, as any
             // write by such a caller does (design §5; P09 review m4).
             let flag = (revived && caller.source == Source::Unattributed).then_some(true);
+            if flag == Some(true) {
+                let cur = require_object(tx, id)?;
+                tx.set_provenance(
+                    id,
+                    &ObjectProvenance {
+                        validation_reason: Some(ValidationReason::Revived),
+                        ..cur.provenance
+                    },
+                )?;
+            }
             Ok(MarkCleaned {
                 object: Self::refresh(tx, id, requested, flag, confirms, &now)?,
                 verified,

@@ -3007,6 +3007,7 @@ fn p24_guard_message_sanitizes_control_and_bidi_chars_and_bounds_length() {
             close: bitrot_sanitation_core::model::CloseMetadata::NONE,
             revision: 0,
             lifetime: 0,
+            provenance: bitrot_sanitation_core::model::ObjectProvenance::NONE,
         });
     }
     let found = GuardMatch {

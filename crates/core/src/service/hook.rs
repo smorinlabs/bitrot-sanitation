@@ -150,8 +150,9 @@ pub enum HookFacts {
     },
     /// A tool use: the creation candidates to register and/or close targets to record.
     Tool {
-        /// The accepted creation candidates, in command order.
-        accepted: Vec<Accepted>,
+        /// The accepted creation candidates, in command order, paired with
+        /// gathered `(creation_sha, repo_common_dir, creation_proving)` metadata.
+        accepted: Vec<(Accepted, Option<String>, Option<String>, bool)>,
         /// How many candidates the registration type check dropped (a
         /// directory written as a file, design §9.4): only those are lost;
         /// the others are recorded.
@@ -677,8 +678,88 @@ impl HookHandler<'_> {
                         ))
                     })
                     .collect();
+                // Gather creation_sha, repo_common_dir, and creation_proving outside
+                // the DB transaction. For `git worktree add -b`, the paired C102
+                // branch candidate proves ONLY the worktree at its matching canonical
+                // path created a new branch and shares its commit SHA without a
+                // second git spawn (strictly keyed by `(repo, canonical_wt_path)` so
+                // compound commands cannot taint a non-creation-proving `C101` worktree).
+                let canon_path = |p: &Path| {
+                    self.svc
+                        .ports
+                        .fs
+                        .realpath(p)
+                        .unwrap_or_else(|_| crate::clean::deny::normalize(p))
+                };
+                let c102_by_repo_wt: std::collections::BTreeSet<(String, std::path::PathBuf)> =
+                    accepted
+                        .iter()
+                        .filter(|a| a.candidate.rule == Rule::GitWorktreeAddBranch)
+                        .filter_map(|a| {
+                            let repo = a.locator.fields.get("repo")?.clone();
+                            let raw_wt = a.candidate.raw.repo.as_deref()?;
+                            Some((repo, canon_path(raw_wt)))
+                        })
+                        .collect();
+                let mut c102_branch_shas: std::collections::BTreeMap<
+                    (String, std::path::PathBuf),
+                    String,
+                > = std::collections::BTreeMap::new();
+                // Pre-gather `creation_sha` for paired C102 branches so C101
+                // worktrees (which appear earlier in `accepted`) can borrow ONLY
+                // their exact paired C102 branch SHA without an extra spawn.
+                let mut hints_by_idx: Vec<(Option<String>, Option<String>)> =
+                    Vec::with_capacity(accepted.len());
+                for a in &accepted {
+                    let h = super::gather_provenance_hints(
+                        &a.locator,
+                        a.candidate.raw.cwd.as_deref().or(event.cwd.as_deref()),
+                        &self.svc.ports,
+                        false,
+                    );
+                    if a.candidate.rule == Rule::GitWorktreeAddBranch
+                        && let (Some(repo), Some(raw_wt), Some(sha)) = (
+                            a.locator.fields.get("repo"),
+                            a.candidate.raw.repo.as_deref(),
+                            h.0.as_ref(),
+                        )
+                    {
+                        c102_branch_shas.insert((repo.clone(), canon_path(raw_wt)), sha.clone());
+                    }
+                    hints_by_idx.push(h);
+                }
+                let mut enriched = Vec::with_capacity(accepted.len());
+                for (a, (mut creation_sha, repo_common_dir)) in
+                    accepted.into_iter().zip(hints_by_idx)
+                {
+                    let wt_key = (a.locator.type_key == "worktree")
+                        .then(|| {
+                            let repo = a.locator.fields.get("repo")?.clone();
+                            let wt_path = a.locator.fields.get("path").map(Path::new)?;
+                            Some((repo, canon_path(wt_path)))
+                        })
+                        .flatten();
+                    let creation_proving = match a.candidate.rule {
+                        Rule::GitWorktreeAddBranch
+                        | Rule::GitBranch
+                        | Rule::GitCheckoutB
+                        | Rule::GitSwitchC
+                        | Rule::HarnessWorktree => true,
+                        Rule::GitWorktreeAdd => {
+                            wt_key.as_ref().is_some_and(|k| c102_by_repo_wt.contains(k))
+                        }
+                        _ => false,
+                    };
+                    if creation_sha.is_none()
+                        && let Some(key) = wt_key.as_ref()
+                        && let Some(sha) = c102_branch_shas.get(key)
+                    {
+                        creation_sha = Some(sha.clone());
+                    }
+                    enriched.push((a, creation_sha, repo_common_dir, creation_proving));
+                }
                 HookFacts::Tool {
-                    accepted,
+                    accepted: enriched,
                     contradicted,
                     closes,
                 }
@@ -1073,7 +1154,7 @@ impl HookHandler<'_> {
             source: Source::Hook,
         };
         let mut busy = 0;
-        for a in accepted {
+        for (a, creation_sha, repo_common_dir, creation_proving) in accepted {
             let origin = a.candidate.origin(self.event_name);
             let prepared = Prepared {
                 loc: a.locator.clone(),
@@ -1081,6 +1162,9 @@ impl HookHandler<'_> {
                 note: None,
                 blockers: Vec::new(),
                 missing_on_disk: false,
+                creation_sha: creation_sha.clone(),
+                repo_common_dir: repo_common_dir.clone(),
+                creation_proving: *creation_proving,
             };
             match self.svc.record_registration(tx, who, &prepared, now) {
                 Ok(_) => {}

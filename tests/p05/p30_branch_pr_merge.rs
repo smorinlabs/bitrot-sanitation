@@ -141,7 +141,8 @@ fn p30_ts04_squash_merged_exact_sha_passes_dry_run_and_cleans_with_note() {
         "url": "https://github.com/o/r/pull/42",
         "state": "MERGED",
         "headRefOid": tip,
-        "mergedAt": "2026-12-17T10:00:00Z"
+        "mergedAt": "2026-12-17T10:00:00Z",
+        "isCrossRepository": false
     }])
     .to_string();
 
@@ -179,9 +180,9 @@ fn p30_ts04_squash_merged_exact_sha_passes_dry_run_and_cleans_with_note() {
             "--state",
             "all",
             "--json",
-            "number,url,state,headRefOid,mergedAt",
+            "number,url,state,headRefOid,mergedAt,isCrossRepository,headRepositoryOwner",
             "--limit",
-            "10",
+            "101",
         ]
     );
 
@@ -250,7 +251,8 @@ fn p30_ts04_local_ancestor_of_merged_pr_head_passes() {
         "url": "https://github.com/o/r/pull/77",
         "state": "MERGED",
         "headRefOid": second,
-        "mergedAt": "2026-12-17T10:00:00Z"
+        "mergedAt": "2026-12-17T10:00:00Z",
+        "isCrossRepository": false
     }])
     .to_string();
 
@@ -290,7 +292,8 @@ fn p30_ts04_post_merge_extra_commit_refuses_naming_both_shas_and_pr_url() {
         "url": pr_url,
         "state": "MERGED",
         "headRefOid": merged_sha,
-        "mergedAt": "2026-12-17T10:00:00Z"
+        "mergedAt": "2026-12-17T10:00:00Z",
+        "isCrossRepository": false
     }])
     .to_string();
 
@@ -330,13 +333,14 @@ fn p30_ts04_open_and_closed_unmerged_prs_still_refuse() {
         &["--repo", repo.path.to_str().unwrap()],
     );
 
-    for state in ["OPEN", "CLOSED"] {
+    for (state, expected) in [("OPEN", "BROT504:pr-open"), ("CLOSED", "BROT504:unmerged")] {
         let pr_json = json!([{
             "number": 99,
             "url": "https://github.com/o/r/pull/99",
             "state": state,
             "headRefOid": tip,
-            "mergedAt": null
+            "mergedAt": null,
+            "isCrossRepository": false
         }])
         .to_string();
         let (out, _) = run_with_gh_stub(
@@ -345,7 +349,7 @@ fn p30_ts04_open_and_closed_unmerged_prs_still_refuse() {
             &[("STUB_GH_PR_LIST", &pr_json)],
             None,
         );
-        out.assert_code(5, "BROT504:unmerged");
+        out.assert_code(5, expected);
     }
 }
 
@@ -464,7 +468,8 @@ fn p30_ts04_check_pr_merge_never_and_local_merged_make_zero_gh_calls() {
         "url": "https://github.com/o/r/pull/42",
         "state": "MERGED",
         "headRefOid": tip,
-        "mergedAt": "2026-12-17T10:00:00Z"
+        "mergedAt": "2026-12-17T10:00:00Z",
+        "isCrossRepository": false
     }])
     .to_string();
 

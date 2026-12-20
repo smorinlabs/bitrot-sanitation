@@ -702,9 +702,9 @@ fn p30_ts02_gh_prs_for_branch_args_parsing_and_failures() {
     let sha3 = "c".repeat(40);
     let payload = format!(
         r#"[
-            {{"number":42,"url":"https://github.com/o/r/pull/42","state":"MERGED","headRefOid":"{sha1}","mergedAt":"2026-12-17T10:00:00Z"}},
-            {{"number":41,"url":"https://github.com/o/r/pull/41","state":"CLOSED","headRefOid":"{sha2}","mergedAt":null}},
-            {{"number":43,"url":"https://github.com/o/r/pull/43","state":"OPEN","headRefOid":"{sha3}","mergedAt":null}}
+            {{"number":42,"url":"https://github.com/o/r/pull/42","state":"MERGED","headRefOid":"{sha1}","mergedAt":"2026-12-17T10:00:00Z","isCrossRepository":false}},
+            {{"number":41,"url":"https://github.com/o/r/pull/41","state":"CLOSED","headRefOid":"{sha2}","mergedAt":null,"isCrossRepository":false}},
+            {{"number":43,"url":"https://github.com/o/r/pull/43","state":"OPEN","headRefOid":"{sha3}","mergedAt":null,"isCrossRepository":false}}
         ]"#
     );
     let (gh, log) = gh_stub("gh-branch-prs", &[("STUB_GH_PR_LIST", &payload)]);
@@ -720,6 +720,8 @@ fn p30_ts02_gh_prs_for_branch_args_parsing_and_failures() {
                 state: PrState::Merged,
                 head_ref_oid: sha1,
                 merged_at: Some("2026-12-17T10:00:00Z".to_owned()),
+                is_cross_repository: Some(false),
+                head_repo_owner: None,
             },
             BranchPrInfo {
                 number: 41,
@@ -727,6 +729,8 @@ fn p30_ts02_gh_prs_for_branch_args_parsing_and_failures() {
                 state: PrState::Closed,
                 head_ref_oid: sha2,
                 merged_at: None,
+                is_cross_repository: Some(false),
+                head_repo_owner: None,
             },
             BranchPrInfo {
                 number: 43,
@@ -734,6 +738,8 @@ fn p30_ts02_gh_prs_for_branch_args_parsing_and_failures() {
                 state: PrState::Open,
                 head_ref_oid: sha3,
                 merged_at: None,
+                is_cross_repository: Some(false),
+                head_repo_owner: None,
             },
         ]
     );
@@ -752,9 +758,9 @@ fn p30_ts02_gh_prs_for_branch_args_parsing_and_failures() {
             "--state",
             "all",
             "--json",
-            "number,url,state,headRefOid,mergedAt",
+            "number,url,state,headRefOid,mergedAt,isCrossRepository,headRepositoryOwner",
             "--limit",
-            "10",
+            "101",
         ]
     );
 
@@ -783,9 +789,9 @@ fn p30_ts02_gh_prs_for_branch_args_parsing_and_failures() {
             "--state",
             "all",
             "--json",
-            "number,url,state,headRefOid,mergedAt",
+            "number,url,state,headRefOid,mergedAt,isCrossRepository,headRepositoryOwner",
             "--limit",
-            "10",
+            "101",
         ]
     );
 

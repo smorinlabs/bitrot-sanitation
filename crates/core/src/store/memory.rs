@@ -16,9 +16,9 @@ use crate::model::{
     Action, ActionId, ActionRow, BackupRefId, BackupRefRow, BackupRefState, BlockerId, BlockerKind,
     BlockerRow, BlockerState, CLAIM_PRIOR_STATUSES, ClaimRow, CloseMetadata, Harness, HookEventRow,
     Liveness, NewBackupRef, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands,
-    ObjectId, ObjectLinkRow, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow,
-    QuarantineState, QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd, SessionId,
-    SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
+    ObjectId, ObjectLinkRow, ObjectProvenance, ObjectRow, QuarantineItemId, QuarantineMarker,
+    QuarantineRow, QuarantineState, QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd,
+    SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -591,6 +591,7 @@ impl StoreTx for State {
             close: CloseMetadata::NONE,
             revision: 0,
             lifetime: i64::from(o.status.ends_lifetime()),
+            provenance: ObjectProvenance::NONE,
         });
         Ok(id)
     }
@@ -615,6 +616,9 @@ impl StoreTx for State {
         o.status = u.status;
         o.status_reason.clone_from(&u.reason);
         o.needs_validation = u.needs_validation;
+        if !u.needs_validation {
+            o.provenance.validation_reason = None;
+        }
         o.status_checked_at.clone_from(&u.checked_at);
         o.updated_at.clone_from(&u.now);
         o.revision = next_revision;
@@ -633,6 +637,21 @@ impl StoreTx for State {
             .checked_add(1)
             .ok_or_else(|| constraint("revision overflow"))?;
         o.close = close.clone();
+        o.revision = next_revision;
+        Ok(())
+    }
+
+    fn set_provenance(&mut self, id: ObjectId, provenance: &ObjectProvenance) -> StoreResult<()> {
+        let o = self
+            .objects
+            .iter_mut()
+            .find(|o| o.id == id)
+            .ok_or_else(|| constraint(format!("no object {id}")))?;
+        let next_revision = o
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| constraint("revision overflow"))?;
+        o.provenance = provenance.clone();
         o.revision = next_revision;
         Ok(())
     }

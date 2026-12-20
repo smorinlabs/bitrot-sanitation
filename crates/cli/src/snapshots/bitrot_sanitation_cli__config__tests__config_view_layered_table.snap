@@ -4,6 +4,9 @@ expression: table
 ---
 clean.policy = confirm-each  (project: /Users/s/c/repo/.brot/brot_config.toml)
 clean.check-pr-merge = auto  (default)
+sweep.remote-branches = auto  (default)
+sweep.ignored-allowlist = ["target/","node_modules/",".venv/","__pycache__/",".build/",".DS_Store"]  (default)
+sweep.protected-branches = ["main","master","develop","dev","staging","stage","prod","production","release/*","hotfix/*","trunk","gh-pages"]  (default)
 delete.mode = quarantine  (user: /Users/s/.config/brot/brot_config.toml)
 delete.quarantine-retention = 14d  (default)
 delete.quarantine-max-size = 10GiB  (default)

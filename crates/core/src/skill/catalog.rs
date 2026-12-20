@@ -109,9 +109,12 @@ pub const TOPICS: &[TopicSpec] = &[
     TopicSpec {
         slug: "cleanup",
         title: "Cleanup, policy, auto-close, reconcile, refusals, and restore",
-        summary: "Dry-run plans, [clean] policy, [close] auto-close, brot reconcile, delete modes, refusals (BROT502-BROT505), restore, adopt, and purge",
-        when_to_read: "Planning or running brot object clean, applying [clean] policy, reconciling auto-closes, handling refusals, restoring, adopting orphans, or purging",
+        summary: "Front-door brot status/sweep/check, dry-run plans, [clean] policy, [close] auto-close, brot reconcile, delete modes, refusals (BROT502-BROT505), restore, adopt, and purge",
+        when_to_read: "Running brot status or brot sweep, inspecting brot check list, planning or running brot object clean, applying [clean] policy, reconciling auto-closes, handling refusals, restoring, adopting orphans, or purging",
         keywords: &[
+            "status",
+            "sweep",
+            "check",
             "clean",
             "policy",
             "close",

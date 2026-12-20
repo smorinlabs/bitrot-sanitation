@@ -414,24 +414,32 @@ struct CleanHookSnapshot {
     action_id: Option<i64>,
     close_ts: String,
     prior_needs_validation: Option<bool>,
+    prior_validation_reason: Option<crate::model::ValidationReason>,
 }
 
 fn latest_clean_hook(r: &dyn StoreRead, row: &ObjectRow) -> Result<CleanHookSnapshot, BrotError> {
     let actions = r.actions(Some(row.id))?;
     if let Some(a) = actions.iter().rev().find(|a| a.action == Action::CleanHook) {
-        let prior_needs_validation = serde_json::from_str::<serde_json::Value>(&a.detail)
-            .ok()
+        let parsed = serde_json::from_str::<serde_json::Value>(&a.detail).ok();
+        let prior_needs_validation = parsed
+            .as_ref()
             .and_then(|v| v.get("prior_needs_validation")?.as_bool());
+        let prior_validation_reason = parsed
+            .as_ref()
+            .and_then(|v| v.get("prior_validation_reason")?.as_str())
+            .and_then(|s| s.parse::<crate::model::ValidationReason>().ok());
         return Ok(CleanHookSnapshot {
             action_id: a.id.map(|i| i.0),
             close_ts: a.ts.clone(),
             prior_needs_validation,
+            prior_validation_reason,
         });
     }
     Ok(CleanHookSnapshot {
         action_id: None,
         close_ts: row.updated_at.clone(),
         prior_needs_validation: None,
+        prior_validation_reason: None,
     })
 }
 
@@ -632,6 +640,7 @@ enum VerifyDecision {
         row: Box<ObjectRow>,
         observed_clean_action_id: Option<i64>,
         prior_needs_validation: Option<bool>,
+        prior_validation_reason: Option<crate::model::ValidationReason>,
         reason: String,
     },
     Skipped,
@@ -892,6 +901,7 @@ impl Services<'_> {
                 }
                 let observed_clean_action_id = snap.and_then(|s| s.action_id);
                 let prior_needs_validation = snap.and_then(|s| s.prior_needs_validation);
+                let prior_validation_reason = snap.and_then(|s| s.prior_validation_reason);
                 match probe {
                     ProbeOutcome::Absent(reason) => {
                         if backoff.contains_key(&row.id.0) || needs_net {
@@ -930,6 +940,7 @@ impl Services<'_> {
                             row: Box::new(row.clone()),
                             observed_clean_action_id,
                             prior_needs_validation,
+                            prior_validation_reason,
                             reason,
                         });
                     }
@@ -1287,6 +1298,7 @@ impl Services<'_> {
                             row,
                             observed_clean_action_id,
                             prior_needs_validation,
+                            prior_validation_reason,
                             reason,
                         } => {
                             let Some(cur) = tx.object(row.id)? else {
@@ -1350,6 +1362,12 @@ impl Services<'_> {
                                     now: now.clone(),
                                 },
                             )?;
+                            if needs_validation {
+                                let mut prov = cur.provenance.clone();
+                                prov.validation_reason = prior_validation_reason
+                                    .or(Some(crate::model::ValidationReason::Revived));
+                                tx.set_provenance(cur.id, &prov)?;
+                            }
                             tx.set_close_metadata(cur.id, &CloseMetadata::NONE)?;
                             self.log(
                                 tx,
@@ -2882,6 +2900,7 @@ mod tests {
             close: CloseMetadata::NONE,
             revision: 0,
             lifetime: 0,
+            provenance: crate::model::ObjectProvenance::NONE,
         };
         let noop_forge = crate::fakes::FakeForge::default();
         match probe_network(&rb_row, &noop_forge, Some(&git_run)) {

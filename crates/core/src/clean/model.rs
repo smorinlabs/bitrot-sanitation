@@ -210,6 +210,45 @@ impl Refusal {
     }
 }
 
+/// Machine-verified end-of-life proof collected by a type check (`P36` Q1/Q2).
+///
+/// Shared between `brot status`, `brot sweep`, and `brot object clean` (Stage 3
+/// and Step 10b) so every surface agrees on whether a Git artifact or PR has
+/// positive proof beyond mere ancestry.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum EndOfLifeProof {
+    /// Same-repository merged GitHub PR (`exact_sha_match`: `headRefOid == tip_sha`).
+    MergedPr {
+        /// GitHub PR number.
+        number: u64,
+        /// Canonical PR URL.
+        url: String,
+        /// `headRefOid` from GitHub.
+        head_ref_oid: String,
+        /// Live local or remote tip commit SHA.
+        tip_sha: String,
+        /// Whether `head_ref_oid` equals `tip_sha` exactly (required for hook auto-eligibility).
+        exact_sha_match: bool,
+    },
+    /// Local commit tip is an ancestor of `base` (`git merge-base --is-ancestor`).
+    /// For hook auto-eligibility and `brot sweep`, callers additionally verify
+    /// `creation_sha.is_some_and(|c| c != tip_sha)` and zero open GitHub PRs.
+    LocalAncestor {
+        /// Base branch ref (e.g. `refs/heads/main` or `refs/remotes/origin/main`).
+        base: String,
+        /// Live tip commit SHA.
+        tip_sha: String,
+    },
+    /// Remote branch is already absent on the remote (zero-deletion reconciliation).
+    RemoteAbsent,
+    /// Pull request is already in a terminal state (`MERGED` or `CLOSED`).
+    PrTerminal {
+        /// Terminal state string (`merged` or `closed`).
+        state: String,
+    },
+}
+
 /// The result of `ObjectType::check` (design §6.1; stage 4, step 10b).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TypeCheck {
@@ -220,6 +259,13 @@ pub struct TypeCheck {
     /// Informational notes from the type check to surface on the plan
     /// (e.g., `merged via PR #42 (https://github.com/o/r/pull/42)`, P30).
     pub notes: Vec<String>,
+    /// Positive end-of-life proof when established by the check (`P36`).
+    pub proof: Option<EndOfLifeProof>,
+    /// Reason a forge check could not complete (offline, auth, tool error,
+    /// truncation, or rate limit) so callers fail closed as `unknown` (`P36`).
+    pub forge_unknown: Option<String>,
+    /// Whether the forge failure was a GitHub rate-limit response (`P36`).
+    pub rate_limited: bool,
 }
 
 impl TypeCheck {

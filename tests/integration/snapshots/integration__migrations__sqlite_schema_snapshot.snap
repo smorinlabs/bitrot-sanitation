@@ -42,6 +42,9 @@ CREATE INDEX objects_close_bypass
 CREATE INDEX objects_close_unverified
   ON objects(status, close_verified, updated_at);
 
+-- index objects_repo_common_dir
+CREATE INDEX objects_repo_common_dir ON objects(repo_common_dir);
+
 -- index objects_status
 CREATE INDEX objects_status ON objects(status);
 
@@ -173,7 +176,9 @@ CREATE TABLE objects (
   CHECK (close_prior_status IN ('active','blocked','ready','cleaning','quarantined','cleaned','gone','keep')), close_bypass INTEGER NOT NULL DEFAULT 0
   CHECK (close_bypass IN (0,1)), revision INTEGER NOT NULL DEFAULT 0
   CHECK (typeof(revision) = 'integer' AND revision >= 0), lifetime INTEGER NOT NULL DEFAULT 0
-  CHECK (typeof(lifetime) = 'integer' AND lifetime >= 0),
+  CHECK (typeof(lifetime) = 'integer' AND lifetime >= 0), validation_reason TEXT
+  CHECK (validation_reason IN ('hook-capture','unattributed','imported','recovered','revived')), creation_sha TEXT, repo_common_dir TEXT, creation_proving INTEGER NOT NULL DEFAULT 0
+  CHECK (creation_proving IN (0,1)),
   UNIQUE (type, locator_key)
 ) STRICT;
 

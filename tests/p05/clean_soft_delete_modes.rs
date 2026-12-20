@@ -632,6 +632,18 @@ mod slow {
         git(&wt, &["add", "committed.txt"]);
         git(&wt, &["commit", "-q", "-m", "feat commit"]);
         git(&wt, &["push", "-q", "-u", "origin", "feat-archive"]);
+        git(
+            &f.repo,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "merge feat-archive",
+                "feat-archive",
+            ],
+        );
+        git(&f.repo, &["push", "-q", "origin", "main"]);
         let head = git(&wt, &["rev-parse", "HEAD"]);
 
         // Create dirty state: staged edit + staged new file + unstaged edit +

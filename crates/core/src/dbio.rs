@@ -1285,6 +1285,10 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
                 "close_bypass",
                 "revision",
                 "lifetime",
+                "validation_reason",
+                "creation_sha",
+                "repo_common_dir",
+                "creation_proving",
             ],
         )?;
         let id = req_int("objects", row, "id")?;
@@ -1322,6 +1326,23 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
         if int_or("objects", row, "lifetime", 0)? < 0 {
             return Err(bad("objects.lifetime must be >= 0".to_owned()));
         }
+        if let Some(vr) = opt_str("objects", row, "validation_reason")? {
+            check_enum(
+                "objects",
+                "validation_reason",
+                vr,
+                &[
+                    "hook-capture",
+                    "unattributed",
+                    "imported",
+                    "recovered",
+                    "revived",
+                ],
+            )?;
+        }
+        opt_str("objects", row, "creation_sha")?;
+        opt_str("objects", row, "repo_common_dir")?;
+        bool_or_zero("objects", row, "creation_proving")?;
     }
 
     // registrations
@@ -2018,6 +2039,9 @@ pub fn rekey_v14_tables(tables: &mut Tables) -> Result<RekeyV14Report, BrotError
                     "needs_validation".to_owned(),
                     Value::from(i64::from(merged.needs_validation)),
                 );
+                if !merged.needs_validation && row.contains_key("validation_reason") {
+                    row.insert("validation_reason".to_owned(), Value::Null);
+                }
                 row.insert(
                     "status_checked_at".to_owned(),
                     Value::String(merged.status_checked_at.clone()),

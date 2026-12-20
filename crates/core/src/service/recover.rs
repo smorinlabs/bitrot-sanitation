@@ -734,6 +734,9 @@ impl Services<'_> {
                         true,
                         &now,
                     )?;
+                    let mut prov = tx.object(id)?.map(|o| o.provenance).unwrap_or_default();
+                    prov.validation_reason = Some(crate::model::ValidationReason::Recovered);
+                    tx.set_provenance(id, &prov)?;
                 }
             }
             self.fixed(tx, actor, id, a, g.row.as_ref(), &now)
@@ -815,6 +818,15 @@ impl Services<'_> {
                 claims.iter().map(|c| c.object_id).collect()
             };
             for m in members {
+                if let Some(cur) = tx.object(m)? {
+                    tx.set_provenance(
+                        m,
+                        &crate::model::ObjectProvenance {
+                            validation_reason: Some(crate::model::ValidationReason::Recovered),
+                            ..cur.provenance
+                        },
+                    )?;
+                }
                 Self::refresh(
                     tx,
                     m,
@@ -1024,6 +1036,9 @@ impl Services<'_> {
             for (m, present) in &found {
                 if *present {
                     Self::refresh(tx, *m, Some((Status::Active, &why)), Some(true), true, &now)?;
+                    let mut prov = tx.object(*m)?.map(|o| o.provenance).unwrap_or_default();
+                    prov.validation_reason = Some(crate::model::ValidationReason::Recovered);
+                    tx.set_provenance(*m, &prov)?;
                 } else {
                     Self::refresh(tx, *m, Some((Status::Gone, &why)), None, true, &now)?;
                 }

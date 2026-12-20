@@ -183,6 +183,19 @@ impl Repo {
         write(&wt, &format!("{name}.txt"), "work\n");
         commit_all(&wt, name);
         git(&wt, &["push", "-q", "-u", "origin", name]);
+        // P36 Q2 (Pushed != Done): a cleanable worktree fixture is merged into `main`.
+        git(
+            &self.main,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                &format!("merge {name}"),
+                name,
+            ],
+        );
+        git(&self.main, &["push", "-q", "origin", "main"]);
         wt
     }
 
@@ -226,6 +239,12 @@ impl Repo {
         );
         commit_all(wt, "add sub");
         git(wt, &["push", "-q"]);
+        let sha = git(wt, &["rev-parse", "HEAD"]);
+        git(
+            &self.main,
+            &["merge", "-q", "--no-ff", "-m", "merge sub", &sha],
+        );
+        git(&self.main, &["push", "-q", "origin", "main"]);
         wt.join("sub")
     }
 

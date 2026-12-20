@@ -1,5 +1,45 @@
 # Cleanup, policy, auto-close, reconcile, refusals, and restore
 
+## Front door: `brot status`, `brot sweep`, and `brot check list`
+
+Start with `brot status` and `brot sweep` before dropping down to per-object
+`brot object clean`:
+
+```sh
+brot status
+brot status --details
+brot status --explain <obj>
+brot sweep --dry-run
+brot sweep
+brot check list
+brot check view K101
+```
+
+- **`brot status`** is 100% read-only (never creates or migrates the DB, never
+  writes Git indexes, skips cloud `--check-command`). Exits `0` on missing DB
+  (`NOT REGISTERED (0 evaluated)`) or findings, and `5` on a behind-schema DB
+  (`DB BEHIND`; run `brot doctor --fix`).
+- **`brot sweep`** acts only on low-risk reversible items and zero-deletion
+  reconciliations within caller authority. It **never** accepts `--force`,
+  `--override`, or `--force-agent`. `[clean] policy` governs consent only and
+  never widens the safety ceiling.
+  - Scope: agents sweep only their own session, verified continuations, and
+    *ended* subagents (never live subagents, `inferred`-only `/clear` links,
+    `forked_from` parents, or others' orphans; `--session` is view-only for
+    agents and `sweep` refuses `BROT402`). Humans at a TTY default to the
+    current Git repository and sweep all no-live-owner items (`--all` prompts).
+  - Flags: `--dry-run`, `--offline` (zero network), `--local-only` (reads PRs,
+    skips remote-branch deletion), `--fetch` (single non-interactive
+    `git fetch --no-prune`, `refs/remotes/*` only), `--fail-fast`, `-y`/`--yes`.
+  - Exit codes: `0` clean / leftovers / execution-time `raced`; `1` mid-execution
+    error; `2` usage/config/consent (`BROT205`); `3` missing explicit scope;
+    `4` unattributed or agent `--session` (`BROT402`); `5` behind-schema DB.
+- **`brot check list` / `brot check view <id>`** inspect the fixed, read-only,
+  non-configurable safety-check registry (`K101`–`K405`), showing all four
+  states (`pass`, `block`, `unknown`, `skip`) and each check's `RefusalKey`.
+  Drop down to `brot object clean` only for targeted cleans or explicit
+  user-approved overrides.
+
 ## Inspect policy and guard config
 
 ```sh

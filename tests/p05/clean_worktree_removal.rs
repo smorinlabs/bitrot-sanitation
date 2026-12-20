@@ -1024,6 +1024,11 @@ mod slow {
         write(&wt, "t.txt", "t\n");
         commit_all(&wt, "topic");
         git(&wt, &["push", "-q", "-u", "origin", "topic"]);
+        git(
+            &work,
+            &["merge", "-q", "--no-ff", "-m", "merge topic", "topic"],
+        );
+        git(&work, &["push", "-q", "origin", "main"]);
         (root.join("store.git"), work, wt)
     }
 

@@ -134,6 +134,32 @@ impl Services<'_> {
         // Rekey and merge legacy PR locators BEFORE computing dropped check
         // commands so merged loser IDs are excluded and malformed rows fail early.
         let rekey = crate::dbio::rekey_v14_tables(&mut tables)?;
+        // P36 Q1: imported rows never carry source-machine `creation_proving`
+        // or `hook-capture` auto-eligibility into the target machine; any
+        // imported row with `needs_validation != 0` is explicitly marked
+        // `imported` so subsequent low-trust touches cannot bypass Q1 gating.
+        if let Some(objects) = tables.get_mut("objects") {
+            for row in objects.iter_mut() {
+                if row.contains_key("creation_proving") {
+                    row.insert(
+                        "creation_proving".to_owned(),
+                        serde_json::Value::from(0_i64),
+                    );
+                }
+                let nv = row
+                    .get("needs_validation")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+                if nv != 0 && row.contains_key("validation_reason") {
+                    row.insert(
+                        "validation_reason".to_owned(),
+                        serde_json::Value::String(
+                            crate::model::ValidationReason::Imported.as_str().to_owned(),
+                        ),
+                    );
+                }
+            }
+        }
         let dropped = drop_check_commands(&mut tables);
         let dropped_ids: Vec<ObjectId> = dropped.iter().map(|(id, _)| *id).collect();
         let rows: BTreeMap<String, usize> = tables
