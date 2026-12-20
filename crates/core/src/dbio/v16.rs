@@ -434,46 +434,43 @@ fn parse_detail(detail: &str) -> Option<Value> {
     serde_json::from_str::<Value>(detail).ok()
 }
 
-fn action_targets_assume_lost(a: &V16ActionInput, obj_id: i64) -> bool {
+fn assume_lost_member_ids(a: &V16ActionInput) -> Vec<i64> {
     if a.action != "doctor-fix" {
-        return false;
+        return Vec::new();
     }
     let Some(v) = parse_detail(&a.detail) else {
-        return false;
+        return Vec::new();
     };
     if v.get("assume_lost").and_then(Value::as_bool) != Some(true) {
-        return false;
+        return Vec::new();
     }
-    if a.object_id == Some(obj_id) {
-        return true;
+    let mut ids = Vec::new();
+    if let Some(oid) = a.object_id {
+        ids.push(oid);
     }
-    v.get("members")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter().any(|item| {
-                item.as_i64() == Some(obj_id)
-                    || item
-                        .as_str()
-                        .and_then(|s| s.parse::<ObjectId>().ok())
-                        .is_some_and(|oid| oid.0 == obj_id)
-            })
-        })
+    if let Some(arr) = v.get("members").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(n) = item.as_i64() {
+                ids.push(n);
+            } else if let Some(oid) = item.as_str().and_then(|s| s.parse::<ObjectId>().ok()) {
+                ids.push(oid.0);
+            }
+        }
+    }
+    ids
 }
 
-fn action_matches_object_for_gone_history(a: &V16ActionInput, obj_id: i64) -> bool {
-    if a.object_id == Some(obj_id) {
-        return matches!(
-            a.action.as_str(),
-            "doctor-fix"
-                | "reconcile"
-                | "register"
-                | "restore"
-                | "clean"
-                | "clean-hook"
-                | "clean-manual"
-        );
-    }
-    action_targets_assume_lost(a, obj_id)
+fn is_gone_history_action(action: &str) -> bool {
+    matches!(
+        action,
+        "doctor-fix"
+            | "reconcile"
+            | "register"
+            | "restore"
+            | "clean"
+            | "clean-hook"
+            | "clean-manual"
+    )
 }
 
 fn backup_generation_base(ref_name: &str) -> &str {
@@ -578,6 +575,9 @@ pub fn plan_v16_backfill(input: &V16Input) -> Result<V16MigrationPlan, BrotError
     }
 
     let mut actions_by_obj: HashMap<i64, Vec<&V16ActionInput>> = HashMap::new();
+    // Pre-index the newest gone-history action per object in one O(actions) pass:
+    // maps `object_id -> (action_id, is_assume_lost)` so Priority 10 is O(1).
+    let mut latest_gone_action_by_obj: HashMap<i64, (i64, bool)> = HashMap::new();
     let mut newest_import_id: Option<i64> = None;
     let mut blocker_add_action_id: HashMap<i64, i64> = HashMap::new();
     let mut link_add_actions: HashMap<(i64, i64), i64> = HashMap::new();
@@ -587,6 +587,26 @@ pub fn plan_v16_backfill(input: &V16Input) -> Result<V16MigrationPlan, BrotError
         }
         if let Some(oid) = a.object_id {
             actions_by_obj.entry(oid).or_default().push(a);
+            if is_gone_history_action(&a.action) {
+                latest_gone_action_by_obj
+                    .entry(oid)
+                    .and_modify(|cur| {
+                        if a.id >= cur.0 {
+                            *cur = (a.id, false);
+                        }
+                    })
+                    .or_insert((a.id, false));
+            }
+        }
+        for oid in assume_lost_member_ids(a) {
+            latest_gone_action_by_obj
+                .entry(oid)
+                .and_modify(|cur| {
+                    if a.id >= cur.0 {
+                        *cur = (a.id, true);
+                    }
+                })
+                .or_insert((a.id, true));
         }
         if a.action == "blocker-add"
             && let Some(v) = parse_detail(&a.detail)
@@ -785,12 +805,10 @@ pub fn plan_v16_backfill(input: &V16Input) -> Result<V16MigrationPlan, BrotError
                 ledger_state: LedgerState::Disposed,
             }
         } else if obj.status == "gone" {
-            let latest_gone_action = input
-                .action_log
-                .iter()
-                .rev()
-                .find(|a| action_matches_object_for_gone_history(a, obj.id));
-            if latest_gone_action.is_some_and(|a| action_targets_assume_lost(a, obj.id)) {
+            let is_assume_lost = latest_gone_action_by_obj
+                .get(&obj.id)
+                .is_some_and(|&(_, assumed)| assumed);
+            if is_assume_lost {
                 // Priority 10
                 ObjectPlanes {
                     intent: Intent::Ephemeral,
@@ -1124,11 +1142,17 @@ pub fn plan_v16_backfill(input: &V16Input) -> Result<V16MigrationPlan, BrotError
             });
         }
 
-        // Move post-hold notes on `old_id`.
+        // Move post-hold notes on `old_id` created at/after the first post-hold
+        // registration action (ADR-0001 §2.4 Step 3a.2).
         if let Some(obj_notes) = notes_by_obj.get(&obj.id) {
+            let first_post_hold_reg_id = post_hold_reg_actions
+                .iter()
+                .map(|a| a.id)
+                .min()
+                .unwrap_or(hold_clean.id);
             let post_hold_note_action_count = obj_actions
                 .iter()
-                .filter(|a| a.id > hold_clean.id && a.action == "note")
+                .filter(|a| a.id >= first_post_hold_reg_id && a.action == "note")
                 .count();
             let tail_start = obj_notes.len().saturating_sub(post_hold_note_action_count);
             for (idx, n) in obj_notes.iter().enumerate() {
@@ -1436,153 +1460,183 @@ pub fn backfill_v16_tables(
     brot_version: &str,
     now: &str,
 ) -> Result<BackfillV16Report, BrotError> {
+    let bad = |table: &str, idx: usize, col: &str| {
+        BrotError::new(
+            ErrorCode::Usage,
+            format!(
+                "the import file's rows do not fit the schema: {table}[{idx}].{col} missing or wrong type"
+            ),
+        )
+    };
+    let req_i = |table: &str, idx: usize, r: &Row, col: &str| -> Result<i64, BrotError> {
+        int_col(r, col).ok_or_else(|| bad(table, idx, col))
+    };
+    let req_s = |table: &str, idx: usize, r: &Row, col: &str| -> Result<String, BrotError> {
+        str_col(r, col)
+            .map(str::to_owned)
+            .ok_or_else(|| bad(table, idx, col))
+    };
+
     let mut objects: Vec<V16ObjectInput> = rows_slice(tables, "objects")
         .iter()
-        .filter_map(|r| {
-            Some(V16ObjectInput {
-                id: int_col(r, "id")?,
-                type_key: str_col(r, "type")?.to_owned(),
+        .enumerate()
+        .map(|(idx, r)| {
+            Ok(V16ObjectInput {
+                id: req_i("objects", idx, r, "id")?,
+                type_key: req_s("objects", idx, r, "type")?,
                 subtype: str_col(r, "subtype").map(str::to_owned),
-                locator_key: str_col(r, "locator_key")?.to_owned(),
-                locator_json: str_col(r, "locator_json")?.to_owned(),
-                status: str_col(r, "status")?.to_owned(),
+                locator_key: req_s("objects", idx, r, "locator_key")?,
+                locator_json: req_s("objects", idx, r, "locator_json")?,
+                status: req_s("objects", idx, r, "status")?,
                 needs_validation: int_col(r, "needs_validation").unwrap_or(0) != 0,
                 validation_reason: str_col(r, "validation_reason")
                     .and_then(|s| s.parse::<ValidationReason>().ok()),
-                status_checked_at: str_col(r, "status_checked_at")?.to_owned(),
-                status_reason: str_col(r, "status_reason")?.to_owned(),
-                created_at: str_col(r, "created_at")?.to_owned(),
-                updated_at: str_col(r, "updated_at")?.to_owned(),
+                status_checked_at: req_s("objects", idx, r, "status_checked_at")?,
+                status_reason: req_s("objects", idx, r, "status_reason")?,
+                created_at: req_s("objects", idx, r, "created_at")?,
+                updated_at: req_s("objects", idx, r, "updated_at")?,
                 close_verified: str_col(r, "close_verified").map(str::to_owned),
                 close_prior_status: str_col(r, "close_prior_status").map(str::to_owned),
                 repo_common_dir: str_col(r, "repo_common_dir").map(str::to_owned),
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, BrotError>>()?;
     objects.sort_by_key(|o| o.id);
 
     let sessions: Vec<V16SessionInput> = rows_slice(tables, "sessions")
         .iter()
-        .filter_map(|r| {
-            Some(V16SessionInput {
-                id: int_col(r, "id")?,
-                harness: str_col(r, "harness")?.to_owned(),
+        .enumerate()
+        .map(|(idx, r)| {
+            Ok(V16SessionInput {
+                id: req_i("sessions", idx, r, "id")?,
+                harness: req_s("sessions", idx, r, "harness")?,
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, BrotError>>()?;
 
     let mut registrations: Vec<V16RegistrationInput> = rows_slice(tables, "registrations")
         .iter()
-        .filter_map(|r| {
-            Some(V16RegistrationInput {
-                id: int_col(r, "id")?,
-                object_id: int_col(r, "object_id")?,
+        .enumerate()
+        .map(|(idx, r)| {
+            let source_raw = req_s("registrations", idx, r, "source")?;
+            let source = source_raw
+                .parse::<Source>()
+                .map_err(|_| bad("registrations", idx, "source"))?;
+            Ok(V16RegistrationInput {
+                id: req_i("registrations", idx, r, "id")?,
+                object_id: req_i("registrations", idx, r, "object_id")?,
                 session_id: int_col(r, "session_id"),
-                source: str_col(r, "source")?.parse::<Source>().ok()?,
-                created_at: str_col(r, "created_at")?.to_owned(),
+                source,
+                created_at: req_s("registrations", idx, r, "created_at")?,
                 last_seen_at: str_col(r, "last_seen_at").map(str::to_owned),
                 lifetime: int_col(r, "lifetime").unwrap_or(0),
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, BrotError>>()?;
     registrations.sort_by_key(|r| r.id);
 
     let notes: Vec<V16NoteInput> = rows_slice(tables, "notes")
         .iter()
         .enumerate()
-        .filter_map(|(idx, r)| {
-            Some(V16NoteInput {
-                key: i64::try_from(idx).ok()?,
-                object_id: int_col(r, "object_id")?,
-                created_at: str_col(r, "created_at")?.to_owned(),
+        .map(|(idx, r)| {
+            Ok(V16NoteInput {
+                key: i64::try_from(idx).map_err(|_| bad("notes", idx, "index"))?,
+                object_id: req_i("notes", idx, r, "object_id")?,
+                created_at: req_s("notes", idx, r, "created_at")?,
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, BrotError>>()?;
 
     let mut blockers: Vec<V16BlockerInput> = rows_slice(tables, "blockers")
         .iter()
-        .filter_map(|r| {
-            Some(V16BlockerInput {
-                id: int_col(r, "id")?,
-                object_id: int_col(r, "object_id")?,
+        .enumerate()
+        .map(|(idx, r)| {
+            Ok(V16BlockerInput {
+                id: req_i("blockers", idx, r, "id")?,
+                object_id: req_i("blockers", idx, r, "object_id")?,
                 condition: str_col(r, "condition").map(str::to_owned),
                 reference: str_col(r, "reference").map(str::to_owned),
                 state: str_col(r, "state").unwrap_or("open").to_owned(),
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, BrotError>>()?;
     blockers.sort_by_key(|b| b.id);
 
     let object_links: Vec<V16ObjectLinkInput> = rows_slice(tables, "object_links")
         .iter()
-        .filter_map(|r| {
-            Some(V16ObjectLinkInput {
-                src: int_col(r, "src")?,
-                dst: int_col(r, "dst")?,
-                kind: str_col(r, "kind")?.to_owned(),
-                created_at: str_col(r, "created_at")?.to_owned(),
+        .enumerate()
+        .map(|(idx, r)| {
+            Ok(V16ObjectLinkInput {
+                src: req_i("object_links", idx, r, "src")?,
+                dst: req_i("object_links", idx, r, "dst")?,
+                kind: req_s("object_links", idx, r, "kind")?,
+                created_at: req_s("object_links", idx, r, "created_at")?,
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, BrotError>>()?;
 
     let claims: Vec<V16ClaimInput> = rows_slice(tables, "clean_claims")
         .iter()
-        .filter_map(|r| {
-            Some(V16ClaimInput {
-                object_id: int_col(r, "object_id")?,
-                prior_status: str_col(r, "prior_status")?.to_owned(),
-                prior_reason: str_col(r, "prior_reason")?.to_owned(),
+        .enumerate()
+        .map(|(idx, r)| {
+            Ok(V16ClaimInput {
+                object_id: req_i("clean_claims", idx, r, "object_id")?,
+                prior_status: req_s("clean_claims", idx, r, "prior_status")?,
+                prior_reason: req_s("clean_claims", idx, r, "prior_reason")?,
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, BrotError>>()?;
 
     let quarantine_items: Vec<V16QuarantineInput> = rows_slice(tables, "quarantine_items")
         .iter()
-        .filter_map(|r| {
-            Some(V16QuarantineInput {
-                id: int_col(r, "id")?,
-                object_id: int_col(r, "object_id")?,
-                state: str_col(r, "state")?.to_owned(),
+        .enumerate()
+        .map(|(idx, r)| {
+            Ok(V16QuarantineInput {
+                id: req_i("quarantine_items", idx, r, "id")?,
+                object_id: req_i("quarantine_items", idx, r, "object_id")?,
+                state: req_s("quarantine_items", idx, r, "state")?,
                 restore_started_at: str_col(r, "restore_started_at").map(str::to_owned),
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, BrotError>>()?;
 
     let mut backup_refs: Vec<V16BackupRefInput> = rows_slice(tables, "backup_refs")
         .iter()
-        .filter_map(|r| {
-            Some(V16BackupRefInput {
-                id: int_col(r, "id")?,
-                object_id: int_col(r, "object_id")?,
+        .enumerate()
+        .map(|(idx, r)| {
+            Ok(V16BackupRefInput {
+                id: req_i("backup_refs", idx, r, "id")?,
+                object_id: req_i("backup_refs", idx, r, "object_id")?,
                 quarantine_item_id: int_col(r, "quarantine_item_id"),
-                repo_common_dir: str_col(r, "repo_common_dir")?.to_owned(),
-                ref_name: str_col(r, "ref_name")?.to_owned(),
-                created_at: str_col(r, "created_at")?.to_owned(),
+                repo_common_dir: req_s("backup_refs", idx, r, "repo_common_dir")?,
+                ref_name: req_s("backup_refs", idx, r, "ref_name")?,
+                created_at: req_s("backup_refs", idx, r, "created_at")?,
                 state: str_col(r, "state").unwrap_or("held").to_owned(),
                 restore_started_at: str_col(r, "restore_started_at").map(str::to_owned),
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, BrotError>>()?;
     backup_refs.sort_by_key(|b| b.id);
 
     let mut action_log: Vec<V16ActionInput> = rows_slice(tables, "action_log")
         .iter()
-        .filter_map(|r| {
-            Some(V16ActionInput {
-                id: int_col(r, "id")?,
-                ts: str_col(r, "ts")?.to_owned(),
-                action: str_col(r, "action")?.to_owned(),
+        .enumerate()
+        .map(|(idx, r)| {
+            Ok(V16ActionInput {
+                id: req_i("action_log", idx, r, "id")?,
+                ts: req_s("action_log", idx, r, "ts")?,
+                action: req_s("action_log", idx, r, "action")?,
                 object_id: int_col(r, "object_id"),
                 session_id: int_col(r, "session_id"),
                 harness: str_col(r, "harness").map(str::to_owned),
-                trust: str_col(r, "trust")?.to_owned(),
-                hostname: str_col(r, "hostname")?.to_owned(),
-                machine_id: str_col(r, "machine_id")?.to_owned(),
-                os_user: str_col(r, "os_user")?.to_owned(),
+                trust: req_s("action_log", idx, r, "trust")?,
+                hostname: req_s("action_log", idx, r, "hostname")?,
+                machine_id: req_s("action_log", idx, r, "machine_id")?,
+                os_user: req_s("action_log", idx, r, "os_user")?,
                 detail: str_col(r, "detail").unwrap_or("{}").to_owned(),
             })
         })
-        .collect();
+        .collect::<Result<Vec<_>, BrotError>>()?;
     action_log.sort_by_key(|a| a.id);
 
     let input = V16Input {
@@ -2064,6 +2118,7 @@ pub fn validate_v16_semantic_integrity(tables: &Tables) -> Result<(), BrotError>
     // Cross-table integrity: quarantine_items.
     let mut q_by_id: HashMap<i64, (i64, String)> = HashMap::new();
     let mut live_q_objs: HashSet<i64> = HashSet::new();
+    let mut pending_q_objs: HashSet<i64> = HashSet::new();
     let mut held_q_objs: HashSet<i64> = HashSet::new();
     let mut restoring_evidence_objs: HashSet<i64> = HashSet::new();
     for row in rows_slice(tables, "quarantine_items") {
@@ -2085,6 +2140,7 @@ pub fn validate_v16_semantic_integrity(tables: &Tables) -> Result<(), BrotError>
         }
         match state {
             "pending" => {
+                pending_q_objs.insert(oid);
                 if info.planes.ledger_state != LedgerState::Claiming {
                     return Err(bad(format!(
                         "quarantine_items {qid}: pending row on object {oid} requires ledger_state = 'claiming' (got '{}')",
@@ -2100,9 +2156,16 @@ pub fn validate_v16_semantic_integrity(tables: &Tables) -> Result<(), BrotError>
                 }
                 held_q_objs.insert(oid);
                 if str_col(row, "restore_started_at").is_some() {
-                    if info.planes.ledger_state != LedgerState::Restoring {
+                    // Transitional L1A allowance: permit `Quarantined` while
+                    // non-worktree restore stamps `restore_started_at` prior to
+                    // `L1B-LIFECYCLE` shipping Phase R1 atomic `restoring`
+                    // reservation (tracked via carry-forward to `L1B-LIFECYCLE`).
+                    if !matches!(
+                        info.planes.ledger_state,
+                        LedgerState::Restoring | LedgerState::Quarantined
+                    ) {
                         return Err(bad(format!(
-                            "quarantine_items {qid}: held row with restore_started_at requires ledger_state = 'restoring' (got '{}')",
+                            "quarantine_items {qid}: held row with restore_started_at requires ledger_state 'restoring' or 'quarantined' (got '{}')",
                             info.planes.ledger_state
                         )));
                     }
@@ -2156,10 +2219,17 @@ pub fn validate_v16_semantic_integrity(tables: &Tables) -> Result<(), BrotError>
                 }
             } else if !matches!(
                 info.planes.ledger_state,
-                LedgerState::Disposed | LedgerState::Restoring
+                LedgerState::Disposed
+                    | LedgerState::Restoring
+                    | LedgerState::None
+                    | LedgerState::Claiming
             ) {
+                // Transitional L1A allowance: permit `None`/`Claiming` when a
+                // cleaned branch holding a backup ref is revived prior to
+                // `L1B-LIFECYCLE` shipping ADR-0001 §2.3.2 Case B fresh-ID
+                // allocation (tracked via carry-forward to `L1B-LIFECYCLE`).
                 return Err(bad(format!(
-                    "backup_refs {bid}: unlinked held backup_ref on object {oid} requires ledger_state 'disposed' or 'restoring' (got '{}')",
+                    "backup_refs {bid}: unlinked held backup_ref on object {oid} has invalid ledger_state '{}' (expected disposed, restoring, none, or claiming)",
                     info.planes.ledger_state
                 )));
             }
@@ -2171,9 +2241,12 @@ pub fn validate_v16_semantic_integrity(tables: &Tables) -> Result<(), BrotError>
     for (id, info) in &objects {
         match info.planes.ledger_state {
             LedgerState::Claiming => {
-                if !claimed_objs.contains(id) {
+                // Pre-v4 orphaned `cleaning` rows have no `clean_claims` row and
+                // no `pending` `quarantine_items` row (ADR-0001 §2.1); a `pending`
+                // quarantine row always requires a matching `clean_claims` row.
+                if pending_q_objs.contains(id) && !claimed_objs.contains(id) {
                     return Err(bad(format!(
-                        "objects {id}: ledger_state 'claiming' requires a matching clean_claims row"
+                        "objects {id}: ledger_state 'claiming' with a pending quarantine_items row requires a matching clean_claims row"
                     )));
                 }
             }

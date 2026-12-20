@@ -1924,8 +1924,16 @@ impl Services<'_> {
             .into_iter()
             .map(|(_, source)| source)
             .collect();
+        // ADR-0001 §2.3.4: never reactivate a purged object onto a locator
+        // already owned by another live row (`objects_live_locator`).
+        let locator_occupied = tx
+            .object(row.object_id)?
+            .map(|o| tx.object_by_locator(&o.type_key, &o.locator_key))
+            .transpose()?
+            .flatten()
+            .is_some_and(|live| live.id != row.object_id);
         tx.set_quarantine_state(row.id, QuarantineState::Purged, now)?;
-        if newer.is_empty() {
+        if newer.is_empty() || locator_occupied {
             Self::refresh(
                 tx,
                 row.object_id,

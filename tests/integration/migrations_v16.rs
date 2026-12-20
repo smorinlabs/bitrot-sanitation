@@ -7,16 +7,21 @@
 use std::path::PathBuf;
 
 use bitrot_sanitation::sqlite::SqliteStore;
+use bitrot_sanitation_core::clean::CleanEnv;
 use bitrot_sanitation_core::context::{Caller, SessionRef};
 use bitrot_sanitation_core::dbio::{Dump, REKEY_V14_META_KEY};
-use bitrot_sanitation_core::fakes::{FakeForge, FakeFs, FakeGit, FixedClock};
+use bitrot_sanitation_core::fakes::{
+    FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun, FakeLocks,
+    FakeSignals, FakeTrash, FixedClock, FixedTokens,
+};
+use bitrot_sanitation_core::fs_contract::FsFixture;
 use bitrot_sanitation_core::model::{
     Action, BackupRefState, BlockerState, Intent, LedgerState, ObjectId, ObservedConfidence,
     ObservedState, SessionId, Source, Status, ValidationReason,
 };
-use bitrot_sanitation_core::ports::Ports;
+use bitrot_sanitation_core::ports::{CleanPorts, Ports};
 use bitrot_sanitation_core::service::{
-    Checks, HostFacts, ListQuery, RegisterRequest, Scope, Services,
+    Checks, HostFacts, ListQuery, PurgeRequest, RegisterRequest, Scope, Services,
 };
 use bitrot_sanitation_core::store::{InMemoryStore, Store, read, write};
 use bitrot_sanitation_core::types::RawLocator;
@@ -471,6 +476,62 @@ fn v16_step1_all_twelve_backfill_priorities_and_step4_derived_status_parity() {
             );
         }
     }
+
+    // Export the migrated v16 DB (which includes `obj_4`, a pre-v4 orphaned
+    // `cleaning` row with zero `clean_claims`, AND `obj_1`, a `restoring` row)
+    // and re-import into BOTH fresh SQLite and InMemoryStore (proving
+    // `validate_v16_semantic_integrity` accepts every state Migration 16 creates!).
+    let fs = FakeFs::new();
+    let git = FakeGit::new();
+    let clock = FixedClock::new("2026-12-20T00:00:00.000Z".parse().unwrap());
+    let types = bitrot_sanitation_core::types::builtin_registry();
+    let host = HostFacts {
+        hostname: "h".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.12.0".to_owned(),
+    };
+    let migrated_export = Services {
+        store: &store_mig,
+        types: &types,
+        ports: Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    }
+    .db_export()
+    .unwrap();
+    assert_eq!(migrated_export.schema_version, 16);
+    let rt_sql = SqliteStore::open(&support::fresh_db("v16-step1-rt-sql")).unwrap();
+    import_dump_into(&rt_sql, &migrated_export);
+    let rt_mem = InMemoryStore::new();
+    import_dump_into(&rt_mem, &migrated_export);
+    assert_eq!(
+        read(&rt_sql, |r| r.object(ObjectId(4)))
+            .unwrap()
+            .unwrap()
+            .planes
+            .ledger_state,
+        LedgerState::Claiming
+    );
+    assert_eq!(
+        read(&rt_mem, |r| r.object(ObjectId(4)))
+            .unwrap()
+            .unwrap()
+            .planes
+            .ledger_state,
+        LedgerState::Claiming
+    );
+
+    // SQLite `sessions.harness` CHECK rejects leading/trailing whitespace just
+    // like Rust `HarnessSlug::try_new`.
+    let conn = Connection::open(&db_mig).unwrap();
+    assert!(
+        conn.execute(
+            "INSERT INTO sessions (harness, harness_session_id, started_at) VALUES (' claude-code ', 'ws-bad', '2026-12-20T00:00:00.000Z')",
+            []
+        )
+        .is_err(),
+        "sessions.harness CHECK must reject leading/trailing whitespace"
+    );
 }
 
 /// Step 2 validation provenance recovery on unverified closes + Step 5
@@ -628,18 +689,21 @@ fn v16_step3a_post_hold_quarantine_split_deps_purge_and_scope() {
              INSERT INTO objects (id, type, locator_key, locator_json, status, status_checked_at, status_reason, created_at, updated_at, lifetime)
                VALUES (4, 'file', 'file:/w/foreign-recreated', '{{\"path\":\"/w/foreign-recreated\"}}', 'quarantined', '2026-12-01T02:00:00.000Z', 'quarantined', '2026-12-01T00:00:00.000Z', '2026-12-02T00:00:00.000Z', 1);
 
-             INSERT INTO quarantine_items (id, object_id, original_path, quarantine_path, method, state, created_at, moved_at, verified_at)
-               VALUES (1, 1, '/w/recreated', '/q/1', 'rename', 'held', '2026-12-01T01:00:00.000Z', '2026-12-01T02:00:00.000Z', '2026-12-01T01:30:00.000Z'),
-                      (2, 4, '/w/foreign-recreated', '/q/4', 'rename', 'held', '2026-12-01T01:00:00.000Z', '2026-12-01T02:00:00.000Z', '2026-12-01T01:30:00.000Z');
+             INSERT INTO quarantine_items (id, object_id, original_path, quarantine_path, method, state, created_at, moved_at, attempt_token, area_id, verified_at)
+               VALUES (1, 1, '/w/recreated', '/data/quarantine/{local_mid}/1/1/item/recreated', 'rename', 'held', '2026-12-01T01:00:00.000Z', '2026-12-01T02:00:00.000Z', 'tok-1', 'area-1', '2026-12-01T01:30:00.000Z'),
+                      (2, 4, '/w/foreign-recreated', '/data/quarantine/{local_mid}/4/2/item/foreign', 'rename', 'held', '2026-12-01T01:00:00.000Z', '2026-12-01T02:00:00.000Z', 'tok-4', 'area-1', '2026-12-01T01:30:00.000Z');
 
              INSERT INTO registrations (id, object_id, session_id, source, origin, created_at, lifetime)
                VALUES (1, 1, 1, 'agent', 'argv:pre', '2026-12-01T00:00:00.000Z', 0),
                       (2, 1, 2, 'agent', 'argv:post', '2026-12-02T00:00:00.000Z', 0),
                       (3, 4, 2, 'agent', 'argv:foreign', '2026-12-02T00:00:00.000Z', 0);
 
+             -- Note 1: pre-hold; Note 2: after hold but BEFORE post-hold reg (MUST stay on old_id!);
+             -- Note 3: after post-hold reg (MUST move to new_id!).
              INSERT INTO notes (id, object_id, session_id, body, created_at)
                VALUES (1, 1, 1, 'pre-note', '2026-12-01T00:10:00.000Z'),
-                      (2, 1, 2, 'post-note', '2026-12-02T00:10:00.000Z');
+                      (2, 1, 1, 'between-hold-and-rereg-note', '2026-12-01T02:30:00.000Z'),
+                      (3, 1, 2, 'post-note', '2026-12-02T00:10:00.000Z');
 
              INSERT INTO object_links (src, dst, kind, created_at)
                VALUES (2, 1, 'depends_on', '2026-12-01T00:20:00.000Z'),
@@ -662,6 +726,8 @@ fn v16_step3a_post_hold_quarantine_split_deps_purge_and_scope() {
                  -- Hold watermarks
                  (10, '2026-12-01T02:00:00.000Z', 'clean', 1, 1, 'claude-code', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{}}'),
                  (11, '2026-12-01T02:00:00.000Z', 'clean', 4, 1, 'claude-code', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{}}'),
+                 -- Note written after hold but BEFORE post-hold registration MUST stay on old_id!
+                 (13, '2026-12-01T02:30:00.000Z', 'note', 1, 1, 'claude-code', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{}}'),
                  -- Pre-import post-hold registration on obj 4 (even with local_mid!) BEFORE Action::Import (id=15):
                  -- MUST receive sentinel 'imported-migration-16' and NEVER be promoted to local!
                  (12, '2026-12-01T03:00:00.000Z', 'register', 4, 2, 'codex', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{\"registration\":\"reg_3\"}}'),
@@ -716,10 +782,12 @@ fn v16_step3a_post_hold_quarantine_split_deps_purge_and_scope() {
         assert_eq!(new_regs[0].session_id, Some(SessionId(2)), "{label}");
         assert_eq!(new_regs[0].lifetime, new_live.lifetime, "{label}");
 
-        // Notes split cleanly.
+        // Notes split cleanly: pre-hold AND between-hold-and-rereg notes stay on old_id;
+        // ONLY notes at/after post-hold registration move to new_live!
         let old_notes = read(store, |r| r.notes(ObjectId(1))).unwrap();
-        assert_eq!(old_notes.len(), 1, "{label}");
+        assert_eq!(old_notes.len(), 2, "{label}: {old_notes:?}");
         assert_eq!(old_notes[0].body, "pre-note", "{label}");
+        assert_eq!(old_notes[1].body, "between-hold-and-rereg-note", "{label}");
         let new_notes = read(store, |r| r.notes(new_live.id)).unwrap();
         assert_eq!(new_notes.len(), 1, "{label}");
         assert_eq!(new_notes[0].body, "post-note", "{label}");
@@ -850,29 +918,88 @@ fn v16_step3a_post_hold_quarantine_split_deps_purge_and_scope() {
             "{label}: session 2 must see new_live via synthetic register action: {s2_list:?}"
         );
 
-        // Mandatory regression: purging/disposing old_id satisfies dep_pre ONLY;
-        // dep_post MUST stay blocked on new_live!
-        write(store, |tx| {
-            tx.set_status(
-                ObjectId(1),
-                &bitrot_sanitation_core::model::StatusUpdate {
-                    status: Status::Cleaned,
-                    reason: "purged".to_owned(),
-                    needs_validation: false,
-                    checked_at: "2026-12-20T01:00:00.000Z".to_owned(),
-                    now: "2026-12-20T01:00:00.000Z".to_owned(),
-                    planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
-                        Status::Cleaned,
-                        "2026-12-20T01:00:00.000Z",
-                    ),
-                },
+        // Mandatory regression: REAL `Services::quarantine_purge` on `old_id`
+        // (through `delete_payload` -> `purged_tx` -> `contained::recorded_after_hold`)
+        // MUST cleanly purge `old_id` to `Status::Cleaned` (`LedgerState::Disposed`)
+        // without colliding with `new_live` on `objects_live_locator`, satisfy
+        // `dep_pre`, and keep `dep_post` blocked on `new_live`!
+        let area_root = format!("/data/quarantine/{local_mid}");
+        let attempt_dir = format!("{area_root}/1/1");
+        let item_path = format!("{attempt_dir}/item/recreated");
+        fs.dir("/db")
+            .dir(format!("{attempt_dir}/item"))
+            .write(
+                format!("{area_root}/area.json"),
+                br#"{"format":1,"area_id":"area-1"}"#,
             )
-        })
-        .unwrap();
+            .write(
+                format!("{attempt_dir}/record.json"),
+                br#"{"format":1,"attempt_token":"tok-1"}"#,
+            )
+            .write(&item_path, b"old-payload");
+        let git_run = FakeGitRun::new();
+        let forge_effects = FakeForgeEffects::new();
+        let trash = FakeTrash::new();
+        let locks = FakeLocks::new();
+        let signals = FakeSignals::new();
+        let tokens = FixedTokens::new();
+        let checkpoints = FakeCheckpoints::new();
+        let clean_env = CleanEnv {
+            db_dir: PathBuf::from("/data"),
+            db_file: PathBuf::from("/data/brot.db"),
+            uid: FakeFs::UID,
+            home: PathBuf::from("/home/u"),
+            data_dir: PathBuf::from("/data"),
+            config_paths: Vec::new(),
+        };
+        let clean_ports = CleanPorts {
+            at: &fs,
+            fs: &fs,
+            mounts: &fs,
+            git: &git_run,
+            forge: &forge_effects,
+            trash: &trash,
+            locks: &locks,
+            signals: &signals,
+            tokens: &tokens,
+            checkpoints: &checkpoints,
+            env: &clean_env,
+        };
         let human = Caller {
             session: None,
             source: Source::Human,
         };
+        let confirm = |_: &str| Ok(true);
+        let purge_report = svc
+            .quarantine_purge(
+                &human,
+                &PurgeRequest {
+                    older_than: None,
+                    dry_run: false,
+                    yes: true,
+                    no_input: true,
+                    stdin_tty: false,
+                    ids: &[ObjectId(1)],
+                    retention: jiff::SignedDuration::from_hours(24 * 7),
+                    max_size_bytes: None,
+                    confirm: &confirm,
+                },
+                &clean_ports,
+            )
+            .unwrap();
+        assert_eq!(purge_report.purged.len(), 1, "{label}: {purge_report:?}");
+        assert!(purge_report.skipped.is_empty(), "{label}: {purge_report:?}");
+        let old_after = read(store, |r| r.object(ObjectId(1))).unwrap().unwrap();
+        assert_eq!(old_after.status, Status::Cleaned, "{label}");
+        assert_eq!(
+            old_after.planes.ledger_state,
+            LedgerState::Disposed,
+            "{label}"
+        );
+        assert!(
+            !fs.exists(std::path::Path::new(&item_path)),
+            "{label}: payload deleted cleanly during real purge"
+        );
         svc.blocker_evaluate(&human, Scope::All, &forge, Checks::Skip("test"))
             .unwrap();
         let dep_pre_after = &read(store, |r| r.blockers(Some(ObjectId(2)))).unwrap()[0];

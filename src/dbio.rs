@@ -674,11 +674,14 @@ pub(crate) fn rekey_v14_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_migra
     reason = "loads tables into shared V16Input and executes V16MigrationPlan"
 )]
 pub(crate) fn migrate_v16_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
-    let machine_id: String = tx
-        .query_row("SELECT value FROM meta WHERE key = 'machine_id'", [], |r| {
+    let machine_id: Option<String> =
+        match tx.query_row("SELECT value FROM meta WHERE key = 'machine_id'", [], |r| {
             r.get(0)
-        })
-        .unwrap_or_default();
+        }) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
     let floor = |table: &str| -> rusqlite::Result<i64> {
         let key = format!("{ID_FLOOR_PREFIX}{table}");
         let val: Option<String> = tx
@@ -865,6 +868,14 @@ pub(crate) fn migrate_v16_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_mig
     };
 
     let now = format_ts(jiff::Timestamp::now());
+    if objects.is_empty() {
+        return Ok(());
+    }
+    let machine_id = machine_id.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        rusqlite_migration::HookError::Hook(
+            "migration 16 requires non-empty meta['machine_id'] for non-empty databases".to_owned(),
+        )
+    })?;
     let input = V16Input {
         machine_id,
         is_import: false,

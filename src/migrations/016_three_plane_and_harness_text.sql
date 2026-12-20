@@ -101,7 +101,7 @@ ALTER TABLE backup_refs ADD COLUMN restore_started_at TEXT;
 
 CREATE TABLE sessions_new (
   id                  INTEGER PRIMARY KEY,
-  harness             TEXT NOT NULL CHECK (length(trim(harness)) > 0),
+  harness             TEXT NOT NULL CHECK (length(trim(harness)) > 0 AND harness = trim(harness)),
   harness_session_id  TEXT NOT NULL,
   instance_id         TEXT,
   start_cwd           TEXT,

@@ -920,10 +920,29 @@ fn v16_import_rejects_semantically_corrupted_exports_on_both_stores() {
         "objects": [base_obj(1, "file:/w/dup"), base_obj(2, "file:/w/dup")]
     });
 
-    // 6. Cross-table mismatch: ledger_state=claiming without a clean_claims row.
-    let mut claim_missing = base_obj(1, "file:/w/a");
-    claim_missing["status"] = Value::from("cleaning");
-    claim_missing["ledger_state"] = Value::from("claiming");
+    // 6. Cross-table mismatch: pending quarantine_items on claiming without clean_claims.
+    let mut pending_no_claim_obj = base_obj(1, "file:/w/a");
+    pending_no_claim_obj["status"] = Value::from("cleaning");
+    pending_no_claim_obj["ledger_state"] = Value::from("claiming");
+    let pending_no_claim = serde_json::json!({
+        "objects": [pending_no_claim_obj],
+        "quarantine_items": [{
+            "id": 1, "object_id": 1,
+            "original_path": "/w/a", "quarantine_path": "/q/1",
+            "method": "rename", "state": "pending",
+            "created_at": "2026-12-19T00:00:00.000Z"
+        }]
+    });
+
+    // 6b. Cross-table mismatch: clean_claims row on a non-claiming object.
+    let claim_on_active = serde_json::json!({
+        "objects": [base_obj(1, "file:/w/a")],
+        "clean_claims": [{
+            "object_id": 1, "leader_id": 1,
+            "prior_status": "active", "prior_reason": "registered",
+            "created_at": "2026-12-19T00:00:00.000Z"
+        }]
+    });
 
     // 7. Cross-table mismatch: ledger_state=quarantined without held quarantine/backup_ref.
     let mut quar_missing = base_obj(1, "file:/w/a");
@@ -964,10 +983,8 @@ fn v16_import_rejects_semantically_corrupted_exports_on_both_stores() {
             wrap(16, serde_json::json!({"objects": [ready_bad]})),
         ),
         ("dup-live-locator", wrap(16, dup_live)),
-        (
-            "claiming-no-claim",
-            wrap(16, serde_json::json!({"objects": [claim_missing]})),
-        ),
+        ("pending-q-no-claim", wrap(16, pending_no_claim)),
+        ("claim-on-active", wrap(16, claim_on_active)),
         (
             "quarantined-no-hold",
             wrap(16, serde_json::json!({"objects": [quar_missing]})),
@@ -1026,6 +1043,121 @@ fn v16_import_rejects_semantically_corrupted_exports_on_both_stores() {
             "mem target must stay empty: {label}"
         );
     }
+}
+
+/// Real runtime states produced before `L1B-LIFECYCLE` (branch cleaned
+/// with `backup-ref` then recreated/re-registered, AND non-worktree file
+/// restore interrupted after stamping `restore_started_at`) MUST round-trip
+/// cleanly through `brot db export` -> `brot db import` on BOTH `SqliteStore`
+/// and `InMemoryStore`.
+#[test]
+fn v16_runtime_backup_ref_revival_and_interrupted_restore_round_trip() {
+    use bitrot_sanitation_core::context::Caller;
+    use bitrot_sanitation_core::dbio::Dump;
+    use bitrot_sanitation_core::fakes::{FakeFs, FakeGit, FixedClock};
+    use bitrot_sanitation_core::model::Source;
+    use bitrot_sanitation_core::ports::Ports;
+    use bitrot_sanitation_core::service::{HostFacts, Services};
+    use bitrot_sanitation_core::store::InMemoryStore;
+
+    let s = Sandbox::new("db-v16-runtime-rt");
+    let fs = FakeFs::new();
+    let git = FakeGit::new();
+    let clock = FixedClock::default_start();
+    let types = bitrot_sanitation_core::types::builtin_registry();
+    let host = HostFacts {
+        hostname: "h".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.12.0".to_owned(),
+    };
+    let human = Caller {
+        session: None,
+        source: Source::Human,
+    };
+
+    // Case A: branch cleaned with backup-ref, then recreated and re-registered.
+    let repo = support::repo::Repo::init("db-v16-rt-bref");
+    repo.add_bare_remote("origin");
+    repo.push("origin", "main");
+    repo.git(&["branch", "topic"]);
+    repo.push("origin", "topic");
+    let repo_str = repo.path.to_str().unwrap().to_owned();
+    let reg = s.json(
+        "bref-src",
+        &[
+            "object", "register", "topic", "--type", "branch", "--repo", &repo_str, "--json",
+        ],
+    );
+    let bid = reg["object"]["id"].as_str().unwrap().to_owned();
+    s.ok("bref-src", &["object", "validate", &bid]);
+    s.ok(
+        "bref-src",
+        &["object", "clean", &bid, "--mode", "backup-ref"],
+    );
+    repo.git(&["branch", "topic"]);
+    s.ok(
+        "bref-src",
+        &[
+            "object", "register", "topic", "--type", "branch", "--repo", &repo_str,
+        ],
+    );
+    let bref_export = s.ok("bref-src", &["db", "export"]);
+    s.brot("bref-dst")
+        .args(["db", "import", "--file", "-"])
+        .write_stdin(bref_export.clone())
+        .assert()
+        .success();
+    let mem_a = InMemoryStore::new();
+    Services {
+        store: &mem_a,
+        types: &types,
+        ports: Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    }
+    .db_import(&human, &Dump::from_json(&bref_export).unwrap())
+    .unwrap();
+
+    // Case B: quarantined file with restore_started_at stamped (interrupted restore).
+    let f = s.root.join("interrupted.txt");
+    std::fs::write(&f, "hello").unwrap();
+    let freg = s.json(
+        "rest-src",
+        &[
+            "object",
+            "register",
+            f.to_str().unwrap(),
+            "--type",
+            "file",
+            "--json",
+        ],
+    );
+    let fid = freg["object"]["id"].as_str().unwrap().to_owned();
+    s.ok("rest-src", &["object", "validate", &fid]);
+    s.ok("rest-src", &["object", "clean", &fid]);
+    rusqlite::Connection::open(s.db("rest-src"))
+        .unwrap()
+        .execute(
+            "UPDATE quarantine_items SET restore_started_at = '2026-12-20T00:00:00.000Z' WHERE state = 'held'",
+            [],
+        )
+        .unwrap();
+    let rest_export = s.ok("rest-src", &["db", "export"]);
+    s.brot("rest-dst")
+        .args(["db", "import", "--file", "-"])
+        .write_stdin(rest_export.clone())
+        .assert()
+        .success();
+    let mem_b = InMemoryStore::new();
+    Services {
+        store: &mem_b,
+        types: &types,
+        ports: Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    }
+    .db_import(&human, &Dump::from_json(&rest_export).unwrap())
+    .unwrap();
 }
 
 /// Set `dir`'s mode, returning a guard that restores 0o755 when dropped so
