@@ -225,13 +225,16 @@ fn tool_fingerprint(tool: &super::event::ToolUse, raw_payload: &[u8]) -> Option<
         "arguments",
         "content",
         "error",
+        "exitCode",
         "input",
         "isError",
         "is_error",
         "output",
         "response",
         "result",
+        "structuredContent",
         "tool",
+        "toolCall",
         "toolInput",
         "toolName",
         "toolResponse",
@@ -616,5 +619,88 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].outcome, HookOutcome::Ignored);
         assert_eq!(rows[0].session_id, None);
+    }
+
+    #[test]
+    fn antigravity_tool_call_arguments_and_name_distinguish_delivery_keys() {
+        let env = HookEnv::default();
+        let p_write_to_v1 = br#"{"conversationId":"c-agy","cwd":"/w","toolCall":{"id":"call_1","name":"write_to_file","args":{"TargetFile":"/w/out.txt","CodeContent":"v1"}}}"#;
+        let p_write_to_v2 = br#"{"conversationId":"c-agy","cwd":"/w","toolCall":{"id":"call_1","name":"write_to_file","args":{"TargetFile":"/w/out.txt","CodeContent":"v2"}}}"#;
+        let p_write_file_v1 = br#"{"conversationId":"c-agy","cwd":"/w","toolCall":{"id":"call_1","name":"write_file","args":{"Path":"/w/out.txt","Content":"v1"}}}"#;
+        let p_write_to_v1_reordered = br#"{"cwd":"/w","toolCall":{"args":{"CodeContent":"v1","TargetFile":"/w/out.txt"},"name":"write_to_file","id":"call_1"},"conversationId":"c-agy"}"#;
+
+        let key_of = |raw: &[u8]| {
+            let Parsed::Event(ev) =
+                super::super::parse(Harness::Antigravity, "post-tool-use", raw, &env).unwrap()
+            else {
+                panic!("expected antigravity event");
+            };
+            delivery_key(&ev, "post-tool-use", raw).expect("expected delivery key")
+        };
+
+        let k1 = key_of(p_write_to_v1);
+        let k2 = key_of(p_write_to_v2);
+        let k3 = key_of(p_write_file_v1);
+        let k1_retry = key_of(p_write_to_v1_reordered);
+
+        assert_eq!(k1, k1_retry, "identical retry must deduplicate");
+        assert_ne!(k1, k2, "different file contents must not collide");
+        assert_ne!(k1, k3, "different Antigravity tools must not collide");
+    }
+
+    #[test]
+    fn muse_opencode_pi_and_borg1_accept_call_id_fallback_with_native_precedence() {
+        let env = HookEnv::default();
+        let cases: &[(Harness, &str, &[u8], &[u8])] = &[
+            (
+                Harness::Muse,
+                "post-tool-use",
+                br#"{"session_id":"s1","call_id":"fb_1","tool_name":"bash","tool_input":{"command":"echo ok"},"tool_response":{"stdout":"ok"}}"#,
+                br#"{"session_id":"s1","tool_use_id":"nat_1","call_id":"fb_1","tool_name":"bash","tool_input":{"command":"echo ok"},"tool_response":{"stdout":"ok"}}"#,
+            ),
+            (
+                Harness::OpenCode,
+                "tool-after",
+                br#"{"sessionID":"s1","call_id":"fb_1","tool":"shell","input":{"command":"echo ok"},"result":{"output":{"stdout":"ok","exitCode":0}}}"#,
+                br#"{"sessionID":"s1","callID":"nat_1","call_id":"fb_1","tool":"shell","input":{"command":"echo ok"},"result":{"output":{"stdout":"ok","exitCode":0}}}"#,
+            ),
+            (
+                Harness::Pi,
+                "post-tool-use",
+                br#"{"sessionId":"s1","call_id":"fb_1","toolName":"bash","input":{"command":"echo ok"},"content":"ok","isError":false}"#,
+                br#"{"sessionId":"s1","toolCallId":"nat_1","call_id":"fb_1","toolName":"bash","input":{"command":"echo ok"},"content":"ok","isError":false}"#,
+            ),
+            (
+                Harness::Borg1,
+                "post-tool-use",
+                br#"{"session_id":"s1","call_id":"fb_1","tool_name":"Bash","tool_input":{"command":"echo ok"},"tool_response":{"stdout":"ok"}}"#,
+                br#"{"session_id":"s1","tool_use_id":"nat_1","call_id":"fb_1","tool_name":"Bash","tool_input":{"command":"echo ok"},"tool_response":{"stdout":"ok"}}"#,
+            ),
+        ];
+
+        for &(harness, event_name, fallback_raw, native_raw) in cases {
+            let Parsed::Event(fb_ev) =
+                super::super::parse(harness, event_name, fallback_raw, &env).unwrap()
+            else {
+                panic!("expected fallback event for {harness:?}");
+            };
+            assert_eq!(
+                fb_ev.call_id.as_deref(),
+                Some("fb_1"),
+                "{harness:?} must accept call_id fallback"
+            );
+            assert!(delivery_key(&fb_ev, event_name, fallback_raw).is_some());
+
+            let Parsed::Event(nat_ev) =
+                super::super::parse(harness, event_name, native_raw, &env).unwrap()
+            else {
+                panic!("expected native event for {harness:?}");
+            };
+            assert_eq!(
+                nat_ev.call_id.as_deref(),
+                Some("nat_1"),
+                "{harness:?} native field must take precedence over call_id"
+            );
+        }
     }
 }

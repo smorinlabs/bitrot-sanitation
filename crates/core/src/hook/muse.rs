@@ -130,7 +130,9 @@ pub fn parse(event: &str, payload: &[u8], env: &HookEnv) -> Result<Parsed, BrotE
         }
     };
     let call_id = matches!(kind, EventKind::ToolUsed { .. })
-        .then(|| json::opt_call_id(&v, "/tool_use_id"))
+        .then(|| {
+            json::opt_call_id(&v, "/tool_use_id").or_else(|| json::opt_call_id(&v, "/call_id"))
+        })
         .flatten();
     Ok(Parsed::Event(HookEvent {
         harness: Harness::Muse,

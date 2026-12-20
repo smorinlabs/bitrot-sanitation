@@ -651,6 +651,8 @@ pub fn canonical_pr_url_v14(input: &str) -> Option<String> {
     } else if let Some((h, port_str)) = host_lower.rsplit_once(':') {
         if h.is_empty()
             || h.contains(':')
+            || h.contains('[')
+            || h.contains(']')
             || port_str.is_empty()
             || !port_str.bytes().all(|b| b.is_ascii_digit())
         {
@@ -659,6 +661,9 @@ pub fn canonical_pr_url_v14(input: &str) -> Option<String> {
         let p: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
         (h.to_owned(), Some(p))
     } else {
+        if host_lower.contains('[') || host_lower.contains(']') {
+            return None;
+        }
         (host_lower, None)
     };
     if host_part.is_empty() {
@@ -1421,7 +1426,10 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
         if !blocker_ids.insert(id) {
             return Err(bad(format!("duplicate blockers.id {id}")));
         }
-        req_int("blockers", row, "object_id")?;
+        let obj_id = req_int("blockers", row, "object_id")?;
+        if !object_ids.contains(&obj_id) {
+            return Err(bad(format!("blockers {id}: unknown object_id {obj_id}")));
+        }
         let kind = req_str("blockers", row, "kind")?;
         check_enum("blockers", "kind", kind, &["checked", "agent"])?;
         let cond = opt_str("blockers", row, "condition")?;
@@ -1443,8 +1451,20 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
             check_enum("blockers", "last_result", lr, &["true", "false", "unknown"])?;
         }
         opt_str("blockers", row, "last_evaluated_at")?;
-        opt_int("blockers", row, "created_by_session")?;
-        opt_int("blockers", row, "resolved_by_session")?;
+        if let Some(sid) = opt_int("blockers", row, "created_by_session")?
+            && !session_ids.contains(&sid)
+        {
+            return Err(bad(format!(
+                "blockers {id}: unknown created_by_session {sid}"
+            )));
+        }
+        if let Some(sid) = opt_int("blockers", row, "resolved_by_session")?
+            && !session_ids.contains(&sid)
+        {
+            return Err(bad(format!(
+                "blockers {id}: unknown resolved_by_session {sid}"
+            )));
+        }
         opt_str("blockers", row, "resolved_note")?;
         req_str("blockers", row, "created_at")?;
         opt_str("blockers", row, "resolved_at")?;
@@ -2576,5 +2596,48 @@ mod tests {
         assert_eq!(m_unv.close_rule.as_deref(), Some("X202"));
         assert_eq!(m_unv.close_prior_status.as_deref(), Some("blocked"));
         assert_eq!(m_unv.status_checked_at, "2026-11-02T00:00:00.000Z");
+    }
+
+    #[test]
+    fn rekey_v14_rejects_dangling_blocker_session_refs_before_self_ref_drop() {
+        for field in ["created_by_session", "resolved_by_session"] {
+            let mut tables: Tables = BTreeMap::new();
+            let obj1: Row = serde_json::from_value(serde_json::json!({
+                "id": 1, "type": "pr", "subtype": null,
+                "locator_key": "pr:https://github.com/Acme/Repo/pull/7",
+                "locator_json": "{\"url\":\"https://github.com/Acme/Repo/pull/7\"}",
+                "status": "active", "orphaned": 0, "needs_validation": 0,
+                "status_checked_at": "2026-11-01T00:00:00.000Z",
+                "status_reason": "registered",
+                "created_at": "2026-11-01T00:00:00.000Z",
+                "updated_at": "2026-11-01T00:00:00.000Z"
+            }))
+            .unwrap();
+            let obj2: Row = serde_json::from_value(serde_json::json!({
+                "id": 2, "type": "pr", "subtype": null,
+                "locator_key": "pr:https://github.com/acme/repo/pull/7",
+                "locator_json": "{\"url\":\"https://github.com/acme/repo/pull/7\"}",
+                "status": "active", "orphaned": 0, "needs_validation": 0,
+                "status_checked_at": "2026-11-02T00:00:00.000Z",
+                "status_reason": "registered",
+                "created_at": "2026-11-02T00:00:00.000Z",
+                "updated_at": "2026-11-02T00:00:00.000Z"
+            }))
+            .unwrap();
+            let mut blocker: Row = serde_json::from_value(serde_json::json!({
+                "id": 10, "object_id": 2, "kind": "checked",
+                "condition": "object-cleaned", "reference": "obj_1",
+                "state": "open", "created_at": "2026-11-02T00:00:00.000Z"
+            }))
+            .unwrap();
+            blocker.insert(field.to_owned(), Value::from(999));
+            tables.insert("objects".to_owned(), vec![obj1, obj2]);
+            tables.insert("blockers".to_owned(), vec![blocker]);
+
+            let err = rekey_v14_tables(&mut tables)
+                .expect_err("must reject missing blocker session FK before self-ref drop");
+            assert_eq!(err.code, ErrorCode::Usage);
+            assert!(err.message.contains(field), "{}", err.message);
+        }
     }
 }

@@ -1352,21 +1352,23 @@ fn object_check(
         notes.push(format!("{} changes, but a pinned object stays keep", b.id));
     }
     if o.type_key == "pr" {
-        let raw_url = display_locator(&o.locator_key);
-        match crate::types::canonical_pr_url(raw_url) {
-            Ok(canon) => {
+        match crate::dbio::pr_url_from_row_v14(&o.locator_key, &o.locator_json) {
+            Some(canon) => {
                 let expected = crate::types::pr_locator_key(&canon);
                 if o.locator_key != expected {
                     notes.push(format!(
                         "non-canonical PR locator key (expected {expected}); likely a skipped \
                          protected collision during migration v14 — finish or recover active \
-                         cleaning/quarantine (`brot doctor --fix`), then mark the duplicate alias \
-                         cleaned (`brot object mark-cleaned <id>`) or run `brot db export && brot \
-                         db import` to merge remaining legacy keys"
+                         cleaning/quarantine (`brot doctor --fix`), mark the duplicate alias \
+                         cleaned (`brot object mark-cleaned <id>`) to resolve live ambiguity, or \
+                         export to a file (`brot db export --output-file <path>`), import into a \
+                         new `BROT_DB` (`BROT_DB=<new-db> brot db import --file <path>`), and \
+                         verify the new database before switching (import still skips protected \
+                         groups, including those with historical quarantine/backup rows)"
                     ));
                 }
             }
-            Err(_) => {
+            None => {
                 notes.push("malformed PR locator key; cannot canonicalize URL".to_owned());
             }
         }

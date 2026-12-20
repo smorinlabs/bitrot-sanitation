@@ -1219,6 +1219,12 @@ impl Services<'_> {
                         .is_some_and(|cur| cur.revision == op.observed_revision())
                     {
                         valid_backoff_ops.insert(id, op.clone());
+                    } else if matches!(op, BackoffOp::Fail { .. }) {
+                        // A failed network probe whose object mutated/coalesced concurrently
+                        // left `OpenDecision::Skipped`, so count its rejection here to
+                        // withhold `META_LAST_NETWORK_AT` when no network probe applied.
+                        superseded += 1;
+                        network_superseded += 1;
                     }
                 }
 
@@ -1297,6 +1303,29 @@ impl Services<'_> {
                             {
                                 superseded += 1;
                                 continue;
+                            }
+                            // Never reopen a `Cleaned` legacy PR alias while a canonical
+                            // sibling currently holds an active `Cleaning` claim.
+                            if cur.type_key == "pr"
+                                && super::guard::has_skipped_v14_pr_collisions(tx)?
+                            {
+                                let canon_key = crate::dbio::pr_url_from_row_v14(
+                                    &cur.locator_key,
+                                    &cur.locator_json,
+                                )
+                                .map_or_else(
+                                    || cur.locator_key.clone(),
+                                    |u| crate::types::pr_locator_key(&u),
+                                );
+                                if super::guard::matching_pr_objects(tx, &canon_key)?
+                                    .into_iter()
+                                    .any(|other| {
+                                        other.id != cur.id && other.status == Status::Cleaning
+                                    })
+                                {
+                                    superseded += 1;
+                                    continue;
+                                }
                             }
                             let open_blockers = tx
                                 .blockers(Some(cur.id))?

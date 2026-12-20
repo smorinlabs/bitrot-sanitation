@@ -124,6 +124,9 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     v13_lifetime_boundaries_and_false_boundaries(&make());
     v13_hook_with_note_or_blocker_never_revives_terminal_pr(&make());
     v13_reconcile_superseded_counts_and_cadence_guard(&make());
+    v14_reconcile_superseded_failed_probe_withholds_cadence_and_blocks_reopen_during_cleaning(
+        &make(),
+    );
     v13_failed_dispatcher_retry_with_same_delivery_key(&make());
 }
 
@@ -2440,8 +2443,9 @@ fn v13_reconcile_superseded_counts_and_cadence_guard(store: &dyn Store) {
             },
         )
         .expect("reconcile");
-    // 4 superseded: Pass 1 Confirm + Pass 1 Reopen + Pass 2 Alive + Deferred Local Alive.
-    assert_eq!(report.superseded, 4, "{report:?}");
+    // 5 superseded: Pass 1 Confirm + Pass 1 Reopen + Pass 2 Alive + Pass 2
+    // Failed-Probe Backoff + Deferred Local Alive.
+    assert_eq!(report.superseded, 5, "{report:?}");
     assert!(report.verified_closes.is_empty());
     assert!(report.reopened_closes.is_empty());
     assert!(report.reconciled_open.is_empty());
@@ -2471,6 +2475,174 @@ fn v13_reconcile_superseded_counts_and_cadence_guard(store: &dyn Store) {
             .as_deref()
             .is_none_or(|raw| !raw.contains(&format!("\"{}\"", pr_backoff.object.id.0))),
         "stale failed probe on superseded object must not poison backoff: {backoff_meta:?}"
+    );
+}
+
+/// T14 + T10:
+/// - When the only open PR suffers a failed probe (`Unknown`) while receiving
+///   a concurrent coalesced registration, `META_LAST_NETWORK_AT` is withheld.
+/// - When a legacy PR alias holds an active `Cleaning` claim under skipped v14
+///   collisions, `reconcile` refuses to reopen a `Cleaned` canonical sibling.
+fn v14_reconcile_superseded_failed_probe_withholds_cadence_and_blocks_reopen_during_cleaning(
+    store: &dyn Store,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::model::{CloseMetadata, CloseVerification, NewObject};
+    use crate::ports::{ForgePort, PrState};
+    use crate::service::{META_LAST_NETWORK_AT, ReconcileRequest, Scope};
+
+    let w = World::new();
+    let svc = w.services(store);
+    let hook_c = caller(Source::Hook, Some("ses-t14"));
+
+    // 1. T14: single open PR whose only failed network probe is superseded.
+    let only_pr = svc
+        .register(
+            &hook_c,
+            &RegisterRequest {
+                type_key: "pr".to_owned(),
+                raw: RawLocator::new("https://github.com/acme/solo/pull/99", PathBuf::from("/w")),
+                origin: "post-tool-use:shell.gh-pr-create".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .expect("solo pr");
+    w.clock.advance(jiff::SignedDuration::from_hours(2));
+
+    struct FailAndCoalesce<'a> {
+        store: &'a dyn Store,
+        obj_id: ObjectId,
+        reg_id: crate::model::RegistrationId,
+        fired: AtomicBool,
+    }
+    impl ForgePort for FailAndCoalesce<'_> {
+        fn pr_state(&self, _url: &str) -> std::io::Result<PrState> {
+            if !self.fired.swap(true, Ordering::SeqCst) {
+                write(self.store, |tx| {
+                    tx.bump_registration(self.obj_id, self.reg_id, "2026-11-14T00:05:00.000Z")
+                })
+                .expect("coalesce during probe");
+            }
+            Err(std::io::Error::other("transient 503"))
+        }
+    }
+
+    let forge = FailAndCoalesce {
+        store,
+        obj_id: only_pr.object.id,
+        reg_id: only_pr.registration,
+        fired: AtomicBool::new(false),
+    };
+    let cfg = crate::config::ReconcileConfig {
+        network: true,
+        network_interval: crate::config::DurationValue::from_flag("1h").expect("1h"),
+        local_interval: crate::config::DurationValue::from_flag("1h").expect("1h"),
+        ..crate::config::ReconcileConfig::default()
+    };
+    let report = svc
+        .reconcile(
+            &caller(Source::Human, None),
+            &ReconcileRequest {
+                scope: Scope::All,
+                dry_run: false,
+                network_override: Some(true),
+                verify_only: false,
+                open_only: false,
+                older_than: None,
+                past_sla_only: false,
+                background: true,
+                config: &cfg,
+                forge: &forge,
+                git_run: None,
+                locks: None,
+            },
+        )
+        .expect("reconcile t14");
+    assert_eq!(report.superseded, 1, "{report:?}");
+    assert_eq!(
+        read(store, |r| r.meta_get(META_LAST_NETWORK_AT)).expect("meta"),
+        None,
+        "T14: superseded sole failed network probe must withhold META_LAST_NETWORK_AT"
+    );
+
+    // 2. T10: skipped v14 collision with sibling A in `Cleaning` and sibling B
+    // unverified `Cleaned` — reconcile must NOT reopen B while A is `Cleaning`.
+    let (alias_a, alias_b) = write(store, |tx| {
+        tx.meta_set(
+            crate::dbio::REKEY_V14_META_KEY,
+            r#"{"rekeyed":0,"merged":0,"skipped_collisions":1,"blockers_updated":0}"#,
+        )?;
+        let a = tx.insert_object(&NewObject {
+            type_key: "pr".to_owned(),
+            subtype: None,
+            locator_key: "pr:https://github.com/Acme/Race/pull/5".to_owned(),
+            locator_json: r#"{"url":"https://github.com/Acme/Race/pull/5"}"#.to_owned(),
+            status: Status::Cleaning,
+            needs_validation: false,
+            status_reason: "claiming".to_owned(),
+            now: "2026-11-14T00:01:00.000Z".to_owned(),
+        })?;
+        let b = tx.insert_object(&NewObject {
+            type_key: "pr".to_owned(),
+            subtype: None,
+            locator_key: "pr:https://github.com/acme/race/pull/5".to_owned(),
+            locator_json: r#"{"url":"https://github.com/acme/race/pull/5"}"#.to_owned(),
+            status: Status::Cleaned,
+            needs_validation: false,
+            status_reason: "closed by hook".to_owned(),
+            now: "2026-11-14T00:01:00.000Z".to_owned(),
+        })?;
+        tx.set_close_metadata(
+            b,
+            &CloseMetadata {
+                verified: Some(CloseVerification::Unverified),
+                rule: Some("X201".to_owned()),
+                prior_status: Some(Status::Active),
+                bypass: false,
+            },
+        )?;
+        Ok((a, b))
+    })
+    .expect("seed t10 collision");
+    let _ = alias_a;
+
+    struct OpenForge;
+    impl ForgePort for OpenForge {
+        fn pr_state(&self, _url: &str) -> std::io::Result<PrState> {
+            Ok(PrState::Open)
+        }
+    }
+
+    let r2 = svc
+        .reconcile(
+            &caller(Source::Human, None),
+            &ReconcileRequest {
+                scope: Scope::All,
+                dry_run: false,
+                network_override: Some(true),
+                verify_only: true,
+                open_only: false,
+                older_than: None,
+                past_sla_only: false,
+                background: false,
+                config: &cfg,
+                forge: &OpenForge,
+                git_run: None,
+                locks: None,
+            },
+        )
+        .expect("reconcile t10");
+    assert_eq!(r2.superseded, 1, "{r2:?}");
+    assert!(r2.reopened_closes.is_empty(), "{r2:?}");
+    assert_eq!(
+        read(store, |r| r.object(alias_b))
+            .expect("read")
+            .expect("b")
+            .status,
+        Status::Cleaned,
+        "T10: cleaned PR alias must stay Cleaned while canonical sibling holds Cleaning claim"
     );
 }
 

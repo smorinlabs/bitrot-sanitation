@@ -479,6 +479,7 @@ impl Run<'_, '_> {
             let siblings = match &row {
                 Some(o)
                     if o.type_key == "pr"
+                        && !matches!(o.status, Status::Cleaned | Status::Gone)
                         && super::super::guard::has_skipped_v14_pr_collisions(r)? =>
                 {
                     let canon_key =

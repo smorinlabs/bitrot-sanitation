@@ -138,9 +138,21 @@ fn templates_root() -> PathBuf {
 }
 
 fn collect_relative_paths(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
-    for entry in std::fs::read_dir(dir).expect("read template staging dir") {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != root => return,
+        Err(e) => panic!("read template staging dir {}: {e}", dir.display()),
+    };
+    for entry in entries {
         let entry = entry.expect("template staging dir entry");
         let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            // Skip transient entries (e.g. background lock/metadata files) that
+            // vanished between `read_dir` and `lstat`.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => panic!("stat template staging entry {}: {e}", path.display()),
+        };
         let rel = path
             .strip_prefix(root)
             .expect("template path under staging root")
@@ -148,7 +160,6 @@ fn collect_relative_paths(root: &std::path::Path, dir: &std::path::Path, out: &m
             .expect("utf-8 template relative path");
         assert!(!rel.contains('\0'), "template path contains NUL: {rel}");
         out.push(rel.to_owned());
-        let meta = std::fs::symlink_metadata(&path).expect("stat template staging entry");
         if meta.is_dir() {
             collect_relative_paths(root, &path, out);
         }

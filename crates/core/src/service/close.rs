@@ -295,17 +295,22 @@ pub fn prepare(
     prepare_with_store(
         targets, config, exit_known, pending, output, types, ports, None,
     )
+    .expect("store-less prepare cannot fail")
 }
 
 /// Like [`prepare`], capturing pre-probe `(ObjectId, revision)` snapshots from
 /// `store` BEFORE running external git probes (`ref_exists`, `linked_worktrees`)
 /// so [`apply_closes`] can reject stale verified closes via CAS (MA06).
+///
+/// # Errors
+/// Propagates any storage read error from the pre-probe snapshot queries so the
+/// hook dispatcher marks the delivery failed rather than silently dropping a
+/// close and persisting a duplicate-delivery receipt.
 #[expect(
     clippy::too_many_arguments,
     reason = "pure gather helper with optional store snapshot"
 )]
 #[expect(clippy::too_many_lines, reason = "one arm per DeleteTarget variant")]
-#[must_use]
 pub fn prepare_with_store(
     targets: &[DeleteTarget],
     config: &Config,
@@ -315,10 +320,10 @@ pub fn prepare_with_store(
     types: &TypeRegistry,
     ports: &Ports<'_>,
     store: Option<&dyn Store>,
-) -> PreparedClose {
+) -> StoreResult<PreparedClose> {
     let mut out = PreparedClose::default();
     if !config.close.is_active() || targets.is_empty() {
-        return out;
+        return Ok(out);
     }
 
     // Snapshot tracked worktree revisions BEFORE any `linked_worktrees` probe
@@ -333,17 +338,14 @@ pub fn prepare_with_store(
         )
     });
     if let (true, Some(st)) = (needs_worktree_snapshot, store) {
-        if let Ok(map) = crate::store::read(st, |r| {
+        let map = crate::store::read(st, |r| {
             Ok(r.objects(None)?
                 .into_iter()
                 .filter(|o| o.type_key == "worktree")
                 .map(|o| (o.id, o.revision))
                 .collect::<BTreeMap<_, _>>())
-        }) {
-            out.observed_worktrees = Some(map);
-        } else {
-            out.observed_worktrees = Some(BTreeMap::new());
-        }
+        })?;
+        out.observed_worktrees = Some(map);
     }
 
     // Pending background runs (Muse `background_running`) have not exited yet:
@@ -479,8 +481,8 @@ pub fn prepare_with_store(
                 // so a branch concurrently created or re-registered before
                 // `apply_closes` is never falsely marked `Cleaned (Verified)` (MA06).
                 let expected_object = if let Some(st) = store {
-                    match crate::store::read(st, |r| r.object_by_locator("branch", &key)) {
-                        Ok(Some(o))
+                    match crate::store::read(st, |r| r.object_by_locator("branch", &key))? {
+                        Some(o)
                             if !matches!(
                                 o.status,
                                 Status::Cleaned | Status::Gone | Status::Quarantined
@@ -698,8 +700,8 @@ pub fn prepare_with_store(
                         };
                         let key = local_branch_locator_key(common_str, &ref_name);
                         let expected_object = if let Some(st) = store {
-                            match crate::store::read(st, |r| r.object_by_locator("branch", &key)) {
-                                Ok(Some(o))
+                            match crate::store::read(st, |r| r.object_by_locator("branch", &key))? {
+                                Some(o)
                                     if !matches!(
                                         o.status,
                                         Status::Cleaned | Status::Gone | Status::Quarantined
@@ -754,7 +756,7 @@ pub fn prepare_with_store(
         }
     }
 
-    out
+    Ok(out)
 }
 
 fn push_close_key(list: &mut Vec<PreparedCloseKey>, item: PreparedCloseKey) {
@@ -1778,7 +1780,8 @@ mod tests {
             &types,
             &ports,
             Some(&store),
-        );
+        )
+        .unwrap();
         // topic-c was absent from registry at gather time -> skipped completely.
         assert_eq!(prep.keys.len(), 3, "{:?}", prep.keys);
 
@@ -1836,5 +1839,79 @@ mod tests {
             Status::Active,
             "newly registered branch must not close"
         );
+    }
+
+    /// T11: snapshot read failures in `prepare_with_store` must propagate as
+    /// errors (not empty/skipped closes) so hook dispatch never persists an
+    /// `ok` `delivery_key` receipt on transient read failure.
+    #[test]
+    fn prepare_with_store_propagates_snapshot_read_errors() {
+        use crate::error::{BrotError, ErrorCode};
+        use crate::fakes::{FakeFs, FakeGit, FakeRepo};
+        use crate::store::{Store, StoreRead, StoreResult, StoreTx};
+        use crate::types::builtin_registry;
+
+        struct FailingReadStore;
+        impl Store for FailingReadStore {
+            fn read(
+                &self,
+                _f: &mut dyn FnMut(&dyn StoreRead) -> StoreResult<()>,
+            ) -> StoreResult<()> {
+                Err(BrotError::new(ErrorCode::Io, "database locked"))
+            }
+            fn write(
+                &self,
+                _f: &mut dyn FnMut(&mut dyn StoreTx) -> StoreResult<()>,
+            ) -> StoreResult<()> {
+                Err(BrotError::new(ErrorCode::Io, "database locked"))
+            }
+        }
+
+        let types = builtin_registry();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        git.repo(FakeRepo {
+            common_dir: PathBuf::from("/repo/.git"),
+            worktrees: vec![PathBuf::from("/repo")],
+            ..FakeRepo::default()
+        });
+        let ports = Ports { fs: &fs, git: &git };
+        let mut cfg = Config::default();
+        cfg.close.enabled = true;
+
+        let branch_err = prepare_with_store(
+            &[DeleteTarget::Branch {
+                ref_name: "refs/heads/topic".to_owned(),
+                short_name: "topic".to_owned(),
+                repo_dir: Some(PathBuf::from("/repo")),
+                rule: DeleteRule::GitBranchDelete,
+            }],
+            &cfg,
+            true,
+            false,
+            None,
+            &types,
+            &ports,
+            Some(&FailingReadStore),
+        )
+        .expect_err("branch snapshot read error must propagate");
+        assert_eq!(branch_err.code, ErrorCode::Io);
+
+        let wt_err = prepare_with_store(
+            &[DeleteTarget::Worktree {
+                path: PathBuf::from("/repo-wt"),
+                cwd: Some(PathBuf::from("/repo")),
+                rule: DeleteRule::GitWorktreeRemove,
+            }],
+            &cfg,
+            true,
+            false,
+            None,
+            &types,
+            &ports,
+            Some(&FailingReadStore),
+        )
+        .expect_err("worktree snapshot read error must propagate");
+        assert_eq!(wt_err.code, ErrorCode::Io);
     }
 }

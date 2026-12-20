@@ -81,7 +81,7 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
         },
     };
     let call_id = matches!(kind, EventKind::ToolUsed { .. })
-        .then(|| json::opt_call_id(&v, "/toolCallId"))
+        .then(|| json::opt_call_id(&v, "/toolCallId").or_else(|| json::opt_call_id(&v, "/call_id")))
         .flatten();
     Ok(Parsed::Event(HookEvent {
         harness: Harness::Pi,

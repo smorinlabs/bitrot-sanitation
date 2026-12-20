@@ -37,6 +37,8 @@ fn normalize_pr_host(raw: &str, is_http: bool) -> Option<String> {
     } else if let Some((h, port_str)) = lower.rsplit_once(':') {
         if h.is_empty()
             || h.contains(':')
+            || h.contains('[')
+            || h.contains(']')
             || port_str.is_empty()
             || !port_str.bytes().all(|b| b.is_ascii_digit())
         {
@@ -45,6 +47,9 @@ fn normalize_pr_host(raw: &str, is_http: bool) -> Option<String> {
         let p: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
         (h.to_owned(), Some(p))
     } else {
+        if lower.contains('[') || lower.contains(']') {
+            return None;
+        }
         (lower, None)
     };
     if host_part.is_empty() {
@@ -339,6 +344,23 @@ mod tests {
                 .unwrap(),
             "https://ghe.corp/acme/demo/pull/7"
         );
+        // T15: unmatched brackets in non-IPv6 hosts are rejected in both live and frozen parsers.
+        for bad in [
+            "https://ghe.example]/api/v3/repos/org/repo/pulls/7",
+            "https://ghe.example]/org/repo/pull/7",
+            "https://ghe.example]:443/org/repo/pull/7",
+            "https://ghe.[example/org/repo/pull/7",
+            "https://ghe.[example:8443/org/repo/pull/7",
+        ] {
+            assert!(
+                canonical_pr_url_or_api(bad).is_err(),
+                "live parser must reject {bad}"
+            );
+            assert!(
+                canonical_pr_url_v14(bad).is_none(),
+                "frozen v14 parser must reject {bad}"
+            );
+        }
     }
 
     #[test]

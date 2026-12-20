@@ -2810,11 +2810,166 @@ fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
     assert!(
         report.objects.iter().any(|o| {
             o.notes.iter().any(|n| {
-                n.contains("non-canonical PR locator key") && n.contains("brot doctor --fix")
+                n.contains("non-canonical PR locator key")
+                    && n.contains("brot doctor --fix")
+                    && n.contains("brot db export --output-file")
+                    && n.contains("brot db import --file")
             })
         }),
-        "doctor notes must include remediation: {:?}",
+        "doctor notes must include runnable remediation: {:?}",
         report.objects
+    );
+
+    // T09 + T12: cleaning an already-Cleaned legacy alias returns the normal
+    // terminal-status refusal (`BROT503`), not a live collision refusal (`BROT508`);
+    // and doctor uses `pr_url_from_row_v14` (JSON fallback) when key is `pr:legacy`.
+    let cleaned_store = bitrot_sanitation_core::store::InMemoryStore::new();
+    let (live_id, cleaned_id) = bitrot_sanitation_core::store::write(&cleaned_store, |tx| {
+        tx.meta_set(
+            bitrot_sanitation_core::dbio::REKEY_V14_META_KEY,
+            r#"{"rekeyed":0,"merged":0,"skipped_collisions":1,"blockers_updated":0}"#,
+        )?;
+        let live = tx.insert_object(&bitrot_sanitation_core::model::NewObject {
+            type_key: "pr".to_owned(),
+            subtype: None,
+            locator_key: "pr:legacy".to_owned(),
+            locator_json: r#"{"url":"https://github.com/acme/repo/pull/7"}"#.to_owned(),
+            status: bitrot_sanitation_core::model::Status::Active,
+            needs_validation: false,
+            status_reason: "live".to_owned(),
+            now: "2026-11-01T00:00:00.000Z".to_owned(),
+        })?;
+        let cleaned = tx.insert_object(&bitrot_sanitation_core::model::NewObject {
+            type_key: "pr".to_owned(),
+            subtype: None,
+            locator_key: "pr:https://github.com/Acme/Repo/pull/7".to_owned(),
+            locator_json: r#"{"url":"https://github.com/Acme/Repo/pull/7"}"#.to_owned(),
+            status: bitrot_sanitation_core::model::Status::Cleaned,
+            needs_validation: false,
+            status_reason: "already cleaned".to_owned(),
+            now: "2026-11-02T00:00:00.000Z".to_owned(),
+        })?;
+        Ok((live, cleaned))
+    })
+    .unwrap();
+
+    let svc2 = Services {
+        store: &cleaned_store,
+        types: &types,
+        ports: Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    };
+    let human = Caller {
+        session: None,
+        source: Source::Human,
+    };
+    let doc2 = svc2
+        .doctor(
+            &human,
+            &DoctorRequest {
+                checks: bitrot_sanitation_core::service::NO_CHECKS,
+                scope: Scope::All,
+                object: None,
+                types: Vec::new(),
+                fix: false,
+                evaluate: false,
+                discover: false,
+                stale_after: bitrot_sanitation_core::service::DEFAULT_STALE_AFTER,
+                assume_lost: None,
+                database: bitrot_sanitation_core::service::DatabaseCheck::new(
+                    db.display().to_string(),
+                    None,
+                    bitrot_sanitation_core::service::SchemaCheck {
+                        found: 14,
+                        latest: 14,
+                        state: bitrot_sanitation_core::service::SchemaState::Current,
+                    },
+                ),
+                forge: &forge,
+                liveness: &liveness,
+                clean: None,
+                harness_config: &hc,
+                reconcile: None,
+                scoped: false,
+                warn: &|_| {},
+            },
+        )
+        .unwrap();
+    let live_chk = doc2.objects.iter().find(|o| o.id == live_id).unwrap();
+    assert!(
+        live_chk
+            .notes
+            .iter()
+            .any(|n| n.contains("non-canonical PR locator key")),
+        "T12: pr:legacy with valid URL in locator_json must get collision guidance: {:?}",
+        live_chk.notes
+    );
+    assert!(
+        !live_chk
+            .notes
+            .iter()
+            .any(|n| n.contains("malformed PR locator key")),
+        "T12: valid locator_json URL must not be reported malformed: {:?}",
+        live_chk.notes
+    );
+
+    let env_clean = bitrot_sanitation_core::clean::CleanEnv {
+        db_dir: std::path::PathBuf::from("/data"),
+        db_file: std::path::PathBuf::from("/data/brot.db"),
+        uid: 501,
+        home: std::path::PathBuf::from("/home/u"),
+        data_dir: std::path::PathBuf::from("/data"),
+        config_paths: Vec::new(),
+    };
+    let forge_fx = bitrot_sanitation_core::fakes::FakeForgeEffects::new();
+    let git_run = bitrot_sanitation_core::fakes::FakeGitRun::new();
+    let locks = bitrot_sanitation_core::fakes::FakeLocks::new();
+    let trash = bitrot_sanitation_core::fakes::FakeTrash::new();
+    let signals = bitrot_sanitation_core::fakes::FakeSignals::new();
+    let tokens = bitrot_sanitation_core::fakes::FixedTokens::new();
+    let checkpoints = bitrot_sanitation_core::fakes::FakeCheckpoints::new();
+    let clean_ports = bitrot_sanitation_core::ports::CleanPorts {
+        at: &fs,
+        fs: &fs,
+        mounts: &fs,
+        git: &git_run,
+        forge: &forge_fx,
+        trash: &trash,
+        locks: &locks,
+        signals: &signals,
+        tokens: &tokens,
+        checkpoints: &checkpoints,
+        env: &env_clean,
+    };
+    let confirm = |_: &str| Ok(true);
+    let err = svc2
+        .object_clean(
+            &human,
+            &bitrot_sanitation_core::service::CleanRequest {
+                ids: &[cleaned_id],
+                mode: None,
+                dry_run: true,
+                force: false,
+                force_agent: false,
+                overrides: &[],
+                reason: None,
+                yes: true,
+                fail_fast: false,
+                no_input: true,
+                stdin_tty: false,
+                config: &cfg,
+                confirm: &confirm,
+                forge: &forge,
+                liveness: &liveness,
+            },
+            &clean_ports,
+        )
+        .expect_err("cleaning already-cleaned PR alias must refuse");
+    assert_eq!(
+        err.code,
+        ErrorCode::NotCleanable,
+        "T09: must keep terminal-status refusal (BROT503), not BROT508: {err:?}"
     );
 }
 
