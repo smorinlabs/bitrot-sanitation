@@ -761,6 +761,28 @@ mod tests {
         );
     }
 
+    /// P40-TS06: `K301` advertises a real `--override` key for the
+    /// targeted-clean refusal, and that key parses and is overridable.
+    #[test]
+    fn k301_maps_the_overridable_stateful_file_key() {
+        let k301 = CHECKS.iter().find(|c| c.code == "K301").unwrap();
+        let key: RefusalKey = "BROT506:stateful-file"
+            .parse()
+            .expect("BROT506:stateful-file is a refusal key");
+        assert!(
+            k301.block_refusals.contains(&key),
+            "{:?}",
+            k301.block_refusals
+        );
+        assert!(!key.never_overridable());
+        assert!(!key.selects_force());
+        assert!(
+            k301.refusal_mappings().contains(&"BROT506:stateful-file"),
+            "{:?}",
+            k301.refusal_mappings()
+        );
+    }
+
     #[test]
     fn every_non_custom_refusal_key_is_mapped_by_at_least_one_check() {
         let mapped: BTreeSet<RefusalKey> = CHECKS
