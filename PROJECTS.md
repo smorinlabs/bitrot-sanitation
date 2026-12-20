@@ -1850,3 +1850,12 @@ brot skill install --dry-run        # preview thin stub + clean direct hook inst
 
 ### Automated Verification
 - `cargo fmt --all --check`, `just all`, `just check-no-sqlite`, and `just test-slow` pass across the full workspace
+
+---
+
+## [?] Project P35: Just-in-time `brot skill view <topic>` pointers in hook and refusal output (version not assigned)
+**Goal/Requirement**: Append concise, targeted `brot skill view <topic>` pointers to `SessionStart`, `PostCompact`, `[guard]` pre-tool warn/block messages, and `brot object clean` refusal hints so agents (especially in hooks-only / standalone setups or right after compaction) jump straight to the exact Layer 2 guide module on demand.
+- **Origin:** Deferred from P33 (`v0.11.0`, `docs/plans/2026-12-18-p32-skill-command.md`) to keep existing hook/clean `insta` snapshots untouched during the initial `brot skill` cutover. *(P34 is reserved by PR #82.)*
+- **Open questions:**
+  - Which exact surfaces earn a pointer without adding noise (`[guard]` warn/deny → `cleanup`, `BROT502`/`BROT503`/`BROT504`/`BROT505` refusals → `cleanup`, `SessionStart`/`PostCompact` with open blockers → `blockers`, uninitialized DB → `degraded-modes`)?
+  - Should pointers stay behind a short fixed footer token or only appear when `brot` detects a hook/agent context?
