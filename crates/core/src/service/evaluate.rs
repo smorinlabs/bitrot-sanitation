@@ -44,7 +44,7 @@ pub(super) fn object_cleaned(r: &dyn StoreRead, reference: Option<&str>) -> Resu
     };
     Ok(match r.object(id)? {
         Some(o) if o.needs_close_verification() => {
-            Tri::Unknown(
+            Tri::FalseBecause(
                 "target auto-close is unverified; run 'brot reconcile --verify-only --all' (add '--network' for PRs or remote branches if network checks are disabled)"
                     .to_owned(),
             )

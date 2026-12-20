@@ -21,7 +21,8 @@ use super::{Actor, Scope, Services, SessionLiveness, not_found, require_object};
 use crate::context::{Caller, SessionRef};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, BlockerId, BlockerRow, BlockerState, ConditionKind, ObjectId, ObjectRow, Status,
+    Action, BlockerId, BlockerRow, BlockerState, ConditionKind, Intent, LedgerState, ObjectId,
+    ObjectPlanes, ObjectRow, ObservedConfidence, ObservedState, Status,
 };
 use crate::ports::{ForgePort, HarnessConfigPort, LivenessPort};
 use crate::status::{StatusFacts, derive_status};
@@ -439,8 +440,24 @@ fn compute_status(
     existence: &Existence,
 ) -> (Status, String, Option<String>) {
     let stored = o.status;
-    let requested = gone_request(stored, existence);
+    let confirming_pending_close = o.is_pending_unverified_close()
+        && matches!(existence, Existence::Gone)
+        && stored != Status::Keep;
+    let requested = if confirming_pending_close {
+        Some(Status::Cleaned)
+    } else {
+        gone_request(stored, existence)
+    };
     let candidate_planes = match requested {
+        Some(Status::Cleaned) if confirming_pending_close => ObjectPlanes {
+            intent: Intent::Ephemeral,
+            observed_state: ObservedState::Absent,
+            observed_confidence: Some(ObservedConfidence::Verified),
+            observed_fingerprint: o.planes.observed_fingerprint.clone(),
+            observed_reason: Some(GONE_REASON.to_owned()),
+            observed_at: None,
+            ledger_state: LedgerState::Disposed,
+        },
         Some(target) => o
             .planes
             .apply_status_transition(target, Some(GONE_REASON), None),
@@ -1245,8 +1262,15 @@ impl Services<'_> {
             .count();
         let (status, _, _) = compute_status(&row, open, &g.existence);
         if status != row.status {
-            let requested = (status == Status::Gone).then_some((Status::Gone, GONE_REASON));
-            Self::refresh(tx, row.id, requested, None, true, now)?;
+            if status == Status::Cleaned
+                && row.is_pending_unverified_close()
+                && matches!(g.existence, Existence::Gone)
+            {
+                Self::confirm_pending_close_tx(tx, &row, GONE_REASON, now)?;
+            } else {
+                let requested = (status == Status::Gone).then_some((Status::Gone, GONE_REASON));
+                Self::refresh(tx, row.id, requested, None, true, now)?;
+            }
         }
         let after = require_object(tx, row.id)?;
         let changed = after.status != row.status || after.orphaned != row.orphaned || fixes.flagged;

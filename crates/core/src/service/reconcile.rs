@@ -1324,6 +1324,17 @@ impl Services<'_> {
                                 superseded += 1;
                                 continue;
                             }
+                            // Never reopen a terminal row when another live row already
+                            // occupies the same raw `(type, locator_key)` slot
+                            // (`objects_live_locator`).
+                            if !cur.is_live_locator()
+                                && tx
+                                    .object_by_locator(&cur.type_key, &cur.locator_key)?
+                                    .is_some_and(|other| other.id != cur.id)
+                            {
+                                superseded += 1;
+                                continue;
+                            }
                             // Never reopen a `Cleaned` legacy PR alias while a canonical
                             // sibling currently holds an active `Cleaning` claim.
                             if cur.type_key == "pr"
@@ -3235,5 +3246,102 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn v16_reconcile_false_close_skips_reopen_when_live_sibling_owns_locator() {
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let types = builtin_registry();
+        let clock = FixedClock::new("2026-12-20T00:00:00Z".parse().unwrap());
+        let host = test_host();
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        let url = "https://github.com/o/r/pull/99";
+        let key = format!("pr:{url}");
+        let json_loc = format!(r#"{{"url":"{url}"}}"#);
+        let now = "2026-12-20T00:00:00Z";
+
+        let (hist_id, live_id) = store::write(&store, |tx| {
+            let hist = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: key.clone(),
+                locator_json: json_loc.clone(),
+                status: Status::Cleaned,
+                status_reason: "auto-closed by hook (X201)".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Absent,
+                    observed_confidence: Some(ObservedConfidence::Unverified),
+                    observed_fingerprint: None,
+                    observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                    observed_at: Some(now.to_owned()),
+                    ledger_state: LedgerState::Disposed,
+                },
+            })?;
+            tx.set_close_metadata(
+                hist,
+                &CloseMetadata {
+                    verified: Some(CloseVerification::Unverified),
+                    rule: Some("X201".to_owned()),
+                    prior_status: Some(Status::Active),
+                    bypass: false,
+                },
+            )?;
+            let live = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: key.clone(),
+                locator_json: json_loc.clone(),
+                status: Status::Active,
+                status_reason: "registered".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
+            })?;
+            Ok((hist, live))
+        })
+        .unwrap();
+
+        let forge = FakeForge::new();
+        forge.pr(url, PrState::Open);
+        let cfg = ReconcileConfig {
+            network: true,
+            ..Default::default()
+        };
+        let rep = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(true),
+                    verify_only: true,
+                    open_only: false,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: None,
+                },
+            )
+            .expect("reconcile must skip superseded false-close instead of colliding on unique live locator");
+        assert!(rep.reopened_closes.is_empty());
+        assert_eq!(rep.superseded, 1);
+        let hist_after = store::read(&store, |r| r.object(hist_id)).unwrap().unwrap();
+        assert_eq!(hist_after.status, Status::Cleaned);
+        let live_after = store::read(&store, |r| r.object(live_id)).unwrap().unwrap();
+        assert_eq!(live_after.status, Status::Active);
     }
 }

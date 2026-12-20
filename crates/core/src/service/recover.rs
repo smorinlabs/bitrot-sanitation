@@ -184,6 +184,7 @@ impl Gathered {
         Facts {
             object: self.object.id,
             status: self.object.status,
+            ledger_state: self.object.planes.ledger_state,
             lock_free,
             claim: self.claim.as_ref().map(|c| ClaimFacts {
                 leader: c.leader_id,
@@ -644,6 +645,26 @@ impl Services<'_> {
                 let now = self.now();
                 store::write(self.store, |tx| {
                     tx.set_quarantine_marker(r.id, QuarantineMarker::RestoreStarted, None)?;
+                    if g.object.planes.ledger_state == LedgerState::Restoring {
+                        let planes = ObjectPlanes {
+                            intent: Intent::Ephemeral,
+                            observed_state: ObservedState::Absent,
+                            observed_confidence: Some(ObservedConfidence::Verified),
+                            observed_fingerprint: g.object.planes.observed_fingerprint.clone(),
+                            observed_reason: Some("quarantined by brot".to_owned()),
+                            observed_at: Some(now.clone()),
+                            ledger_state: LedgerState::Quarantined,
+                        };
+                        Self::refresh_planes(
+                            tx,
+                            id,
+                            planes,
+                            Some("quarantined by brot"),
+                            None,
+                            false,
+                            &now,
+                        )?;
+                    }
                     self.fixed(tx, actor, id, a, Some(r), &now)
                 })?;
             }
@@ -1038,7 +1059,8 @@ impl Services<'_> {
             }
             tx.delete_claims(id)?;
             for (m, present) in &found {
-                if *present {
+                let starts_live = tx.object(*m)?.is_some_and(|o| o.is_live_locator());
+                if *present && starts_live {
                     let planes = ObjectPlanes {
                         intent: Intent::Ephemeral,
                         observed_state: ObservedState::Exists,

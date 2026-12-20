@@ -982,7 +982,9 @@ pub(super) fn apply_closes(
 
     for m in matched {
         let prior = m.obj.status;
-        if prior == Status::Cleaning && claimed_ids.contains(&m.obj.id) {
+        if m.obj.planes.ledger_state == LedgerState::Restoring
+            || (prior == Status::Cleaning && claimed_ids.contains(&m.obj.id))
+        {
             continue;
         }
         let open_blockers = tx
@@ -1428,12 +1430,13 @@ mod tests {
         })
         .unwrap();
 
-        // 1. `object-cleaned` checked blocker returns Unknown (not True!) for an unverified close,
-        //    pointing to `brot reconcile --verify-only`.
+        // 1. `object-cleaned` checked blocker returns FalseBecause (not True or Unknown!)
+        //    for an unverified close so previously satisfied blockers reopen, pointing to
+        //    `brot reconcile --verify-only`.
         store::read(&store, |r| {
             let tri = super::super::evaluate::object_cleaned(r, Some(&pr_id.to_string()))?;
             match &tri {
-                crate::types::Tri::Unknown(msg) => {
+                crate::types::Tri::FalseBecause(msg) => {
                     assert!(
                         msg.contains("brot reconcile --verify-only --all")
                             && msg.contains("--network"),
@@ -1956,5 +1959,287 @@ mod tests {
         )
         .expect_err("worktree snapshot read error must propagate");
         assert_eq!(wt_err.code, ErrorCode::Io);
+    }
+
+    #[test]
+    fn v16_unverified_close_and_restoring_regressions() {
+        use crate::clean::End;
+        use crate::config::DeleteMode;
+        use crate::fakes::{FakeFs, FakeGit, FixedClock};
+        use crate::model::{
+            BlockerState, CloseMetadata, CloseVerification, Intent, LedgerState, NewObject,
+            NewQuarantineItem, ObjectPlanes, ObservedConfidence, ObservedState, QuarantineMarker,
+            QuarantineState, Source, Status,
+        };
+        use crate::service::{ClaimSpec, HostFacts, Services};
+        use crate::store::{self, InMemoryStore};
+        use crate::types::builtin_registry;
+
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let types = builtin_registry();
+        let clock = FixedClock::new("2026-12-20T00:00:00Z".parse().unwrap());
+        let host = HostFacts {
+            hostname: "h".to_owned(),
+            os_user: "u".to_owned(),
+            brot_version: "0.12.0".to_owned(),
+        };
+        let ports = Ports { fs: &fs, git: &git };
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports,
+            clock: &clock,
+            host: &host,
+        };
+        let now = "2026-12-20T00:00:00Z";
+
+        // 1. Hook close skips `LedgerState::Restoring` (even with no clean_claims row),
+        //    while still auto-closing an unclaimed orphaned `LedgerState::Claiming` row.
+        let (restoring_id, orphan_claiming_id) = store::write(&store, |tx| {
+            let r_id = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/w/restoring".to_owned(),
+                locator_json: r#"{"path":"/w/restoring"}"#.to_owned(),
+                status: Status::Cleaning,
+                status_reason: "restoring".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Unknown,
+                    observed_confidence: None,
+                    observed_fingerprint: None,
+                    observed_reason: None,
+                    observed_at: None,
+                    ledger_state: LedgerState::Restoring,
+                },
+            })?;
+            let qid = tx.insert_quarantine_item(&NewQuarantineItem {
+                object_id: r_id,
+                original_path: "/w/restoring".to_owned(),
+                quarantine_path: "/q/restoring".to_owned(),
+                attempt_token: "tok-r".to_owned(),
+                now: now.to_owned(),
+            })?;
+            tx.set_quarantine_marker(qid, QuarantineMarker::Verified, Some(now))?;
+            tx.set_quarantine_state(qid, QuarantineState::Held, now)?;
+            tx.set_quarantine_marker(qid, QuarantineMarker::RestoreStarted, Some(now))?;
+            let c_id = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/w/orphan-claiming".to_owned(),
+                locator_json: r#"{"path":"/w/orphan-claiming"}"#.to_owned(),
+                status: Status::Cleaning,
+                status_reason: "orphaned".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Unknown,
+                    observed_confidence: None,
+                    observed_fingerprint: None,
+                    observed_reason: None,
+                    observed_at: None,
+                    ledger_state: LedgerState::Claiming,
+                },
+            })?;
+            Ok((r_id, c_id))
+        })
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.close.enabled = true;
+        let prep = prepare_with_store(
+            &[
+                DeleteTarget::Path {
+                    path: PathBuf::from("/w/restoring"),
+                    cwd: Some(PathBuf::from("/w")),
+                    recursive: false,
+                    rule: DeleteRule::Rm,
+                },
+                DeleteTarget::Path {
+                    path: PathBuf::from("/w/orphan-claiming"),
+                    cwd: Some(PathBuf::from("/w")),
+                    recursive: false,
+                    rule: DeleteRule::Rm,
+                },
+            ],
+            &cfg,
+            true,
+            false,
+            None,
+            &types,
+            &ports,
+            Some(&store),
+        )
+        .unwrap();
+        let actor = Actor {
+            session: None,
+            source: Source::Hook,
+        };
+        let closed = store::write(&store, |tx| {
+            apply_closes(&svc, tx, &actor, &prep, "post-tool", now)
+        })
+        .unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].id, orphan_claiming_id);
+        let restoring_after = store::read(&store, |r| r.object(restoring_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(restoring_after.status, Status::Cleaning);
+        assert_eq!(
+            restoring_after.planes.ledger_state,
+            LedgerState::Restoring,
+            "hook close must leave Restoring reservation untouched"
+        );
+
+        // 2. Live pending unverified close (`Active`, `Absent/Unverified/None`,
+        //    `close.verified = Unverified`):
+        //    (a) `object_cleaned` returns `Tri::FalseBecause` so a previously
+        //        `Satisfied` blocker reopens to `Open`;
+        //    (b) `mark-cleaned` with `Checks::Skip` (`Unverifiable`) preserves
+        //        `close.verified == Unverified` and sets `observed_state = Unknown`;
+        //    (c) `claim_tx` + `finish_tx(End::Cleaned)` (`MarkOnly`) preserves
+        //        `close.verified == Unverified` across `Claiming` -> `Disposed`.
+        let (pending_mark, pending_claim) = store::write(&store, |tx| {
+            let make_pending = |tx: &mut dyn StoreTx, key: &str, url: &str| {
+                let id = tx.insert_object(&NewObject {
+                    type_key: "pr".to_owned(),
+                    subtype: None,
+                    locator_key: key.to_owned(),
+                    locator_json: format!(r#"{{"url":"{url}"}}"#),
+                    status: Status::Active,
+                    status_reason: "auto-closed by hook (X201)".to_owned(),
+                    needs_validation: true,
+                    now: now.to_owned(),
+                    planes: ObjectPlanes {
+                        intent: Intent::Ephemeral,
+                        observed_state: ObservedState::Absent,
+                        observed_confidence: Some(ObservedConfidence::Unverified),
+                        observed_fingerprint: None,
+                        observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                        observed_at: Some(now.to_owned()),
+                        ledger_state: LedgerState::None,
+                    },
+                })?;
+                tx.set_close_metadata(
+                    id,
+                    &CloseMetadata {
+                        verified: Some(CloseVerification::Unverified),
+                        rule: Some("X201".to_owned()),
+                        prior_status: Some(Status::Active),
+                        bypass: false,
+                    },
+                )?;
+                Ok(id)
+            };
+            let p1 = make_pending(
+                tx,
+                "pr:https://github.com/o/r/pull/501",
+                "https://github.com/o/r/pull/501",
+            )?;
+            let p2 = make_pending(
+                tx,
+                "pr:https://github.com/o/r/pull/502",
+                "https://github.com/o/r/pull/502",
+            )?;
+            Ok((p1, p2))
+        })
+        .unwrap();
+
+        // (a) `object_cleaned` reopens a previously `Satisfied` blocker.
+        store::read(&store, |r| {
+            let tri = super::super::evaluate::object_cleaned(r, Some(&pending_mark.to_string()))?;
+            assert!(
+                matches!(tri, crate::types::Tri::FalseBecause(_)),
+                "expected FalseBecause, got {tri:?}"
+            );
+            assert_eq!(
+                super::super::evaluate::next_state(&tri, BlockerState::Satisfied),
+                BlockerState::Open
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        // (b) `mark-cleaned` with `Checks::Skip` (`Unverifiable`) preserves unverified close guard.
+        let mc = svc
+            .object_mark_cleaned(
+                &crate::service::Caller {
+                    session: None,
+                    source: Source::Human,
+                },
+                pending_mark,
+                None,
+                crate::service::Checks::Skip("offline"),
+            )
+            .unwrap();
+        assert_eq!(mc.verified, crate::service::Verified::Unverifiable);
+        let mark_row = store::read(&store, |r| r.object(pending_mark))
+            .unwrap()
+            .unwrap();
+        assert_eq!(mark_row.status, Status::Cleaned);
+        assert_eq!(mark_row.planes.ledger_state, LedgerState::Disposed);
+        assert_eq!(mark_row.planes.observed_state, ObservedState::Unknown);
+        assert_eq!(mark_row.planes.observed_confidence, None);
+        assert_eq!(
+            mark_row.close.verified,
+            Some(CloseVerification::Unverified),
+            "unverifiable mark-cleaned on live pending close must preserve unverified guard"
+        );
+        assert!(mark_row.needs_close_verification());
+
+        // (c) `claim_tx` + `finish_tx(End::Cleaned)` (`MarkOnly`) preserves unverified close guard.
+        let human_actor = Actor {
+            session: None,
+            source: Source::Human,
+        };
+        store::write(&store, |tx| {
+            svc.claim_tx(
+                tx,
+                &human_actor,
+                &ClaimSpec {
+                    leader: pending_claim,
+                    members: &[],
+                    mode: Some(DeleteMode::Quarantine),
+                    backup_ref: None,
+                    quarantine: None,
+                    override_detail: None,
+                },
+                now,
+            )?;
+            let claimed = tx.object(pending_claim)?.unwrap();
+            assert_eq!(claimed.planes.ledger_state, LedgerState::Claiming);
+            assert_eq!(
+                claimed.close.verified,
+                Some(CloseVerification::Unverified),
+                "claim_tx must preserve unverified close metadata"
+            );
+            svc.finish_tx(
+                tx,
+                &human_actor,
+                pending_claim,
+                End::Cleaned,
+                &json!({"mode": "mark-only"}),
+                &[],
+                now,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let finished = store::read(&store, |r| r.object(pending_claim))
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.status, Status::Cleaned);
+        assert_eq!(finished.planes.ledger_state, LedgerState::Disposed);
+        assert_eq!(
+            finished.close.verified,
+            Some(CloseVerification::Unverified),
+            "MarkOnly finish_tx must retain unverified close guard"
+        );
+        assert!(finished.needs_close_verification());
     }
 }

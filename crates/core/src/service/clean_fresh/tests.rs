@@ -983,3 +983,76 @@ fn ts04_the_gone_correction_is_written_under_the_lock() {
     );
     assert!(!locks.holds(id), "released before stage 2 returns");
 }
+
+/// Migrated pending unverified close (`Absent / Unverified / None`) verified
+/// absent during stage 2 freshness confirms the close (`Disposed` / `Cleaned`,
+/// `close.verified = Verified`) instead of flipping to `Gone`.
+#[test]
+fn v16_fresh_confirms_pending_unverified_close_instead_of_gone() {
+    use crate::model::{
+        CloseMetadata, CloseVerification, Intent, LedgerState, ObjectPlanes, ObservedConfidence,
+        ObservedState, StatusUpdate,
+    };
+
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    store::write(&w.store, |tx| {
+        tx.set_status(
+            id,
+            &StatusUpdate {
+                status: Status::Active,
+                reason: "auto-closed by hook (X201)".to_owned(),
+                needs_validation: true,
+                checked_at: "2026-01-01T00:00:00Z".to_owned(),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Absent,
+                    observed_confidence: Some(ObservedConfidence::Unverified),
+                    observed_fingerprint: None,
+                    observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                    observed_at: Some("2026-01-01T00:00:00Z".to_owned()),
+                    ledger_state: LedgerState::None,
+                },
+            },
+        )?;
+        tx.set_close_metadata(
+            id,
+            &CloseMetadata {
+                verified: Some(CloseVerification::Unverified),
+                rule: Some("X201".to_owned()),
+                prior_status: Some(Status::Active),
+                bypass: false,
+            },
+        )
+    })
+    .unwrap();
+    w.script.lock().unwrap().existence = Some(Existence::Gone);
+
+    let before = w.snapshot();
+    let dry = w.fresh(id, true).unwrap_err();
+    assert_eq!(dry.code.as_str(), "BROT502");
+    assert!(
+        dry.message.contains("record it as cleaned"),
+        "dry-run should explain pending-close confirmation: {dry:?}"
+    );
+    assert_eq!(w.snapshot(), before);
+
+    let real = w.fresh(id, false).unwrap_err();
+    assert_eq!(real.code.as_str(), "BROT502");
+    assert!(
+        real.message.contains("recorded as cleaned"),
+        "real run should confirm pending close: {real:?}"
+    );
+    let after = w.row(id);
+    assert_eq!(after.status, Status::Cleaned);
+    assert_eq!(after.planes.ledger_state, LedgerState::Disposed);
+    assert_eq!(after.planes.observed_state, ObservedState::Absent);
+    assert_eq!(
+        after.planes.observed_confidence,
+        Some(ObservedConfidence::Verified)
+    );
+    assert_eq!(after.close.verified, Some(CloseVerification::Verified));
+    assert!(!after.needs_validation);
+    assert!(!after.needs_close_verification());
+}

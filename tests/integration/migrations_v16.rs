@@ -698,12 +698,13 @@ fn v16_step3a_post_hold_quarantine_split_deps_purge_and_scope() {
                       (2, 1, 2, 'agent', 'argv:post', '2026-12-02T00:00:00.000Z', 0),
                       (3, 4, 2, 'agent', 'argv:foreign', '2026-12-02T00:00:00.000Z', 0);
 
-             -- Note 1: pre-hold; Note 2: after hold but BEFORE post-hold reg (MUST stay on old_id!);
-             -- Note 3: after post-hold reg (MUST move to new_id!).
+             -- Note 1: pre-hold; Note 2: after hold AND sharing the EXACT SAME timestamp
+             -- as post-hold reg_2 (action 13 < action 20 — MUST stay on old_id!);
+             -- Note 3: after post-hold reg_2 with the same timestamp (action 21 > action 20 — MUST move to new_id!).
              INSERT INTO notes (id, object_id, session_id, body, created_at)
                VALUES (1, 1, 1, 'pre-note', '2026-12-01T00:10:00.000Z'),
-                      (2, 1, 1, 'between-hold-and-rereg-note', '2026-12-01T02:30:00.000Z'),
-                      (3, 1, 2, 'post-note', '2026-12-02T00:10:00.000Z');
+                      (2, 1, 1, 'between-hold-and-rereg-note', '2026-12-02T00:00:00.000Z'),
+                      (3, 1, 2, 'post-note', '2026-12-02T00:00:00.000Z');
 
              INSERT INTO object_links (src, dst, kind, created_at)
                VALUES (2, 1, 'depends_on', '2026-12-01T00:20:00.000Z'),
@@ -726,15 +727,17 @@ fn v16_step3a_post_hold_quarantine_split_deps_purge_and_scope() {
                  -- Hold watermarks
                  (10, '2026-12-01T02:00:00.000Z', 'clean', 1, 1, 'claude-code', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{}}'),
                  (11, '2026-12-01T02:00:00.000Z', 'clean', 4, 1, 'claude-code', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{}}'),
-                 -- Note written after hold but BEFORE post-hold registration MUST stay on old_id!
-                 (13, '2026-12-01T02:30:00.000Z', 'note', 1, 1, 'claude-code', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{}}'),
+                 -- Note written after hold but BEFORE post-hold registration, sharing the
+                 -- EXACT SAME timestamp as action 20 (reg_2): action-log order MUST win
+                 -- so this note stays on old_id!
+                 (13, '2026-12-02T00:00:00.000Z', 'note', 1, 1, 'claude-code', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{}}'),
                  -- Pre-import post-hold registration on obj 4 (even with local_mid!) BEFORE Action::Import (id=15):
                  -- MUST receive sentinel 'imported-migration-16' and NEVER be promoted to local!
                  (12, '2026-12-01T03:00:00.000Z', 'register', 4, 2, 'codex', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{\"registration\":\"reg_3\"}}'),
                  (15, '2026-12-01T12:00:00.000Z', 'import', NULL, NULL, NULL, 'human', 'h', '{local_mid}', 'u', '0.11.0', '{{}}'),
                  -- Post-import local post-hold registration + notes + blockers + links on obj 1
                  (20, '2026-12-02T00:00:00.000Z', 'register', 1, 2, 'codex', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{\"registration\":\"reg_2\"}}'),
-                 (21, '2026-12-02T00:10:00.000Z', 'note', 1, 2, 'codex', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{}}'),
+                 (21, '2026-12-02T00:00:00.000Z', 'note', 1, 2, 'codex', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{}}'),
                  (22, '2026-12-02T00:15:00.000Z', 'blocker-add', 1, 2, 'codex', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{\"blocker\":\"blk_3\"}}'),
                  (23, '2026-12-02T00:20:00.000Z', 'blocker-add', 3, 2, 'codex', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{\"blocker\":\"blk_4\"}}'),
                  (24, '2026-12-02T00:20:00.000Z', 'link', 3, 2, 'codex', 'agent', 'h', '{local_mid}', 'u', '0.11.0', '{{\"depends_on\":\"obj_1\",\"added\":true}}'),

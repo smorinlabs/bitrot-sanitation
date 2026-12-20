@@ -14,10 +14,10 @@ use crate::context::{Caller, SessionRef};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, CloseMetadata,
-    ConditionKind, HarnessSlug, Intent, LedgerState, Liveness, NewBlocker, NewObject, NoteRow,
-    ObjectId, ObjectPlanes, ObjectProvenance, ObjectRow, ObservedConfidence, ObservedState,
-    RegistrationId, SessionId, SessionRow, Source, StartSource, Status, StatusUpdate,
-    ValidationReason, format_ts, trust_of,
+    CloseVerification, ConditionKind, HarnessSlug, Intent, LedgerState, Liveness, NewBlocker,
+    NewObject, NoteRow, ObjectId, ObjectPlanes, ObjectProvenance, ObjectRow, ObservedConfidence,
+    ObservedState, RegistrationId, SessionId, SessionRow, Source, StartSource, Status,
+    StatusUpdate, ValidationReason, format_ts, trust_of,
 };
 use crate::ports::{Clock, Ports};
 use crate::status::{StatusFacts, derive_status};
@@ -875,7 +875,7 @@ impl Services<'_> {
             requested_reason,
             open_blockers: open,
         });
-        let pending_unverified = matches!(
+        let preserve_unverified_close = matches!(
             (
                 planes.observed_state,
                 planes.observed_confidence,
@@ -884,9 +884,16 @@ impl Services<'_> {
             (
                 ObservedState::Absent,
                 Some(ObservedConfidence::Unverified),
-                LedgerState::None,
+                LedgerState::None | LedgerState::Claiming,
             )
-        );
+        ) || (o.close.verified
+            == Some(CloseVerification::Unverified)
+            && matches!(planes.ledger_state, LedgerState::Claiming)
+            && !matches!(
+                (planes.observed_state, planes.observed_confidence),
+                (ObservedState::Exists, Some(ObservedConfidence::Verified))
+                    | (ObservedState::Absent, Some(ObservedConfidence::Verified))
+            ));
         tx.set_status(
             id,
             &StatusUpdate {
@@ -903,12 +910,37 @@ impl Services<'_> {
             },
         )?;
         if !matches!(status, Status::Cleaned | Status::Gone)
-            && !pending_unverified
+            && !preserve_unverified_close
             && !o.close.is_empty()
         {
             tx.set_close_metadata(id, &CloseMetadata::NONE)?;
         }
         summary(tx, &require_object(tx, id)?)
+    }
+
+    /// Confirm a pending unverified close (`Absent / Unverified / None`) once
+    /// absence has been directly verified: upgrade `close.verified` to
+    /// `Verified`, record verified absence + `LedgerState::Disposed`, clear
+    /// `needs_validation`, and derive `Status::Cleaned` (ADR-0001 §2.2 item 2).
+    pub(super) fn confirm_pending_close_tx(
+        tx: &mut dyn StoreTx,
+        current: &ObjectRow,
+        reason: &str,
+        now: &str,
+    ) -> Result<ObjectSummary, BrotError> {
+        let mut next_close = current.close.clone();
+        next_close.verified = Some(CloseVerification::Verified);
+        tx.set_close_metadata(current.id, &next_close)?;
+        let planes = ObjectPlanes {
+            intent: Intent::Ephemeral,
+            observed_state: ObservedState::Absent,
+            observed_confidence: Some(ObservedConfidence::Verified),
+            observed_fingerprint: current.planes.observed_fingerprint.clone(),
+            observed_reason: Some(reason.to_owned()),
+            observed_at: Some(now.to_owned()),
+            ledger_state: LedgerState::Disposed,
+        };
+        Self::refresh_planes(tx, current.id, planes, Some(reason), Some(false), true, now)
     }
 
     /// Recompute and write an object's status (design §3.5) by applying an
@@ -1830,6 +1862,12 @@ impl Services<'_> {
                     Verified::Unverifiable => {
                         next_planes.intent = Intent::Ephemeral;
                         next_planes.ledger_state = LedgerState::Disposed;
+                        if cur.is_pending_unverified_close() {
+                            next_planes.observed_state = ObservedState::Unknown;
+                            next_planes.observed_confidence = None;
+                            next_planes.observed_reason = None;
+                            next_planes.observed_at = None;
+                        }
                         Some(why.as_str())
                     }
                     Verified::Exists => None,
@@ -1844,9 +1882,11 @@ impl Services<'_> {
                     Verified::Unverifiable => false,
                 };
             // Preserve an existing `unverified` close guard when `mark-cleaned`
-            // runs on an already-`cleaned` object and gets `Unverifiable`.
-            let preserve_unverified =
-                current == Status::Cleaned && verified == Verified::Unverifiable;
+            // runs on an object awaiting close verification (whether already
+            // `cleaned` or live pending-unverified) and gets `Unverifiable`.
+            let preserve_unverified = (current == Status::Cleaned
+                || cur.needs_close_verification())
+                && verified == Verified::Unverifiable;
             if revived || (verified != Verified::Exists && !preserve_unverified) {
                 tx.set_close_metadata(id, &CloseMetadata::NONE)?;
             }

@@ -1150,16 +1150,29 @@ pub fn plan_v16_backfill(input: &V16Input) -> Result<V16MigrationPlan, BrotError
                 .map(|a| a.id)
                 .min()
                 .unwrap_or(hold_clean.id);
+            let total_note_actions = obj_actions.iter().filter(|a| a.action == "note").count();
             let post_hold_note_action_count = obj_actions
                 .iter()
                 .filter(|a| a.id >= first_post_hold_reg_id && a.action == "note")
                 .count();
+            let pre_reg_note_action_count = total_note_actions - post_hold_note_action_count;
             let tail_start = obj_notes.len().saturating_sub(post_hold_note_action_count);
             for (idx, n) in obj_notes.iter().enumerate() {
-                let by_action_tail = idx >= tail_start;
-                let by_timestamp = n.created_at.as_str() >= created_at.as_str()
-                    && n.created_at.as_str() > hold_clean.ts.as_str();
-                if by_action_tail || by_timestamp {
+                // When the action log accounts for every note on this object, trust
+                // action-log order exclusively so equal timestamps never move a
+                // pre-registration note onto `new_id`. Fall back to timestamps only
+                // for notes that lack action-log coverage.
+                let move_note = if total_note_actions >= obj_notes.len() {
+                    idx >= tail_start
+                } else if idx >= tail_start {
+                    true
+                } else if idx < pre_reg_note_action_count {
+                    false
+                } else {
+                    n.created_at.as_str() >= created_at.as_str()
+                        && n.created_at.as_str() > hold_clean.ts.as_str()
+                };
+                if move_note {
                     plan.move_notes.push(V16MoveNote {
                         key: n.key,
                         new_object_id: new_id,

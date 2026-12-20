@@ -8,9 +8,16 @@ use super::*;
 const O: ObjectId = ObjectId(9);
 
 fn facts(status: Status) -> Facts {
+    let ledger_state = match status {
+        Status::Cleaning => LedgerState::Claiming,
+        Status::Quarantined => LedgerState::Quarantined,
+        Status::Cleaned => LedgerState::Disposed,
+        _ => LedgerState::None,
+    };
     Facts {
         object: O,
         status,
+        ledger_state,
         lock_free: true,
         claim: None,
         row: None,
@@ -876,4 +883,30 @@ fn p31_remote_branch_recovery() {
             Decision::Act(Action::Report(Stuck::RepositoryUnreadable))
         );
     }
+}
+
+/// Migrated `LedgerState::Restoring` objects project `Status::Cleaning` with
+/// no claim row and a held `quarantine_items` row carrying `restore_started_at`.
+/// Recovery must dispatch `Restoring` to `held()` before `cleaning()`.
+#[test]
+fn v16_restoring_ledger_state_dispatches_to_held_before_cleaning() {
+    let mut base = facts(Status::Cleaning);
+    base.ledger_state = LedgerState::Restoring;
+    base.row = Some(held_restoring());
+
+    assert_eq!(decide(&base), Decision::Need(Probe::Evidence));
+    assert_eq!(
+        act(&with_evidence(base.clone(), Evidence::ItemPresent)),
+        Action::ClearRestoreMarker
+    );
+    assert_eq!(
+        act(&with_evidence(base.clone(), Evidence::Absent)),
+        Action::CompleteRestore
+    );
+
+    // A held row on a genuine `Claiming` object remains an anomaly.
+    let mut claiming = facts(Status::Cleaning);
+    claiming.ledger_state = LedgerState::Claiming;
+    claiming.row = Some(held_restoring());
+    assert!(matches!(act(&claiming), Action::Anomaly(_)));
 }
