@@ -62,6 +62,7 @@ pub(crate) fn run_status(
         forge: rt.forge,
         liveness: rt.liveness,
         clean: rt.clean,
+        budget: None,
     };
     let store = match (rt.open_read_only)()? {
         UnmigratedStore::Missing => {
@@ -115,6 +116,7 @@ pub(crate) fn run_sweep(
         forge: rt.forge,
         liveness: rt.liveness,
         clean: rt.clean,
+        budget: None,
     };
     let store = if a.dry_run {
         match (rt.open_read_only)()? {
@@ -189,13 +191,17 @@ pub(crate) fn table(r: &StatusSweepReport, out: &mut dyn Write) -> io::Result<()
     } else {
         ""
     };
-    row!(
-        out,
-        "Scope: {} {} ({}){view_tag}",
-        r.scope.kind,
-        r.scope.target,
-        r.scope.via
-    )?;
+    if r.scope.kind == "all" && r.scope.target == "all" {
+        row!(out, "Scope: all ({}){view_tag}", r.scope.via)?;
+    } else {
+        row!(
+            out,
+            "Scope: {} {} ({}){view_tag}",
+            r.scope.kind,
+            r.scope.target,
+            r.scope.via
+        )?;
+    }
 
     if !r.fetched_repos.is_empty() {
         row!(
@@ -240,6 +246,13 @@ pub(crate) fn table(r: &StatusSweepReport, out: &mut dyn Write) -> io::Result<()
     }
     write_bucket_section("Ready to sweep", r, StatusBucket::Ready, is_sweep_exec, out)?;
     write_bucket_section(
+        "Not finished",
+        r,
+        StatusBucket::NotFinished,
+        is_sweep_exec,
+        out,
+    )?;
+    write_bucket_section(
         "Data at risk",
         r,
         StatusBucket::DataAtRisk,
@@ -247,13 +260,20 @@ pub(crate) fn table(r: &StatusSweepReport, out: &mut dyn Write) -> io::Result<()
         out,
     )?;
     write_bucket_section(
-        "Needs validation",
+        "Needs review",
         r,
-        StatusBucket::NeedsValidation,
+        StatusBucket::NeedsReview,
         is_sweep_exec,
         out,
     )?;
     write_bucket_section("Blocked", r, StatusBucket::Blocked, is_sweep_exec, out)?;
+    write_bucket_section(
+        "Other sessions",
+        r,
+        StatusBucket::OtherSessions,
+        is_sweep_exec,
+        out,
+    )?;
     write_bucket_section(
         "Unknown (fail-closed)",
         r,
@@ -284,20 +304,29 @@ fn format_summary(r: &StatusSweepReport) -> String {
     if s.ready > 0 {
         parts.push(format!("{} ready", s.ready));
     }
+    if s.not_finished > 0 {
+        parts.push(format!("{} not-finished", s.not_finished));
+    }
     if s.data_at_risk > 0 {
         parts.push(format!("{} data-at-risk", s.data_at_risk));
     }
-    if s.needs_validation > 0 {
-        parts.push(format!("{} needs-validation", s.needs_validation));
+    if s.needs_review > 0 {
+        parts.push(format!("{} needs-review", s.needs_review));
     }
     if s.blocked > 0 {
         parts.push(format!("{} blocked", s.blocked));
+    }
+    if s.other_sessions > 0 {
+        parts.push(format!("{} other-sessions", s.other_sessions));
     }
     if s.unknown > 0 {
         parts.push(format!("{} unknown", s.unknown));
     }
     if s.pinned > 0 {
         parts.push(format!("{} pinned", s.pinned));
+    }
+    if s.quarantined > 0 {
+        parts.push(format!("{} quarantined", s.quarantined));
     }
     let prefix = if r.dry_run {
         format!("{} evaluated (dry-run)", s.evaluated)
@@ -388,7 +417,9 @@ fn write_bucket_section(
                 ),
                 PlannedAction::Skip => String::new(),
             }
-        } else if let Some(note) = &item.outcome_note {
+        } else if let Some(note) = &item.outcome_note
+            && !check_tag.contains(note.as_str())
+        {
             format!(" ({note})")
         } else {
             String::new()
@@ -444,10 +475,23 @@ fn write_detailed_item(item: &StatusSweepItem, out: &mut dyn Write) -> io::Resul
 }
 
 fn write_footers(r: &StatusSweepReport, out: &mut dyn Write) -> io::Result<()> {
+    if r.summary.quarantined > 0 && !r.details && r.explain.is_none() {
+        row!(
+            out,
+            "Quarantined ({}): held for purge — run 'brot quarantine list'",
+            r.summary.quarantined
+        )?;
+    }
     if r.rate_limited {
         row!(
             out,
             "Notice: GitHub rate limit reached; remaining GitHub checks marked unknown (fail-closed)"
+        )?;
+    }
+    if r.budget_exceeded {
+        row!(
+            out,
+            "Notice: reporting time budget exceeded; remaining checks marked unknown (fail-closed) — re-run with --repo <path> or --offline"
         )?;
     }
     if r.scope.outside_repo_count > 0 {
@@ -621,11 +665,11 @@ mod tests {
         );
 
         // Confirming `--all` sweeps BOTH ended-session objects (`in-repo.txt` + `outside.txt`)
-        // while protecting `live-owned.txt` (K401)!
+        // while protecting `live-owned.txt` (K401 -> OtherSessions)!
         h.answers.borrow_mut().push(true);
         let sw_all = ok_json(&h, &["brot", "sweep", "--all", "--json"]);
         assert_eq!(sw_all["summary"]["swept"], 2, "{sw_all}");
-        assert_eq!(sw_all["summary"]["blocked"], 1, "{sw_all}");
+        assert_eq!(sw_all["summary"]["other_sessions"], 1, "{sw_all}");
     }
 
     #[test]
@@ -737,5 +781,165 @@ mod tests {
             .unwrap();
         assert_eq!(item2["verdict"], "skipped");
         assert_eq!(item2["outcome_note"], "skipped (--fail-fast)");
+    }
+
+    #[test]
+    fn status_reporting_budget_exceeded_marks_pending_unknown_and_renders_footer() {
+        use std::time::Duration;
+
+        use bitrot_sanitation_core::context::{
+            Caller, DetectionSource, ResolvedContext, SessionRef,
+        };
+        use bitrot_sanitation_core::model::{Harness, Source};
+        use bitrot_sanitation_core::ports::{CleanPorts, Ports};
+        use bitrot_sanitation_core::service::{Services, StatusBucket, StatusRequest};
+
+        let mut h = CliHarness::new();
+        h.fs.dir("/Users/s/.local/share/brot")
+            .file("/Users/s/.local/share/brot/brot.db");
+        h.env.stdin_tty = false;
+        h.env.claude_code_session_id = Some("agent-budget".to_owned());
+        h.fs.file("/Users/s/tmp/b1.txt");
+        h.fs.file("/Users/s/tmp/b2.txt");
+        h.fs.file("/Users/s/tmp/q1.txt");
+        h.ok(&[
+            "brot",
+            "object",
+            "register",
+            "/Users/s/tmp/b1.txt",
+            "--type",
+            "file",
+        ]);
+        h.ok(&[
+            "brot",
+            "object",
+            "register",
+            "/Users/s/tmp/b2.txt",
+            "--type",
+            "file",
+        ]);
+        h.ok(&[
+            "brot",
+            "object",
+            "register",
+            "/Users/s/tmp/q1.txt",
+            "--type",
+            "file",
+        ]);
+        // Mark obj_3 quarantined to verify K404 short-circuit still runs before the budget check.
+        write(h.store.as_ref(), |tx| {
+            tx.set_status(
+                ObjectId(3),
+                &StatusUpdate {
+                    status: Status::Quarantined,
+                    reason: "quarantined by brot".to_owned(),
+                    needs_validation: false,
+                    checked_at: "2026-12-19T10:00:00Z".to_owned(),
+                    now: "2026-12-19T10:00:00Z".to_owned(),
+                },
+            )
+        })
+        .unwrap();
+
+        let resolved = ResolvedContext {
+            caller: Caller {
+                session: Some(SessionRef::Harness(
+                    Harness::ClaudeCode,
+                    "agent-budget".to_owned(),
+                )),
+                source: Source::Agent,
+            },
+            via: DetectionSource::EnvVar("CLAUDE_CODE_SESSION_ID"),
+            explicit_session_flag: false,
+            has_ambient_agent_env: true,
+            stdin_tty: false,
+        };
+        let clean = CleanPorts {
+            fs: &h.fs,
+            at: &h.fs,
+            mounts: &h.fs,
+            git: &h.git_run,
+            forge: &h.forge_effects,
+            trash: &h.trash,
+            locks: &h.locks,
+            signals: &h.signals,
+            tokens: &h.tokens,
+            checkpoints: &h.checkpoints,
+            env: &h.clean_env,
+        };
+        let svc = Services {
+            store: h.store.as_ref(),
+            types: &h.types,
+            ports: Ports {
+                fs: &h.fs,
+                git: &h.git,
+            },
+            clock: &h.clock,
+            host: &h.host,
+        };
+        let req = StatusRequest {
+            context: &resolved,
+            repo: None,
+            all: true,
+            offline: false,
+            local_only: false,
+            details: false,
+            explain: None,
+            cwd: h.env.cwd.as_deref(),
+            config: &h.config,
+            forge: &h.forge,
+            liveness: &h.live,
+            clean: &clean,
+            budget: Some(Duration::ZERO),
+        };
+
+        let report = svc.status(&req).expect("status with zero budget succeeds");
+        assert!(report.budget_exceeded, "expected budget_exceeded = true");
+        assert_eq!(report.summary.unknown, 2, "{report:?}");
+        assert_eq!(report.summary.quarantined, 1, "{report:?}");
+        assert_eq!(report.summary.pinned, 0, "{report:?}");
+        assert!(
+            h.forge_effects.calls().is_empty(),
+            "expired budget must spawn zero forge calls"
+        );
+        for id in [ObjectId(1), ObjectId(2)] {
+            let item = report
+                .items
+                .iter()
+                .find(|i| i.id == id)
+                .expect("active item present");
+            assert_eq!(item.bucket, StatusBucket::Unknown);
+            assert_eq!(
+                item.deciding_check.as_ref().map(|c| c.detail.as_str()),
+                Some("reporting time budget exceeded")
+            );
+        }
+        let q_item = report
+            .items
+            .iter()
+            .find(|i| i.id == ObjectId(3))
+            .expect("quarantined item present");
+        assert_eq!(q_item.bucket, StatusBucket::Quarantined);
+
+        let mut buf = Vec::new();
+        super::table(&report, &mut buf).expect("table render");
+        let rendered = String::from_utf8(buf).expect("utf8");
+        assert!(
+            rendered.contains("Scope: all (--all)"),
+            "expected clean Scope header:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Notice: reporting time budget exceeded; remaining checks marked unknown (fail-closed) — re-run with --repo <path> or --offline"),
+            "expected budget-exceeded footer notice:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Quarantined (1): held for purge — run 'brot quarantine list'"),
+            "expected quarantined footer:\n{rendered}"
+        );
+
+        let doc = super::json_doc(&report);
+        assert_eq!(doc["budget_exceeded"], true);
+        assert_eq!(doc["summary"]["unknown"], 2);
+        assert_eq!(doc["summary"]["quarantined"], 1);
     }
 }

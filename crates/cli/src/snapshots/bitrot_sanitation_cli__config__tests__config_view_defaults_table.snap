@@ -5,7 +5,7 @@ expression: table
 clean.policy = auto  (default)
 clean.check-pr-merge = auto  (default)
 sweep.remote-branches = auto  (default)
-sweep.ignored-allowlist = ["target/","node_modules/",".venv/","__pycache__/",".build/",".DS_Store"]  (default)
+sweep.ignored-allowlist = ["target/","node_modules/",".venv/","__pycache__/",".pytest_cache/",".hypothesis/",".mypy_cache/",".ruff_cache/",".import_linter_cache/",".build/",".DS_Store"]  (default)
 sweep.protected-branches = ["main","master","develop","dev","staging","stage","prod","production","release/*","hotfix/*","trunk","gh-pages"]  (default)
 delete.mode = quarantine  (default)
 delete.quarantine-retention = 14d  (default)

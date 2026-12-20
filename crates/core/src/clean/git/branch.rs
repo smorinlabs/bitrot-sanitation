@@ -428,19 +428,37 @@ fn remote_url(dir: &Path, remote: &str, git: &dyn GitRunPort) -> Result<Option<S
     }
 }
 
+/// Configured `init.defaultBranch` (short branch name without `refs/heads/`), if set.
+fn init_default_branch(dir: &Path, git: &dyn GitRunPort) -> Result<Option<String>, BrotError> {
+    let args = ["config", "--get", "init.defaultBranch"];
+    let c = call::plain(dir, GitClass::Read, &args);
+    let out = call::finished(git, &c)?;
+    match out.end {
+        GitEnd::Exit(0) => {
+            let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let short = raw.strip_prefix("refs/heads/").unwrap_or(&raw).trim();
+            Ok((!short.is_empty()).then(|| short.to_owned()))
+        }
+        GitEnd::Exit(1) => Ok(None),
+        _ => Err(call::failure(&c, &out)),
+    }
+}
+
 /// Whether local branch `full_ref` (`refs/heads/<name>`) is the repository's
-/// default branch via either primary `HEAD` or `refs/remotes/<remote>/HEAD`
-/// (upstream remote or `origin`; `P36` `K106`).
+/// default branch (`P36` `K106`).
+///
+/// Resolution order:
+/// 1. `refs/remotes/<upstream>/HEAD` or `refs/remotes/origin/HEAD` when any
+///    remote HEAD symref exists (authoritative — never mislabels a checked-out
+///    feature branch in the primary worktree as the default branch).
+/// 2. Only when no remote HEAD symref exists: `init.defaultBranch` or the
+///    conventional `main` / `master` names. Checked-out feature branches in
+///    the primary worktree are protected by `K103` (`BROT504:checked-out`).
 pub(crate) fn is_default_branch(
     common_dir: &Path,
     full_ref: &str,
     git: &dyn GitRunPort,
 ) -> Result<Option<String>, BrotError> {
-    if let Some(local_head) = is_symbolic(common_dir, "HEAD", git)?
-        && local_head == full_ref
-    {
-        return Ok(Some(format!("primary HEAD default branch ({local_head})")));
-    }
     let Some(name) = full_ref.strip_prefix("refs/heads/") else {
         return Ok(None);
     };
@@ -457,16 +475,31 @@ pub(crate) fn is_default_branch(
     if !remotes.contains(&"origin") {
         remotes.push("origin");
     }
+    let mut saw_remote_head = false;
     for remote in remotes {
         let remote_head = format!("refs/remotes/{remote}/HEAD");
         let tracking = format!("refs/remotes/{remote}/{name}");
-        if let Some(target) = is_symbolic(common_dir, &remote_head, git)?
-            && target == tracking
-        {
-            return Ok(Some(format!(
-                "remote default branch ({remote_head} -> {target})"
-            )));
+        if let Some(target) = is_symbolic(common_dir, &remote_head, git)? {
+            saw_remote_head = true;
+            if target == tracking {
+                return Ok(Some(format!(
+                    "remote default branch ({remote_head} -> {target})"
+                )));
+            }
         }
+    }
+    if saw_remote_head {
+        return Ok(None);
+    }
+    if let Some(configured) = init_default_branch(common_dir, git)?
+        && configured == name
+    {
+        return Ok(Some(format!(
+            "default branch (init.defaultBranch = {configured})"
+        )));
+    }
+    if matches!(name, "main" | "master") {
+        return Ok(Some(format!("default branch ({full_ref})")));
     }
     Ok(None)
 }
@@ -2004,6 +2037,91 @@ mod tests {
         assert_eq!(
             c.notes,
             ["merged via PR #10 (https://github.com/o/r/pull/10)"]
+        );
+    }
+
+    #[test]
+    fn k106_is_default_branch_never_mislabels_checked_out_feature_branch() {
+        // 1. Primary HEAD is on `feat/p04-embedded-liquid-runtime`, while `origin/HEAD`
+        //    points to `refs/remotes/origin/main`: the feature branch MUST NOT be labeled
+        //    default branch (`K106`), while `main` MUST be.
+        let w = ContractWorld::default();
+        w.git_run.on(
+            &[
+                "config",
+                "--get",
+                "branch.feat/p04-embedded-liquid-runtime.remote",
+            ],
+            GitOutput::ok("origin\n"),
+        );
+        w.git_run
+            .on(&["config", "--get", "branch.main.remote"], exit(1));
+        w.git_run.on(
+            &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
+            GitOutput::ok("refs/remotes/origin/main\n"),
+        );
+        assert_eq!(
+            is_default_branch(
+                Path::new(COMMON),
+                "refs/heads/feat/p04-embedded-liquid-runtime",
+                &w.git_run,
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            is_default_branch(Path::new(COMMON), "refs/heads/main", &w.git_run)
+                .unwrap()
+                .is_some()
+        );
+
+        // 2. No remote HEAD exists: arbitrary feature/docs branches MUST NOT be labeled
+        //    default branch even if checked out on primary HEAD, while `init.defaultBranch`,
+        //    `main`, and `master` ARE detected.
+        let w2 = ContractWorld::default();
+        w2.git_run.on(
+            &[
+                "config",
+                "--get",
+                "branch.docs/p37-p34-deferred-followups.remote",
+            ],
+            exit(1),
+        );
+        w2.git_run
+            .on(&["config", "--get", "branch.trunk.remote"], exit(1));
+        w2.git_run
+            .on(&["config", "--get", "branch.main.remote"], exit(1));
+        w2.git_run
+            .on(&["config", "--get", "branch.master.remote"], exit(1));
+        w2.git_run
+            .on(&["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], exit(1));
+        w2.git_run.on(
+            &["config", "--get", "init.defaultBranch"],
+            GitOutput::ok("trunk\n"),
+        );
+        assert_eq!(
+            is_default_branch(
+                Path::new(COMMON),
+                "refs/heads/docs/p37-p34-deferred-followups",
+                &w2.git_run,
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            is_default_branch(Path::new(COMMON), "refs/heads/trunk", &w2.git_run)
+                .unwrap()
+                .is_some_and(|m| m.contains("init.defaultBranch"))
+        );
+        assert!(
+            is_default_branch(Path::new(COMMON), "refs/heads/main", &w2.git_run)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            is_default_branch(Path::new(COMMON), "refs/heads/master", &w2.git_run)
+                .unwrap()
+                .is_some()
         );
     }
 }

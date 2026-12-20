@@ -109,6 +109,50 @@ pub fn matches_allowlist(rel: &str, is_dir: bool, allowlist: &[String]) -> bool 
     false
 }
 
+/// Whether `rel` (worktree-relative POSIX path) is a compiler-owned SwiftPM or
+/// Xcode dependency cache database under `.build/` (`.build/build.db` or
+/// `.build/**/XCBuildData/build.db`, plus its SQLite WAL/SHM/journal sidecars).
+///
+/// Kept deliberately narrow so user databases (`build.db` outside `.build/`,
+/// `.build/user.db`, `.build/subdir/build.db`, `target/build.db`, etc.) always
+/// stay blocked as [`IgnoredBlockReason::StatefulFile`].
+fn is_compiler_build_db(rel: &str) -> bool {
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let Some((&leaf, parents)) = segs.split_last() else {
+        return false;
+    };
+    if !matches!(
+        leaf,
+        "build.db" | "build.db-wal" | "build.db-shm" | "build.db-journal"
+    ) {
+        return false;
+    }
+    if parents.last().copied() == Some(".build") {
+        return true;
+    }
+    if parents.last().copied() == Some("XCBuildData") {
+        // Must reside beneath a `.build/` directory ancestor.
+        return parents[..parents.len() - 1].contains(&".build");
+    }
+    false
+}
+
+/// Whether any component of `rel` matches a hard-forbidden stateful filename,
+/// applying the narrow [`is_compiler_build_db`] exemption only to the leaf.
+fn is_stateful_path(rel: &str) -> bool {
+    let mut segs = rel.split('/').filter(|s| !s.is_empty()).peekable();
+    while let Some(seg) = segs.next() {
+        let is_leaf = segs.peek().is_none();
+        if is_forbidden_stateful_name(seg) {
+            if is_leaf && is_compiler_build_db(rel) {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// Fail-closed `B1` verification of every gitignored entry in a live worktree.
 ///
 /// `ignored_entries` are worktree-relative paths as reported by
@@ -154,8 +198,9 @@ pub fn verify_worktree_ignored(
             });
             continue;
         }
-        // Hard-forbidden stateful patterns ALWAYS block, regardless of allowlist.
-        if rel.split('/').any(is_forbidden_stateful_name) {
+        // Hard-forbidden stateful patterns ALWAYS block, regardless of allowlist
+        // (with a narrow regular-file exemption for SwiftPM/Xcode compiler build.db under `.build/`).
+        if is_stateful_path(rel) {
             findings.push(IgnoredFinding {
                 path: raw.clone(),
                 reason: IgnoredBlockReason::StatefulFile,
@@ -221,7 +266,18 @@ fn inspect_rel_entry(
     if stat.kind == FileKind::Symlink {
         findings.push(IgnoredFinding {
             path: rel.to_owned(),
-            reason: IgnoredBlockReason::NotAllowlisted,
+            reason: if is_compiler_build_db(rel) {
+                IgnoredBlockReason::StatefulFile
+            } else {
+                IgnoredBlockReason::NotAllowlisted
+            },
+        });
+        return Ok(());
+    }
+    if is_compiler_build_db(rel) && stat.kind != FileKind::File {
+        findings.push(IgnoredFinding {
+            path: rel.to_owned(),
+            reason: IgnoredBlockReason::StatefulFile,
         });
         return Ok(());
     }
@@ -270,19 +326,21 @@ fn walk_cache_dir(
             });
             continue;
         }
-        if is_forbidden_stateful_name(&name_str) {
-            findings.push(IgnoredFinding {
-                path: child_rel,
-                reason: IgnoredBlockReason::StatefulFile,
-            });
-            continue;
-        }
         let stat = at
             .stat_at(dir.id(), &name)
             .map_err(|e| format!("unreadable ignored entry '{child_rel}': {e}"))?;
         let Some(stat) = stat else {
             continue;
         };
+        if is_forbidden_stateful_name(&name_str) {
+            if !(stat.kind == FileKind::File && is_compiler_build_db(&child_rel)) {
+                findings.push(IgnoredFinding {
+                    path: child_rel,
+                    reason: IgnoredBlockReason::StatefulFile,
+                });
+            }
+            continue;
+        }
         if stat.kind == FileKind::Dir {
             let sub = dir
                 .open_at(&name)
@@ -483,5 +541,112 @@ mod tests {
             !findings.iter().any(|f| f.path.contains(".venv")),
             ".venv/ cache dir must still pass: {findings:?}"
         );
+    }
+
+    #[test]
+    fn js_chunk_with_db_hash_and_python_caches_and_swiftpm_build_db_pass() {
+        let fs = FakeFs::new();
+        fs.dir("/wt")
+            .dir("/wt/node_modules")
+            .dir("/wt/node_modules/.pnpm")
+            .dir("/wt/node_modules/.pnpm/vitest@4.1.12")
+            .dir("/wt/node_modules/.pnpm/vitest@4.1.12/vitest")
+            .dir("/wt/node_modules/.pnpm/vitest@4.1.12/vitest/dist")
+            .dir("/wt/node_modules/.pnpm/vitest@4.1.12/vitest/dist/chunks")
+            .file("/wt/node_modules/.pnpm/vitest@4.1.12/vitest/dist/chunks/startVitestModuleRunner.DB-7oCpn.js")
+            .dir("/wt/.build")
+            .file("/wt/.build/build.db")
+            .file("/wt/.build/build.db-wal")
+            .dir("/wt/.build/Build")
+            .dir("/wt/.build/Build/Intermediates.noindex")
+            .dir("/wt/.build/Build/Intermediates.noindex/XCBuildData")
+            .file("/wt/.build/Build/Intermediates.noindex/XCBuildData/build.db")
+            .file("/wt/.build/Build/Intermediates.noindex/XCBuildData/build.db-shm")
+            .dir("/wt/.pytest_cache")
+            .file("/wt/.pytest_cache/README.md")
+            .dir("/wt/.hypothesis")
+            .file("/wt/.hypothesis/constants")
+            .dir("/wt/.mypy_cache")
+            .file("/wt/.mypy_cache/3.12")
+            .dir("/wt/.ruff_cache")
+            .file("/wt/.ruff_cache/CACHEDIR.TAG")
+            .dir("/wt/.import_linter_cache")
+            .file("/wt/.import_linter_cache/graph.json");
+
+        let cfg = SweepConfig::default();
+        let entries = vec![
+            "node_modules/".to_owned(),
+            ".build/".to_owned(),
+            ".pytest_cache/".to_owned(),
+            ".hypothesis/".to_owned(),
+            ".mypy_cache/".to_owned(),
+            ".ruff_cache/".to_owned(),
+            ".import_linter_cache/".to_owned(),
+        ];
+        let v = verify_worktree_ignored(Path::new("/wt"), &entries, &cfg.ignored_allowlist, &fs);
+        assert_eq!(
+            v,
+            IgnoredVerdict::Clean {
+                verified_entries: entries.len()
+            }
+        );
+    }
+
+    #[test]
+    fn user_dbs_and_symlinked_or_non_compiler_build_dbs_remain_blocked() {
+        let fs = FakeFs::new();
+        fs.dir("/wt")
+            .file("/wt/build.db")
+            .dir("/wt/XCBuildData")
+            .file("/wt/XCBuildData/build.db")
+            .dir("/wt/target")
+            .file("/wt/target/build.db")
+            .dir("/wt/.build")
+            .file("/wt/.build/user.db")
+            .file("/wt/.build/app.sqlite3")
+            .dir("/wt/.build/subdir")
+            .file("/wt/.build/subdir/build.db")
+            .dir("/wt/.build/Build")
+            .dir("/wt/.build/Build/Intermediates.noindex")
+            .dir("/wt/.build/Build/Intermediates.noindex/XCBuildData")
+            .file("/wt/.build/Build/Intermediates.noindex/XCBuildData/user.db")
+            .symlink("/wt/.build/build.db", "/tmp/real-user.db")
+            .dir("/wt/.pytest_cache")
+            .file("/wt/.pytest_cache/.env");
+
+        let cfg = SweepConfig::default();
+        let v = verify_worktree_ignored(
+            Path::new("/wt"),
+            &[
+                "build.db".to_owned(),
+                "XCBuildData/build.db".to_owned(),
+                "target/".to_owned(),
+                ".build/".to_owned(),
+                ".pytest_cache/".to_owned(),
+            ],
+            &cfg.ignored_allowlist,
+            &fs,
+        );
+        let IgnoredVerdict::Blocked { findings } = v else {
+            panic!("expected Blocked, got {v:?}");
+        };
+        for expected in [
+            "build.db",
+            "XCBuildData/build.db",
+            "target/build.db",
+            ".build/user.db",
+            ".build/app.sqlite3",
+            ".build/subdir/build.db",
+            ".build/Build/Intermediates.noindex/XCBuildData/user.db",
+            ".build/build.db",
+            ".pytest_cache/.env",
+        ] {
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.path == expected && f.reason == IgnoredBlockReason::StatefulFile),
+                "expected {expected} to block as StatefulFile: {findings:?}"
+            );
+        }
     }
 }

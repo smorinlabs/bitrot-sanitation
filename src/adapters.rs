@@ -352,13 +352,13 @@ impl GhCli {
 /// `BROT102`; anything else is `BROT103`.
 impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
     fn pr_view(&self, url: &str) -> Result<PrState, ForgeFailure> {
-        let out = self.effect(&["pr", "view", "--json", "state", "--", url])?;
+        let out = self.effect_read(&["pr", "view", "--json", "state", "--", url])?;
         parse_pr_state(&out.stdout)
             .ok_or_else(|| ForgeFailure::Tool(format!("gh pr view {url} printed no PR state")))
     }
 
     fn pr_info(&self, url: &str) -> Result<bitrot_sanitation_core::ports::PrInfo, ForgeFailure> {
-        let out = self.effect(&["pr", "view", "--json", "state,headRefName", "--", url])?;
+        let out = self.effect_read(&["pr", "view", "--json", "state,headRefName", "--", url])?;
         parse_pr_info(&out.stdout)
             .ok_or_else(|| ForgeFailure::Tool(format!("gh pr view {url} printed no PR state")))
     }
@@ -411,7 +411,7 @@ impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
                 "101",
             ]
         };
-        let out = self.effect(&args)?;
+        let out = self.effect_read(&args)?;
         let prs = parse_branch_prs(&out.stdout, true).ok_or_else(|| {
             ForgeFailure::Tool(format!(
                 "gh pr list --repo {repo_slug} --head {branch} printed invalid PR list"
@@ -473,7 +473,7 @@ impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
                 "10",
             ]
         };
-        let out = self.effect(&args)?;
+        let out = self.effect_read(&args)?;
         parse_branch_prs(&out.stdout, false).ok_or_else(|| {
             ForgeFailure::Tool(format!(
                 "gh pr list --repo {repo_slug} --base {base_branch} printed invalid PR list"
@@ -498,7 +498,7 @@ impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
         }
         let encoded = encode_uri_component(branch);
         let branch_endpoint = format!("repos/{repo_slug}/branches/{encoded}");
-        let branch_out = self.effect(&["api", &branch_endpoint])?;
+        let branch_out = self.effect_read(&["api", &branch_endpoint])?;
         let branch_json: serde_json::Value =
             serde_json::from_slice(&branch_out.stdout).map_err(|_| {
                 ForgeFailure::Tool(format!("gh api {branch_endpoint} printed invalid JSON"))
@@ -513,7 +513,7 @@ impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
             })?;
 
         let rules_endpoint = format!("repos/{repo_slug}/rules/branches/{encoded}");
-        let rules_out = self.effect(&["api", &rules_endpoint])?;
+        let rules_out = self.effect_read(&["api", &rules_endpoint])?;
         let rules_json: serde_json::Value =
             serde_json::from_slice(&rules_out.stdout).map_err(|_| {
                 ForgeFailure::Tool(format!("gh api {rules_endpoint} printed invalid JSON"))
@@ -533,6 +533,43 @@ impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
         })
     }
 
+    fn repo_prs(
+        &self,
+        repo_slug: &str,
+    ) -> Option<Result<bitrot_sanitation_core::ports::RepoPrBatch, ForgeFailure>> {
+        if repo_slug.is_empty() || repo_slug.starts_with('-') {
+            return Some(Err(ForgeFailure::Tool(format!(
+                "invalid GitHub repository slug '{repo_slug}'"
+            ))));
+        }
+        const MAX_PRS: usize = 100;
+        let args = [
+            "pr",
+            "list",
+            "--repo",
+            repo_slug,
+            "--state",
+            "all",
+            "--json",
+            "number,url,state,headRefOid,headRefName,baseRefName,mergedAt,isCrossRepository,headRepositoryOwner",
+            "--limit",
+            "101",
+        ];
+        let out = match self.effect_read(&args) {
+            Ok(out) => out,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut prs = parse_repo_prs(&out.stdout)?;
+        let complete = prs.len() <= MAX_PRS;
+        if !complete {
+            prs.truncate(MAX_PRS);
+        }
+        Some(Ok(bitrot_sanitation_core::ports::RepoPrBatch {
+            prs,
+            complete,
+        }))
+    }
+
     fn pr_close(&self, url: &str) -> Result<(), ForgeFailure> {
         // Explicitly never pass `--delete-branch` / `-d`: PR `close` mode
         // preserves the remote head branch (P23).
@@ -541,20 +578,34 @@ impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
 }
 
 impl GhCli {
+    /// One bounded read-only `gh` query capped by `min(effects_timeout, timeout)`
+    /// so reporting paths (`brot status`) never hang for 120 s on a single call.
+    fn effect_read(&self, args: &[&str]) -> Result<GitOutput, ForgeFailure> {
+        self.effect_with_timeout(args, self.effects_timeout.min(self.timeout))
+    }
+
     /// One bounded `gh` call of a clean; `Ok` only on exit 0.
     fn effect(&self, args: &[&str]) -> Result<GitOutput, ForgeFailure> {
+        self.effect_with_timeout(args, self.effects_timeout)
+    }
+
+    fn effect_with_timeout(
+        &self,
+        args: &[&str],
+        limit: Duration,
+    ) -> Result<GitOutput, ForgeFailure> {
         let mut cmd = Command::new(&self.program);
         cmd.args(args)
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1");
         let shown = format!("gh {}", args.get(..2).unwrap_or(args).join(" "));
-        let out = crate::git_run::run_bounded(&mut cmd, None, self.effects_timeout)
+        let out = crate::git_run::run_bounded(&mut cmd, None, limit)
             .map_err(|e| ForgeFailure::Tool(format!("running {}: {e}", self.program.display())))?;
         match out.end {
             GitEnd::Exit(0) => Ok(out),
             GitEnd::TimedOut => Err(ForgeFailure::Network(format!(
                 "{shown} did not finish within {} s and was stopped",
-                self.effects_timeout.as_secs()
+                limit.as_secs()
             ))),
             GitEnd::Exit(code) => Err(gh_failure(&shown, code, &out.stderr)),
         }
@@ -680,6 +731,39 @@ fn parse_branch_prs(
             merged_at,
             is_cross_repository,
             head_repo_owner,
+        });
+    }
+    Some(out)
+}
+
+/// Repository-wide PR list JSON with `headRefName` and `baseRefName`.
+fn parse_repo_prs(stdout: &[u8]) -> Option<Vec<bitrot_sanitation_core::ports::RepoPrEntry>> {
+    if stdout.iter().all(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let items = serde_json::from_slice::<serde_json::Value>(stdout)
+        .ok()?
+        .as_array()?
+        .clone();
+    let mut out = Vec::with_capacity(items.len());
+    for v in items {
+        let head_ref_name = v
+            .get("headRefName")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        let base_ref_name = v
+            .get("baseRefName")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        let pr = parse_branch_prs(serde_json::to_vec(&[v]).ok()?.as_slice(), true)?
+            .into_iter()
+            .next()?;
+        out.push(bitrot_sanitation_core::ports::RepoPrEntry {
+            pr,
+            head_ref_name,
+            base_ref_name,
         });
     }
     Some(out)

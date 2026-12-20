@@ -12,6 +12,7 @@
 #   STUB_GH_HEAD_REF          optional headRefName included in `pr view` JSON
 #   STUB_GH_PR_LIST           for `pr list --head`: raw JSON array printed to stdout
 #   STUB_GH_PR_LIST_BASE      for `pr list --base`: raw JSON array (default [])
+#   STUB_GH_PR_LIST_REPO      for repo-wide `pr list` (no --head/--base): raw JSON array
 #   STUB_GH_BRANCH_PROTECTION for `api repos/.../branches/...`: raw JSON (default {"protected":false})
 #   STUB_GH_BRANCH_RULES      for `api repos/.../rules/branches/...`: raw JSON (default [])
 #   STUB_GH_API_EXIT          optional exit status override for `api` calls
@@ -40,15 +41,21 @@ if [ "${1:-} ${2:-}" = "pr view" ] && [ -n "${STUB_GH_STATE:-}" ]; then
 fi
 if [ "${1:-} ${2:-}" = "pr list" ]; then
   is_base=0
+  is_head=0
   for a in "$@"; do
     case "$a" in
       --base|--base=*) is_base=1 ;;
+      --head|--head=*) is_head=1 ;;
     esac
   done
   if [ "$is_base" -eq 1 ]; then
     printf '%s\n' "${STUB_GH_PR_LIST_BASE:-[]}"
-  elif [ -n "${STUB_GH_PR_LIST:-}" ]; then
-    printf '%s\n' "$STUB_GH_PR_LIST"
+  elif [ "$is_head" -eq 1 ]; then
+    if [ -n "${STUB_GH_PR_LIST:-}" ]; then
+      printf '%s\n' "$STUB_GH_PR_LIST"
+    fi
+  elif [ -n "${STUB_GH_PR_LIST_REPO:-}" ]; then
+    printf '%s\n' "$STUB_GH_PR_LIST_REPO"
   fi
 fi
 if [ "${1:-}" = "api" ]; then

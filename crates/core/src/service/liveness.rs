@@ -6,7 +6,7 @@
 //! A session is presumed dead only when every check positively says so; a
 //! check that cannot run keeps it alive.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
@@ -77,6 +77,59 @@ impl LinkKind {
 
 /// The `rule` recorded on a `session link` row.
 const HUMAN_LINK_RULE: &str = "brot session link";
+
+/// Per-pass memoizing wrapper over [`LivenessPort`] so multiple active sessions
+/// sharing the same harness PID (for example subagents or resumed tabs) invoke
+/// `ps` at most once per distinct PID during a single `judge_all` pass.
+struct CachedLiveness<'a> {
+    inner: &'a dyn LivenessPort,
+    pids: std::sync::Mutex<BTreeMap<i64, Result<Option<String>, String>>>,
+}
+
+impl<'a> CachedLiveness<'a> {
+    fn new(inner: &'a dyn LivenessPort) -> Self {
+        Self {
+            inner,
+            pids: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl LivenessPort for CachedLiveness<'_> {
+    fn process_started(&self, pid: i64) -> std::io::Result<Option<String>> {
+        if let Some(res) = self
+            .pids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&pid)
+            .cloned()
+        {
+            return res.map_err(std::io::Error::other);
+        }
+        let res = self.inner.process_started(pid);
+        let stored = match &res {
+            Ok(v) => Ok(v.clone()),
+            Err(e) => Err(e.to_string()),
+        };
+        self.pids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(pid, stored);
+        res
+    }
+
+    fn modified(&self, path: &Path) -> std::io::Result<Option<jiff::Timestamp>> {
+        self.inner.modified(path)
+    }
+
+    fn natively_listed(
+        &self,
+        harness: crate::model::Harness,
+        harness_session_id: &str,
+    ) -> std::io::Result<Option<bool>> {
+        self.inner.natively_listed(harness, harness_session_id)
+    }
+}
 
 /// Judge one `active` session (design §10.4). Dead needs all of: the PID
 /// gone or reused (or never recorded), the transcript older than
@@ -225,11 +278,12 @@ impl Services<'_> {
     ) -> Result<Vec<SessionLiveness>, BrotError> {
         let now = self.clock.now();
         let sessions = store::read(self.store, |r| r.sessions())?;
+        let cached = CachedLiveness::new(port);
         Ok(sessions
             .iter()
             .filter(|s| s.liveness == Liveness::Active)
             .map(|s| {
-                let (computed, reason) = judge(port, s, now, stale_after);
+                let (computed, reason) = judge(&cached, s, now, stale_after);
                 SessionLiveness {
                     session: s.id,
                     stored: s.liveness,
