@@ -4619,6 +4619,10 @@ fn p36_t06_compound_shell_creation_proving_hardening() {
     let wt_clean = PathBuf::from("/r/wt-clean");
     let wt_pair_new = PathBuf::from("/r/wt-pair-new");
     let wt_pair_plain = PathBuf::from("/r/wt-pair-plain");
+    let wt_dup_stage1 = PathBuf::from("/r/wt-dup-stage1");
+    let wt_dup_stage2 = PathBuf::from("/r/wt-dup-stage2");
+    let wt_dup_old = PathBuf::from("/r/wt-dup-old");
+    let wt_dup_new = PathBuf::from("/r/wt-dup-new");
     for (idx, wt) in [
         &wt_masked,
         &wt_force_b,
@@ -4627,6 +4631,10 @@ fn p36_t06_compound_shell_creation_proving_hardening() {
         &wt_clean,
         &wt_pair_new,
         &wt_pair_plain,
+        &wt_dup_stage1,
+        &wt_dup_stage2,
+        &wt_dup_old,
+        &wt_dup_new,
     ]
     .into_iter()
     .enumerate()
@@ -4691,6 +4699,19 @@ fn p36_t06_compound_shell_creation_proving_hardening() {
         "muse-ok",
         "dsh-bg",
         "dsh-ok",
+        "existing-noexec",
+        "existing-noexec-opt",
+        "existing-env-split-eq",
+        "existing-env-split-short",
+        "existing-sudo-ll",
+        "new-sudo-k",
+        "new-sudo-uvagrant",
+        "dup-stage1-proved",
+        "dup-stage1-unproved",
+        "dup-stage2-proved",
+        "dup-wt-stage1",
+        "dup-wt-stage2",
+        "dup-wt-switched",
     ];
     let refs: std::collections::BTreeSet<String> = all_branches
         .iter()
@@ -4708,6 +4729,10 @@ fn p36_t06_compound_shell_creation_proving_hardening() {
             wt_clean.clone(),
             wt_pair_new.clone(),
             wt_pair_plain.clone(),
+            wt_dup_stage1.clone(),
+            wt_dup_stage2.clone(),
+            wt_dup_old.clone(),
+            wt_dup_new.clone(),
         ],
         remotes: Default::default(),
         refs,
@@ -4828,6 +4853,18 @@ fn p36_t06_compound_shell_creation_proving_hardening() {
             "set -e; git branch existing-sete-seq; true".into(),
             "existing-sete-seq",
         ),
+        (
+            "set -n; git branch existing-noexec".into(),
+            "existing-noexec",
+        ),
+        (
+            "set -o noexec; git branch existing-noexec-opt".into(),
+            "existing-noexec-opt",
+        ),
+        (
+            "git branch dup-stage1-unproved; git branch dup-stage1-unproved; true".into(),
+            "dup-stage1-unproved",
+        ),
     ];
     for (cmd, _) in &masked_registered {
         send_claude(cmd);
@@ -4879,6 +4916,18 @@ fn p36_t06_compound_shell_creation_proving_hardening() {
             ),
             "existing-wt-detach",
         ),
+        (
+            "env --split-string=true git branch existing-env-split-eq".into(),
+            "existing-env-split-eq",
+        ),
+        (
+            "env -Strue git branch existing-env-split-short".into(),
+            "existing-env-split-short",
+        ),
+        (
+            "sudo -ll git branch existing-sudo-ll".into(),
+            "existing-sudo-ll",
+        ),
     ];
     for (cmd, _) in &uncaptured_branches {
         send_claude(cmd);
@@ -4918,6 +4967,46 @@ fn p36_t06_compound_shell_creation_proving_hardening() {
         (
             "bash -c 'git branch new-wrapped && echo ok'".into(),
             "new-wrapped",
+        ),
+        (
+            format!("sudo -k git -C {DEMO} branch new-sudo-k"),
+            "new-sudo-k",
+        ),
+        (
+            "sudo -uvagrant git branch new-sudo-uvagrant".into(),
+            "new-sudo-uvagrant",
+        ),
+        (
+            "false && git branch dup-stage1-proved; git branch dup-stage1-proved".into(),
+            "dup-stage1-proved",
+        ),
+        (
+            format!(
+                "false && git -C {DEMO} branch dup-stage2-proved; git -C {DEMO}/. branch dup-stage2-proved"
+            ),
+            "dup-stage2-proved",
+        ),
+        (
+            format!(
+                "false && git worktree add -b dup-wt-stage1 {0}; git worktree add -b dup-wt-stage1 {0}",
+                wt_dup_stage1.display()
+            ),
+            "dup-wt-stage1",
+        ),
+        (
+            format!(
+                "false && git worktree add -b dup-wt-stage2 {0}; git worktree add -b dup-wt-stage2 {0}/.",
+                wt_dup_stage2.display()
+            ),
+            "dup-wt-stage2",
+        ),
+        (
+            format!(
+                "false && git worktree add -b dup-wt-switched {}; git worktree add -b dup-wt-switched {}",
+                wt_dup_old.display(),
+                wt_dup_new.display()
+            ),
+            "dup-wt-switched",
         ),
     ];
     for (cmd, _) in &proved_branches {
@@ -5127,6 +5216,34 @@ fn p36_t06_compound_shell_creation_proving_hardening() {
             .provenance
             .creation_proving,
         "unpaired C101 worktree in `&&` chain MUST stay creation_proving=false"
+    );
+    assert!(
+        find_wt(&wt_dup_stage1)
+            .expect("wt_dup_stage1")
+            .provenance
+            .creation_proving,
+        "Stage 1 dedup must keep proved C102/C101 pair creation_proving=true"
+    );
+    assert!(
+        find_wt(&wt_dup_stage2)
+            .expect("wt_dup_stage2")
+            .provenance
+            .creation_proving,
+        "Stage 2 canonical dedup must keep proved C102/C101 pair creation_proving=true"
+    );
+    assert!(
+        !find_wt(&wt_dup_old)
+            .expect("wt_dup_old")
+            .provenance
+            .creation_proving,
+        "earlier unproved worktree must stay creation_proving=false when later proved branch uses a different worktree"
+    );
+    assert!(
+        find_wt(&wt_dup_new)
+            .expect("wt_dup_new")
+            .provenance
+            .creation_proving,
+        "later proved worktree must become creation_proving=true after Stage 2 canonical dedup replaces unproved C102"
     );
 
     // Harness exit certainty checks.

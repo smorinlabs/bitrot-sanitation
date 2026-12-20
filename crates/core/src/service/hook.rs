@@ -655,32 +655,61 @@ impl HookHandler<'_> {
                 closes,
             };
         }
-        // Stage 1 in-event dedup: drop exact raw duplicates before git/FS
+        // Stage 1 in-event dedup: coalesce exact raw duplicates before git/FS
         // canonicalization while preserving all RawLocator fields (including
-        // `remote` and `subtype`) and distinct origins (F08, M2).
-        let mut seen_raw = std::collections::HashSet::new();
-        let candidates: Vec<Candidate> = candidates
-            .into_iter()
-            .filter(|c| seen_raw.insert((c.type_key, c.raw.clone(), c.origin(self.event_name))))
-            .collect();
+        // `remote` and `subtype`), distinct origins (F08, M2), and preferring
+        // an exit-proved occurrence over an earlier unproved duplicate (P36-T06).
+        let mut seen_raw: std::collections::HashMap<_, usize> = std::collections::HashMap::new();
+        let mut deduped_raw: Vec<Candidate> = Vec::with_capacity(candidates.len());
+        for c in candidates {
+            let key = (c.type_key, c.raw.clone(), c.origin(self.event_name));
+            match seen_raw.entry(key) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(deduped_raw.len());
+                    deduped_raw.push(c);
+                }
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    let slot = &mut deduped_raw[*e.get()];
+                    if !slot.exit_proved && c.exit_proved {
+                        *slot = c;
+                    }
+                }
+            }
+        }
+        let candidates = deduped_raw;
         let exclusions = Exclusions::new(self.home, &rec_cfg.file_exclude_prefixes);
         let filtered = filter_candidates(candidates, self.svc.types, &self.svc.ports, &exclusions);
         match type_checked(filtered.accepted, &self.svc.ports) {
             Ok((accepted, contradicted)) => {
-                // Stage 2 in-event dedup: drop canonical duplicates produced
+                // Stage 2 in-event dedup: coalesce canonical duplicates produced
                 // by the same rule origin within one tool call (for example
-                // two URL forms of the same PR in one command's stdout).
-                let mut seen_canon = std::collections::HashSet::new();
-                let accepted: Vec<Accepted> = accepted
-                    .into_iter()
-                    .filter(|a| {
-                        seen_canon.insert((
-                            a.locator.type_key,
-                            a.locator.key.clone(),
-                            a.candidate.origin(self.event_name),
-                        ))
-                    })
-                    .collect();
+                // two URL forms of the same PR in one command's stdout, or a
+                // repeated creation using a different raw path spelling),
+                // preferring an exit-proved representative so later proved
+                // creations and paired worktrees retain proof (P36-T06).
+                let mut seen_canon: std::collections::HashMap<_, usize> =
+                    std::collections::HashMap::new();
+                let mut deduped_canon: Vec<Accepted> = Vec::with_capacity(accepted.len());
+                for a in accepted {
+                    let key = (
+                        a.locator.type_key,
+                        a.locator.key.clone(),
+                        a.candidate.origin(self.event_name),
+                    );
+                    match seen_canon.entry(key) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(deduped_canon.len());
+                            deduped_canon.push(a);
+                        }
+                        std::collections::hash_map::Entry::Occupied(e) => {
+                            let slot = &mut deduped_canon[*e.get()];
+                            if !slot.candidate.exit_proved && a.candidate.exit_proved {
+                                *slot = a;
+                            }
+                        }
+                    }
+                }
+                let accepted = deduped_canon;
                 // P36-T06 fail-closed creation proof: for shell tool calls, the
                 // harness MUST confirm exit 0 (not pending/unknown as on Codex
                 // plain-string responses or Muse/DeepSeek background runs) AND

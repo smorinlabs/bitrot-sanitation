@@ -174,10 +174,10 @@ pub struct Candidate {
     /// (or a confirmed non-error structured tool call) proves that this exact
     /// subcommand ran and exited `0`, rather than having a non-zero exit
     /// potentially masked by compound shell syntax (`;`, newline lists, `||`,
-    /// `|`/`|&`, `&`, nested `sh -c`, or an earlier exit-hijacking command
-    /// such as `trap`, `exec`, `source`, `.`, `eval`, `builtin`, `alias`, or
-    /// unstripped `command`). Used by the hook service to gate
-    /// `creation_proving` (P36-T06).
+    /// `|`/`|&`, `&`, nested `sh -c`, or an earlier exit-hijacking/noexec
+    /// command such as `set -n`/`set -o noexec`, `trap`, `exec`, `source`, `.`,
+    /// `eval`, `builtin`, `alias`, or unstripped `command`). Used by the hook
+    /// service to gate `creation_proving` (P36-T06).
     pub exit_proved: bool,
 }
 
@@ -616,9 +616,10 @@ struct State<'a> {
     /// Overall exit 0 from this script proves the current simple command ran
     /// and exited 0 (P36-T06).
     exit_proved: bool,
-    /// An earlier command on this line (`trap`, `exec`, `source`, `.`, `eval`,
-    /// `builtin`, `alias`, or unstripped `command`) could hijack exit status,
-    /// terminate the shell early with 0, or alias `git`.
+    /// An earlier command on this line (`set -n`/`set -o noexec`, `trap`,
+    /// `exec`, `source`, `.`, `eval`, `builtin`, `alias`, or unstripped
+    /// `command`) could skip execution, hijack exit status, terminate the
+    /// shell early with 0, or alias `git`.
     exit_untrusted: bool,
     config: &'a RecognizeConfig,
     stdout: Option<&'a str>,
@@ -853,9 +854,9 @@ impl State<'_> {
                                 return Effect::Neutral;
                             };
                             match a.as_str() {
-                                "-i" | "-0" | "--ignore-environment" | "--null" => idx += 1,
-                                "-u" | "--unset" => idx += 2,
-                                "-C" | "--chdir" => {
+                                "--ignore-environment" | "--null" => idx += 1,
+                                "--unset" => idx += 2,
+                                "--chdir" => {
                                     let next = cmd
                                         .words
                                         .get(idx + 1)
@@ -884,10 +885,57 @@ impl State<'_> {
                                     };
                                     idx += 1;
                                 }
-                                "-S" | "--split-string" | "--help" | "--version" => {
+                                "--split-string" | "--help" | "--version" => {
                                     return Effect::Neutral;
                                 }
-                                _ if a.starts_with('-') => idx += 1,
+                                _ if a.starts_with("--split-string=") => {
+                                    return Effect::Neutral;
+                                }
+                                _ if a.starts_with('-') => {
+                                    if let Some(cluster) = a
+                                        .strip_prefix('-')
+                                        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                                    {
+                                        let mut chars = cluster.chars();
+                                        let mut consumed_next = false;
+                                        while let Some(c) = chars.next() {
+                                            match c {
+                                                'S' => return Effect::Neutral,
+                                                'u' | 'P' => {
+                                                    if chars.as_str().is_empty() {
+                                                        consumed_next = true;
+                                                    }
+                                                    break;
+                                                }
+                                                'C' => {
+                                                    let target = if chars.as_str().is_empty() {
+                                                        consumed_next = true;
+                                                        cmd.words.get(idx + 1).and_then(|x| {
+                                                            self.resolve(x, &cmd_vars)
+                                                        })
+                                                    } else {
+                                                        Some(chars.as_str().to_owned())
+                                                    };
+                                                    local_cwd = target.and_then(|p| {
+                                                        let path = Path::new(&p);
+                                                        if path.is_absolute() {
+                                                            Some(join_logical(Path::new("/"), path))
+                                                        } else {
+                                                            local_cwd
+                                                                .as_deref()
+                                                                .map(|d| join_logical(d, path))
+                                                        }
+                                                    });
+                                                    break;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        idx += if consumed_next { 2 } else { 1 };
+                                    } else {
+                                        idx += 1;
+                                    }
+                                }
                                 _ => break,
                             }
                         }
@@ -927,17 +975,55 @@ impl State<'_> {
                                 return Effect::Neutral;
                             };
                             match a.as_str() {
-                                "-V" | "--version" | "--help" | "-l" | "--list" | "-v"
-                                | "--validate" | "-k" | "--reset-timestamp" | "-K"
-                                | "--remove-timestamp" => return Effect::Neutral,
-                                "-u" | "-g" | "-p" | "-C" | "-h" | "-r" | "-t" | "-D" | "-U" => {
+                                "--version" | "--help" | "--list" | "--validate"
+                                | "--remove-timestamp" | "--edit" => return Effect::Neutral,
+                                "--background" => {
+                                    self.exit_proved = false;
+                                    idx += 1;
+                                }
+                                "--user" | "--group" | "--prompt" | "--close-from" | "--host"
+                                | "--role" | "--type" | "--chdir" | "--other-user" | "--chroot"
+                                | "--command-timeout" => {
                                     idx += 2;
                                 }
                                 "--" => {
                                     idx += 1;
                                     break;
                                 }
-                                _ if a.starts_with('-') => idx += 1,
+                                _ if a.starts_with('-') => {
+                                    if let Some(cluster) = a
+                                        .strip_prefix('-')
+                                        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                                    {
+                                        let mut chars = cluster.chars();
+                                        let mut consumed_next = false;
+                                        while let Some(c) = chars.next() {
+                                            match c {
+                                                // Non-executing informational / edit / timestamp-removal modes.
+                                                // `-k` (`--reset-timestamp`) is an executing modifier when a
+                                                // command follows and naturally yields empty argv when standalone.
+                                                'V' | 'l' | 'v' | 'K' | 'e' => {
+                                                    return Effect::Neutral;
+                                                }
+                                                'b' => self.exit_proved = false,
+                                                // Argument-taking short options: any trailing characters in
+                                                // this token are the attached option value (e.g. `-uvagrant`,
+                                                // `-gwheel`, `-D/var/lib`), NOT more flags.
+                                                'u' | 'g' | 'p' | 'C' | 'h' | 'r' | 't' | 'D'
+                                                | 'U' | 'R' | 'T' | 'c' | 'a' => {
+                                                    if chars.as_str().is_empty() {
+                                                        consumed_next = true;
+                                                    }
+                                                    break;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        idx += if consumed_next { 2 } else { 1 };
+                                    } else {
+                                        idx += 1;
+                                    }
+                                }
                                 _ => break,
                             }
                         }
@@ -1091,20 +1177,55 @@ impl State<'_> {
                         i += 1;
                         continue;
                     };
-                    if a == "+e" {
-                        self.errexit = false;
-                    } else if a == "-o" {
-                        if argv.get(i + 1).and_then(Option::as_deref) == Some("errexit") {
-                            self.errexit = true;
+                    if a == "--" || a == "-" {
+                        break;
+                    }
+                    if let Some(flags) = a.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+                        let mut chars = flags.chars();
+                        while let Some(c) = chars.next() {
+                            match c {
+                                'e' => self.errexit = true,
+                                'n' => self.exit_untrusted = true,
+                                'o' => {
+                                    let opt = match chars.as_str() {
+                                        "" => {
+                                            i += 1;
+                                            argv.get(i).and_then(Option::as_deref)
+                                        }
+                                        rest => Some(rest),
+                                    };
+                                    match opt {
+                                        Some("errexit") => self.errexit = true,
+                                        Some("noexec") => self.exit_untrusted = true,
+                                        _ => {}
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
                         }
-                        i += 1;
-                    } else if a == "+o" {
-                        if argv.get(i + 1).and_then(Option::as_deref) == Some("errexit") {
-                            self.errexit = false;
+                    } else if let Some(flags) = a.strip_prefix('+').filter(|s| !s.starts_with('+'))
+                    {
+                        let mut chars = flags.chars();
+                        while let Some(c) = chars.next() {
+                            match c {
+                                'e' => self.errexit = false,
+                                'o' => {
+                                    let opt = match chars.as_str() {
+                                        "" => {
+                                            i += 1;
+                                            argv.get(i).and_then(Option::as_deref)
+                                        }
+                                        rest => Some(rest),
+                                    };
+                                    if opt == Some("errexit") {
+                                        self.errexit = false;
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
                         }
-                        i += 1;
-                    } else if a.starts_with('-') && !a.starts_with("--") && a[1..].contains('e') {
-                        self.errexit = true;
                     }
                     i += 1;
                 }

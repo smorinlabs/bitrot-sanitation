@@ -3069,6 +3069,62 @@ fn p36_t06_exit_proved_and_worktree_flag_conflicts() {
             "set -e; git branch existing && echo ok; true",
             vec![(Rule::GitBranch, false)],
         ),
+        (
+            "set -n; git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "set -en; git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "set -o noexec; git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "set -eo noexec; git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        ("set -e; git branch fresh", vec![(Rule::GitBranch, true)]),
+        (
+            "set -euo pipefail; git branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        ("set -- -n; git branch fresh", vec![(Rule::GitBranch, true)]),
+        ("set - -n; git branch fresh", vec![(Rule::GitBranch, true)]),
+        ("env -uS git branch fresh", vec![(Rule::GitBranch, true)]),
+        (
+            "sudo -k git -C /r/demo branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        (
+            "sudo --reset-timestamp git -C /r/demo branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        (
+            "sudo -uvagrant git branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        (
+            "sudo -kuvagrant git branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        (
+            "sudo -ku vagrant git branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        (
+            "sudo -gwheel git branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        (
+            "sudo -D/var/lib git branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        (
+            "sudo -b git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
     ] {
         assert_eq!(flags(cmd, &default_cfg), want, "cmd={cmd}");
     }
@@ -3097,7 +3153,15 @@ fn p36_t06_exit_proved_and_worktree_flag_conflicts() {
         "command -pv git branch existing",
         "command -pV git branch existing",
         "env --version git branch existing",
+        "env --split-string=true git branch existing",
+        "env -Strue git branch existing",
+        "env -iStrue git branch existing",
         "sudo -V git branch existing",
+        "sudo -ll git branch existing",
+        "sudo -nl git branch existing",
+        "sudo -kl git branch existing",
+        "sudo -e git branch existing",
+        "sudo -k",
         "timeout --version git branch existing",
         "nice --version git branch existing",
     ] {
