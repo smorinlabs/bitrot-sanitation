@@ -80,6 +80,8 @@ pub(crate) fn run(
             forge: rt.forge,
             liveness: rt.liveness,
             caller_cwd: rt.env.cwd.as_deref(),
+            from_sweep: false,
+            human_tty_session_target: false,
         },
         rt.clean,
     )?;

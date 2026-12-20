@@ -412,7 +412,7 @@ impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
             ]
         };
         let out = self.effect(&args)?;
-        let prs = parse_branch_prs(&out.stdout).ok_or_else(|| {
+        let prs = parse_branch_prs(&out.stdout, true).ok_or_else(|| {
             ForgeFailure::Tool(format!(
                 "gh pr list --repo {repo_slug} --head {branch} printed invalid PR list"
             ))
@@ -474,7 +474,7 @@ impl bitrot_sanitation_core::ports::ForgeEffects for GhCli {
             ]
         };
         let out = self.effect(&args)?;
-        parse_branch_prs(&out.stdout).ok_or_else(|| {
+        parse_branch_prs(&out.stdout, false).ok_or_else(|| {
             ForgeFailure::Tool(format!(
                 "gh pr list --repo {repo_slug} --base {base_branch} printed invalid PR list"
             ))
@@ -626,7 +626,10 @@ fn parse_pr_info(stdout: &[u8]) -> Option<bitrot_sanitation_core::ports::PrInfo>
 }
 
 /// `[{"number": 42, "url": "...", "state": "MERGED", "headRefOid": "...", "mergedAt": "..."}]`.
-fn parse_branch_prs(stdout: &[u8]) -> Option<Vec<bitrot_sanitation_core::ports::BranchPrInfo>> {
+fn parse_branch_prs(
+    stdout: &[u8],
+    require_repo_identity: bool,
+) -> Option<Vec<bitrot_sanitation_core::ports::BranchPrInfo>> {
     let items = serde_json::from_slice::<serde_json::Value>(stdout)
         .ok()?
         .as_array()?
@@ -658,9 +661,11 @@ fn parse_branch_prs(stdout: &[u8]) -> Option<Vec<bitrot_sanitation_core::ports::
             Some(serde_json::Value::String(_) | serde_json::Value::Null) | None => None,
             _ => return None,
         };
-        let is_cross_repository = v
-            .get("isCrossRepository")
-            .and_then(serde_json::Value::as_bool);
+        let is_cross_repository = match v.get("isCrossRepository") {
+            Some(serde_json::Value::Bool(b)) => Some(*b),
+            None if !require_repo_identity => None,
+            _ => return None,
+        };
         let head_repo_owner = v
             .get("headRepositoryOwner")
             .and_then(|o| o.get("login"))
@@ -874,17 +879,51 @@ impl HookGit {
         Some(found)
     }
 
+    fn is_safe_ref_name(name: &str) -> bool {
+        !name.is_empty() && !name.contains("..") && !name.starts_with('/') && !name.contains('\\')
+    }
+
+    fn is_reftable_repo(common: &Path) -> bool {
+        common.join("reftable").is_dir()
+    }
+
+    /// Read a regular (non-symlink) loose ref file. Returns `Ok(Some(text))`
+    /// when a regular file exists, `Ok(None)` when absent, and `Err(())` when
+    /// the path is a symlink or unreadable (caller must fall back to `GitCli`).
+    fn read_regular_ref_file(path: &Path) -> Result<Option<String>, ()> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(());
+                }
+                std::fs::read_to_string(path).map(Some).map_err(|_| ())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
     fn cached_git_dir(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
         if let Ok(cache) = self.located.lock()
             && let Some((_, l)) = cache.iter().find(|(p, _)| p == path)
         {
             return Some((l.common.clone(), l.git_dir.clone()));
         }
-        if path.join("HEAD").is_file() {
+        // Only treat `path` directly as a primary/bare git dir when it is NOT a
+        // linked worktree's per-worktree git dir (which carries `commondir`) and
+        // actually contains `HEAD` + `objects/`.
+        if path.join("HEAD").is_file()
+            && !path.join("commondir").is_file()
+            && path.join("objects").is_dir()
+        {
             return Some((path.to_path_buf(), path.to_path_buf()));
         }
         let dot_git = path.join(".git");
-        if dot_git.is_dir() {
+        if std::fs::symlink_metadata(&dot_git)
+            .ok()
+            .is_some_and(|m| m.file_type().is_dir())
+            && dot_git.join("objects").is_dir()
+        {
             return Some((dot_git.clone(), dot_git));
         }
         if let Some(l) = self.locate(path) {
@@ -894,32 +933,53 @@ impl HookGit {
     }
 
     fn read_loose_or_packed_ref(common: &Path, git_dir: &Path, full_ref: &str) -> Option<String> {
-        if full_ref.contains("..") || full_ref.starts_with('/') {
+        if Self::is_reftable_repo(common) {
             return None;
         }
         let mut cur = full_ref.to_owned();
         for _ in 0..5 {
-            let candidates = [git_dir.join(&cur), common.join(&cur)];
+            if !Self::is_safe_ref_name(&cur) {
+                return None;
+            }
+            // Worktree-local pseudo-refs like `HEAD` must NEVER fall back to
+            // `common` (which holds the primary checkout's `HEAD`).
+            let candidates: Vec<PathBuf> = if cur.starts_with("refs/") {
+                vec![git_dir.join(&cur), common.join(&cur)]
+            } else {
+                vec![git_dir.join(&cur)]
+            };
             let mut followed = false;
             for p in candidates {
-                if let Ok(raw) = std::fs::read_to_string(&p) {
-                    let line = raw.trim();
-                    if let Some(target) = line.strip_prefix("ref:") {
-                        cur = target.trim().to_owned();
-                        followed = true;
-                        break;
+                match Self::read_regular_ref_file(&p) {
+                    Ok(Some(raw)) => {
+                        let line = raw.trim();
+                        if let Some(target) = line.strip_prefix("ref:") {
+                            let target = target.trim();
+                            // Reftable stub ref (`ref: refs/heads/.invalid`): fall back to GitCli.
+                            if target == "refs/heads/.invalid" {
+                                return None;
+                            }
+                            cur = target.to_owned();
+                            followed = true;
+                            break;
+                        }
+                        if line.len() >= 40 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Some(line.to_owned());
+                        }
+                        return None;
                     }
-                    if line.len() >= 40 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Some(line.to_owned());
-                    }
-                    return None;
+                    Ok(None) => {}
+                    Err(()) => return None,
                 }
             }
             if followed {
                 continue;
             }
-            // Fall back to `packed-refs` in the common git dir (still 0 git spawns).
-            if let Ok(packed) = std::fs::read_to_string(common.join("packed-refs")) {
+            // Fall back to `packed-refs` in the common git dir (still 0 git spawns),
+            // only for `refs/*` entries and only when `packed-refs` is a regular file.
+            if cur.starts_with("refs/")
+                && let Ok(Some(packed)) = Self::read_regular_ref_file(&common.join("packed-refs"))
+            {
                 for line in packed.lines() {
                     if line.starts_with('#') || line.starts_with('^') {
                         continue;
@@ -989,19 +1049,33 @@ impl GitPort for HookGit {
     }
 
     fn symbolic_ref(&self, repo: &Path, name: &str) -> io::Result<Option<String>> {
-        if !name.contains("..")
-            && !name.starts_with('/')
+        if Self::is_safe_ref_name(name)
             && let Some((common, git_dir)) = self.cached_git_dir(repo)
+            && !Self::is_reftable_repo(&common)
         {
-            for p in [git_dir.join(name), common.join(name)] {
-                if let Ok(raw) = std::fs::read_to_string(&p) {
-                    let line = raw.trim();
-                    if let Some(target) = line.strip_prefix("ref:") {
-                        return Ok(Some(target.trim().to_owned()));
+            let candidates: Vec<PathBuf> = if name.starts_with("refs/") {
+                vec![git_dir.join(name), common.join(name)]
+            } else {
+                vec![git_dir.join(name)]
+            };
+            for p in candidates {
+                match Self::read_regular_ref_file(&p) {
+                    Ok(Some(raw)) => {
+                        let line = raw.trim();
+                        if let Some(target) = line.strip_prefix("ref:") {
+                            let target = target.trim();
+                            if target == "refs/heads/.invalid" {
+                                break;
+                            }
+                            return Ok(Some(target.to_owned()));
+                        }
+                        if line.len() >= 40 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return Ok(None);
+                        }
+                        break;
                     }
-                    if line.len() >= 40 && line.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Ok(None);
-                    }
+                    Ok(None) => {}
+                    Err(()) => break,
                 }
             }
         }
@@ -1500,5 +1574,70 @@ mod tests {
             !bitrot_sanitation_core::service::is_network_filesystem(&t),
             "{t}"
         );
+    }
+
+    #[test]
+    fn parse_branch_prs_fails_closed_when_repo_identity_missing_and_required() {
+        let sha = "a".repeat(40);
+        let missing_flag = format!(
+            r#"[{{"number":1,"url":"https://github.com/o/r/pull/1","state":"MERGED","headRefOid":"{sha}","mergedAt":"2026-12-19T00:00:00Z"}}]"#
+        );
+        assert!(
+            parse_branch_prs(missing_flag.as_bytes(), true).is_none(),
+            "missing isCrossRepository must fail closed when repo identity is required"
+        );
+        let ok_base = parse_branch_prs(missing_flag.as_bytes(), false).unwrap();
+        assert_eq!(ok_base.len(), 1);
+        assert!(
+            !ok_base[0].is_same_repo("o/r"),
+            "BranchPrInfo::is_same_repo must fail closed when is_cross_repository is None"
+        );
+    }
+
+    #[test]
+    fn hook_git_rejects_reftable_symlinks_and_common_head_leak() {
+        let dir = std::env::temp_dir().join(format!(
+            "brot-hook-git-test-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        let common = dir.join("common");
+        let wt_git = dir.join("wt_git");
+        std::fs::create_dir_all(common.join("refs/heads")).unwrap();
+        std::fs::create_dir_all(&wt_git).unwrap();
+        let sha = "1".repeat(40);
+        std::fs::write(common.join("HEAD"), format!("{sha}\n")).unwrap();
+        std::fs::write(common.join("refs/heads/main"), format!("{sha}\n")).unwrap();
+
+        // Worktree without its own HEAD must NOT read primary `common/HEAD`.
+        assert_eq!(
+            HookGit::read_loose_or_packed_ref(&common, &wt_git, "HEAD"),
+            None
+        );
+
+        // Reftable stub `ref: refs/heads/.invalid` must return None (fall back to GitCli).
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        assert_eq!(
+            HookGit::read_loose_or_packed_ref(&common, &wt_git, "HEAD"),
+            None
+        );
+
+        // Reftable directory present in common dir disables pure-Rust ref reads.
+        std::fs::create_dir_all(common.join("reftable")).unwrap();
+        assert_eq!(
+            HookGit::read_loose_or_packed_ref(&common, &common, "refs/heads/main"),
+            None
+        );
+        std::fs::remove_dir(common.join("reftable")).unwrap();
+
+        // OS symlink ref file must return None (fall back to GitCli).
+        let outside = dir.join("outside");
+        std::fs::write(&outside, format!("{sha}\n")).unwrap();
+        std::os::unix::fs::symlink(&outside, common.join("refs/heads/sym")).unwrap();
+        assert_eq!(
+            HookGit::read_loose_or_packed_ref(&common, &common, "refs/heads/sym"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

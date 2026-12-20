@@ -244,6 +244,8 @@ impl Run {
                 forge: &self.cw.forge,
                 liveness: &live,
                 caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &self.cw.clean_ports(),
         )
@@ -963,6 +965,8 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
                 forge: &cw.forge,
                 liveness: &live,
                 caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &cw.clean_ports(),
         )
@@ -1114,6 +1118,8 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
                 forge: &cw.forge,
                 liveness: &live,
                 caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &cw.clean_ports(),
         )
@@ -1247,6 +1253,8 @@ fn p25_review_quarantined_borrower_directory_blocks_provider_clean() {
                 forge: &cw.forge,
                 liveness: &live,
                 caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &cw.clean_ports(),
         )

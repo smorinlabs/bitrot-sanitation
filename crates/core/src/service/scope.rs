@@ -280,6 +280,110 @@ pub(crate) fn object_owners(
     Ok(owners)
 }
 
+/// Whether an agent with verified authority `(sweepable, own_continuations)`
+/// and `inferred_only` map holds Q3 disposal authority over `id` given `owners`
+/// and `effective_liveness`.
+pub(crate) fn has_agent_authority(
+    id: ObjectId,
+    owners: &BTreeSet<SessionId>,
+    sweepable: &BTreeSet<SessionId>,
+    own_continuations: &BTreeSet<SessionId>,
+    inferred_only: &BTreeMap<ObjectId, String>,
+    effective_liveness: &BTreeMap<SessionId, crate::model::Liveness>,
+) -> bool {
+    if inferred_only.contains_key(&id) {
+        return false;
+    }
+    if !owners.iter().any(|s| sweepable.contains(s)) {
+        return false;
+    }
+    owners.iter().all(|s| {
+        own_continuations.contains(s)
+            || effective_liveness
+                .get(s)
+                .copied()
+                .unwrap_or(crate::model::Liveness::Active)
+                != crate::model::Liveness::Active
+    })
+}
+
+/// Compute live Q3 disposal authority for `caller` over `id` (shared between
+/// `object clean` Stage 3 / Step 10b and `status`/`sweep`).
+pub(crate) fn caller_has_disposal_authority(
+    svc: &Services<'_>,
+    caller: &Caller,
+    human_tty_session_target: bool,
+    id: ObjectId,
+    liveness: &dyn crate::ports::LivenessPort,
+    config: &crate::config::Config,
+) -> Result<bool, BrotError> {
+    if matches!(caller.source, Source::Unattributed | Source::Hook) {
+        return Ok(false);
+    }
+    let lr = svc.liveness_check(liveness, config.liveness.stale_after.duration)?;
+    store::read(svc.store, |r| {
+        let mut live_map = BTreeMap::new();
+        for s in r.sessions()? {
+            live_map.insert(s.id, s.liveness);
+        }
+        for s in &lr.sessions {
+            live_map.insert(s.session, s.computed);
+        }
+        let owners = object_owners(r, id)?;
+        if human_tty_session_target {
+            let Some(sref) = &caller.session else {
+                return Ok(false);
+            };
+            let sid = match sref {
+                crate::context::SessionRef::Id(sid) => r.session(*sid)?.map(|s| s.id),
+                crate::context::SessionRef::Harness(h, hid) => {
+                    r.session_by_harness(*h, hid)?.map(|s| s.id)
+                }
+            };
+            let Some(sid) = sid else {
+                return Ok(false);
+            };
+            let (_, own_cont) = agent_sweepable_sessions(r, sid, &live_map)?;
+            return Ok(owners.iter().all(|s| {
+                own_cont.contains(s)
+                    || live_map
+                        .get(s)
+                        .copied()
+                        .unwrap_or(crate::model::Liveness::Active)
+                        != crate::model::Liveness::Active
+            }));
+        }
+        if caller.source == Source::Human {
+            return Ok(owners.iter().all(|s| {
+                live_map
+                    .get(s)
+                    .copied()
+                    .unwrap_or(crate::model::Liveness::Active)
+                    != crate::model::Liveness::Active
+            }));
+        }
+        // Agent / AgentRequested: must resolve to a registered session and pass
+        // verified continuation / ended-subagent / non-inferred checks.
+        let Some(sref) = &caller.session else {
+            return Ok(false);
+        };
+        let sid = match sref {
+            crate::context::SessionRef::Id(sid) => r.session(*sid)?.map(|s| s.id),
+            crate::context::SessionRef::Harness(h, hid) => {
+                r.session_by_harness(*h, hid)?.map(|s| s.id)
+            }
+        };
+        let Some(sid) = sid else {
+            return Ok(false);
+        };
+        let (sweepable, own_cont) = agent_sweepable_sessions(r, sid, &live_map)?;
+        let inf = inferred_only(r, sid)?;
+        Ok(has_agent_authority(
+            id, &owners, &sweepable, &own_cont, &inf, &live_map,
+        ))
+    })
+}
+
 /// Derive the effective [`ValidationReason`] for `o` (Q1 / P36).
 ///
 /// - Returns `None` when `o.needs_validation` is false.

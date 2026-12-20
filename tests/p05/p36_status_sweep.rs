@@ -1905,3 +1905,569 @@ fn p36_ts09_rung4_globs_cross_repo_pushurl_opt_out_and_multi_id_validate() {
         assert_eq!(vr, None, "{id} validation_reason should clear on validate");
     }
 }
+
+#[test]
+fn p36_adversarial_regressions_scope_provenance_hard_clamp_and_b1() {
+    let dir = support::temp_dir("p36-adv-reg");
+    let db = dir.join("brot.db");
+    let cfg = dir.join("cfg");
+    let brot_cfg_dir = cfg.join("brot");
+    std::fs::create_dir_all(&brot_cfg_dir).unwrap();
+
+    let repo = Repo::init("p36-adv-repo");
+    let repo_s = repo.path.to_str().unwrap();
+
+    // 1. P0 #1: Agent `brot sweep --repo <path>` and unregistered-agent `brot sweep --all`
+    //    must NEVER sweep another ended/orphaned session's objects (K401 blocks).
+    let orphan_file = dir.join("other-session-file.txt");
+    std::fs::write(&orphan_file, "owned by ended session\n").unwrap();
+    let reg_other = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &[
+            "object",
+            "register",
+            orphan_file.to_str().unwrap(),
+            "--type",
+            "file",
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "ended-owner")],
+    );
+    assert_eq!(reg_other.code, Some(0), "{}", reg_other.stderr);
+    let other_id = reg_other.json()["object"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Mark `ended-owner` as ended so a human COULD sweep it, but another agent CANNOT.
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE sessions SET liveness = 'ended' WHERE harness_session_id = 'ended-owner'",
+            [],
+        )
+        .unwrap();
+    }
+    // Register a second agent session `other-agent` so it exists in DB, and also test an unregistered agent.
+    let _ = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &["session", "start", "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
+    );
+    let sw_repo = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &["sweep", "--repo", repo_s, "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
+    );
+    assert_eq!(sw_repo.code, Some(0), "{}", sw_repo.stderr);
+    assert!(
+        orphan_file.exists(),
+        "agent `sweep --repo` must NOT sweep another ended session's file"
+    );
+    let sw_unreg_all = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &["sweep", "--all", "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "brand-new-unregistered-agent")],
+    );
+    assert_eq!(sw_unreg_all.code, Some(0), "{}", sw_unreg_all.stderr);
+    assert!(
+        orphan_file.exists(),
+        "unregistered agent `sweep --all` must NOT sweep another ended session's file"
+    );
+    let other_item = sw_unreg_all.json()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == other_id)
+        .unwrap()
+        .clone();
+    assert_eq!(other_item["verdict"], "skipped");
+    assert_eq!(other_item["deciding_check"]["code"], "K401");
+
+    // 2. P1 #6 & P2 #13: `--session` combined with `--all`/`--repo` returns BROT201 (exit 2),
+    //    and `brot sweep --explain` is rejected as an unknown argument (exit 2).
+    let conflict_all = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &["status", "--session", "ses_1", "--all", "--json"],
+        &[],
+    );
+    assert_eq!(conflict_all.code, Some(2), "{}", conflict_all.stderr);
+    assert!(
+        conflict_all.stderr.contains("BROT201"),
+        "{}",
+        conflict_all.stderr
+    );
+
+    let conflict_repo = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &["status", "--session", "ses_1", "--repo", repo_s, "--json"],
+        &[],
+    );
+    assert_eq!(conflict_repo.code, Some(2), "{}", conflict_repo.stderr);
+    assert!(
+        conflict_repo.stderr.contains("BROT201"),
+        "{}",
+        conflict_repo.stderr
+    );
+
+    let bad_explain = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &["sweep", "--explain", &other_id],
+        &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
+    );
+    assert_eq!(bad_explain.code, Some(2), "sweep must not accept --explain");
+
+    // 3. P1 #3: `[delete.mode-by-type] worktree = "hard"` is clamped by `brot sweep`
+    //    to reversible `archive` (worktree quarantined/archived, never hard-deleted!).
+    std::fs::write(
+        brot_cfg_dir.join("brot_config.toml"),
+        "[delete.mode-by-type]\nworktree = \"hard\"\n",
+    )
+    .unwrap();
+    let wt_dir = dir.join("wt-hard-clamp");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/clamp-wt",
+        wt_dir.to_str().unwrap(),
+    ]);
+    let reg_wt = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &[
+            "object",
+            "register",
+            wt_dir.to_str().unwrap(),
+            "--type",
+            "worktree",
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
+    );
+    assert_eq!(reg_wt.code, Some(0), "{}", reg_wt.stderr);
+    let wt_id = reg_wt.json()["object"]["id"].as_str().unwrap().to_owned();
+    // Advance branch past creation_sha and merge into main.
+    std::fs::write(wt_dir.join("clamp.txt"), "work\n").unwrap();
+    git(&wt_dir, &["add", "clamp.txt"]);
+    git(&wt_dir, &["commit", "-q", "-m", "clamp work"]);
+    repo.git(&["merge", "-q", "--ff-only", "feat/clamp-wt"]);
+    let sw_wt = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &["sweep", "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
+    );
+    assert_eq!(sw_wt.code, Some(0), "{}", sw_wt.stderr);
+    let wt_item = sw_wt.json()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == wt_id)
+        .unwrap()
+        .clone();
+    assert_eq!(wt_item["verdict"], "swept", "{wt_item}");
+    assert_eq!(
+        wt_item["mode"], "archive",
+        "worktree=hard must be clamped to reversible archive: {wt_item}"
+    );
+    assert!(
+        wt_item["restore_command"]
+            .as_str()
+            .is_some_and(|s| s.contains(&wt_id)),
+        "archived worktree must carry restore_command: {wt_item}"
+    );
+    std::fs::remove_file(brot_cfg_dir.join("brot_config.toml")).unwrap();
+
+    // 4. P1 #7a: Freshly registered validated branch at `tip == creation_sha` blocks on K104!
+    repo.git(&["branch", "feat/fresh-validated", "main"]);
+    let reg_fresh = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &[
+            "object",
+            "register",
+            "feat/fresh-validated",
+            "--type",
+            "branch",
+            "--repo",
+            repo_s,
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
+    );
+    assert_eq!(reg_fresh.code, Some(0), "{}", reg_fresh.stderr);
+    let fresh_id = reg_fresh.json()["object"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let st_fresh = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &["status", "--explain", &fresh_id, "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
+    );
+    assert_eq!(st_fresh.code, Some(0), "{}", st_fresh.stderr);
+    assert_eq!(st_fresh.json()["items"][0]["bucket"], "data-at-risk");
+    assert_eq!(
+        st_fresh.json()["items"][0]["deciding_check"]["code"],
+        "K104"
+    );
+
+    // 5. P1 #4d: Compound `git worktree add -b feat/c1 ../wt1 && git worktree add ../wt2 existing`
+    //    marks ONLY wt1 as creation_proving=1 and leaves wt2 as creation_proving=0.
+    repo.git(&["branch", "feat/existing-br", "main"]);
+    let wt1 = dir.join("wt-compound-1");
+    let wt2 = dir.join("wt-compound-2");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/compound-new",
+        wt1.to_str().unwrap(),
+    ]);
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        wt2.to_str().unwrap(),
+        "feat/existing-br",
+    ]);
+    let compound_cmd = format!(
+        "git worktree add -b feat/compound-new {} && git worktree add {} feat/existing-br",
+        wt1.display(),
+        wt2.display()
+    );
+    let payload = json!({
+        "session_id": "other-agent",
+        "cwd": repo_s,
+        "tool_name": "Bash",
+        "tool_input": { "command": compound_cmd },
+        "tool_response": { "stdout": "", "stderr": "", "interrupted": false }
+    });
+    run_hook(
+        &db,
+        &cfg,
+        &repo.path,
+        "claude-code",
+        "post-tool-use",
+        &payload,
+    );
+    {
+        let conn = Connection::open(&db).unwrap();
+        let wt1_canon = std::fs::canonicalize(&wt1).unwrap();
+        let wt2_canon = std::fs::canonicalize(&wt2).unwrap();
+        let cp1: i64 = conn
+            .query_row(
+                "SELECT creation_proving FROM objects WHERE type = 'worktree' AND locator_key LIKE ?1",
+                [format!("%{}%", wt1_canon.display())],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let cp2: i64 = conn
+            .query_row(
+                "SELECT creation_proving FROM objects WHERE type = 'worktree' AND locator_key LIKE ?1",
+                [format!("%{}%", wt2_canon.display())],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cp1, 1, "paired C102 worktree must be creation_proving=1");
+        assert_eq!(
+            cp2, 0,
+            "second non-creation-proving C101 worktree must NOT be tainted"
+        );
+    }
+
+    // 6. P1 #5a & #8c: Direct `brot object clean` on a hook-captured `needs_validation`
+    //    branch owned by another live session is refused (Gate 3), and direct `brot object clean`
+    //    on an unvalidated hook-captured worktree with `.envrc` refuses (B1)!
+    //    Advance `feat/compound-new` and merge so it would pass EOL checks if not for `.envrc` / authority.
+    std::fs::write(wt1.join("c1.txt"), "c1\n").unwrap();
+    git(&wt1, &["add", "c1.txt"]);
+    git(&wt1, &["commit", "-q", "-m", "c1"]);
+    repo.git(&["merge", "-q", "--ff-only", "feat/compound-new"]);
+    std::fs::write(wt1.join(".gitignore"), ".envrc\n").unwrap();
+    git(&wt1, &["add", ".gitignore"]);
+    git(&wt1, &["commit", "-q", "-m", "ignore envrc"]);
+    repo.git(&["merge", "-q", "--ff-only", "feat/compound-new"]);
+    std::fs::write(wt1.join(".envrc"), "export SECRET=1\n").unwrap();
+
+    let (wt1_id, br_c1_id) = {
+        let conn = Connection::open(&db).unwrap();
+        let wt1_canon = std::fs::canonicalize(&wt1).unwrap();
+        let wid: i64 = conn
+            .query_row(
+                "SELECT id FROM objects WHERE type = 'worktree' AND locator_key LIKE ?1",
+                [format!("%{}%", wt1_canon.display())],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let bid: i64 = conn
+            .query_row(
+                "SELECT id FROM objects WHERE type = 'branch' AND locator_key LIKE '%feat/compound-new'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (format!("obj_{wid}"), format!("obj_{bid}"))
+    };
+    let clean_wt1 = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &["object", "clean", &wt1_id, "--yes"],
+        &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
+    );
+    assert_ne!(
+        clean_wt1.code,
+        Some(0),
+        "direct object clean on unvalidated worktree with .envrc must refuse (B1)"
+    );
+    assert!(wt1.join(".envrc").exists(), ".envrc must survive refusal");
+
+    // Clean wt1 out of git manually so `feat/compound-new` is no longer checked out,
+    // then verify ANOTHER live agent cannot `object clean` `other-agent`'s unvalidated branch!
+    repo.git(&["worktree", "remove", "--force", wt1.to_str().unwrap()]);
+    let _ = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &["session", "start", "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "intruder-agent")],
+    );
+    let clean_stolen = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &["object", "clean", &br_c1_id, "--yes"],
+        &[("CLAUDE_CODE_SESSION_ID", "intruder-agent")],
+    );
+    assert_ne!(
+        clean_stolen.code,
+        Some(0),
+        "another live agent must not auto-qualify another session's unvalidated branch"
+    );
+
+    // 7. P2 #11: `object-cleaned` blocker targeting a `gone` object blocks K403.
+    let gone_target = dir.join("gone-target.txt");
+    let blocked_file = dir.join("blocked-file.txt");
+    std::fs::write(&gone_target, "t\n").unwrap();
+    std::fs::write(&blocked_file, "b\n").unwrap();
+    let reg_t = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &[
+            "object",
+            "register",
+            gone_target.to_str().unwrap(),
+            "--type",
+            "file",
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
+    );
+    let t_id = reg_t.json()["object"]["id"].as_str().unwrap().to_owned();
+    let reg_b = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &[
+            "object",
+            "register",
+            blocked_file.to_str().unwrap(),
+            "--type",
+            "file",
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
+    );
+    assert_eq!(reg_b.code, Some(0), "{}", reg_b.stderr);
+    let b_id = reg_b.json()["object"]["id"].as_str().unwrap().to_owned();
+    let add_blk = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &[
+            "blocker",
+            "add",
+            &b_id,
+            "--condition",
+            "object-cleaned",
+            "--ref",
+            &t_id,
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
+    );
+    assert_eq!(add_blk.code, Some(0), "{}", add_blk.stderr);
+    {
+        let conn = Connection::open(&db).unwrap();
+        let t_num: i64 = t_id.strip_prefix("obj_").unwrap().parse().unwrap();
+        conn.execute("UPDATE objects SET status = 'gone' WHERE id = ?1", [t_num])
+            .unwrap();
+    }
+    let st_blk = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &["status", "--explain", &b_id, "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
+    );
+    assert_eq!(st_blk.code, Some(0), "{}", st_blk.stderr);
+    assert_eq!(st_blk.json()["items"][0]["bucket"], "blocked");
+    assert_eq!(st_blk.json()["items"][0]["deciding_check"]["code"], "K403");
+
+    // 8. P1 #7c: Local branch matching `refs/remotes/origin/HEAD` blocks on K106
+    //    even when primary checkout `HEAD` is switched to another branch.
+    repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    repo.git(&["switch", "-q", "-c", "feat/not-main"]);
+    let reg_main = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &[
+            "object", "register", "main", "--type", "branch", "--repo", repo_s, "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
+    );
+    assert_eq!(reg_main.code, Some(0), "{}", reg_main.stderr);
+    let main_id = reg_main.json()["object"]["id"].as_str().unwrap().to_owned();
+    let st_main = run_brot(
+        &db,
+        &cfg,
+        &repo.path,
+        &["status", "--explain", &main_id, "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
+    );
+    assert_eq!(st_main.code, Some(0), "{}", st_main.stderr);
+    assert_eq!(st_main.json()["items"][0]["bucket"], "data-at-risk");
+    assert_eq!(st_main.json()["items"][0]["deciding_check"]["code"], "K106");
+    repo.git(&["switch", "-q", "main"]);
+}
+
+#[test]
+fn p36_adversarial_regression_absent_remote_repush_race_never_pushes_under_local_only() {
+    let dir = support::temp_dir("p36-adv-race");
+    let db = dir.join("brot.db");
+    let cfg = dir.join("cfg");
+    std::fs::create_dir_all(cfg.join("brot")).unwrap();
+
+    let fx = GhRemoteFixture::new("p36-adv-race-repo");
+    let sha = fx.push_branch("feat/race-absent", "r.txt", "race\n");
+    let reg = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &[
+            "object",
+            "register",
+            "feat/race-absent",
+            "--type",
+            "branch",
+            "--remote",
+            "origin",
+            "--repo",
+            fx.repo_s(),
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-race")],
+    );
+    assert_eq!(reg.code, Some(0), "{}", reg.stderr);
+    let id = reg.json()["object"]["id"].as_str().unwrap().to_owned();
+
+    // Delete on bare remote so sweep evaluation sees it absent, AND install an
+    // SSH shim hook that re-creates the branch right after the first ls-remote!
+    git(
+        &fx.bare,
+        &["update-ref", "-d", "refs/heads/feat/race-absent"],
+    );
+    let marker = dir.join("first-ls-remote-seen");
+    let push_log = dir.join("push-called");
+    let bare_s = fx.bare.to_str().unwrap();
+    let ssh_script = fx._root.join("fake-ssh.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         cmd=\"\"\n\
+         for a in \"$@\"; do cmd=\"$a\"; done\n\
+         case \"$cmd\" in\n\
+           *git-receive-pack*)\n\
+             echo pushed > '{}'\n\
+             exec git-receive-pack '{}'\n\
+             ;;\n\
+           *git-upload-pack*)\n\
+             if [ ! -f '{}' ]; then\n\
+               touch '{}'\n\
+               git-upload-pack '{}'\n\
+               rc=$?\n\
+               git -C '{}' update-ref refs/heads/feat/race-absent '{}'\n\
+               exit $rc\n\
+             fi\n\
+             exec git-upload-pack '{}'\n\
+             ;;\n\
+           *) echo \"unexpected ssh cmd: $cmd\" >&2; exit 1 ;;\n\
+         esac\n",
+        push_log.display(),
+        bare_s,
+        marker.display(),
+        marker.display(),
+        bare_s,
+        bare_s,
+        sha,
+        bare_s,
+    );
+    std::fs::write(&ssh_script, script).unwrap();
+    std::fs::set_permissions(&ssh_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Run `brot sweep --local-only --json`: evaluation sees absent, re-creation races before
+    // reconcile -> MUST report `raced` (exit 0), ZERO `git push`, and re-pushed remote ref survives!
+    let sw = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &["sweep", "--local-only", "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-race")],
+    );
+    assert_eq!(sw.code, Some(0), "{}", sw.stderr);
+    let item = sw.json()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == id)
+        .unwrap()
+        .clone();
+    assert_eq!(item["verdict"], "raced", "{item}");
+    assert!(
+        !push_log.exists(),
+        "reconcile under --local-only must NEVER invoke git push"
+    );
+    assert!(
+        git(&fx.bare, &["show-ref"]).contains(&format!("{sha} refs/heads/feat/race-absent")),
+        "re-pushed remote branch must survive race"
+    );
+}

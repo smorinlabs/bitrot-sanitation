@@ -1199,12 +1199,18 @@ impl Services<'_> {
                 } else {
                     revive || o.needs_validation
                 };
+                // Resolve effective prior provenance BEFORE updating so legacy
+                // `validation_reason = NULL` or imported rows cannot silently
+                // downgrade into `hook-capture` on a later low-trust touch (Q1).
+                let import = tx.newest_action(Action::Import)?;
+                let prior_reason = scope::effective_validation_reason(tx, &o, import.as_ref())?;
+                let was_imported = prior_reason == Some(ValidationReason::Imported);
                 let validation_reason = if !nv {
                     None
                 } else if revive {
                     Some(ValidationReason::Revived)
                 } else {
-                    o.provenance.validation_reason.or(Some(low_trust_reason))
+                    prior_reason.or(Some(low_trust_reason))
                 };
                 let creation_sha = if revive {
                     req.creation_sha.clone()
@@ -1218,7 +1224,7 @@ impl Services<'_> {
                     .repo_common_dir
                     .clone()
                     .or_else(|| o.provenance.repo_common_dir.clone());
-                let creation_proving = if revive {
+                let creation_proving = if revive || was_imported {
                     req.creation_proving
                 } else {
                     o.provenance.creation_proving || req.creation_proving

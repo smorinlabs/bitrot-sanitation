@@ -2039,6 +2039,9 @@ pub fn rekey_v14_tables(tables: &mut Tables) -> Result<RekeyV14Report, BrotError
                     "needs_validation".to_owned(),
                     Value::from(i64::from(merged.needs_validation)),
                 );
+                if !merged.needs_validation && row.contains_key("validation_reason") {
+                    row.insert("validation_reason".to_owned(), Value::Null);
+                }
                 row.insert(
                     "status_checked_at".to_owned(),
                     Value::String(merged.status_checked_at.clone()),

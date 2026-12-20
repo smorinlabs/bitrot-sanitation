@@ -428,6 +428,49 @@ fn remote_url(dir: &Path, remote: &str, git: &dyn GitRunPort) -> Result<Option<S
     }
 }
 
+/// Whether local branch `full_ref` (`refs/heads/<name>`) is the repository's
+/// default branch via either primary `HEAD` or `refs/remotes/<remote>/HEAD`
+/// (upstream remote or `origin`; `P36` `K106`).
+pub(crate) fn is_default_branch(
+    common_dir: &Path,
+    full_ref: &str,
+    git: &dyn GitRunPort,
+) -> Result<Option<String>, BrotError> {
+    if let Some(local_head) = is_symbolic(common_dir, "HEAD", git)?
+        && local_head == full_ref
+    {
+        return Ok(Some(format!("primary HEAD default branch ({local_head})")));
+    }
+    let Some(name) = full_ref.strip_prefix("refs/heads/") else {
+        return Ok(None);
+    };
+    let b = LocalBranch {
+        common_dir: common_dir.to_path_buf(),
+        full_ref: full_ref.to_owned(),
+        name: name.to_owned(),
+    };
+    let upstream = upstream_remote(&b, git)?;
+    let mut remotes: Vec<&str> = Vec::new();
+    if let Some(r) = upstream.as_deref() {
+        remotes.push(r);
+    }
+    if !remotes.contains(&"origin") {
+        remotes.push("origin");
+    }
+    for remote in remotes {
+        let remote_head = format!("refs/remotes/{remote}/HEAD");
+        let tracking = format!("refs/remotes/{remote}/{name}");
+        if let Some(target) = is_symbolic(common_dir, &remote_head, git)?
+            && target == tracking
+        {
+            return Ok(Some(format!(
+                "remote default branch ({remote_head} -> {target})"
+            )));
+        }
+    }
+    Ok(None)
+}
+
 /// Resolve the GitHub `<owner>/<repo>` slug for local branch `full_ref`
 /// (`refs/heads/<name>`) in `common_dir`.
 pub(crate) fn github_slug_for_ref(

@@ -1021,6 +1021,9 @@ pub(super) fn apply_closes(
             format!("auto-closed by hook ({})", m.rule_code)
         };
 
+        let import = tx.newest_action(Action::Import)?;
+        let prior_validation_reason =
+            super::scope::effective_validation_reason(tx, &m.obj, import.as_ref())?;
         tx.set_status(
             m.obj.id,
             &StatusUpdate {
@@ -1046,6 +1049,7 @@ pub(super) fn apply_closes(
             "verified": m.verified.as_str(),
             "prior_status": prior.as_str(),
             "prior_needs_validation": m.obj.needs_validation,
+            "prior_validation_reason": prior_validation_reason.map(crate::model::ValidationReason::as_str),
             "open_blockers": open_blockers,
             "bypass": bypass,
             "event": event_name,

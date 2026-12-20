@@ -270,6 +270,10 @@ impl BoundedGit {
                 .env
                 .get(OsStr::new("GIT_SSH_COMMAND"))
                 .is_some_and(|v| !v.is_empty());
+            let has_env_git_ssh = spec
+                .env
+                .get(OsStr::new("GIT_SSH"))
+                .is_some_and(|v| !v.is_empty());
             if has_env_ssh {
                 if let Some(existing) = spec
                     .env
@@ -280,6 +284,10 @@ impl BoundedGit {
                 {
                     spec.env.insert("GIT_SSH_COMMAND".into(), hardened.into());
                 }
+            } else if has_env_git_ssh {
+                // Respect caller's `GIT_SSH` wrapper (setting `GIT_SSH_COMMAND`
+                // would silently override `GIT_SSH`); `SSH_ASKPASS_REQUIRE=never`
+                // remains enforced above.
             } else {
                 match self.configured_core_ssh_command(call.cwd, call.git_dir) {
                     None => {
@@ -1110,5 +1118,52 @@ mod tests {
             GitClass::Read,
             &["rev-list", "HEAD"]
         )));
+    }
+
+    /// `BoundedGit::run_unchecked` respects `GIT_SSH` without overriding it
+    /// with `GIT_SSH_COMMAND`, while still setting `SSH_ASKPASS_REQUIRE=never`.
+    #[test]
+    fn remote_git_preserves_git_ssh_wrapper_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "brot-git-ssh-test-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_git = dir.join("fake-git");
+        std::fs::write(
+            &fake_git,
+            "#!/bin/sh\nprintf 'GIT_SSH=%s\\nGIT_SSH_COMMAND=%s\\nSSH_ASKPASS_REQUIRE=%s\\n' \"$GIT_SSH\" \"$GIT_SSH_COMMAND\" \"$SSH_ASKPASS_REQUIRE\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let parent = vec![(
+            OsString::from("GIT_SSH"),
+            OsString::from("/usr/local/bin/my-ssh"),
+        )];
+        let runner = BoundedGit::system()
+            .with_program(&fake_git)
+            .with_env(parent);
+        let c = GitCall {
+            cwd: &dir,
+            git_dir: None,
+            config: &[],
+            class: GitClass::Read,
+            args: &["ls-remote", "origin", "refs/heads/main"],
+            stdin: None,
+        };
+        let out = runner.run_unchecked(&c).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("GIT_SSH=/usr/local/bin/my-ssh\n"), "{text}");
+        assert!(
+            text.contains("GIT_SSH_COMMAND=\n"),
+            "must not clobber GIT_SSH: {text}"
+        );
+        assert!(text.contains("SSH_ASKPASS_REQUIRE=never\n"), "{text}");
     }
 }

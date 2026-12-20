@@ -366,6 +366,8 @@ impl World {
                 forge: &self.cw.forge,
                 liveness: &self.live,
                 caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &ports,
         )
@@ -2188,6 +2190,8 @@ fn p27_ts02_open_pr_refuses_and_shares_one_view_during_plan() {
                 forge: &human_world.cw.forge,
                 liveness: &human_world.live,
                 caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &ports,
         )
@@ -2321,6 +2325,8 @@ fn p27_ts02_pr_reopened_before_step_10b_refuses_brot509_and_releases() {
                 forge: &w.cw.forge,
                 liveness: &w.live,
                 caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &ports,
         )

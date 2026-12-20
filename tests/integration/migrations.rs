@@ -3068,6 +3068,8 @@ fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
                 forge: &forge,
                 liveness: &liveness,
                 caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &clean_ports,
         )
@@ -3588,6 +3590,8 @@ fn v14_b02_terminal_human_evidence_never_clears_live_validation_and_clean_refuse
                 forge: &forge,
                 liveness: &liveness,
                 caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &clean_ports,
         )
@@ -3620,6 +3624,8 @@ fn v14_b02_terminal_human_evidence_never_clears_live_validation_and_clean_refuse
                 forge: &forge,
                 liveness: &liveness,
                 caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &clean_ports,
         )
@@ -4024,6 +4030,8 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
                 forge: &forge,
                 liveness: &liveness,
                 caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &clean_ports,
         )
@@ -4212,6 +4220,8 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
                 forge: &forge,
                 liveness: &liveness,
                 caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &clean_ports,
         )

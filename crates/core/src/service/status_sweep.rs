@@ -45,7 +45,7 @@ use crate::model::{
 };
 use crate::ports::{
     BranchPrInfo, BranchProtection, CleanPorts, EvalPorts, ForgeEffects, ForgeFailure, ForgePort,
-    GitCall, GitOutput, GitRunPort, LivenessPort, PrInfo, PrState,
+    GitCall, GitClass, GitOutput, GitRunPort, LivenessPort, LockMode, LockName, PrInfo, PrState,
 };
 use crate::store::{self, StoreRead};
 use crate::types::{
@@ -349,6 +349,7 @@ pub fn preflight_missing_db(
     if is_sweep {
         enforce_sweep_auth(req.context)?;
     }
+    validate_scope_flags(req)?;
     let scope = resolve_missing_db_scope(req, git)?;
     let next_action = Some(
         "nothing registered yet; run 'brot object register …' or install hooks with 'brot skill install'"
@@ -372,6 +373,18 @@ pub fn preflight_missing_db(
         explain: req.explain,
         exit_error: None,
     })
+}
+
+/// Reject conflicting scope flags (`--session` combined with `--all` or `--repo`).
+fn validate_scope_flags(req: &StatusRequest<'_>) -> Result<(), BrotError> {
+    if req.context.explicit_session_flag && (req.all || req.repo.is_some()) {
+        return Err(BrotError::new(
+            ErrorCode::Usage,
+            "'--session' cannot be combined with '--all' or '--repo'",
+        )
+        .with_hint("pass only one of --session <id>, --repo <path>, or --all"));
+    }
+    Ok(())
 }
 
 /// Enforce `sweep` caller authorization (`BROT402`, exit 4).
@@ -527,6 +540,7 @@ enum ResolvedScope {
 
 struct ScopePlan {
     resolved: ResolvedScope,
+    caller_source: Source,
     diagnostic: ScopeDiagnostic,
     candidates: Vec<ObjectRow>,
     effective_liveness: BTreeMap<SessionId, Liveness>,
@@ -816,6 +830,7 @@ impl Services<'_> {
     /// `BROT201` for human outside Git without explicit scope; `BROT301` for
     /// missing `--repo`, `--session`, or `--explain <id>`.
     pub fn status(&self, req: &StatusRequest<'_>) -> Result<StatusSweepReport, BrotError> {
+        validate_scope_flags(req)?;
         let plan = self.build_scope_plan(req, false)?;
         if matches!(plan.resolved, ResolvedScope::UnregisteredSession) {
             return Ok(StatusSweepReport {
@@ -867,6 +882,7 @@ impl Services<'_> {
     /// for human outside Git; `BROT301` (exit 3) for missing explicit scope.
     pub fn sweep(&self, req: &SweepRequest<'_>) -> Result<StatusSweepReport, BrotError> {
         enforce_sweep_auth(req.status.context)?;
+        validate_scope_flags(&req.status)?;
 
         // Dry-run stays strictly read-only (never calls liveness_apply or fetch).
         if req.dry_run {
@@ -947,10 +963,15 @@ impl Services<'_> {
         // Enforce `[clean] policy` consent ceiling (consent ONLY; never widens safety!).
         let policy = req.status.config.clean.policy;
         let caller = &req.status.context.caller;
-        let is_all_human = req.status.all && caller.source == Source::Human;
+        let effective_source = if req.status.context.is_human_tty_session_target() {
+            Source::Human
+        } else {
+            caller.source
+        };
+        let is_all_human = req.status.all && effective_source == Source::Human;
         let per_item_prompt = match enforce_sweep_consent(
             policy,
-            caller.source,
+            effective_source,
             req.status.context.stdin_tty,
             req.no_input,
             req.yes,
@@ -1107,6 +1128,14 @@ impl Services<'_> {
             }
         }
 
+        // Track whether the human interactively approved the initial batch
+        // prompt without `-y` so newly-unblocked Pass 3 branches are prompted
+        // live before deletion (never silently deleted without consent).
+        let prompted_batch_interactive = !req.yes
+            && !per_item_prompt
+            && effective_source == Source::Human
+            && policy != CleanPolicy::Direct;
+
         // Pass 3: Local branches — including LIVE re-evaluation of branches
         // that were checked out in a worktree removed in Pass 2!
         let branch_idxs: Vec<usize> = items
@@ -1116,6 +1145,7 @@ impl Services<'_> {
             .map(|(idx, _)| idx)
             .collect();
         for idx in branch_idxs {
+            let mut newly_unblocked = false;
             if let Some(wt_path) = items[idx].checked_out_in.clone() {
                 let real_wt = self.ports.fs.realpath(&wt_path).ok().map(|r| normalize(&r));
                 let dep_id = worktree_id_by_path
@@ -1142,16 +1172,30 @@ impl Services<'_> {
                             req.status.clean.git,
                             req.status.offline,
                         );
-                        if let Ok(re_eval) =
-                            self.evaluate_status_item(&row, &req.status, &plan, &live_cache, &deny)
-                        {
-                            items[idx] = re_eval;
-                            if items[idx].bucket != StatusBucket::Ready {
-                                items[idx].verdict = SweepVerdict::Skipped;
+                        match self.evaluate_status_item(
+                            &row,
+                            &req.status,
+                            &plan,
+                            &live_cache,
+                            &deny,
+                        ) {
+                            Ok(re_eval) => {
+                                items[idx] = re_eval;
+                                if items[idx].bucket != StatusBucket::Ready {
+                                    items[idx].verdict = SweepVerdict::Skipped;
+                                    continue;
+                                }
+                                newly_unblocked = true;
+                            }
+                            Err(e) => {
+                                items[idx].verdict = SweepVerdict::Error;
+                                items[idx].error_code = Some(e.code.as_str());
+                                items[idx].outcome_note = Some(e.message);
+                                if req.fail_fast {
+                                    stop_on_error = true;
+                                }
                                 continue;
                             }
-                        } else {
-                            continue;
                         }
                     }
                 } else {
@@ -1160,7 +1204,7 @@ impl Services<'_> {
                 }
             }
             if items[idx].bucket != StatusBucket::Ready
-                || items[idx].planned_action != PlannedAction::Clean
+                || items[idx].planned_action == PlannedAction::Skip
             {
                 continue;
             }
@@ -1169,7 +1213,9 @@ impl Services<'_> {
                 items[idx].outcome_note = Some("skipped (--fail-fast)".to_owned());
                 continue;
             }
-            if per_item_prompt && !prompt_one(&items[idx], req.confirm)? {
+            if (per_item_prompt || (newly_unblocked && prompted_batch_interactive))
+                && !prompt_one(&items[idx], req.confirm)?
+            {
                 items[idx].verdict = SweepVerdict::Skipped;
                 items[idx].outcome_note = Some("declined by user".to_owned());
                 continue;
@@ -1185,8 +1231,11 @@ impl Services<'_> {
                     Some("raced: owning session became active before branch cleanup".to_owned());
                 continue;
             }
-            let errored =
-                self.execute_clean_item(req, &mut items[idx], Some(DeleteMode::BackupRef));
+            let errored = if items[idx].planned_action == PlannedAction::Reconcile {
+                self.execute_reconcile_item(req, &mut items[idx])
+            } else {
+                self.execute_clean_item(req, &mut items[idx], Some(DeleteMode::BackupRef))
+            };
             if errored && req.fail_fast {
                 stop_on_error = true;
             }
@@ -1356,21 +1405,8 @@ impl Services<'_> {
                 inferred_only,
             ) = if req.all {
                 let via = "--all".to_owned();
-                let (auth, inf) = if let Some(sref) = &req.context.caller.session
-                    && !req.context.explicit_session_flag
-                    && let Some(sid) = Self::find_session_id(r, sref)?
-                {
-                    (
-                        Some(super::scope::agent_sweepable_sessions(
-                            r,
-                            sid,
-                            &effective_liveness,
-                        )?),
-                        super::scope::inferred_only(r, sid)?,
-                    )
-                } else {
-                    (None, BTreeMap::new())
-                };
+                let (auth, inf) =
+                    Self::compute_agent_authority(r, req.context, &effective_liveness)?;
                 (
                     ResolvedScope::All,
                     ScopeDiagnostic {
@@ -1395,6 +1431,8 @@ impl Services<'_> {
                     )
                     .with_hint("pass a path inside a git repository, or pass --all")
                 })?;
+                let (auth, inf) =
+                    Self::compute_agent_authority(r, req.context, &effective_liveness)?;
                 self.plan_repo_scope(
                     r,
                     &common,
@@ -1402,6 +1440,8 @@ impl Services<'_> {
                     req.context.caller.source == Source::Unattributed,
                     &all_outstanding,
                     req.clean.git,
+                    auth,
+                    inf,
                 )?
             } else if let Some(sref) = &req.context.caller.session {
                 let Some(sid) = Self::find_session_id(r, sref)? else {
@@ -1414,6 +1454,7 @@ impl Services<'_> {
                     return Ok((
                         ScopePlan {
                             resolved: ResolvedScope::UnregisteredSession,
+                            caller_source: req.context.caller.source,
                             diagnostic: ScopeDiagnostic {
                                 kind: "session",
                                 target: format_session_ref(sref),
@@ -1527,6 +1568,8 @@ impl Services<'_> {
                     false,
                     &all_outstanding,
                     req.clean.git,
+                    None,
+                    BTreeMap::new(),
                 )?
             } else {
                 // Unattributed report-only status.
@@ -1540,6 +1583,8 @@ impl Services<'_> {
                         true,
                         &all_outstanding,
                         req.clean.git,
+                        None,
+                        BTreeMap::new(),
                     )?
                 } else {
                     (
@@ -1581,6 +1626,7 @@ impl Services<'_> {
             Ok((
                 ScopePlan {
                     resolved,
+                    caller_source: req.context.caller.source,
                     diagnostic,
                     candidates,
                     effective_liveness,
@@ -1607,6 +1653,52 @@ impl Services<'_> {
         Ok(plan)
     }
 
+    /// Compute verified agent disposal authority for `--all` / `--repo` scopes.
+    /// Non-human callers ALWAYS receive `Some(...)` (an empty set when their
+    /// session is not yet registered) so `Repo`/`All` never escalates an agent
+    /// into human machine-wide "all no-live-owner" authority (P36 Q3).
+    #[expect(
+        clippy::type_complexity,
+        reason = "internal tuple matching ScopePlan fields"
+    )]
+    fn compute_agent_authority(
+        r: &dyn StoreRead,
+        context: &ResolvedContext,
+        effective_liveness: &BTreeMap<SessionId, Liveness>,
+    ) -> Result<
+        (
+            Option<(BTreeSet<SessionId>, BTreeSet<SessionId>)>,
+            BTreeMap<ObjectId, String>,
+        ),
+        BrotError,
+    > {
+        if matches!(
+            context.caller.source,
+            Source::Agent | Source::AgentRequested
+        ) && !context.is_human_tty_session_target()
+        {
+            if let Some(sref) = &context.caller.session
+                && !context.explicit_session_flag
+                && let Some(sid) = Self::find_session_id(r, sref)?
+            {
+                return Ok((
+                    Some(super::scope::agent_sweepable_sessions(
+                        r,
+                        sid,
+                        effective_liveness,
+                    )?),
+                    super::scope::inferred_only(r, sid)?,
+                ));
+            }
+            return Ok((Some((BTreeSet::new(), BTreeSet::new())), BTreeMap::new()));
+        }
+        Ok((None, BTreeMap::new()))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal repo-scope builder threading precomputed agent authority"
+    )]
     fn plan_repo_scope(
         &self,
         _r: &dyn StoreRead,
@@ -1615,6 +1707,8 @@ impl Services<'_> {
         view_only: bool,
         all_outstanding: &[ObjectRow],
         git_run: &dyn GitRunPort,
+        agent_authority: Option<(BTreeSet<SessionId>, BTreeSet<SessionId>)>,
+        inferred_only: BTreeMap<ObjectId, String>,
     ) -> Result<ScopeTuple, BrotError> {
         let slug = repo_origin_github_slug(common, git_run);
         let wt_roots = repo_worktree_roots(common, git_run);
@@ -1641,9 +1735,9 @@ impl Services<'_> {
                 fork_hints: Vec::new(),
             },
             matched,
-            None,
+            agent_authority,
             BTreeSet::new(),
-            BTreeMap::new(),
+            inferred_only,
         ))
     }
 
@@ -2120,15 +2214,22 @@ impl Services<'_> {
                             ));
                         }
                         ConditionKind::ObjectCleaned => {
-                            let ok = reference.parse::<ObjectId>().ok().and_then(|target| {
-                                store::read(self.store, |r| r.object(target)).ok().flatten()
-                            });
-                            if !matches!(ok.map(|o| o.status), Some(Status::Cleaned | Status::Gone))
-                            {
-                                blocking_evidence.push(format!(
-                                    "{}: waiting on {reference} to be cleaned",
-                                    b.id
-                                ));
+                            match store::read(self.store, |r| {
+                                super::evaluate::object_cleaned(r, b.reference.as_deref())
+                            })? {
+                                Tri::True => {}
+                                Tri::False => {
+                                    blocking_evidence.push(format!(
+                                        "{}: waiting on {reference} to be cleaned",
+                                        b.id
+                                    ));
+                                }
+                                Tri::FalseBecause(why) => {
+                                    blocking_evidence.push(format!("{}: {why}", b.id));
+                                }
+                                Tri::Unknown(why) => {
+                                    unknown_reasons.push(format!("{}: {why}", b.id));
+                                }
                             }
                         }
                         ConditionKind::PrMergedOrClosed if offline => {
@@ -2241,27 +2342,45 @@ impl Services<'_> {
         // K106: local default-branch hard stop (remote tracking HEAD + local HEAD).
         let tracking = format!("refs/remotes/{remote_name}/{branch_name}");
         let remote_head = format!("refs/remotes/{remote_name}/HEAD");
-        if let Ok(Some(target)) = branch::is_symbolic(&common, &remote_head, cache)
-            && target == tracking
-        {
-            checks.push(CheckOutcome::block(
-                "K106",
-                format!("default branch ({remote_head} -> {target})"),
-                "BROT504:default-branch",
-                vec![format!("{remote_head} -> {target}")],
-            ));
-            return Ok(());
+        match branch::is_symbolic(&common, &remote_head, cache) {
+            Ok(Some(target)) if target == tracking => {
+                checks.push(CheckOutcome::block(
+                    "K106",
+                    format!("default branch ({remote_head} -> {target})"),
+                    "BROT504:default-branch",
+                    vec![format!("{remote_head} -> {target}")],
+                ));
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                checks.push(CheckOutcome::unknown(
+                    "K106",
+                    format!("could not read {remote_head}: {}", e.message),
+                    Vec::new(),
+                ));
+                return Ok(());
+            }
         }
-        if let Ok(Some(local_head)) = branch::is_symbolic(&common, "HEAD", cache)
-            && local_head == full_ref
-        {
-            checks.push(CheckOutcome::block(
-                "K106",
-                format!("matches local default branch HEAD ({local_head})"),
-                "BROT504:default-branch",
-                vec![local_head],
-            ));
-            return Ok(());
+        match branch::is_symbolic(&common, "HEAD", cache) {
+            Ok(Some(local_head)) if local_head == full_ref => {
+                checks.push(CheckOutcome::block(
+                    "K106",
+                    format!("matches local default branch HEAD ({local_head})"),
+                    "BROT504:default-branch",
+                    vec![local_head],
+                ));
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                checks.push(CheckOutcome::unknown(
+                    "K106",
+                    format!("could not read local HEAD: {}", e.message),
+                    Vec::new(),
+                ));
+                return Ok(());
+            }
         }
 
         // Read-only `ls-remote --symref`: checks live default branch AND absence.
@@ -2357,13 +2476,23 @@ impl Services<'_> {
         }
 
         // Completeness check for backup-ref restorable history.
-        if let Ok(Some(r)) = crate::clean::git::completeness::check(&common, &[], check_ports) {
-            checks.push(CheckOutcome::block(
-                "K108",
-                r.message,
-                r.key.as_str(),
-                r.evidence,
-            ));
+        match crate::clean::git::completeness::check(&common, &[], check_ports) {
+            Ok(Some(r)) => {
+                checks.push(CheckOutcome::block(
+                    "K108",
+                    r.message,
+                    r.key.as_str(),
+                    r.evidence,
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                checks.push(CheckOutcome::unknown(
+                    "K108",
+                    format!("could not verify repository completeness: {}", e.message),
+                    Vec::new(),
+                ));
+            }
         }
 
         let Some(slug) = parse_github_slug(url) else {
@@ -2601,18 +2730,26 @@ impl Services<'_> {
         let common = PathBuf::from(stored.fields.get("repo").map_or("", String::as_str));
         let full_ref = stored.fields.get("ref").map_or("", String::as_str);
 
-        // K106: refuse local default branch (HEAD or origin/HEAD target).
-        if let Ok(Some(local_head)) = branch::is_symbolic(&common, "HEAD", cache)
-            && local_head == full_ref
-        {
-            checks.push(CheckOutcome::block(
-                "K106",
-                format!("primary HEAD default branch ({local_head})"),
-                "BROT504:default-branch",
-                vec![local_head],
-            ));
-        } else {
-            checks.push(CheckOutcome::pass("K106", "not primary default branch"));
+        // K106: refuse local default branch (primary HEAD or refs/remotes/<remote>/HEAD).
+        match branch::is_default_branch(&common, full_ref, cache) {
+            Ok(Some(why)) => {
+                checks.push(CheckOutcome::block(
+                    "K106",
+                    why,
+                    "BROT504:default-branch",
+                    vec![full_ref.to_owned()],
+                ));
+            }
+            Ok(None) => {
+                checks.push(CheckOutcome::pass("K106", "not default branch"));
+            }
+            Err(e) => {
+                checks.push(CheckOutcome::unknown(
+                    "K106",
+                    format!("could not check default branch: {}", e.message),
+                    Vec::new(),
+                ));
+            }
         }
 
         let tc = match branch::check(obj_view, check_ports) {
@@ -2806,32 +2943,47 @@ impl Services<'_> {
         }
 
         // K304: deny list.
-        if let Ok(Some(d)) = deny.matches(&wt_path, self.ports.fs) {
-            checks.push(CheckOutcome::block(
-                "K304",
-                format!("deny-listed ({})", d.why),
-                "BROT505",
-                vec![wt_path.display().to_string()],
-            ));
-        } else {
-            checks.push(CheckOutcome::pass("K304", "not deny-listed"));
+        match deny.matches(&wt_path, self.ports.fs) {
+            Ok(Some(d)) => {
+                checks.push(CheckOutcome::block(
+                    "K304",
+                    format!("deny-listed ({})", d.why),
+                    "BROT505",
+                    vec![wt_path.display().to_string()],
+                ));
+            }
+            Ok(None) => {
+                checks.push(CheckOutcome::pass("K304", "not deny-listed"));
+            }
+            Err(e) => {
+                checks.push(CheckOutcome::unknown(
+                    "K304",
+                    format!("could not verify deny-list: {}", e.message),
+                    Vec::new(),
+                ));
+            }
         }
 
         // Inspect attached branch vs detached HEAD (`K105`).
-        let listed_branch = worktree_checks::list_worktrees(cache, &common)
-            .ok()
-            .and_then(|list| {
-                let norm_wt = normalize(&wt_path);
-                let real_wt = self.ports.fs.realpath(&wt_path).ok();
-                list.into_iter().find(|l| {
-                    let lp = Path::new(&l.path);
-                    normalize(lp) == norm_wt
-                        || real_wt.as_deref().is_some_and(|rw| {
-                            self.ports.fs.realpath(lp).ok().as_deref() == Some(rw)
+        let (listed_branch, list_worktrees_err) =
+            match worktree_checks::list_worktrees(cache, &common) {
+                Ok(list) => {
+                    let norm_wt = normalize(&wt_path);
+                    let real_wt = self.ports.fs.realpath(&wt_path).ok();
+                    let br = list
+                        .into_iter()
+                        .find(|l| {
+                            let lp = Path::new(&l.path);
+                            normalize(lp) == norm_wt
+                                || real_wt.as_deref().is_some_and(|rw| {
+                                    self.ports.fs.realpath(lp).ok().as_deref() == Some(rw)
+                                })
                         })
-                })
-            })
-            .and_then(|l| l.branch);
+                        .and_then(|l| l.branch);
+                    (br, None)
+                }
+                Err(e) => (None, Some(e.message)),
+            };
 
         let tc = match worktree_checks::check(obj_view, check_ports) {
             Ok(tc) => tc,
@@ -2847,7 +2999,13 @@ impl Services<'_> {
         };
 
         if !tc.stale_entry {
-            if let Some(br) = &listed_branch {
+            if let Some(err) = list_worktrees_err {
+                checks.push(CheckOutcome::unknown(
+                    "K105",
+                    format!("could not list worktrees: {err}"),
+                    Vec::new(),
+                ));
+            } else if let Some(br) = &listed_branch {
                 checks.push(CheckOutcome::pass(
                     "K105",
                     format!("attached to branch {br}"),
@@ -3039,13 +3197,22 @@ impl Services<'_> {
                 forge: cache,
                 machine_id: &machine_id,
             };
-            if let Ok(plan) =
-                self.types
-                    .get("worktree")?
-                    .plan_clean(obj_view, DeleteMode::Archive, &plan_ports)
-                && !plan.roots.is_empty()
+            match self
+                .types
+                .get("worktree")?
+                .plan_clean(obj_view, DeleteMode::Archive, &plan_ports)
             {
-                self.record_sanity_checks(&plan, check_ports, deny, req.cwd, checks);
+                Ok(plan) if !plan.roots.is_empty() => {
+                    self.record_sanity_checks(&plan, check_ports, deny, req.cwd, checks);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    checks.push(CheckOutcome::unknown(
+                        "K302",
+                        format!("could not plan worktree sanity walk: {}", e.message),
+                        Vec::new(),
+                    ));
+                }
             }
         } else {
             checks.push(CheckOutcome::skip(
@@ -3103,15 +3270,25 @@ impl Services<'_> {
         } else {
             checks.push(CheckOutcome::pass("K305", "outside caller cwd"));
         }
-        if let Ok(Some(d)) = deny.matches(&path, self.ports.fs) {
-            checks.push(CheckOutcome::block(
-                "K304",
-                format!("deny-listed ({})", d.why),
-                "BROT505",
-                vec![path.display().to_string()],
-            ));
-        } else {
-            checks.push(CheckOutcome::pass("K304", "not deny-listed"));
+        match deny.matches(&path, self.ports.fs) {
+            Ok(Some(d)) => {
+                checks.push(CheckOutcome::block(
+                    "K304",
+                    format!("deny-listed ({})", d.why),
+                    "BROT505",
+                    vec![path.display().to_string()],
+                ));
+            }
+            Ok(None) => {
+                checks.push(CheckOutcome::pass("K304", "not deny-listed"));
+            }
+            Err(e) => {
+                checks.push(CheckOutcome::unknown(
+                    "K304",
+                    format!("could not verify deny-list: {}", e.message),
+                    Vec::new(),
+                ));
+            }
         }
 
         // Run Stage 6 sanity for directories (nested repos, escaping symlinks, deny list).
@@ -3122,10 +3299,18 @@ impl Services<'_> {
                 forge: check_ports.forge,
                 machine_id: &machine_id,
             };
-            if let Ok(plan) = t.plan_clean(obj_view, DeleteMode::Quarantine, &plan_ports)
-                && !plan.roots.is_empty()
-            {
-                self.record_sanity_checks(&plan, check_ports, deny, req.cwd, checks);
+            match t.plan_clean(obj_view, DeleteMode::Quarantine, &plan_ports) {
+                Ok(plan) if !plan.roots.is_empty() => {
+                    self.record_sanity_checks(&plan, check_ports, deny, req.cwd, checks);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    checks.push(CheckOutcome::unknown(
+                        "K302",
+                        format!("could not plan directory sanity walk: {}", e.message),
+                        Vec::new(),
+                    ));
+                }
             }
         }
         Ok(())
@@ -3246,7 +3431,7 @@ impl Services<'_> {
             Ok(match &plan.resolved {
                 ResolvedScope::Repo { .. } | ResolvedScope::All => {
                     if let Some((sweepable, own_cont)) = &plan.agent_authority {
-                        has_agent_authority(
+                        super::scope::has_agent_authority(
                             id,
                             &owners,
                             sweepable,
@@ -3254,10 +3439,12 @@ impl Services<'_> {
                             &plan.inferred_only,
                             &live_map,
                         )
-                    } else {
+                    } else if plan.caller_source == Source::Human {
                         owners.iter().all(|s| {
                             live_map.get(s).copied().unwrap_or(Liveness::Active) != Liveness::Active
                         })
+                    } else {
+                        false
                     }
                 }
                 ResolvedScope::Session {
@@ -3271,7 +3458,7 @@ impl Services<'_> {
                     view_only: false, ..
                 } => {
                     if let Some((sweepable, own_cont)) = &plan.agent_authority {
-                        has_agent_authority(
+                        super::scope::has_agent_authority(
                             id,
                             &owners,
                             sweepable,
@@ -3292,26 +3479,24 @@ impl Services<'_> {
     /// already-deleted remote branch, or confirmed-absent local item).
     /// Returns `true` when a hard execution error occurred (for `--fail-fast`).
     fn execute_reconcile_item(&self, req: &SweepRequest<'_>, item: &mut StatusSweepItem) -> bool {
-        // For merged/closed PRs and already-deleted remote branches, run through
-        // `object_clean` (`MarkOnly` + stale tracking ref prune) so Step 10b
-        // re-verifies live state and records `auto_validated_proof` in `action_log`!
-        if item.type_key == "pr" || item.is_remote_branch {
-            let clean_mode = if item.is_remote_branch {
-                Some(DeleteMode::BackupRef)
-            } else {
-                None
-            };
-            let res = self.execute_clean_item(req, item, clean_mode);
+        // For merged/closed PRs, run through `object_clean` (`MarkOnly`) so Step 10b
+        // re-verifies live PR state and records `auto_validated_proof` in `action_log`.
+        if item.type_key == "pr" {
+            let res = self.execute_clean_item(req, item, None);
             if item.verdict == SweepVerdict::Swept {
                 item.verdict = SweepVerdict::Reconciled;
                 item.restore_command = None;
-                item.outcome_note = Some(if item.type_key == "pr" {
-                    "reconciled (PR terminal)".to_owned()
-                } else {
-                    "reconciled (remote branch already absent)".to_owned()
-                });
+                item.outcome_note = Some("reconciled (PR terminal)".to_owned());
             }
             return res;
+        }
+
+        // For already-deleted remote branches, reconcile strictly locally without
+        // EVER delegating to `object_clean` (which could live-push if the branch
+        // were re-pushed concurrently, violating `--local-only`, `[sweep]
+        // remote-branches = "off"`, and Rung 4 guards!).
+        if item.is_remote_branch {
+            return self.reconcile_absent_remote_branch(req, item);
         }
 
         // Confirmed-absent local file/dir/branch/worktree: re-verify absence live
@@ -3414,6 +3599,148 @@ impl Services<'_> {
         }
     }
 
+    /// Zero-push reconciliation of a remote branch confirmed absent on its
+    /// remote: acquires an exclusive object lock, re-verifies remote URL and
+    /// `ls-remote` live (failing into `Raced` if the branch reappeared), prunes
+    /// any stale local tracking ref best-effort, and marks the object `cleaned`
+    /// while preserving `needs_validation` on the row (Q1/Q2).
+    fn reconcile_absent_remote_branch(
+        &self,
+        req: &SweepRequest<'_>,
+        item: &mut StatusSweepItem,
+    ) -> bool {
+        let Some(stored) = item.stored_locator.as_ref() else {
+            item.verdict = SweepVerdict::Error;
+            item.error_code = Some(ErrorCode::Unexpected.as_str());
+            item.outcome_note = Some("missing locator for remote-branch reconciliation".to_owned());
+            return true;
+        };
+        let common = PathBuf::from(stored.fields.get("repo").map_or("", String::as_str));
+        let remote_name = stored.fields.get("remote").map_or("", String::as_str);
+        let full_ref = stored.fields.get("ref").map_or("", String::as_str);
+        let branch_name = full_ref.strip_prefix("refs/heads/").unwrap_or(full_ref);
+        let url = stored.fields.get("url").map_or("", String::as_str);
+
+        let _lock = match req
+            .status
+            .clean
+            .locks
+            .try_lock(LockName::Object(item.id), LockMode::Exclusive)
+        {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                item.verdict = SweepVerdict::Raced;
+                item.outcome_note = Some("raced: object lock is busy".to_owned());
+                return false;
+            }
+            Err(e) => {
+                item.verdict = SweepVerdict::Error;
+                item.error_code = Some(ErrorCode::Io.as_str());
+                item.outcome_note = Some(format!("failed to lock {}: {e}", item.id));
+                return true;
+            }
+        };
+
+        if let Err(e) = remote::verify_remote_url(&common, remote_name, url, req.status.clean.git) {
+            item.verdict = SweepVerdict::Raced;
+            item.outcome_note = Some(format!("raced: {}", e.message));
+            return false;
+        }
+        let probe = match remote::probe_remote(&common, remote_name, full_ref, req.status.clean.git)
+        {
+            Ok(p) => p,
+            Err(e) => {
+                item.verdict = SweepVerdict::Raced;
+                item.outcome_note = Some(format!(
+                    "raced: could not re-confirm remote branch absence ({})",
+                    e.message
+                ));
+                return false;
+            }
+        };
+        if probe.sha.is_some() || probe.target_symref.is_some() {
+            item.verdict = SweepVerdict::Raced;
+            item.outcome_note =
+                Some("raced: remote branch reappeared before reconciliation (no push)".to_owned());
+            return false;
+        }
+
+        // Best-effort local prune of stale tracking ref `refs/remotes/<remote>/<branch>`.
+        let tracking = format!("refs/remotes/{remote_name}/{branch_name}");
+        if let Ok(Some(stale_sha)) = branch::tip(&common, &tracking, req.status.clean.git) {
+            let args = ["update-ref", "-d", &tracking, &stale_sha];
+            let call = GitCall {
+                cwd: &common,
+                git_dir: None,
+                config: &[],
+                class: GitClass::Write,
+                args: &args,
+                stdin: None,
+            };
+            let _ = req.status.clean.git.run(&call);
+        }
+
+        let now = self.now();
+        let write_res = store::write(self.store, |tx| {
+            let cur = super::require_object(tx, item.id)?;
+            if !cur.status.is_outstanding()
+                || cur.status == Status::Keep
+                || cur.status == Status::Cleaning
+                || tx.claim(item.id)?.is_some()
+            {
+                return Err(BrotError::new(
+                    ErrorCode::CleanClaimRefused,
+                    format!(
+                        "{} changed status to {} before reconciliation",
+                        item.id, cur.status
+                    ),
+                ));
+            }
+            let actor = self.actor(tx, &req.status.context.caller, &now)?;
+            tx.set_status(
+                item.id,
+                &StatusUpdate {
+                    status: Status::Cleaned,
+                    reason: "remote branch already absent; reconciled by sweep".to_owned(),
+                    // Preserve `needs_validation` on the row (Q1 invariant).
+                    needs_validation: cur.needs_validation,
+                    checked_at: now.clone(),
+                    now: now.clone(),
+                },
+            )?;
+            let mut detail = json!({
+                "outcome": "reconciled-remote-absent",
+                "via": "sweep",
+            });
+            if cur.needs_validation {
+                detail["auto_validated_proof"] = json!({
+                    "proof_kind": "zero-deletion-reconcile",
+                });
+            }
+            self.log(tx, actor, Action::Reconcile, Some(item.id), &detail, &now)?;
+            Ok(())
+        });
+        match write_res {
+            Ok(()) => {
+                item.verdict = SweepVerdict::Reconciled;
+                item.restore_command = None;
+                item.outcome_note = Some("reconciled (remote branch already absent)".to_owned());
+                false
+            }
+            Err(e) if is_race_error(e.code) => {
+                item.verdict = SweepVerdict::Raced;
+                item.outcome_note = Some(format!("raced: {}", e.message));
+                false
+            }
+            Err(e) => {
+                item.verdict = SweepVerdict::Error;
+                item.error_code = Some(e.code.as_str());
+                item.outcome_note = Some(e.message);
+                true
+            }
+        }
+    }
+
     /// Execute one reversible cleanup item through `self.object_clean` with
     /// ZERO overrides and `force: false` / `force_agent: false`.
     /// Returns `true` when a hard execution error occurred (for `--fail-fast`).
@@ -3424,6 +3751,21 @@ impl Services<'_> {
         forced_mode: Option<DeleteMode>,
     ) -> bool {
         let mut sweep_config = req.status.config.clone();
+        // Clamp every configured `Hard` delete mode to its reversible equivalent
+        // so `brot sweep` NEVER performs an irreversible hard delete even if
+        // `[delete]` or `[delete.mode-by-type]` sets `hard` (P36 Q1/Q2).
+        if sweep_config.delete.mode == DeleteMode::Hard {
+            sweep_config.delete.mode = DeleteMode::Quarantine;
+        }
+        for (type_key, mode) in &mut sweep_config.delete.mode_by_type {
+            if *mode == DeleteMode::Hard {
+                *mode = match type_key.as_str() {
+                    "worktree" => DeleteMode::Archive,
+                    "branch" | "remote-branch" => DeleteMode::BackupRef,
+                    _ => DeleteMode::Quarantine,
+                };
+            }
+        }
         // Policy consent was already verified at the sweep boundary; pass `Direct`
         // to `object_clean` ONLY for consent (never altering any safety check,
         // overrides are strictly `&[]` and `force` / `force_agent` are `false`).
@@ -3446,6 +3788,8 @@ impl Services<'_> {
             forge: req.status.forge,
             liveness: req.status.liveness,
             caller_cwd: req.status.cwd,
+            from_sweep: true,
+            human_tty_session_target: req.status.context.is_human_tty_session_target(),
         };
         match self.object_clean(&req.status.context.caller, &clean_req, req.status.clean) {
             Ok(report) => {
@@ -3560,9 +3904,17 @@ fn verify_git_eol_proof(
             // 1. If a GitHub remote exists, MUST confirm zero open PRs (fail closed to
             //    `unknown` when offline / gh fails).
             let branch_name = full_ref.strip_prefix("refs/heads/").unwrap_or(full_ref);
-            let slug = branch::github_slug_for_ref(common, full_ref, cache)
-                .ok()
-                .flatten();
+            let slug = match branch::github_slug_for_ref(common, full_ref, cache) {
+                Ok(s) => s,
+                Err(e) => {
+                    checks.push(CheckOutcome::unknown(
+                        "K201",
+                        format!("could not inspect git remotes: {}", e.message),
+                        Vec::new(),
+                    ));
+                    return;
+                }
+            };
             if let Some(slug) = slug {
                 if req.offline || req.config.clean.check_pr_merge == CheckPrMerge::Never {
                     checks.push(CheckOutcome::unknown(
@@ -3621,21 +3973,15 @@ fn verify_git_eol_proof(
                     }
                 }
             }
-            // 2. Local-only merge qualifies ONLY when `tip != creation_sha` (legacy branches
-            //    without `creation_sha` fail safe to review unless explicitly validated).
+            // 2. Local-only merge qualifies ONLY when `tip != creation_sha` (both
+            //    hook-captured and validated freshly created branches with
+            //    `tip == creation_sha`, as well as legacy branches without
+            //    `creation_sha`, fail safe to review in `status`/`sweep`).
             match row.provenance.creation_sha.as_deref() {
                 Some(created) if !created.is_empty() && created != tip_sha.as_str() => {
                     checks.push(CheckOutcome::pass(
                         "K104",
                         format!("locally merged into {base} (tip != creation_sha)"),
-                    ));
-                    *proof_out = Some(EndOfLifeProof::LocalAncestor { base, tip_sha });
-                }
-                Some(_) if !row.needs_validation => {
-                    // Explicitly registered / manually validated branch at base with zero open PRs.
-                    checks.push(CheckOutcome::pass(
-                        "K104",
-                        format!("merged into {base} (validated)"),
                     ));
                     *proof_out = Some(EndOfLifeProof::LocalAncestor { base, tip_sha });
                 }
@@ -3668,30 +4014,6 @@ fn verify_git_eol_proof(
         }
         None => {}
     }
-}
-
-fn has_agent_authority(
-    id: ObjectId,
-    owners: &BTreeSet<SessionId>,
-    sweepable: &BTreeSet<SessionId>,
-    own_continuations: &BTreeSet<SessionId>,
-    inferred_only: &BTreeMap<ObjectId, String>,
-    effective_liveness: &BTreeMap<SessionId, Liveness>,
-) -> bool {
-    if inferred_only.contains_key(&id) {
-        return false;
-    }
-    if !owners.iter().any(|s| sweepable.contains(s)) {
-        return false;
-    }
-    owners.iter().all(|s| {
-        own_continuations.contains(s)
-            || effective_liveness
-                .get(s)
-                .copied()
-                .unwrap_or(Liveness::Active)
-                != Liveness::Active
-    })
 }
 
 fn evaluate_disposal_authority(
@@ -3803,7 +4125,7 @@ fn evaluate_disposal_authority(
         }
         ResolvedScope::Repo { .. } | ResolvedScope::All => {
             if let Some((sweepable, own_cont)) = &plan.agent_authority {
-                if has_agent_authority(
+                if super::scope::has_agent_authority(
                     row.id,
                     owners,
                     sweepable,
@@ -3820,7 +4142,7 @@ fn evaluate_disposal_authority(
                         Vec::new(),
                     )
                 }
-            } else {
+            } else if plan.caller_source == Source::Human {
                 // Human TTY repo / --all scope: sweeps ALL "no live owner" objects.
                 let live_owners: Vec<String> = owners
                     .iter()
@@ -3848,6 +4170,13 @@ fn evaluate_disposal_authority(
                         live_owners,
                     )
                 }
+            } else {
+                CheckOutcome::block(
+                    "K401",
+                    "outside caller's disposal authority",
+                    "BROT402",
+                    Vec::new(),
+                )
             }
         }
         ResolvedScope::UnregisteredSession => {
@@ -4065,6 +4394,33 @@ fn compact_batch_prompt(ready_count: usize, items: &[StatusSweepItem]) -> String
     }
     if ready_count > 10 {
         lines.push(format!("  … and {} more", ready_count - 10));
+    }
+    let ready_wt_paths: BTreeSet<PathBuf> = items
+        .iter()
+        .filter(|i| i.bucket == StatusBucket::Ready && i.type_key == "worktree")
+        .filter_map(|i| i.worktree_path.as_ref().map(|p| normalize(p)))
+        .collect();
+    let dependent_branches: Vec<&StatusSweepItem> = items
+        .iter()
+        .filter(|i| {
+            i.type_key == "branch"
+                && !i.is_remote_branch
+                && i.bucket != StatusBucket::Ready
+                && i.checked_out_in
+                    .as_ref()
+                    .is_some_and(|p| ready_wt_paths.contains(&normalize(p)))
+        })
+        .collect();
+    if !dependent_branches.is_empty() {
+        let names: Vec<String> = dependent_branches
+            .iter()
+            .take(5)
+            .map(|b| format!("{} ({})", b.id, b.locator))
+            .collect();
+        lines.push(format!(
+            "  Note: removing worktree(s) will re-evaluate checked-out branch(es) live and prompt if eligible: {}",
+            names.join(", ")
+        ));
     }
     lines.push("Proceed? [y/N]".to_owned());
     lines.join("\n")

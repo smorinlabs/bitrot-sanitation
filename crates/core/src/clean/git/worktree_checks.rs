@@ -436,6 +436,15 @@ fn live_checks(
                     }
                     _ => return Err(call::failure(&c, &anc)),
                 }
+            } else {
+                refusals.push(Refusal {
+                    key: RefusalKey::Unmerged,
+                    message: format!(
+                        "detached HEAD of {} at {head_sha} cannot be verified merged (primary repository HEAD is also detached)",
+                        p.display()
+                    ),
+                    evidence: vec![head_sha.to_owned()],
+                });
             }
         }
     }

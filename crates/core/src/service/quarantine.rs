@@ -1466,6 +1466,9 @@ impl Services<'_> {
                     true,
                     &now,
                 )?;
+                let mut prov = tx.object(id)?.map(|o| o.provenance).unwrap_or_default();
+                prov.validation_reason = Some(crate::model::ValidationReason::Recovered);
+                tx.set_provenance(id, &prov)?;
             }
             self.log(
                 tx,

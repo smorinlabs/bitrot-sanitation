@@ -120,10 +120,44 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
                 keys.join(", ")
             )));
         }
+        // P36 Q2 Step 10b re-verification of local-only merge GitHub open-PR /
+        // offline and `tip != creation_sha` checks when invoked from `sweep` or
+        // auto-qualifying a `needs_validation` row.
+        let effective_proof = if (self.run.req.from_sweep || c.plan.auto_validated_proof.is_some())
+            && matches!(
+                check.proof,
+                Some(crate::clean::EndOfLifeProof::LocalAncestor { .. })
+            ) {
+            super::pipeline::verify_local_merge_q2(
+                &c.plan.row,
+                c.view.locator,
+                check.proof.as_ref(),
+                &cports,
+                self.run.svc.ports.fs,
+            )
+            .map_err(|e| {
+                changed(format!(
+                    "{} changed since it was checked: {}; the claim was released",
+                    c.view.id, e.message
+                ))
+            })?
+        } else {
+            check.proof.clone()
+        };
+
         // P36 Q1 Step 10b re-verification: when a `needs_validation` row was
         // admitted via shared auto-eligibility, confirm the live re-check still
-        // satisfies every gate (exact merged PR SHA / local merge / low risk).
+        // satisfies every gate (disposal authority, exact merged PR SHA / local
+        // merge / low risk).
         if c.plan.auto_validated_proof.is_some() {
+            let has_disposal_authority = crate::service::scope::caller_has_disposal_authority(
+                self.run.svc,
+                self.run.caller,
+                self.run.req.human_tty_session_target,
+                c.view.id,
+                self.run.req.liveness,
+                self.run.req.config,
+            )?;
             let reversible_effect = c.plan.is_zero_deletion
                 || !matches!(
                     c.plan.approved.plan.mode,
@@ -134,11 +168,8 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
                     row: &c.plan.row,
                     validation_reason: c.plan.validation_reason,
                     is_zero_deletion_reconcile: c.plan.is_zero_deletion,
-                    has_disposal_authority: !matches!(
-                        self.run.caller.source,
-                        crate::model::Source::Unattributed
-                    ),
-                    proof: check.proof.as_ref(),
+                    has_disposal_authority,
+                    proof: effective_proof.as_ref(),
                     all_checks_low_risk: check.passes()
                         && check.forge_unknown.is_none()
                         && !check.rate_limited,
@@ -150,6 +181,24 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
                     c.view.id
                 )));
             }
+        }
+        // P36 B1 Step 10b re-verification: close TOCTOU windows where `.env` or
+        // unknown gitignored files are written to a worktree between planning
+        // and removal (applies to `brot sweep` and auto-qualified worktrees).
+        if c.t.key() == "worktree"
+            && !c.plan.stale_entry
+            && (self.run.req.from_sweep || c.plan.auto_validated_proof.is_some())
+            && let Err(reason) = super::pipeline::verify_worktree_b1_ignored(
+                c.view.locator,
+                self.run.req.config,
+                verify_git,
+                self.run.ports.at,
+            )
+        {
+            return Err(changed(format!(
+                "{} changed since it was checked: {reason}; the claim was released",
+                c.view.id
+            )));
         }
         let at = self.run.ports.at;
         let mounts = MountTable::read(self.run.ports.mounts);

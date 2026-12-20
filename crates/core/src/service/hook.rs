@@ -680,22 +680,65 @@ impl HookHandler<'_> {
                     .collect();
                 // Gather creation_sha, repo_common_dir, and creation_proving outside
                 // the DB transaction. For `git worktree add -b`, the paired C102
-                // branch candidate proves the worktree created a new branch and
-                // shares its commit SHA without a second git spawn.
-                let c102_by_repo_wt: Vec<(Option<String>, Option<std::path::PathBuf>)> = accepted
-                    .iter()
-                    .filter(|a| a.candidate.rule == Rule::GitWorktreeAddBranch)
-                    .map(|a| {
-                        (
-                            a.locator.fields.get("repo").cloned(),
-                            a.candidate.raw.repo.clone(),
+                // branch candidate proves ONLY the worktree at its matching canonical
+                // path created a new branch and shares its commit SHA without a
+                // second git spawn (strictly keyed by `(repo, canonical_wt_path)` so
+                // compound commands cannot taint a non-creation-proving `C101` worktree).
+                let canon_path = |p: &Path| {
+                    self.svc
+                        .ports
+                        .fs
+                        .realpath(p)
+                        .unwrap_or_else(|_| crate::clean::deny::normalize(p))
+                };
+                let c102_by_repo_wt: std::collections::BTreeSet<(String, std::path::PathBuf)> =
+                    accepted
+                        .iter()
+                        .filter(|a| a.candidate.rule == Rule::GitWorktreeAddBranch)
+                        .filter_map(|a| {
+                            let repo = a.locator.fields.get("repo")?.clone();
+                            let raw_wt = a.candidate.raw.repo.as_deref()?;
+                            Some((repo, canon_path(raw_wt)))
+                        })
+                        .collect();
+                let mut c102_branch_shas: std::collections::BTreeMap<
+                    (String, std::path::PathBuf),
+                    String,
+                > = std::collections::BTreeMap::new();
+                // Pre-gather `creation_sha` for paired C102 branches so C101
+                // worktrees (which appear earlier in `accepted`) can borrow ONLY
+                // their exact paired C102 branch SHA without an extra spawn.
+                let mut hints_by_idx: Vec<(Option<String>, Option<String>)> =
+                    Vec::with_capacity(accepted.len());
+                for a in &accepted {
+                    let h = super::gather_provenance_hints(
+                        &a.locator,
+                        event.cwd.as_deref(),
+                        &self.svc.ports,
+                        false,
+                    );
+                    if a.candidate.rule == Rule::GitWorktreeAddBranch
+                        && let (Some(repo), Some(raw_wt), Some(sha)) = (
+                            a.locator.fields.get("repo"),
+                            a.candidate.raw.repo.as_deref(),
+                            h.0.as_ref(),
                         )
-                    })
-                    .collect();
-                let mut branch_shas: std::collections::BTreeMap<(String, String), String> =
-                    std::collections::BTreeMap::new();
+                    {
+                        c102_branch_shas.insert((repo.clone(), canon_path(raw_wt)), sha.clone());
+                    }
+                    hints_by_idx.push(h);
+                }
                 let mut enriched = Vec::with_capacity(accepted.len());
-                for a in accepted {
+                for (a, (mut creation_sha, repo_common_dir)) in
+                    accepted.into_iter().zip(hints_by_idx)
+                {
+                    let wt_key = (a.locator.type_key == "worktree")
+                        .then(|| {
+                            let repo = a.locator.fields.get("repo")?.clone();
+                            let wt_path = a.locator.fields.get("path").map(Path::new)?;
+                            Some((repo, canon_path(wt_path)))
+                        })
+                        .flatten();
                     let creation_proving = match a.candidate.rule {
                         Rule::GitWorktreeAddBranch
                         | Rule::GitBranch
@@ -703,33 +746,13 @@ impl HookHandler<'_> {
                         | Rule::GitSwitchC
                         | Rule::HarnessWorktree => true,
                         Rule::GitWorktreeAdd => {
-                            let repo = a.locator.fields.get("repo");
-                            let wt_path = a.locator.fields.get("path").map(Path::new);
-                            c102_by_repo_wt.iter().any(|(r, raw_wt)| {
-                                r.as_ref() == repo
-                                    && (raw_wt.as_deref() == wt_path || repo.is_some())
-                            })
+                            wt_key.as_ref().is_some_and(|k| c102_by_repo_wt.contains(k))
                         }
                         _ => false,
                     };
-                    let (mut creation_sha, repo_common_dir) = super::gather_provenance_hints(
-                        &a.locator,
-                        event.cwd.as_deref(),
-                        &self.svc.ports,
-                        false,
-                    );
-                    if a.locator.type_key == "branch"
-                        && let (Some(repo), Some(full_ref), Some(sha)) = (
-                            a.locator.fields.get("repo"),
-                            a.locator.fields.get("ref"),
-                            creation_sha.as_ref(),
-                        )
-                    {
-                        branch_shas.insert((repo.clone(), full_ref.clone()), sha.clone());
-                    } else if a.locator.type_key == "worktree"
-                        && creation_sha.is_none()
-                        && let Some(repo) = a.locator.fields.get("repo")
-                        && let Some((_, sha)) = branch_shas.iter().find(|((r, _), _)| r == repo)
+                    if creation_sha.is_none()
+                        && let Some(key) = wt_key.as_ref()
+                        && let Some(sha) = c102_branch_shas.get(key)
                     {
                         creation_sha = Some(sha.clone());
                     }

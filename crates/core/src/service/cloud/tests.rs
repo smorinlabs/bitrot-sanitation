@@ -94,6 +94,8 @@ impl World {
                 forge: &forge,
                 liveness: &live,
                 caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &ports,
         )?;
@@ -1713,6 +1715,8 @@ fn a_cloud_gone_blocker_on_another_type_is_not_evaluated_either() {
                 forge: &forge,
                 liveness: &live,
                 caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &ports,
         )
@@ -1820,6 +1824,8 @@ fn only_an_answered_evaluation_makes_an_unevaluated_blocker_fresh() {
                     forge: &forge,
                     liveness: &live,
                     caller_cwd: None,
+                    from_sweep: false,
+                    human_tty_session_target: false,
                 },
                 &ports,
             )

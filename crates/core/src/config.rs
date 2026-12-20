@@ -697,16 +697,10 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 #[must_use]
 pub fn is_forbidden_stateful_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower == ".env"
-        || lower.starts_with(".env.")
-        || lower.ends_with(".sqlite")
-        || lower.ends_with(".sqlite3")
-        || lower.contains(".sqlite-")
-        || lower.contains(".sqlite3-")
+    lower.starts_with(".env")
+        || lower.contains(".sqlite")
         || lower.ends_with(".db")
-        || lower.ends_with(".db-wal")
-        || lower.ends_with(".db-shm")
-        || lower.ends_with(".db-journal")
+        || lower.contains(".db-")
         || lower.ends_with(".pem")
 }
 

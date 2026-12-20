@@ -683,9 +683,6 @@ pub struct SweepArgs {
     /// Expand every individual safety check (K101–K405) for each object
     #[arg(long)]
     pub details: bool,
-    /// Focus on one object (obj_<n>) with its full safety check breakdown
-    #[arg(long, value_name = "ID", value_parser = object_id)]
-    pub explain: Option<ObjectId>,
 }
 
 /// `brot doctor` arguments (design §12.1a; FR-STAT-3, 9, 10).

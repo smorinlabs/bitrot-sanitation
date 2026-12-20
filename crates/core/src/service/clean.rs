@@ -62,6 +62,14 @@ pub struct CleanRequest<'a> {
     /// Caller's current working directory; any target equal to or containing
     /// `caller_cwd` is refused as hard-stop `BROT505` (`P36` Q2).
     pub caller_cwd: Option<&'a Path>,
+    /// True when invoked from `brot sweep`, enforcing `B1` gitignored worktree
+    /// checks and Q2 local-merge GitHub open-PR / `creation_sha` checks even on
+    /// validated objects and on Step 10b re-verification (`P36`).
+    pub from_sweep: bool,
+    /// True when a human at a TTY targeted an explicit `--session <id>` in
+    /// `brot sweep`, granting disposal authority over that session's verified
+    /// continuations alongside non-live owners (`P36` Q3).
+    pub human_tty_session_target: bool,
 }
 
 /// How one object's clean ended.

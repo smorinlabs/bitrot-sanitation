@@ -82,16 +82,15 @@ pub fn matches_allowlist(rel: &str, is_dir: bool, allowlist: &[String]) -> bool 
     for pat in allowlist {
         if let Some(dir_pat) = pat.strip_suffix('/') {
             if dir_pat.contains('/') {
-                if trimmed == dir_pat || trimmed.starts_with(pat.as_str()) {
+                if (is_dir && trimmed == dir_pat) || trimmed.starts_with(pat.as_str()) {
                     return true;
                 }
             } else {
                 // Single-segment build-cache dir name (e.g. `target/`, `node_modules/`):
-                // matches top-level or nested cache dir or files inside it (all
-                // recursively verified for stateful files and nested `.git` repos).
-                if trimmed == dir_pat
+                // exact directory match requires `is_dir`; files inside the cache dir
+                // match via `<dir_pat>/...` (recursively verified via O_NOFOLLOW).
+                if (is_dir && (trimmed == dir_pat || trimmed.ends_with(&format!("/{dir_pat}"))))
                     || trimmed.starts_with(pat.as_str())
-                    || trimmed.ends_with(&format!("/{dir_pat}"))
                     || trimmed.contains(&format!("/{dir_pat}/"))
                 {
                     return true;
@@ -171,7 +170,7 @@ pub fn verify_worktree_ignored(
             continue;
         }
         // Entry matched the allow-list: inspect on disk without following symlinks.
-        match inspect_rel_entry(at, &root_dir, rel, &mut findings) {
+        match inspect_rel_entry(at, &root_dir, rel, is_dir, &mut findings) {
             Ok(()) => verified += 1,
             Err(reason) => return IgnoredVerdict::Unknown { reason },
         }
@@ -192,6 +191,7 @@ fn inspect_rel_entry(
     at: &dyn FsAtPort,
     root_dir: &OpenDir<'_>,
     rel: &str,
+    expected_dir: bool,
     findings: &mut Vec<IgnoredFinding>,
 ) -> Result<(), String> {
     let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
@@ -218,6 +218,20 @@ fn inspect_rel_entry(
             "ignored entry '{rel}' disappeared during inspection"
         ));
     };
+    if stat.kind == FileKind::Symlink {
+        findings.push(IgnoredFinding {
+            path: rel.to_owned(),
+            reason: IgnoredBlockReason::NotAllowlisted,
+        });
+        return Ok(());
+    }
+    if expected_dir && stat.kind != FileKind::Dir {
+        findings.push(IgnoredFinding {
+            path: rel.to_owned(),
+            reason: IgnoredBlockReason::NotAllowlisted,
+        });
+        return Ok(());
+    }
     if stat.kind == FileKind::Dir {
         let sub = parent
             .open_at(OsStr::new(leaf))
@@ -405,5 +419,69 @@ mod tests {
             &fs,
         );
         assert!(matches!(v, IgnoredVerdict::Unknown { .. }), "{v:?}");
+    }
+
+    #[test]
+    fn dir_allowlist_rejects_regular_file_and_symlink_and_broadened_stateful_names() {
+        let fs = FakeFs::new();
+        fs.dir("/wt")
+            .file("/wt/target")
+            .symlink("/wt/.DS_Store", "/etc/hosts")
+            .dir("/wt/.venv")
+            .file("/wt/.venv/pyvenv.cfg")
+            .file("/wt/.envrc")
+            .file("/wt/.env_local")
+            .file("/wt/data.sqlite.bak")
+            .file("/wt/data.sqlite2")
+            .file("/wt/cache.db-bak");
+        let cfg = SweepConfig::default();
+        let v = verify_worktree_ignored(
+            Path::new("/wt"),
+            &[
+                "target".to_owned(),
+                ".DS_Store".to_owned(),
+                ".venv/".to_owned(),
+                ".envrc".to_owned(),
+                ".env_local".to_owned(),
+                "data.sqlite.bak".to_owned(),
+                "data.sqlite2".to_owned(),
+                "cache.db-bak".to_owned(),
+            ],
+            &cfg.ignored_allowlist,
+            &fs,
+        );
+        let IgnoredVerdict::Blocked { findings } = v else {
+            panic!("expected Blocked, got {v:?}");
+        };
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.path == "target" && f.reason == IgnoredBlockReason::NotAllowlisted),
+            "regular file named 'target' must not match 'target/': {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.path == ".DS_Store" && f.reason == IgnoredBlockReason::NotAllowlisted),
+            "top-level symlink matching allowlist must block: {findings:?}"
+        );
+        for stateful in [
+            ".envrc",
+            ".env_local",
+            "data.sqlite.bak",
+            "data.sqlite2",
+            "cache.db-bak",
+        ] {
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.path == stateful && f.reason == IgnoredBlockReason::StatefulFile),
+                "expected {stateful} to block as StatefulFile: {findings:?}"
+            );
+        }
+        assert!(
+            !findings.iter().any(|f| f.path.contains(".venv")),
+            ".venv/ cache dir must still pass: {findings:?}"
+        );
     }
 }

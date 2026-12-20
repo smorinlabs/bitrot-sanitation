@@ -91,9 +91,9 @@ pub(crate) fn run_status(
 ///
 /// # Errors
 /// `BROT402` (exit 4) for unattributed or agent `--session` sweep; `BROT201`
-/// (exit 2) for human outside Git without explicit scope; `BROT301` (exit 3)
-/// for missing explicit `--repo`/`--session`/`--explain`; `BROT501` (exit 5)
-/// when DB schema is behind or newer.
+/// (exit 2) for conflicting scope flags or human outside Git without explicit
+/// scope; `BROT301` (exit 3) for missing explicit `--repo`/`--session`;
+/// `BROT501` (exit 5) when DB schema is behind or newer.
 pub(crate) fn run_sweep(
     a: &SweepArgs,
     rt: &Runtime<'_>,
@@ -109,7 +109,7 @@ pub(crate) fn run_sweep(
         offline: a.offline,
         local_only: a.local_only,
         details: a.details,
-        explain: a.explain,
+        explain: None,
         cwd: rt.env.cwd.as_deref(),
         config,
         forge: rt.forge,

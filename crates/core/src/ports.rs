@@ -847,10 +847,11 @@ pub struct BranchPrInfo {
 
 impl BranchPrInfo {
     /// Whether this PR's head branch belongs to the same repository as `repo_slug`
-    /// (`<owner>/<repo>`), rejecting cross-repository fork PRs (`P36`).
+    /// (`<owner>/<repo>`), failing closed when `isCrossRepository` is missing or
+    /// `true`, or when `headRepositoryOwner` disagrees with `repo_slug` (`P36`).
     #[must_use]
     pub fn is_same_repo(&self, repo_slug: &str) -> bool {
-        if self.is_cross_repository == Some(true) {
+        if self.is_cross_repository != Some(false) {
             return false;
         }
         if let Some(head_owner) = self.head_repo_owner.as_deref()
