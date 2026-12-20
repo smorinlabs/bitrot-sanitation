@@ -1862,7 +1862,7 @@ brot skill install --dry-run        # preview thin stub + clean direct hook inst
 
 ---
 
-## [x] Project P36: Front-door `brot status`, `brot sweep`, and `brot check` registry (version not assigned)
+## [x] Project P36: Front-door `brot status`, `brot sweep`, and `brot check` registry (v0.12.0)
 **Goal/Requirement**: Ship `brot status` (strictly read-only), `brot sweep` (policy-governed safe sweep with worktree→branch live re-evaluation and Rung 4 hardened remote-branch cleanup), and `brot check list|view` (read-only safety check registry `K101`–`K405`), backed by explicit validation provenance (`validation_reason`), `creation_sha`, `repo_common_dir`, Pushed ≠ Done fixes across local branches and worktrees, `B1` recursive build-cache allow-list checks, and a single shared auto-eligibility evaluator across `status`, `sweep`, and `object clean` (Stage 3 + Step 10b).
 - **Plan:** `docs/plans/2026-12-19-p36-status-sweep.md`
 - **Schema:** Migration 15 (`src/migrations/015_status_sweep_provenance.sql`, strictly additive nullable columns on `objects` + `objects_repo_common_dir` index, stacked cleanly above P34's Migration 14).
@@ -1945,3 +1945,32 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
   - Does satisfying dependents' blockers inside the clean transaction conflict with the `close_verified = 'unverified'` rule that keeps dependents blocked until background verification confirms a close?
   - Should the fix cover only `object-cleaned` blockers, or every blocker kind the clean itself makes true (such as `path-absent`)?
   - Is refusing a `--dry-run` with `BROT502` still the right contract when brot's own clean caused the stale status, as opposed to an outside change?
+
+---
+
+## [~] Project P40: A/B-tested skill stub description, `clean` validate hint, and release v0.12.0 (v0.12.0)
+**Goal/Requirement**: Ship the A/B-tested "Candidate v2" `description:` in both embedded skill stubs so organic cleanup requests route to brot instead of competing sibling skills, make the `object clean` local-merge refusal name its remedy, and cut `v0.12.0` (also releasing P34 schema v14 and P36 schema v15).
+- **Evidence:** `bitrot-sanitation-skill` `evals/level2/live-scorecard.md` §4 (claude-code with competing `pr-merge-flow` / `session-loose-ends` distractors, 3 rounds × 8 scenarios × 2 arms). On this branch's build: v2 organic hits 12/12 vs 6/12 for the v0.11.0 description; 0/12 Mode D false triggers; 0 raw deletes (current description: 3 raw `git worktree remove` takeovers on `l2-a04`).
+- **Stub description:** line 3 of `crates/core/src/skill/templates/skill_stub_cli.md` and `skill_stub_plugin.md`. Keeps every action verb, adds explicit cleanup triggers (worktree, branch, PR, cloud resource, session-created scratch file, post-merge cleanup) and excludes ordinary in-repo build/cache outputs (`dist/`, `target/`, `node_modules/`), which the rejected Candidate v1 over-triggered on.
+- **Upgrade path:** the `v0.11.0` CLI stub's SHA-256 joins `HISTORICAL_CLI_STUB_SHA256` (`crates/core/src/skill/install.rs`), so existing `brot skill install` users upgrade without `--force` instead of getting `BROT503` "foreign or hand-edited". Plugin stubs stay recognized through `brot-managed-by: "plugin"`.
+- **Validate hint:** both `creation_sha` refusals in `verify_local_merge_q2` (`crates/core/src/service/clean/pipeline.rs`) end with `run 'brot object validate <id>'`, matching `crates/core/src/clean/eligibility.rs`. Without it, agents that skipped `validate` read the refusal as an overridable risk and stopped to ask for `--force-agent`; live `l2-a01` passed 8/15 vs 5/15 per arm before the hint and 3/3 in both arms after it.
+
+**Out of Scope**
+- `bitrot-sanitation-skill` plugin `v0.5.0` (`SKILL.md`, `compat.toml` `>=0.12.0, <0.13.0`, scorecard): separate PR, merged right after this one because its CI builds brot from this repo's `main`.
+- Sibling-skill delegation in `pr-merge-flow` / `session-loose-ends` (handled in `smorinlabs-skills`).
+
+### Tests & Tasks
+- [x] [P40-TS01] `p36_q2_clean_refusal_names_validate_for_unvalidated_hook_worktree` (`tests/p05/p36_status_sweep.rs`): a hook-captured worktree at `tip == creation_sha`, and the same row with `creation_sha` cleared, are refused with `run 'brot object validate <id>'`; validating only that worktree lets the dry-run plan it
+- [x] [P40-TS02] `skill_install_upgrades_the_v0_11_0_cli_stub_without_force` (`tests/integration/cli_skill.rs`, fixture `tests/fixtures/skill/skill_stub_cli_v0.11.0.md`): the byte-exact `v0.11.0` CLI stub upgrades to the current stub without `--force`
+- [x] [P40-T01] Add the `validate` hint to both `verify_local_merge_q2` `creation_sha` refusals
+- [x] [P40-T02] Set the v2 `description:` in both stub templates and add the `v0.11.0` CLI stub digest
+- [x] [P40-T03] Bump the workspace version to `0.12.0`
+- [ ] [P40-T04] `make check` and `just all` pass; merge via `pr-merge-flow`; tag `v0.12.0`; reinstall `~/.cargo/bin/brot`
+- [ ] Regression Test Status
+
+### Automated Verification
+- `make check` and `just all` pass
+- `bitrot-sanitation-skill` `just test` (including `tests/parity.py`) passes against this build
+
+### Manual Verification
+- `brot --version` reports `0.12.0` after reinstall; `brot skill install --harness claude-code --skill-only` upgrades a `v0.11.0` CLI stub without `--force`

@@ -1669,11 +1669,17 @@ pub(super) fn verify_local_merge_q2(
         }
         Some(_) => Err(BrotError::new(
             ErrorCode::TypeCheckRefused,
-            format!("branch tip {tip_sha} has not advanced past creation_sha"),
+            format!(
+                "branch tip {tip_sha} has not advanced past creation_sha; run 'brot object validate {}'",
+                row.id
+            ),
         )),
         None => Err(BrotError::new(
             ErrorCode::TypeCheckRefused,
-            "local-only merge has no creation_sha recorded (legacy branch fails safe to review)",
+            format!(
+                "local-only merge has no creation_sha recorded (legacy branch fails safe to review); run 'brot object validate {}'",
+                row.id
+            ),
         )),
     }
 }
