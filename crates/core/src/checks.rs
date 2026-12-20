@@ -310,7 +310,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::DirtyTree, RefusalKey::HiddenChanges],
         block_error_code: None,
         never_overridable: false,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K102",
@@ -332,7 +332,7 @@ pub const CHECKS: &[CheckSpec] = &[
         ],
         block_error_code: None,
         never_overridable: true,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K103",
@@ -347,7 +347,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::CheckedOut, RefusalKey::SymbolicRef],
         block_error_code: None,
         never_overridable: true,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K104",
@@ -362,7 +362,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::Unmerged, RefusalKey::UnpushedCommits],
         block_error_code: None,
         never_overridable: false,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K105",
@@ -377,7 +377,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::Unmerged],
         block_error_code: None,
         never_overridable: false,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K106",
@@ -392,7 +392,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::DefaultBranch],
         block_error_code: None,
         never_overridable: true,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K107",
@@ -407,7 +407,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::DefaultBranch],
         block_error_code: None,
         never_overridable: true,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K108",
@@ -422,7 +422,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::PartialClone],
         block_error_code: Some(ErrorCode::TargetMoved),
         never_overridable: true,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     // ── K2xx: GitHub / Forge ──────────────────────────────────────────────────
     CheckSpec {
@@ -438,7 +438,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::PrOpen],
         block_error_code: None,
         never_overridable: false,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K202",
@@ -453,7 +453,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::PrClosedUnmerged, RefusalKey::Unmerged],
         block_error_code: None,
         never_overridable: false,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K203",
@@ -468,7 +468,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::PrOpen],
         block_error_code: None,
         never_overridable: false,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K204",
@@ -483,7 +483,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::PrOpen],
         block_error_code: None,
         never_overridable: true,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K205",
@@ -498,7 +498,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::Unmerged],
         block_error_code: None,
         never_overridable: true,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K206",
@@ -513,7 +513,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::DefaultBranch],
         block_error_code: None,
         never_overridable: true,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     // ── K3xx: Filesystem ──────────────────────────────────────────────────────
     CheckSpec {
@@ -529,7 +529,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::StatefulFile],
         block_error_code: Some(ErrorCode::SanityRefused),
         never_overridable: false,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K302",
@@ -544,7 +544,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::IgnoredRepository, RefusalKey::NestedRepository],
         block_error_code: Some(ErrorCode::DenyList),
         never_overridable: false,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K303",
@@ -559,7 +559,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::EscapingSymlink],
         block_error_code: None,
         never_overridable: false,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K304",
@@ -574,7 +574,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[],
         block_error_code: Some(ErrorCode::DenyList),
         never_overridable: true,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K305",
@@ -589,7 +589,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[],
         block_error_code: Some(ErrorCode::DenyList),
         never_overridable: true,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K306",
@@ -612,7 +612,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[],
         block_error_code: Some(ErrorCode::TargetChanged),
         never_overridable: false,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     // ── K4xx: Session / Provenance / Blockers ─────────────────────────────────
     CheckSpec {
@@ -628,7 +628,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[],
         block_error_code: Some(ErrorCode::TrustRefused),
         never_overridable: true,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K402",
@@ -643,7 +643,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[],
         block_error_code: Some(ErrorCode::NotCleanable),
         never_overridable: true,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K403",
@@ -658,7 +658,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[RefusalKey::UnevaluatedBlocker],
         block_error_code: Some(ErrorCode::NotCleanable),
         never_overridable: false,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K404",
@@ -673,7 +673,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[],
         block_error_code: Some(ErrorCode::NotCleanable),
         never_overridable: true,
-        since: "0.11.0",
+        since: "0.12.0",
     },
     CheckSpec {
         code: "K405",
@@ -688,7 +688,7 @@ pub const CHECKS: &[CheckSpec] = &[
         block_refusals: &[],
         block_error_code: Some(ErrorCode::NotCleanable),
         never_overridable: true,
-        since: "0.11.0",
+        since: "0.12.0",
     },
 ];
 

@@ -3743,3 +3743,142 @@ fn p36_dogfooding_split_buckets_scope_header_and_legacy_merged_branch() {
     );
     let _ = std::fs::remove_dir_all(&tmp_hook_dir);
 }
+
+#[test]
+fn p36_q2_clean_refusal_names_validate_for_unvalidated_hook_worktree() {
+    // A hook-captured worktree whose branch never advanced past `creation_sha` is
+    // refused by `object clean` (Q2). The refusal must name the remedy that
+    // `status` already names (`brot object validate <id>`), and that remedy must work.
+    let dir = support::temp_dir("p36-q2-hint");
+    let repo_dir = dir.join("repo");
+    git(&dir, &["init", "-q", "-b", "main", "repo"]);
+    let repo = Repo::at(&dir, &repo_dir);
+    repo.git(&["config", "user.email", "test@example.invalid"]);
+    repo.git(&["config", "user.name", "Test"]);
+    repo.commit("README.md", "init\n", "init");
+
+    let db = dir.join("state/brot.db");
+    let cfg = dir.join("config");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+    // Hooks never create the database, so seed it before the first hook.
+    let seed = run_brot(&db, &cfg, &repo_dir, &["object", "list", "--all"], &[]);
+    assert_eq!(seed.code, Some(0), "{}", seed.stderr);
+
+    run_hook(
+        &db,
+        &cfg,
+        &repo_dir,
+        "claude-code",
+        "session-start",
+        &json!({ "session_id": "agent-q2", "cwd": repo_dir, "source": "startup" }),
+    );
+    let wt = dir.join("wt-hint");
+    let add_cmd = format!("git worktree add -b feat/hint {}", wt.display());
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/hint",
+        wt.to_str().unwrap(),
+    ]);
+    run_hook(
+        &db,
+        &cfg,
+        &repo_dir,
+        "claude-code",
+        "post-tool-use",
+        &json!({
+            "session_id": "agent-q2",
+            "cwd": repo_dir,
+            "tool_name": "Bash",
+            "tool_input": { "command": add_cmd },
+            "tool_response": { "stdout": "", "stderr": "", "interrupted": false }
+        }),
+    );
+
+    let list = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &["object", "list", "--all", "--json"],
+        &[],
+    );
+    assert_eq!(list.code, Some(0), "{}", list.stderr);
+    let listed = list.json();
+    let objects = listed["objects"]
+        .as_array()
+        .or(listed.as_array())
+        .unwrap()
+        .clone();
+    let wt_id = objects
+        .iter()
+        .find(|o| o["type"] == "worktree")
+        .and_then(|o| o["id"].as_str())
+        .unwrap_or_else(|| panic!("no hook-captured worktree in {listed}"))
+        .to_owned();
+    let agent = [("CLAUDE_CODE_SESSION_ID", "agent-q2")];
+    let hint = format!("run 'brot object validate {wt_id}'");
+
+    // 1. tip == creation_sha: refused, and the refusal names `validate`.
+    let unadvanced = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &["object", "clean", &wt_id, "--dry-run", "--json"],
+        &agent,
+    );
+    let text = format!("{}{}", unadvanced.stdout, unadvanced.stderr);
+    assert_eq!(unadvanced.code, Some(5), "{text}");
+    assert!(
+        text.contains("has not advanced past creation_sha"),
+        "{text}"
+    );
+    assert!(text.contains(&hint), "refusal must name `{hint}`: {text}");
+
+    // 2. Legacy row with no `creation_sha`: refused, and the refusal names `validate`.
+    let wt_num: i64 = wt_id.strip_prefix("obj_").unwrap().parse().unwrap();
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE objects SET creation_sha = NULL WHERE id = ?1",
+            [wt_num],
+        )
+        .unwrap();
+    let legacy = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &["object", "clean", &wt_id, "--dry-run", "--json"],
+        &agent,
+    );
+    let text = format!("{}{}", legacy.stdout, legacy.stderr);
+    assert_eq!(legacy.code, Some(5), "{text}");
+    assert!(text.contains("no creation_sha recorded"), "{text}");
+    assert!(text.contains(&hint), "refusal must name `{hint}`: {text}");
+
+    // 3. The named remedy works: validating the worktree alone lets the dry-run plan it.
+    let validate = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &["object", "validate", &wt_id],
+        &agent,
+    );
+    assert_eq!(validate.code, Some(0), "{}", validate.stderr);
+    let planned = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &["object", "clean", &wt_id, "--dry-run", "--json"],
+        &agent,
+    );
+    assert_eq!(
+        planned.code,
+        Some(0),
+        "{}{}",
+        planned.stdout,
+        planned.stderr
+    );
+}
