@@ -160,6 +160,12 @@ mod real_git {
                 "user.name=brot-test",
                 "-c",
                 "user.email=brot@example.invalid",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "maintenance.auto=false",
             ])
             .arg("-C")
             .arg(dir)
@@ -284,7 +290,7 @@ mod real_git {
 
     impl Repo {
         fn new(label: &str) -> Self {
-            let template = support::ensure_template_dir("eval-adapters-repo-v1", |staging| {
+            let template = support::acquire_template_dir("eval-adapters-repo-v1", |staging| {
                 let dir = staging.join("x");
                 std::fs::create_dir(&dir).expect("template repo dir");
                 git(&dir, &["init", "-q", "-b", "main"]);
@@ -642,5 +648,287 @@ mod real_git {
         let payload3 = support::ensure_template_dir_in(&root, "repo-v1", |s| build(s, &mut builds));
         assert_eq!(builds, 2, "corrupted template must be rebuilt");
         assert!(payload3.join("repo/.git/config").is_file());
+    }
+
+    #[test]
+    fn acquire_template_dir_preserves_leased_generation_across_rebuild_and_gcs_after_drop() {
+        let root = support::temp_dir("tmpl-lease-gc");
+        let _guard = support::TempDirGuard::new(root.clone());
+        let mut builds = 0usize;
+
+        let build = |staging: &Path, count: &mut usize| {
+            *count += 1;
+            let keep = staging.join("keep/nested");
+            std::fs::create_dir_all(keep.join(".git")).expect("create keep .git");
+            std::fs::write(keep.join("data.txt"), "payload\n").expect("write data");
+            std::fs::write(keep.join(".git/config"), "[core]\n").expect("write git config");
+            std::fs::write(staging.join("sentinel.txt"), "ok\n").expect("write sentinel");
+        };
+
+        let lease1 =
+            support::acquire_template_dir_in(&root, "leased-v1", |s| build(s, &mut builds));
+        assert_eq!(builds, 1);
+        let gen1_dir = lease1
+            .path()
+            .parent()
+            .expect("generation directory")
+            .to_path_buf();
+
+        // Corrupt the active generation's sentinel while `lease1` is still held.
+        std::fs::remove_file(lease1.join("sentinel.txt")).expect("remove gen1 sentinel");
+
+        // A concurrent rebuild publishes a brand-new generation without
+        // deleting `gen1_dir` while `lease1` holds its shared lock.
+        let lease2 =
+            support::acquire_template_dir_in(&root, "leased-v1", |s| build(s, &mut builds));
+        assert_eq!(builds, 2, "rebuild must produce generation 2");
+        assert_ne!(lease2.path(), lease1.path());
+        assert!(lease2.join("sentinel.txt").is_file());
+        assert!(
+            gen1_dir.exists(),
+            "leased generation {} must not be removed while lease1 is held",
+            gen1_dir.display()
+        );
+
+        let gen2_dir = lease2
+            .path()
+            .parent()
+            .expect("generation 2 directory")
+            .to_path_buf();
+
+        // Active reader on `lease1` can still copy its untouched subtree.
+        let copy1 = support::temp_dir("tmpl-lease-copy1").join("keep");
+        let _copy1_guard =
+            support::TempDirGuard::new(copy1.parent().expect("parent").to_path_buf());
+        support::copy_dir_all(&lease1.join("keep"), &copy1);
+        assert_eq!(
+            std::fs::read_to_string(copy1.join("nested/data.txt")).expect("read copied data"),
+            "payload\n"
+        );
+        assert!(copy1.join("nested/.git/config").is_file());
+
+        // Dropping `lease1` allows a subsequent rebuild's GC to reap `gen1_dir`,
+        // while `gen2_dir` (still leased by `lease2`) remains protected.
+        drop(lease1);
+        std::fs::remove_file(lease2.join("sentinel.txt")).expect("remove gen2 sentinel");
+        let lease3 =
+            support::acquire_template_dir_in(&root, "leased-v1", |s| build(s, &mut builds));
+        assert_eq!(builds, 3);
+        assert!(
+            !gen1_dir.exists(),
+            "unleased generation {} should be GC'd on subsequent rebuild",
+            gen1_dir.display()
+        );
+        assert!(
+            gen2_dir.exists(),
+            "leased generation {} must remain while lease2 is held",
+            gen2_dir.display()
+        );
+        assert!(lease3.join("sentinel.txt").is_file());
+        drop(lease2);
+        drop(lease3);
+    }
+
+    #[test]
+    fn acquire_template_dir_concurrent_readers_survive_parallel_rebuilds() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        // Part A: 8 threads racing on a cold cache build the template exactly once.
+        let cold_root = Arc::new(support::temp_dir("tmpl-cold-race"));
+        let _cold_guard = support::TempDirGuard::new((*cold_root).clone());
+        let cold_builds = Arc::new(AtomicUsize::new(0));
+        let cold_barrier = Arc::new(Barrier::new(8));
+
+        let mut cold_handles = Vec::new();
+        for tid in 0..8usize {
+            let root = Arc::clone(&cold_root);
+            let builds = Arc::clone(&cold_builds);
+            let barrier = Arc::clone(&cold_barrier);
+            cold_handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let lease = support::acquire_template_dir_in(&root, "cold-v1", |staging| {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    let keep = staging.join("keep");
+                    std::fs::create_dir_all(keep.join(".git")).expect("create .git");
+                    std::fs::write(keep.join("file.txt"), "hello\n").expect("write file");
+                    std::fs::write(keep.join(".git/config"), "[core]\n").expect("write config");
+                });
+                let dst_root = support::temp_dir(&format!("tmpl-cold-dst-{tid}"));
+                let _dst_guard = support::TempDirGuard::new(dst_root.clone());
+                let dst = dst_root.join("keep");
+                support::copy_dir_all(&lease.join("keep"), &dst);
+                assert_eq!(
+                    std::fs::read_to_string(dst.join("file.txt")).expect("read cold copy"),
+                    "hello\n"
+                );
+                assert!(dst.join(".git/config").is_file());
+            }));
+        }
+        for handle in cold_handles {
+            handle.join().expect("cold-start worker panicked");
+        }
+        assert_eq!(
+            cold_builds.load(Ordering::SeqCst),
+            1,
+            "cold-start contention must run build exactly once"
+        );
+
+        // Part B: 6 parallel reader threads copying continuously while a
+        // concurrent rebuilder repeatedly triggers generation swaps & GC.
+        let race_root = Arc::new(support::temp_dir("tmpl-rebuild-race"));
+        let _race_guard = support::TempDirGuard::new((*race_root).clone());
+        let race_builds = Arc::new(AtomicUsize::new(0));
+        let populate = |staging: &Path, counter: &AtomicUsize| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let keep = staging.join("keep");
+            std::fs::create_dir_all(keep.join("a/b")).expect("create keep/a/b");
+            std::fs::create_dir_all(keep.join(".git")).expect("create keep/.git");
+            std::fs::write(keep.join("a/b/file.txt"), "stable\n").expect("write file");
+            std::fs::write(keep.join(".git/config"), "[core]\n").expect("write git config");
+            std::fs::write(staging.join("sentinel.txt"), "ok\n").expect("write sentinel");
+        };
+
+        // Seed generation 1 before starting the concurrent race.
+        drop(support::acquire_template_dir_in(
+            &race_root,
+            "race-v1",
+            |s| {
+                populate(s, &race_builds);
+            },
+        ));
+        assert_eq!(race_builds.load(Ordering::SeqCst), 1);
+
+        let start_barrier = Arc::new(Barrier::new(7));
+        let done = Arc::new(AtomicBool::new(false));
+        let mut reader_handles = Vec::new();
+        for tid in 0..6usize {
+            let root = Arc::clone(&race_root);
+            let builds = Arc::clone(&race_builds);
+            let barrier = Arc::clone(&start_barrier);
+            reader_handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let mut iter = 0usize;
+                while iter < 40 || (builds.load(Ordering::SeqCst) < 4 && iter < 200) {
+                    let lease = support::acquire_template_dir_in(&root, "race-v1", |s| {
+                        populate(s, &builds);
+                    });
+                    let dst_root = support::temp_dir(&format!("tmpl-race-r{tid}-{iter}"));
+                    let _dst_guard = support::TempDirGuard::new(dst_root.clone());
+                    let dst = dst_root.join("keep");
+                    support::copy_dir_all(&lease.join("keep"), &dst);
+                    assert_eq!(
+                        std::fs::read_to_string(dst.join("a/b/file.txt")).expect("read keep file"),
+                        "stable\n"
+                    );
+                    assert!(dst.join(".git/config").is_file());
+                    iter += 1;
+                }
+            }));
+        }
+
+        let rebuilder_root = Arc::clone(&race_root);
+        let rebuilder_builds = Arc::clone(&race_builds);
+        let rebuilder_barrier = Arc::clone(&start_barrier);
+        let rebuilder_done = Arc::clone(&done);
+        let rebuilder = std::thread::spawn(move || {
+            rebuilder_barrier.wait();
+            let entry_root = rebuilder_root.join("race-v1");
+            while !rebuilder_done.load(Ordering::Relaxed) {
+                if let Ok(cur) = std::fs::read_to_string(entry_root.join("current")) {
+                    let gen_name = cur.trim();
+                    if !gen_name.is_empty() {
+                        let _ = std::fs::remove_file(
+                            entry_root.join(gen_name).join("payload/sentinel.txt"),
+                        );
+                    }
+                }
+                let lease = support::acquire_template_dir_in(&rebuilder_root, "race-v1", |s| {
+                    populate(s, &rebuilder_builds);
+                });
+                assert!(lease.join("keep/a/b/file.txt").is_file());
+                drop(lease);
+                std::thread::yield_now();
+            }
+        });
+
+        for handle in reader_handles {
+            handle
+                .join()
+                .expect("reader thread panicked during concurrent rebuild");
+        }
+        done.store(true, Ordering::Relaxed);
+        rebuilder.join().expect("rebuilder thread panicked");
+        assert!(
+            race_builds.load(Ordering::SeqCst) >= 3,
+            "expected multiple concurrent rebuilds, got {}",
+            race_builds.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn real_git_template_cold_start_parallel_is_race_free() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let root = Arc::new(support::temp_dir("tmpl-real-git-race"));
+        let _guard = support::TempDirGuard::new((*root).clone());
+        let builds = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+
+        let build_repo = |staging: &Path, counter: &AtomicUsize| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let dir = staging.join("x");
+            std::fs::create_dir(&dir).expect("template repo dir");
+            git(&dir, &["init", "-q", "-b", "main"]);
+            std::fs::write(dir.join("init.txt"), "init").expect("template init file");
+            git(&dir, &["add", "-A"]);
+            git(&dir, &["commit", "-q", "-m", "init"]);
+        };
+
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let root = Arc::clone(&root);
+            let builds = Arc::clone(&builds);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let lease =
+                    support::acquire_template_dir_in(&root, "eval-adapters-stress-v1", |s| {
+                        build_repo(s, &builds);
+                    });
+                let dst_root = support::temp_dir(&format!("tmpl-real-git-dst-{tid}"));
+                let _dst_guard = support::TempDirGuard::new(dst_root.clone());
+                let dst = dst_root.join("x");
+                support::copy_dir_all(&lease.join("x"), &dst);
+                assert_eq!(
+                    std::fs::read_to_string(dst.join("init.txt")).expect("read init.txt"),
+                    "init"
+                );
+                assert!(dst.join(".git/HEAD").is_file());
+                assert!(dst.join(".git/config").is_file());
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("real-git cold-start worker panicked");
+        }
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "real-git template must build once without background maintenance invalidating manifest"
+        );
+
+        // Give any hypothetical detached git maintenance process time to exit
+        // and confirm the template remains intact without rebuilding.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let follow_up = support::acquire_template_dir_in(&root, "eval-adapters-stress-v1", |s| {
+            build_repo(s, &builds);
+        });
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "template manifest must remain intact after initial build"
+        );
+        assert!(follow_up.join("x/.git/HEAD").is_file());
     }
 }

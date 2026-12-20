@@ -34,7 +34,7 @@ impl GhRemoteFixture {
     /// Cloned from an immutable template to avoid 10 git spawns per test.
     fn new(label: &str) -> Self {
         const SSH_PLACEHOLDER: &str = "__BROT_P31_SSH_SHIM__";
-        let template = support::ensure_template_dir("p31-gh-remote-v1", |staging| {
+        let template = support::acquire_template_dir("p31-gh-remote-v1", |staging| {
             let bare = staging.join("origin.git");
             git(
                 staging,
