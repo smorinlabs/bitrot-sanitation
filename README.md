@@ -251,7 +251,7 @@ brot doctor
 
 ### Front-Door Status, Safe Sweep & Read-Only Safety Checks (`brot status`, `brot sweep`, `brot check`)
 
-Start with `brot status` (100% strictly read-only—never creates or migrates the database, never writes Git indexes, skips cloud `--check-command`) to see every tracked item in scope grouped into `Ready to sweep`, `Data at risk`, `Needs validation`, `Blocked`, `Unknown`, and `Pinned` with inline `[K###]` check codes. Run `brot sweep` to auto-reconcile and safely clean every low-risk reversible item in authority with zero overrides (`brot sweep` never accepts `--force`, `--override`, or `--force-agent`).
+Start with `brot status` (100% strictly read-only—never creates or migrates the database, never writes Git indexes, skips cloud `--check-command`) to see every tracked item in scope grouped into `Ready to sweep`, `Not finished`, `Data at risk`, `Needs review`, `Blocked`, `Other sessions`, `Unknown`, and `Pinned` (plus a concise `Quarantined` footer) with inline `[K###]` check codes. Run `brot sweep` to auto-reconcile and safely clean every low-risk reversible item in authority with zero overrides (`brot sweep` never accepts `--force`, `--override`, or `--force-agent`).
 
 ```sh
 brot status                          # compact 1-row-per-object table with Scope: header & [K###] checks
@@ -391,7 +391,7 @@ policy = "auto-low-risk"
 
 [sweep]
 remote-branches = "auto"          # auto (default, Rung 4 hardened backup-ref) | off (user/system only)
-# ignored-allowlist = ["target/", "node_modules/", ".venv/", "__pycache__/", ".build/", ".DS_Store"] # user/system only; projects tighten via ignored-disallow
+# ignored-allowlist = ["target/", "node_modules/", ".venv/", "__pycache__/", ".pytest_cache/", ".hypothesis/", ".mypy_cache/", ".ruff_cache/", ".import_linter_cache/", ".build/", ".DS_Store"] # user/system only; projects may only tighten to a subset
 # protected-branches = ["develop", "staging", "production", "prod", "release/*", "hotfix/*"]
 
 [delete]

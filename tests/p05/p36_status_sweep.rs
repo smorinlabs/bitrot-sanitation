@@ -426,7 +426,7 @@ fn p36_ts04_pushed_not_done_hook_git_auto_eligibility_and_auto_reconcile() {
         }),
     );
 
-    // 1. Pushed branch with OPEN PR -> Data at risk (K201), never swept!
+    // 1. Pushed branch with OPEN PR -> Not finished (K201), never swept!
     let open_sha = fx.push_branch("feat/open-pr", "open.txt", "wip\n");
     let reg_open = run_brot(
         &db,
@@ -469,7 +469,7 @@ fn p36_ts04_pushed_not_done_hook_git_auto_eligibility_and_auto_reconcile() {
     );
     assert_eq!(st_open.code, Some(0), "{}", st_open.stderr);
     let open_item = &st_open.json()["items"][0];
-    assert_eq!(open_item["bucket"], "data-at-risk");
+    assert_eq!(open_item["bucket"], "not-finished");
     assert_eq!(open_item["deciding_check"]["code"], "K201");
 
     // 2. Hook-captured branch (creation-proving C103 `git checkout -b`) + exact merged PR
@@ -541,9 +541,9 @@ fn p36_ts04_pushed_not_done_hook_git_auto_eligibility_and_auto_reconcile() {
     .to_string();
 
     // Run `brot sweep --json` as agent-1 (auto policy):
-    // - feat/open-pr: skipped (data-at-risk, because merged_pr_json is for feat/hook-merged; open-pr has different SHA -> unmerged/data-at-risk!)
+    // - feat/open-pr: skipped (not-finished, because merged_pr_json is for feat/hook-merged; open-pr has different SHA -> unmerged/not-finished!)
     // - feat/hook-merged: SWEPT automatically with backup-ref!
-    // - tmp-hook.txt: SKIPPED (needs-validation)!
+    // - tmp-hook.txt: SKIPPED (needs-review)!
     // - PR #42: RECONCILED (zero deletion)!
     let sw = run_brot(
         &db,
@@ -583,7 +583,7 @@ fn p36_ts04_pushed_not_done_hook_git_auto_eligibility_and_auto_reconcile() {
         .iter()
         .find(|i| i["type"] == "file")
         .expect("hook file present");
-    assert_eq!(file_item["bucket"], "needs-validation", "{file_item}");
+    assert_eq!(file_item["bucket"], "needs-review", "{file_item}");
     assert_eq!(file_item["verdict"], "skipped", "{file_item}");
     assert!(tmp_file.exists(), "hook file must never be auto-deleted");
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -900,7 +900,7 @@ fn p36_ts06_rung4_remote_branch_hardenings_offline_rate_limit_and_fetch() {
         ],
     );
     let prot_item = &st_prot.json()["items"][0];
-    assert_eq!(prot_item["bucket"], "data-at-risk", "{prot_item}");
+    assert_eq!(prot_item["bucket"], "blocked", "{prot_item}");
     assert_eq!(prot_item["deciding_check"]["code"], "K206", "{prot_item}");
     assert_eq!(prot_item["deciding_check"]["state"], "block", "{prot_item}");
     assert!(
@@ -922,7 +922,7 @@ fn p36_ts06_rung4_remote_branch_hardenings_offline_rate_limit_and_fetch() {
         ],
     );
     let rules_item = &st_rules.json()["items"][0];
-    assert_eq!(rules_item["bucket"], "data-at-risk", "{rules_item}");
+    assert_eq!(rules_item["bucket"], "blocked", "{rules_item}");
     assert_eq!(rules_item["deciding_check"]["code"], "K206", "{rules_item}");
     assert_eq!(
         rules_item["deciding_check"]["state"], "block",
@@ -1707,7 +1707,7 @@ fn p36_ts09_rung4_globs_cross_repo_pushurl_opt_out_and_multi_id_validate() {
         ],
     );
     assert_eq!(st_rel.code, Some(0), "{}", st_rel.stderr);
-    assert_eq!(st_rel.json()["items"][0]["bucket"], "data-at-risk");
+    assert_eq!(st_rel.json()["items"][0]["bucket"], "blocked");
     assert_eq!(st_rel.json()["items"][0]["deciding_check"]["code"], "K107");
 
     let cross_pr = json!([{
@@ -1731,7 +1731,7 @@ fn p36_ts09_rung4_globs_cross_repo_pushurl_opt_out_and_multi_id_validate() {
         ],
     );
     assert_eq!(st_fork.code, Some(0), "{}", st_fork.stderr);
-    assert_eq!(st_fork.json()["items"][0]["bucket"], "data-at-risk");
+    assert_eq!(st_fork.json()["items"][0]["bucket"], "not-finished");
     assert_eq!(st_fork.json()["items"][0]["deciding_check"]["code"], "K202");
 
     // 3. `[sweep] remote-branches = "off"` opt-out blocks live remote branch on K405,
@@ -2138,7 +2138,7 @@ fn p36_adversarial_regressions_scope_provenance_hard_clamp_and_b1() {
         &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
     );
     assert_eq!(st_fresh.code, Some(0), "{}", st_fresh.stderr);
-    assert_eq!(st_fresh.json()["items"][0]["bucket"], "data-at-risk");
+    assert_eq!(st_fresh.json()["items"][0]["bucket"], "not-finished");
     assert_eq!(
         st_fresh.json()["items"][0]["deciding_check"]["code"],
         "K104"
@@ -2377,7 +2377,7 @@ fn p36_adversarial_regressions_scope_provenance_hard_clamp_and_b1() {
         &[("CLAUDE_CODE_SESSION_ID", "other-agent")],
     );
     assert_eq!(st_main.code, Some(0), "{}", st_main.stderr);
-    assert_eq!(st_main.json()["items"][0]["bucket"], "data-at-risk");
+    assert_eq!(st_main.json()["items"][0]["bucket"], "blocked");
     assert_eq!(st_main.json()["items"][0]["deciding_check"]["code"], "K106");
     repo.git(&["switch", "-q", "main"]);
 }
@@ -2708,4 +2708,1038 @@ fn p36_coderabbit_regressions_absent_branch_satisfied_blocker_and_fetch_no_tags(
         main_sha,
         "sweep --fetch must refresh refs/remotes/origin/main"
     );
+}
+
+#[test]
+fn p36_dogfooding_k301_stateful_suffixes_build_db_and_python_caches() {
+    let dir = support::temp_dir("p36-dogfood-k301");
+    let repo_dir = dir.join("repo");
+    git(&dir, &["init", "-q", "-b", "main", "repo"]);
+    let repo = Repo::at(&dir, &repo_dir);
+    repo.git(&["config", "user.email", "test@example.invalid"]);
+    repo.git(&["config", "user.name", "Test"]);
+    let gitignore = "\
+node_modules/
+.build/
+.pytest_cache/
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
+.import_linter_cache/
+*.db
+*.db-wal
+.env
+*.pem
+";
+    repo.commit(".gitignore", gitignore, "init");
+
+    let db = dir.join("state/brot.db");
+    let cfg = dir.join("config");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+
+    // Create a clean, merged worktree so K301 is the sole deciding check.
+    let wt = dir.join("wt-b1");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/b1-dogfood",
+        wt.to_str().unwrap(),
+    ]);
+    let wt_repo = Repo::at(&dir, &wt);
+    let reg_wt = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &[
+            "object",
+            "register",
+            wt.to_str().unwrap(),
+            "--type",
+            "worktree",
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-b1")],
+    );
+    assert_eq!(reg_wt.code, Some(0), "{}", reg_wt.stderr);
+    let wt_id = reg_wt.json()["object"]["id"].as_str().unwrap().to_owned();
+    wt_repo.commit("feature.txt", "ok\n", "b1 feature work");
+    repo.git(&["merge", "-q", "--ff-only", "feat/b1-dogfood"]);
+
+    // 1. All allow-listed / non-stateful paths observed in live dogfooding MUST pass K301:
+    //    - vitest chunk with `.DB-` mid-filename (NOT a `.db` suffix)
+    //    - SwiftPM/Xcode compiler build.db + sidecar under `.build/`
+    //    - Python caches (.pytest_cache, .hypothesis, .mypy_cache, .ruff_cache, .import_linter_cache)
+    let allowed_files = [
+        "node_modules/.pnpm/vitest@3.0.0/node_modules/vitest/dist/chunks/startVitestModuleRunner.DB-7oCpn.js",
+        ".build/Build/Intermediates.noindex/XCBuildData/build.db",
+        ".build/Build/Intermediates.noindex/XCBuildData/build.db-wal",
+        ".build/build.db",
+        ".pytest_cache/v/cache/nodeids",
+        ".hypothesis/constants/abc",
+        ".mypy_cache/3.12/app.meta.json",
+        ".ruff_cache/0.8.0/123",
+        ".import_linter_cache/graph.json",
+    ];
+    for rel in allowed_files {
+        let p = wt.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "cache\n").unwrap();
+    }
+
+    let st_pass = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &["status", "--explain", &wt_id, "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-b1")],
+    );
+    assert_eq!(st_pass.code, Some(0), "{}", st_pass.stderr);
+    let item_pass = &st_pass.json()["items"][0];
+    assert_eq!(item_pass["bucket"], "ready", "{item_pass}");
+    let k301 = item_pass["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == "K301")
+        .expect("K301 check present");
+    assert_eq!(k301["state"], "pass", "{item_pass}");
+
+    // 2. Genuine stateful files MUST still block in `Data at risk` (K301):
+    //    - user `build.db` outside `.build/`
+    //    - non-compiler `.build/user.db`
+    //    - `.env`
+    //    - `cert.pem` (keep `*.pem` hard-forbidden)
+    for forbidden in ["build.db", ".build/user.db", ".env", "cert.pem"] {
+        let p = wt.join(forbidden);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "sensitive\n").unwrap();
+
+        let st_blk = run_brot(
+            &db,
+            &cfg,
+            &repo_dir,
+            &["status", "--explain", &wt_id, "--json"],
+            &[("CLAUDE_CODE_SESSION_ID", "agent-b1")],
+        );
+        assert_eq!(st_blk.code, Some(0), "{}", st_blk.stderr);
+        let item_blk = &st_blk.json()["items"][0];
+        assert_eq!(
+            item_blk["bucket"], "data-at-risk",
+            "expected {forbidden} to block in data-at-risk: {item_blk}"
+        );
+        assert_eq!(
+            item_blk["deciding_check"]["code"], "K301",
+            "expected {forbidden} deciding check K301: {item_blk}"
+        );
+
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    // 3. Symlinked `.build/build.db` is NOT a regular file and MUST stay blocked (K301).
+    let target_secret = dir.join("outside-secret.db");
+    std::fs::write(&target_secret, "sqlite\n").unwrap();
+    let build_db = wt.join(".build/build.db");
+    std::fs::remove_file(&build_db).unwrap();
+    std::os::unix::fs::symlink(&target_secret, &build_db).unwrap();
+
+    let st_sym = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &["status", "--explain", &wt_id, "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-b1")],
+    );
+    assert_eq!(st_sym.code, Some(0), "{}", st_sym.stderr);
+    let item_sym = &st_sym.json()["items"][0];
+    assert_eq!(item_sym["bucket"], "data-at-risk", "{item_sym}");
+    assert_eq!(item_sym["deciding_check"]["code"], "K301", "{item_sym}");
+}
+
+#[test]
+fn p36_dogfooding_k106_default_branch_vs_k103_checked_out_feature() {
+    let dir = support::temp_dir("p36-dogfood-k106");
+    let db = dir.join("state/brot.db");
+    let cfg = dir.join("config");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+
+    // Part 1: Repo WITH `refs/remotes/origin/HEAD -> refs/remotes/origin/main`.
+    let fx = GhRemoteFixture::new("p36-dogfood-k106-remote");
+    let merged_sha = fx.push_branch("feat/checked-out-merged", "m.txt", "merged\n");
+    let _unmerged_sha = fx.push_branch("feat/checked-out-wip", "u.txt", "wip\n");
+
+    // Register merged feature branch, unmerged feature branch, and `main`.
+    let reg_merged = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &[
+            "object",
+            "register",
+            "feat/checked-out-merged",
+            "--type",
+            "branch",
+            "--repo",
+            fx.repo_s(),
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-k106")],
+    );
+    assert_eq!(reg_merged.code, Some(0), "{}", reg_merged.stderr);
+    let merged_id = reg_merged.json()["object"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let reg_wip = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &[
+            "object",
+            "register",
+            "feat/checked-out-wip",
+            "--type",
+            "branch",
+            "--repo",
+            fx.repo_s(),
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-k106")],
+    );
+    assert_eq!(reg_wip.code, Some(0), "{}", reg_wip.stderr);
+    let wip_id = reg_wip.json()["object"]["id"].as_str().unwrap().to_owned();
+
+    let reg_main = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &[
+            "object",
+            "register",
+            "main",
+            "--type",
+            "branch",
+            "--repo",
+            fx.repo_s(),
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-k106")],
+    );
+    assert_eq!(reg_main.code, Some(0), "{}", reg_main.stderr);
+    let main_id = reg_main.json()["object"]["id"].as_str().unwrap().to_owned();
+
+    // Switch primary HEAD to merged feature branch:
+    // MUST pass K106 and block on K103 (`BROT504:checked-out`) in `Blocked`.
+    fx.repo.git(&["switch", "-q", "feat/checked-out-merged"]);
+    let merged_pr = json!([{
+        "number": 77,
+        "url": "https://github.com/o/r/pull/77",
+        "state": "MERGED",
+        "headRefOid": merged_sha,
+        "mergedAt": "2026-12-19T10:00:00Z",
+        "isCrossRepository": false,
+        "headRepositoryOwner": {"login": "o"}
+    }])
+    .to_string();
+    let st_merged = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &["status", "--explain", &merged_id, "--json"],
+        &[
+            ("CLAUDE_CODE_SESSION_ID", "agent-k106"),
+            ("STUB_GH_PR_LIST", &merged_pr),
+        ],
+    );
+    assert_eq!(st_merged.code, Some(0), "{}", st_merged.stderr);
+    let m_item = &st_merged.json()["items"][0];
+    assert_eq!(m_item["bucket"], "blocked", "{m_item}");
+    assert_eq!(m_item["deciding_check"]["code"], "K103", "{m_item}");
+    let m_checks = m_item["checks"].as_array().unwrap();
+    assert_eq!(
+        m_checks.iter().find(|c| c["code"] == "K106").unwrap()["state"],
+        "pass",
+        "checked-out feature branch must pass K106: {m_item}"
+    );
+    assert_eq!(
+        m_checks.iter().find(|c| c["code"] == "K103").unwrap()["refusal_key"],
+        "BROT504:checked-out",
+        "{m_item}"
+    );
+
+    // Meanwhile `main` (NOT currently checked out) still blocks on K106 in `Blocked`.
+    let st_main = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &["status", "--explain", &main_id, "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-k106")],
+    );
+    assert_eq!(st_main.code, Some(0), "{}", st_main.stderr);
+    assert_eq!(st_main.json()["items"][0]["bucket"], "blocked");
+    assert_eq!(st_main.json()["items"][0]["deciding_check"]["code"], "K106");
+
+    // Switch primary HEAD to unmerged feature branch:
+    // MUST pass K106 and bucket as `Not finished` (never K106).
+    fx.repo.git(&["switch", "-q", "feat/checked-out-wip"]);
+    let st_wip = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &["status", "--explain", &wip_id, "--json"],
+        &[
+            ("CLAUDE_CODE_SESSION_ID", "agent-k106"),
+            ("STUB_GH_PR_LIST", "[]"),
+        ],
+    );
+    assert_eq!(st_wip.code, Some(0), "{}", st_wip.stderr);
+    let w_item = &st_wip.json()["items"][0];
+    assert_eq!(w_item["bucket"], "not-finished", "{w_item}");
+    assert_ne!(w_item["deciding_check"]["code"], "K106", "{w_item}");
+    let w_checks = w_item["checks"].as_array().unwrap();
+    assert_eq!(
+        w_checks.iter().find(|c| c["code"] == "K106").unwrap()["state"],
+        "pass",
+        "unmerged checked-out feature branch must pass K106: {w_item}"
+    );
+    assert_eq!(
+        w_checks.iter().find(|c| c["code"] == "K103").unwrap()["refusal_key"],
+        "BROT504:checked-out",
+        "{w_item}"
+    );
+
+    // Part 2: Pure local repo WITHOUT any remote HEAD symref.
+    let local_dir = dir.join("local-no-remote");
+    git(&dir, &["init", "-q", "-b", "main", "local-no-remote"]);
+    let local = Repo::at(&dir, &local_dir);
+    local.git(&["config", "user.email", "test@example.invalid"]);
+    local.git(&["config", "user.name", "Test"]);
+    local.commit("init.txt", "init\n", "init");
+
+    local.git(&["switch", "-q", "-c", "feat/local-primary"]);
+    let reg_local = run_brot(
+        &db,
+        &cfg,
+        &local.path,
+        &[
+            "object",
+            "register",
+            "feat/local-primary",
+            "--type",
+            "branch",
+            "--repo",
+            local.path.to_str().unwrap(),
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-k106")],
+    );
+    assert_eq!(reg_local.code, Some(0), "{}", reg_local.stderr);
+    let local_id = reg_local.json()["object"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Advance past creation_sha, merge into main, then keep feature branch checked out on primary HEAD.
+    local.commit("local.txt", "done\n", "local work");
+    local.git(&["switch", "-q", "main"]);
+    local.git(&["merge", "-q", "--ff-only", "feat/local-primary"]);
+    local.git(&["switch", "-q", "feat/local-primary"]);
+
+    let st_local = run_brot(
+        &db,
+        &cfg,
+        &local.path,
+        &["status", "--explain", &local_id, "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-k106")],
+    );
+    assert_eq!(st_local.code, Some(0), "{}", st_local.stderr);
+    let l_item = &st_local.json()["items"][0];
+    // Without a remote HEAD and with primary HEAD on the branch itself, K104 has no
+    // separate base ref (design §6.2), so bucket is `not-finished` — critically,
+    // K106 MUST pass and K103 MUST record `BROT504:checked-out` (never K106!).
+    assert_eq!(l_item["bucket"], "not-finished", "{l_item}");
+    assert_ne!(l_item["deciding_check"]["code"], "K106", "{l_item}");
+    let l_checks = l_item["checks"].as_array().unwrap();
+    assert_eq!(
+        l_checks.iter().find(|c| c["code"] == "K106").unwrap()["state"],
+        "pass",
+        "no-remote checked-out feature branch must pass K106: {l_item}"
+    );
+    assert_eq!(
+        l_checks.iter().find(|c| c["code"] == "K103").unwrap()["state"],
+        "block",
+        "{l_item}"
+    );
+    assert_eq!(
+        l_checks.iter().find(|c| c["code"] == "K103").unwrap()["refusal_key"],
+        "BROT504:checked-out",
+        "{l_item}"
+    );
+
+    // And `main` in the no-remote repo still blocks on K106 even when not checked out.
+    let reg_local_main = run_brot(
+        &db,
+        &cfg,
+        &local.path,
+        &[
+            "object",
+            "register",
+            "main",
+            "--type",
+            "branch",
+            "--repo",
+            local.path.to_str().unwrap(),
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-k106")],
+    );
+    assert_eq!(reg_local_main.code, Some(0), "{}", reg_local_main.stderr);
+    let local_main_id = reg_local_main.json()["object"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let st_local_main = run_brot(
+        &db,
+        &cfg,
+        &local.path,
+        &["status", "--explain", &local_main_id, "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-k106")],
+    );
+    assert_eq!(st_local_main.code, Some(0), "{}", st_local_main.stderr);
+    assert_eq!(st_local_main.json()["items"][0]["bucket"], "blocked");
+    assert_eq!(
+        st_local_main.json()["items"][0]["deciding_check"]["code"],
+        "K106"
+    );
+}
+
+#[test]
+fn p36_dogfooding_repo_pr_batching_and_quarantined_short_circuit() {
+    // 1. Multiple branches + PRs in one GitHub repo with STUB_GH_PR_LIST_REPO
+    //    must issue EXACTLY ONE `gh pr list` subprocess total!
+    let fx = GhRemoteFixture::new("p36-dogfood-batch");
+    let dir = support::temp_dir("p36-dogfood-batch-state");
+    let db = dir.join("state/brot.db");
+    let cfg = dir.join("config");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+
+    let sha1 = fx.push_branch("feat/batch-1", "b1.txt", "one\n");
+    let sha2 = fx.push_branch("feat/batch-2", "b2.txt", "two\n");
+    let sha3 = fx.push_branch("feat/batch-3", "b3.txt", "three\n");
+
+    let mut branch_ids = Vec::new();
+    for br in ["feat/batch-1", "feat/batch-2", "feat/batch-3"] {
+        let reg = run_brot(
+            &db,
+            &cfg,
+            &fx.repo.path,
+            &[
+                "object",
+                "register",
+                br,
+                "--type",
+                "branch",
+                "--repo",
+                fx.repo_s(),
+                "--json",
+            ],
+            &[("CLAUDE_CODE_SESSION_ID", "agent-batch")],
+        );
+        assert_eq!(reg.code, Some(0), "{}", reg.stderr);
+        branch_ids.push(reg.json()["object"]["id"].as_str().unwrap().to_owned());
+    }
+
+    // Register 2 PRs in the same repo too (1 merged, 1 open).
+    let reg_pr1 = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &[
+            "object",
+            "register",
+            "https://github.com/o/r/pull/101",
+            "--type",
+            "pr",
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-batch")],
+    );
+    assert_eq!(reg_pr1.code, Some(0), "{}", reg_pr1.stderr);
+    let pr1_id = reg_pr1.json()["object"]["id"].as_str().unwrap().to_owned();
+
+    let reg_pr2 = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &[
+            "object",
+            "register",
+            "https://github.com/o/r/pull/102",
+            "--type",
+            "pr",
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-batch")],
+    );
+    assert_eq!(reg_pr2.code, Some(0), "{}", reg_pr2.stderr);
+    let pr2_id = reg_pr2.json()["object"]["id"].as_str().unwrap().to_owned();
+
+    let repo_prs_json = json!([
+        {
+            "number": 101,
+            "url": "https://github.com/o/r/pull/101",
+            "state": "MERGED",
+            "headRefOid": sha1,
+            "headRefName": "feat/batch-1",
+            "baseRefName": "main",
+            "mergedAt": "2026-12-19T10:00:00Z",
+            "isCrossRepository": false,
+            "headRepositoryOwner": {"login": "o"}
+        },
+        {
+            "number": 102,
+            "url": "https://github.com/o/r/pull/102",
+            "state": "OPEN",
+            "headRefOid": sha2,
+            "headRefName": "feat/batch-2",
+            "baseRefName": "main",
+            "mergedAt": null,
+            "isCrossRepository": false,
+            "headRepositoryOwner": {"login": "o"}
+        },
+        {
+            "number": 103,
+            "url": "https://github.com/o/r/pull/103",
+            "state": "MERGED",
+            "headRefOid": sha3,
+            "headRefName": "feat/batch-3",
+            "baseRefName": "main",
+            "mergedAt": "2026-12-19T11:00:00Z",
+            "isCrossRepository": false,
+            "headRepositoryOwner": {"login": "o"}
+        }
+    ])
+    .to_string();
+
+    let gh_log = dir.join("batch-gh.log");
+    let st = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &["status", "--json"],
+        &[
+            ("CLAUDE_CODE_SESSION_ID", "agent-batch"),
+            ("STUB_GH_PR_LIST_REPO", &repo_prs_json),
+            ("STUB_GH_LOG", gh_log.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(st.code, Some(0), "{}", st.stderr);
+    let doc = st.json();
+    let items = doc["items"].as_array().unwrap();
+    let find = |id: &str| {
+        items
+            .iter()
+            .find(|i| i["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id} in {doc}"))
+    };
+    assert_eq!(find(&branch_ids[0])["bucket"], "ready");
+    assert_eq!(find(&branch_ids[1])["bucket"], "not-finished");
+    assert_eq!(find(&branch_ids[2])["bucket"], "ready");
+    assert_eq!(find(&pr1_id)["bucket"], "ready");
+    assert_eq!(find(&pr2_id)["bucket"], "not-finished");
+
+    let log_text = std::fs::read_to_string(&gh_log).expect("gh log written");
+    let call_count = log_text.lines().filter(|l| *l == "call").count();
+    assert_eq!(
+        call_count, 1,
+        "expected exactly ONE repo-wide `gh pr list` subprocess across 3 branches + 2 PRs, got {call_count}:\n{log_text}"
+    );
+    assert!(log_text.contains("arg pr\narg list\n"), "{log_text}");
+    assert!(
+        !log_text.contains("arg --head\n")
+            && !log_text.contains("arg --base\n")
+            && !log_text.contains("arg view\n"),
+        "expected single repo-wide batch call with no per-branch or per-PR calls:\n{log_text}"
+    );
+
+    // 2. Quarantined (`Status::Quarantined`) worktree in a GitHub repo triggers ZERO `gh` calls
+    //    and renders in the concise Quarantined footer (NOT Pinned).
+    let q_db = dir.join("state/quarantine.db");
+    let wt_q = dir.join("wt-quarantined");
+    fx.repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/quarantine-me",
+        wt_q.to_str().unwrap(),
+    ]);
+    let wt_q_repo = Repo::at(&dir, &wt_q);
+    let reg_wt = run_brot(
+        &q_db,
+        &cfg,
+        &fx.repo.path,
+        &[
+            "object",
+            "register",
+            wt_q.to_str().unwrap(),
+            "--type",
+            "worktree",
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-q")],
+    );
+    assert_eq!(reg_wt.code, Some(0), "{}", reg_wt.stderr);
+    let wt_id = reg_wt.json()["object"]["id"].as_str().unwrap().to_owned();
+    let q_sha = wt_q_repo.commit("q.txt", "done\n", "quarantine work");
+    fx.repo.git(&["push", "-q", "origin", "feat/quarantine-me"]);
+    let q_pr_json = json!([{
+        "number": 201,
+        "url": "https://github.com/o/r/pull/201",
+        "state": "MERGED",
+        "headRefOid": q_sha,
+        "mergedAt": "2026-12-19T12:00:00Z",
+        "isCrossRepository": false,
+        "headRepositoryOwner": {"login": "o"}
+    }])
+    .to_string();
+    let clean_wt = run_brot(
+        &q_db,
+        &cfg,
+        &fx.repo.path,
+        &["object", "clean", &wt_id, "--yes", "--json"],
+        &[
+            ("CLAUDE_CODE_SESSION_ID", "agent-q"),
+            ("STUB_GH_PR_LIST", &q_pr_json),
+        ],
+    );
+    assert_eq!(
+        clean_wt.code,
+        Some(0),
+        "stdout={} stderr={}",
+        clean_wt.stdout,
+        clean_wt.stderr
+    );
+    let wt_num: i64 = wt_id.strip_prefix("obj_").unwrap().parse().unwrap();
+    let stored_status: String = Connection::open(&q_db)
+        .unwrap()
+        .query_row("SELECT status FROM objects WHERE id = ?1", [wt_num], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(stored_status, "quarantined");
+
+    let q_gh_log = dir.join("quarantine-gh.log");
+    let st_q_json = run_brot(
+        &q_db,
+        &cfg,
+        &fx.repo.path,
+        &["status", "--all", "--json"],
+        &[
+            ("CLAUDE_CODE_SESSION_ID", "agent-q"),
+            ("STUB_GH_LOG", q_gh_log.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(st_q_json.code, Some(0), "{}", st_q_json.stderr);
+    assert!(
+        !q_gh_log.exists(),
+        "quarantined worktree must short-circuit K404 with ZERO gh calls"
+    );
+    let q_doc = st_q_json.json();
+    assert_eq!(q_doc["summary"]["quarantined"], 1, "{q_doc}");
+    assert_eq!(q_doc["summary"]["pinned"], 0, "{q_doc}");
+    assert_eq!(q_doc["items"][0]["bucket"], "quarantined", "{q_doc}");
+    assert_eq!(
+        q_doc["items"][0]["deciding_check"]["code"], "K404",
+        "{q_doc}"
+    );
+
+    let st_q_tbl = run_brot(
+        &q_db,
+        &cfg,
+        &fx.repo.path,
+        &["status", "--all"],
+        &[
+            ("CLAUDE_CODE_SESSION_ID", "agent-q"),
+            ("STUB_GH_LOG", q_gh_log.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(st_q_tbl.code, Some(0), "{}", st_q_tbl.stderr);
+    assert!(
+        !q_gh_log.exists(),
+        "quarantined table status must also make ZERO gh calls"
+    );
+    assert!(
+        st_q_tbl
+            .stdout
+            .contains("Quarantined (1): held for purge — run 'brot quarantine list'"),
+        "expected concise Quarantined footer:\n{}",
+        st_q_tbl.stdout
+    );
+    assert!(
+        !st_q_tbl.stdout.contains("Pinned ("),
+        "quarantined objects must NOT appear under Pinned:\n{}",
+        st_q_tbl.stdout
+    );
+    assert!(
+        !st_q_tbl.stdout.contains(&wt_id),
+        "compact table should omit verbose quarantined row:\n{}",
+        st_q_tbl.stdout
+    );
+}
+
+#[test]
+fn p36_dogfooding_split_buckets_scope_header_and_legacy_merged_branch() {
+    let dir = support::temp_dir("p36-dogfood-ux");
+    let repo_dir = dir.join("repo");
+    git(&dir, &["init", "-q", "-b", "main", "repo"]);
+    let repo = Repo::at(&dir, &repo_dir);
+    repo.git(&["config", "user.email", "test@example.invalid"]);
+    repo.git(&["config", "user.name", "Test"]);
+    repo.commit(".gitignore", ".env\n", "init");
+
+    let db = dir.join("state/brot.db");
+    let cfg = dir.join("config");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&cfg).unwrap();
+
+    // Seed agent session via hook so hook capture attaches cleanly.
+    run_hook(
+        &db,
+        &cfg,
+        &repo_dir,
+        "claude-code",
+        "session-start",
+        &json!({
+            "session_id": "agent-ux",
+            "cwd": repo_dir,
+            "source": "startup"
+        }),
+    );
+
+    // 1. Ready: validated file owned by agent-ux.
+    let f_ready = repo_dir.join("ready.txt");
+    std::fs::write(&f_ready, "ok\n").unwrap();
+    let reg_ready = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &[
+            "object",
+            "register",
+            f_ready.to_str().unwrap(),
+            "--type",
+            "file",
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-ux")],
+    );
+    assert_eq!(reg_ready.code, Some(0), "{}", reg_ready.stderr);
+
+    // 2. Not finished: unmerged local branch.
+    repo.git(&["switch", "-q", "-c", "feat/ux-wip"]);
+    repo.commit("wip.txt", "wip\n", "unmerged work");
+    repo.git(&["switch", "-q", "main"]);
+    let reg_wip = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &[
+            "object",
+            "register",
+            "feat/ux-wip",
+            "--type",
+            "branch",
+            "--repo",
+            repo_dir.to_str().unwrap(),
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-ux")],
+    );
+    assert_eq!(reg_wip.code, Some(0), "{}", reg_wip.stderr);
+
+    // 3. Data at risk (worktree with .env) + Blocked (merged branch checked out in that worktree,
+    //    which also exercises deduplication of `(blocked by obj_N)` in compact rows!).
+    let wt_risk = dir.join("wt-risk");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "feat/ux-in-wt",
+        wt_risk.to_str().unwrap(),
+    ]);
+    let wt_risk_repo = Repo::at(&dir, &wt_risk);
+    let reg_wt = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &[
+            "object",
+            "register",
+            wt_risk.to_str().unwrap(),
+            "--type",
+            "worktree",
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-ux")],
+    );
+    assert_eq!(reg_wt.code, Some(0), "{}", reg_wt.stderr);
+    let wt_id = reg_wt.json()["object"]["id"].as_str().unwrap().to_owned();
+    let reg_wt_br = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &[
+            "object",
+            "register",
+            "feat/ux-in-wt",
+            "--type",
+            "branch",
+            "--repo",
+            repo_dir.to_str().unwrap(),
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-ux")],
+    );
+    assert_eq!(reg_wt_br.code, Some(0), "{}", reg_wt_br.stderr);
+    let wt_br_id = reg_wt_br.json()["object"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wt_risk_repo.commit("wt.txt", "done\n", "wt work");
+    repo.git(&["merge", "-q", "--ff-only", "feat/ux-in-wt"]);
+    std::fs::write(wt_risk.join(".env"), "SECRET=1\n").unwrap();
+
+    // 4a. Needs review: hook-captured unvalidated temp file (C301 -> K402).
+    let tmp_hook_dir =
+        std::env::temp_dir().join(format!("brot-p36-dogfood-ux-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_hook_dir).unwrap();
+    let f_hook = tmp_hook_dir.join("hook-unvalidated.txt");
+    std::fs::write(&f_hook, "check me\n").unwrap();
+    run_hook(
+        &db,
+        &cfg,
+        &repo_dir,
+        "claude-code",
+        "post-tool-use",
+        &json!({
+            "session_id": "agent-ux",
+            "cwd": repo_dir,
+            "tool_name": "Write",
+            "tool_input": { "file_path": f_hook },
+            "tool_response": { "type": "create" }
+        }),
+    );
+
+    // 4b. Needs review: legacy locally-merged branch with NULL `creation_sha`.
+    repo.git(&["switch", "-q", "-c", "feat/ux-legacy-merged"]);
+    repo.commit("legacy.txt", "legacy\n", "legacy work");
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&["merge", "-q", "--ff-only", "feat/ux-legacy-merged"]);
+    let reg_legacy = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &[
+            "object",
+            "register",
+            "feat/ux-legacy-merged",
+            "--type",
+            "branch",
+            "--repo",
+            repo_dir.to_str().unwrap(),
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-ux")],
+    );
+    assert_eq!(reg_legacy.code, Some(0), "{}", reg_legacy.stderr);
+    let legacy_id = reg_legacy.json()["object"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let legacy_num: i64 = legacy_id.strip_prefix("obj_").unwrap().parse().unwrap();
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE objects SET creation_sha = NULL WHERE id = ?1",
+            [legacy_num],
+        )
+        .unwrap();
+
+    // 5. Blocked (also): default branch `main` (K106).
+    let reg_main = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &[
+            "object",
+            "register",
+            "main",
+            "--type",
+            "branch",
+            "--repo",
+            repo_dir.to_str().unwrap(),
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-ux")],
+    );
+    assert_eq!(reg_main.code, Some(0), "{}", reg_main.stderr);
+
+    // 6. Other sessions: file owned by a different live session (`K401`).
+    let f_other = dir.join("other-live.txt");
+    std::fs::write(&f_other, "mine\n").unwrap();
+    let reg_other = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &[
+            "object",
+            "register",
+            f_other.to_str().unwrap(),
+            "--type",
+            "file",
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "live-other-session")],
+    );
+    assert_eq!(reg_other.code, Some(0), "{}", reg_other.stderr);
+
+    // 7. Pinned: file explicitly marked `keep`.
+    let f_keep = dir.join("keep-me.txt");
+    std::fs::write(&f_keep, "keep\n").unwrap();
+    let reg_keep = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &[
+            "object",
+            "register",
+            f_keep.to_str().unwrap(),
+            "--type",
+            "file",
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-ux")],
+    );
+    assert_eq!(reg_keep.code, Some(0), "{}", reg_keep.stderr);
+    let keep_id = reg_keep.json()["object"]["id"].as_str().unwrap().to_owned();
+    let upd_keep = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &["object", "update", &keep_id, "--status", "keep"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-ux")],
+    );
+    assert_eq!(upd_keep.code, Some(0), "{}", upd_keep.stderr);
+
+    // 8. Quarantined: file cleaned into quarantine.
+    let f_q = dir.join("quarantine-file.txt");
+    std::fs::write(&f_q, "bye\n").unwrap();
+    let reg_q = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &[
+            "object",
+            "register",
+            f_q.to_str().unwrap(),
+            "--type",
+            "file",
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-ux")],
+    );
+    assert_eq!(reg_q.code, Some(0), "{}", reg_q.stderr);
+    let q_id = reg_q.json()["object"]["id"].as_str().unwrap().to_owned();
+    let cln_q = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &["object", "clean", &q_id, "--yes"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-ux")],
+    );
+    assert_eq!(cln_q.code, Some(0), "{}", cln_q.stderr);
+
+    // Verify table output for `brot status --all`.
+    let st_tbl = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &["status", "--all"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-ux")],
+    );
+    assert_eq!(st_tbl.code, Some(0), "{}", st_tbl.stderr);
+    let out = &st_tbl.stdout;
+    assert!(
+        out.contains("Scope: all (--all)"),
+        "expected fixed Scope header:\n{out}"
+    );
+    assert!(
+        !out.contains("Scope: all all"),
+        "duplicate 'all' must not appear in Scope header:\n{out}"
+    );
+    for heading in [
+        "Ready to sweep (1):",
+        "Not finished (1):",
+        "Data at risk (1):",
+        "Needs review (2):",
+        "Blocked (2):",
+        "Other sessions (1):",
+        "Pinned (1):",
+        "Quarantined (1): held for purge — run 'brot quarantine list'",
+    ] {
+        assert!(out.contains(heading), "missing '{heading}' in:\n{out}");
+    }
+    // Check that the compact row for `wt_br_id` does not duplicate `blocked by obj_N`.
+    let br_row = out
+        .lines()
+        .find(|l| l.contains(&wt_br_id))
+        .unwrap_or_else(|| panic!("missing row for {wt_br_id} in:\n{out}"));
+    let needle = format!("blocked by {wt_id}");
+    assert_eq!(
+        br_row.matches(&needle).count(),
+        1,
+        "compact row should not duplicate '{needle}': {br_row}"
+    );
+
+    // Verify JSON summary and legacy branch classification.
+    let st_json = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &["status", "--all", "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-ux")],
+    );
+    assert_eq!(st_json.code, Some(0), "{}", st_json.stderr);
+    let doc = st_json.json();
+    assert!(
+        doc.get("budget_exceeded").is_none(),
+        "budget_exceeded should be omitted when false: {doc}"
+    );
+    assert_eq!(doc["summary"]["ready"], 1, "{doc}");
+    assert_eq!(doc["summary"]["not_finished"], 1, "{doc}");
+    assert_eq!(doc["summary"]["data_at_risk"], 1, "{doc}");
+    assert_eq!(doc["summary"]["needs_review"], 2, "{doc}");
+    assert_eq!(doc["summary"]["blocked"], 2, "{doc}");
+    assert_eq!(doc["summary"]["other_sessions"], 1, "{doc}");
+    assert_eq!(doc["summary"]["pinned"], 1, "{doc}");
+    assert_eq!(doc["summary"]["quarantined"], 1, "{doc}");
+
+    let legacy_item = doc["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == legacy_id)
+        .expect("legacy merged branch present");
+    assert_eq!(legacy_item["bucket"], "needs-review", "{legacy_item}");
+    assert_eq!(
+        legacy_item["deciding_check"]["code"], "K104",
+        "{legacy_item}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_hook_dir);
 }

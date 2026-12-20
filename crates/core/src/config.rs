@@ -590,6 +590,11 @@ pub const DEFAULT_IGNORED_ALLOWLIST: &[&str] = &[
     "node_modules/",
     ".venv/",
     "__pycache__/",
+    ".pytest_cache/",
+    ".hypothesis/",
+    ".mypy_cache/",
+    ".ruff_cache/",
+    ".import_linter_cache/",
     ".build/",
     ".DS_Store",
 ];
@@ -691,17 +696,48 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+/// Hard-forbidden database filename suffixes matched strictly at the end of a
+/// basename so hashed JS/TS chunks like `startVitestModuleRunner.DB-7oCpn.js`
+/// are never misclassified as databases while real SQLite/DB files and their
+/// WAL/SHM/journal/backup sidecars always stay blocked.
+const FORBIDDEN_DB_SUFFIXES: &[&str] = &[
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".db-journal",
+    ".db-bak",
+    ".db.bak",
+    ".sqlite",
+    ".sqlite2",
+    ".sqlite3",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".sqlite-journal",
+    ".sqlite-bak",
+    ".sqlite.bak",
+    ".sqlite2-wal",
+    ".sqlite2-shm",
+    ".sqlite2-journal",
+    ".sqlite2-bak",
+    ".sqlite2.bak",
+    ".sqlite3-wal",
+    ".sqlite3-shm",
+    ".sqlite3-journal",
+    ".sqlite3-bak",
+    ".sqlite3.bak",
+];
+
 /// Whether a single filename (basename) matches a hard-forbidden stateful file
 /// pattern that `B1` must never allow-list or silently delete (`.env*`,
-/// `*.sqlite*`, `*.db`, `*.db-*`, `*.pem`).
+/// `*.sqlite*`, `*.db`, `*.db-{wal,shm,journal,bak}`, `*.pem`).
 #[must_use]
 pub fn is_forbidden_stateful_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.starts_with(".env")
-        || lower.contains(".sqlite")
-        || lower.ends_with(".db")
-        || lower.contains(".db-")
         || lower.ends_with(".pem")
+        || FORBIDDEN_DB_SUFFIXES
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
 }
 
 /// Whether an ignored-allowlist pattern is invalid or attempts to allow-list a
@@ -5017,7 +5053,11 @@ mod tests {
             ".env.local",
             "data.sqlite",
             "app.sqlite3",
+            "app.sqlite3-wal",
             "cache.db",
+            "cache.db-wal",
+            "cache.db-shm",
+            "cache.db-journal",
             "tls.pem",
             "*",
             "**",
@@ -5030,6 +5070,46 @@ mod tests {
             }))])
             .unwrap_err();
             assert_eq!(err.code, ErrorCode::ConfigInvalid, "should reject {bad:?}");
+        }
+
+        // Hashed JS/TS bundle names containing `.DB-` or `.sqlite.` mid-filename
+        // must NOT be misclassified as database files.
+        for non_db in [
+            "startVitestModuleRunner.DB-7oCpn.js",
+            "chunk.db-7oCpn.mjs",
+            "adapter.sqlite.js",
+            "driver.sqlite-client.d.ts",
+            "better-sqlite3",
+        ] {
+            assert!(
+                !is_forbidden_stateful_name(non_db),
+                "expected {non_db:?} NOT to match stateful DB suffixes"
+            );
+        }
+        for real_db in [
+            "app.db",
+            "APP.DB",
+            "app.db-wal",
+            "app.db-shm",
+            "app.db-journal",
+            "cache.db-bak",
+            "cache.db.bak",
+            "dev.sqlite",
+            "dev.sqlite2",
+            "dev.sqlite3",
+            "dev.sqlite-wal",
+            "dev.sqlite-shm",
+            "dev.sqlite-journal",
+            "dev.sqlite3-wal",
+            "data.sqlite.bak",
+            ".env",
+            ".envrc",
+            "cert.pem",
+        ] {
+            assert!(
+                is_forbidden_stateful_name(real_db),
+                "expected {real_db:?} to match stateful patterns"
+            );
         }
     }
 }

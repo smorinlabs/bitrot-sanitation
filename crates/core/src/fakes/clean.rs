@@ -12,8 +12,8 @@ use crate::clean::{Checkpoint, PhaseMarker, TypeCheck};
 use crate::error::{BrotError, ErrorCode};
 use crate::ports::{
     BranchPrInfo, BranchProtection, CheckpointPort, ForgeEffects, ForgeFailure, LockGuard,
-    LockMode, LockName, LockPort, PrInfo, PrState, SignalDeferral, SignalPort, TokenPort,
-    TrashPort,
+    LockMode, LockName, LockPort, PrInfo, PrState, RepoPrBatch, SignalDeferral, SignalPort,
+    TokenPort, TrashPort,
 };
 use crate::types::ExecHost;
 
@@ -317,6 +317,7 @@ pub struct FakeForgeEffects {
     states: Mutex<BTreeMap<String, PrState>>,
     head_refs: Mutex<BTreeMap<String, String>>,
     branch_prs: Mutex<BTreeMap<(String, String), Vec<BranchPrInfo>>>,
+    repo_batches: Mutex<BTreeMap<String, RepoPrBatch>>,
     base_prs: Mutex<BTreeMap<(String, String), Vec<BranchPrInfo>>>,
     protections: Mutex<BTreeMap<(String, String), Result<BranchProtection, ForgeFailure>>>,
     failure: Mutex<Option<ForgeFailure>>,
@@ -378,6 +379,15 @@ impl FakeForgeEffects {
             .entry((repo_slug.to_owned(), branch.to_owned()))
             .or_default()
             .push(pr);
+        self
+    }
+
+    /// Record a repository-wide PR batch returned by [`ForgeEffects::repo_prs`].
+    pub fn repo_prs_batch(&self, repo_slug: &str, batch: RepoPrBatch) -> &Self {
+        self.repo_batches
+            .lock()
+            .expect("fake forge effects")
+            .insert(repo_slug.to_owned(), batch);
         self
     }
 
@@ -491,6 +501,16 @@ impl ForgeEffects for FakeForgeEffects {
             Some(res) => res,
             None => Ok(BranchProtection::default()),
         }
+    }
+
+    fn repo_prs(&self, repo_slug: &str) -> Option<Result<RepoPrBatch, ForgeFailure>> {
+        let batch = self
+            .repo_batches
+            .lock()
+            .expect("fake forge effects")
+            .get(repo_slug)
+            .cloned()?;
+        Some(self.enter("list-repo-prs", repo_slug).map(|()| batch))
     }
 
     fn pr_close(&self, url: &str) -> Result<(), ForgeFailure> {
