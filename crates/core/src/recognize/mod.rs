@@ -170,6 +170,15 @@ pub struct Candidate {
     pub rule: Rule,
     /// Present when `rule == Rule::Custom`.
     pub custom: Option<CustomRuleRef>,
+    /// True iff an overall exit status of `0` from the enclosing shell command
+    /// (or a confirmed non-error structured tool call) proves that this exact
+    /// subcommand ran and exited `0`, rather than having a non-zero exit
+    /// potentially masked by compound shell syntax (`;`, newline lists, `||`,
+    /// `|`/`|&`, `&`, nested `sh -c`, or an earlier exit-hijacking command
+    /// such as `trap`, `exec`, `source`, `.`, `eval`, `builtin`, `alias`, or
+    /// unstripped `command`). Used by the hook service to gate
+    /// `creation_proving` (P36-T06).
+    pub exit_proved: bool,
 }
 
 impl Candidate {
@@ -305,10 +314,13 @@ fn recognize_counted_with(
         pr_blocked: false,
         pr_at: None,
         pr_rule: Rule::GhPrCreate,
+        pr_exit_proved: false,
         stopped: false,
         steps: 0,
         last: false,
         last_for_stdout: false,
+        exit_proved: false,
+        exit_untrusted: false,
         config,
         stdout: call.stdout,
         depth,
@@ -340,6 +352,7 @@ fn recognize_counted_with(
                     raw: RawLocator::with_cwd(url, cwd),
                     rule: st.pr_rule,
                     custom: None,
+                    exit_proved: st.pr_exit_proved,
                 },
             );
         }
@@ -589,6 +602,8 @@ struct State<'a> {
     pr_at: Option<(usize, Option<PathBuf>)>,
     /// Which PR-creation rule produced `pr_at` (`GhPrCreate` or `GhApiPrCreate`).
     pr_rule: Rule,
+    /// Whether the PR-creation command itself was exit-proved.
+    pr_exit_proved: bool,
     /// A compound command started: nothing more registers.
     stopped: bool,
     /// Path components visited by the directory tracking.
@@ -598,6 +613,13 @@ struct State<'a> {
     /// The command's stdout reaches the line's final stdout (either `last` or
     /// piped solely through read-only output filters when `P103` is on).
     last_for_stdout: bool,
+    /// Overall exit 0 from this script proves the current simple command ran
+    /// and exited 0 (P36-T06).
+    exit_proved: bool,
+    /// An earlier command on this line (`trap`, `exec`, `source`, `.`, `eval`,
+    /// `builtin`, `alias`, or unstripped `command`) could hijack exit status,
+    /// terminate the shell early with 0, or alias `git`.
+    exit_untrusted: bool,
     config: &'a RecognizeConfig,
     stdout: Option<&'a str>,
     depth: usize,
@@ -641,6 +663,15 @@ impl State<'_> {
             for (k, (cmd, op)) in list.iter().enumerate().take(end + 1).skip(start) {
                 // Last on the line: nothing after it, and not backgrounded.
                 self.last = last_list && k + 1 == list.len() && matches!(op, None | Some(Op::Seq));
+                // P36-T06 fail-closed exit proof: overall exit 0 proves this
+                // simple command ran and exited 0 iff it is in the final list
+                // (no later `;`/newline command can mask a non-zero exit), the
+                // list contains no `||` or `&`, this command is not inside a
+                // `|`/`|&` pipeline, and no earlier command could hijack exit
+                // status (`trap`, `exec`, `source`, `.`, `eval`, `builtin`,
+                // `alias`, or unstripped `command`).
+                self.exit_proved =
+                    last_list && !quiet && !has_bg && !pipeline && !self.exit_untrusted;
                 // For PR stdout capture (`P103`), also allow read-only filter
                 // pipes (`gh pr create ... | tail -n 1`, `| grep -m1 https`, `| jq -r .html_url`).
                 let filter_pipe_tail = self.config.parse.pr_trailing_hint
@@ -765,6 +796,7 @@ impl State<'_> {
                         raw: RawLocator::with_cwd(target, cwd.map(Path::to_path_buf)),
                         rule: Rule::ShellFileCreate,
                         custom: None,
+                        exit_proved: self.exit_proved,
                     });
                 }
             }
@@ -802,8 +834,9 @@ impl State<'_> {
                                     idx += 1;
                                     break;
                                 }
-                                "-v" | "-V" => return Effect::Neutral,
-                                _ if a.starts_with('-') => idx += 1,
+                                // `-v`, `-V`, clustered `-pv`/`-pV`, and any
+                                // unknown flag do not execute the operand.
+                                _ if a.starts_with('-') => return Effect::Neutral,
                                 _ => break,
                             }
                         }
@@ -851,7 +884,9 @@ impl State<'_> {
                                     };
                                     idx += 1;
                                 }
-                                "-S" | "--split-string" => return Effect::Neutral,
+                                "-S" | "--split-string" | "--help" | "--version" => {
+                                    return Effect::Neutral;
+                                }
                                 _ if a.starts_with('-') => idx += 1,
                                 _ => break,
                             }
@@ -864,6 +899,7 @@ impl State<'_> {
                         {
                             match a.as_str() {
                                 "-n" | "--adjustment" => idx += 2,
+                                "--help" | "--version" => return Effect::Neutral,
                                 "--" => {
                                     idx += 1;
                                     break;
@@ -891,6 +927,9 @@ impl State<'_> {
                                 return Effect::Neutral;
                             };
                             match a.as_str() {
+                                "-V" | "--version" | "--help" | "-l" | "--list" | "-v"
+                                | "--validate" | "-k" | "--reset-timestamp" | "-K"
+                                | "--remove-timestamp" => return Effect::Neutral,
                                 "-u" | "-g" | "-p" | "-C" | "-h" | "-r" | "-t" | "-D" | "-U" => {
                                     idx += 2;
                                 }
@@ -909,6 +948,7 @@ impl State<'_> {
                             cmd.words.get(idx).and_then(|x| self.resolve(x, &cmd_vars))
                         {
                             match a.as_str() {
+                                "--help" | "--version" => return Effect::Neutral,
                                 "-k" | "--kill-after" | "-s" | "--signal" => idx += 2,
                                 "--" => {
                                     idx += 1;
@@ -1037,6 +1077,7 @@ impl State<'_> {
                                 name: r.name.clone(),
                                 config_key: r.config_key.clone(),
                             }),
+                            exit_proved: self.exit_proved,
                         });
                     }
                 }
@@ -1083,9 +1124,14 @@ impl State<'_> {
                         home: self.home,
                         git_env: self.git_env || assigned_git_env,
                     };
-                    let (sub, steps) =
+                    let (mut sub, steps) =
                         recognize_counted_with(&sub_call, self.config, self.depth + 1);
                     self.steps += steps;
+                    if !self.exit_proved {
+                        for c in &mut sub.candidates {
+                            c.exit_proved = false;
+                        }
+                    }
                     out.candidates.extend(sub.candidates);
                     out.cloud.extend(sub.cloud);
                     out.custom_hints.extend(sub.custom_hints);
@@ -1100,12 +1146,15 @@ impl State<'_> {
                         == CaptureRuleAction::On;
                     let clone_on = self.config.effective_rule(Rule::GitClone.as_str())
                         == CaptureRuleAction::On;
-                    out.candidates.extend(git::recognize(
-                        &argv[1..],
-                        eff_cwd,
-                        push_remote,
-                        clone_on,
-                    ));
+                    let exit_proved = self.exit_proved;
+                    out.candidates.extend(
+                        git::recognize(&argv[1..], eff_cwd, push_remote, clone_on)
+                            .into_iter()
+                            .map(|mut c| {
+                                c.exit_proved = exit_proved;
+                                c
+                            }),
+                    );
                 }
                 Effect::Neutral
             }
@@ -1125,20 +1174,29 @@ impl State<'_> {
                                 .any(|a| matches!(a.as_str(), "-w" | "--web" | "--dry-run"));
                         self.pr_at = Some((out.candidates.len(), eff_cwd.map(Path::to_path_buf)));
                         self.pr_rule = Rule::GhPrCreate;
+                        self.pr_exit_proved = self.exit_proved;
                     }
                     (Some("api"), _) if is_gh_api_pr_create(&argv[2..]) => {
                         self.pr_creates += 1;
                         self.pr_blocked |= quiet || !self.last_for_stdout || cmd.stdout_redirected;
                         self.pr_at = Some((out.candidates.len(), eff_cwd.map(Path::to_path_buf)));
                         self.pr_rule = Rule::GhApiPrCreate;
+                        self.pr_exit_proved = self.exit_proved;
                     }
                     (Some("repo"), Some("clone"))
                         if !quiet
                             && self.config.effective_rule(Rule::GitClone.as_str())
                                 == CaptureRuleAction::On =>
                     {
-                        out.candidates
-                            .extend(git::gh_repo_clone(&argv[3..], eff_cwd));
+                        let exit_proved = self.exit_proved;
+                        out.candidates.extend(
+                            git::gh_repo_clone(&argv[3..], eff_cwd)
+                                .into_iter()
+                                .map(|mut c| {
+                                    c.exit_proved = exit_proved;
+                                    c
+                                }),
+                        );
                     }
                     _ => {}
                 }
@@ -1171,6 +1229,7 @@ impl State<'_> {
                             ),
                             rule: Rule::ShellFileCreate,
                             custom: None,
+                            exit_proved: self.exit_proved,
                         });
                     }
                 }
@@ -1237,6 +1296,7 @@ impl State<'_> {
                             raw: RawLocator::with_cwd(a.to_owned(), eff_cwd.map(Path::to_path_buf)),
                             rule: Rule::ShellFileCreate,
                             custom: None,
+                            exit_proved: self.exit_proved,
                         });
                     }
                 }
@@ -1268,6 +1328,16 @@ impl State<'_> {
                     self.stopped = true;
                 }
                 Effect::Neutral
+            }
+            "trap" | "exec" | "source" | "." | "eval" | "builtin" | "alias" | "command" => {
+                // Any of these can install an EXIT/ERR trap, replace or exit
+                // the shell with 0 before later commands run, or alias `git`.
+                self.exit_untrusted = true;
+                if MOVES_CWD.contains(&name) {
+                    Effect::Unknown
+                } else {
+                    Effect::Neutral
+                }
             }
             n if MOVES_CWD.contains(&n) => Effect::Unknown,
             _ => Effect::Neutral,
@@ -1378,6 +1448,7 @@ pub fn recognize_file_write(path: &Path, cwd: Option<&Path>, change: Change) -> 
         raw: RawLocator::with_cwd(path.to_str()?, cwd.map(Path::to_path_buf)),
         rule: Rule::FileWrite,
         custom: None,
+        exit_proved: true,
     })
 }
 

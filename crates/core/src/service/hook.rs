@@ -611,6 +611,7 @@ impl HookHandler<'_> {
                             raw: RawLocator::with_cwd(p_str, cwd.clone()),
                             rule: Rule::HarnessWorktree,
                             custom: None,
+                            exit_proved: true,
                         });
                     }
                     if let Some(br) = branch.as_deref().filter(|b| !b.is_empty()) {
@@ -626,6 +627,7 @@ impl HookHandler<'_> {
                             raw,
                             rule: Rule::HarnessWorktree,
                             custom: None,
+                            exit_proved: true,
                         });
                     }
                     out
@@ -640,6 +642,7 @@ impl HookHandler<'_> {
                         raw: RawLocator::with_cwd(url.clone(), cwd.clone()),
                         rule: Rule::McpPrCreate,
                         custom: None,
+                        exit_proved: true,
                     }]
                 }
             }
@@ -678,12 +681,31 @@ impl HookHandler<'_> {
                         ))
                     })
                     .collect();
+                // P36-T06 fail-closed creation proof: for shell tool calls, the
+                // harness MUST confirm exit 0 (not pending/unknown as on Codex
+                // plain-string responses or Muse/DeepSeek background runs) AND
+                // the recognizer MUST confirm the subcommand's exit status could
+                // not be masked by compound shell syntax (`Candidate::exit_proved`).
+                let shell_exit_proved = match tool {
+                    ToolUse::Shell {
+                        failed,
+                        exit_known,
+                        pending,
+                        ..
+                    } => !failed && *exit_known && !pending,
+                    // Structured non-shell tools (`EnterWorktree`, etc.) only
+                    // emit candidates on a confirmed non-error response.
+                    _ => true,
+                };
                 // Gather creation_sha, repo_common_dir, and creation_proving outside
                 // the DB transaction. For `git worktree add -b`, the paired C102
                 // branch candidate proves ONLY the worktree at its matching canonical
                 // path created a new branch and shares its commit SHA without a
                 // second git spawn (strictly keyed by `(repo, canonical_wt_path)` so
-                // compound commands cannot taint a non-creation-proving `C101` worktree).
+                // compound commands cannot taint a non-creation-proving `C101` worktree,
+                // and gated on `shell_exit_proved && exit_proved` so a masked failing
+                // `git worktree add -b <existing> <wt>; true` neither taints the
+                // worktree nor borrows an unrelated branch's SHA).
                 let canon_path = |p: &Path| {
                     self.svc
                         .ports
@@ -694,7 +716,11 @@ impl HookHandler<'_> {
                 let c102_by_repo_wt: std::collections::BTreeSet<(String, std::path::PathBuf)> =
                     accepted
                         .iter()
-                        .filter(|a| a.candidate.rule == Rule::GitWorktreeAddBranch)
+                        .filter(|a| {
+                            a.candidate.rule == Rule::GitWorktreeAddBranch
+                                && shell_exit_proved
+                                && a.candidate.exit_proved
+                        })
                         .filter_map(|a| {
                             let repo = a.locator.fields.get("repo")?.clone();
                             let raw_wt = a.candidate.raw.repo.as_deref()?;
@@ -705,9 +731,9 @@ impl HookHandler<'_> {
                     (String, std::path::PathBuf),
                     String,
                 > = std::collections::BTreeMap::new();
-                // Pre-gather `creation_sha` for paired C102 branches so C101
-                // worktrees (which appear earlier in `accepted`) can borrow ONLY
-                // their exact paired C102 branch SHA without an extra spawn.
+                // Pre-gather `creation_sha` for paired exit-proved C102 branches
+                // so C101 worktrees (which appear earlier in `accepted`) can borrow
+                // ONLY their exact paired C102 branch SHA without an extra spawn.
                 let mut hints_by_idx: Vec<(Option<String>, Option<String>)> =
                     Vec::with_capacity(accepted.len());
                 for a in &accepted {
@@ -718,6 +744,8 @@ impl HookHandler<'_> {
                         false,
                     );
                     if a.candidate.rule == Rule::GitWorktreeAddBranch
+                        && shell_exit_proved
+                        && a.candidate.exit_proved
                         && let (Some(repo), Some(raw_wt), Some(sha)) = (
                             a.locator.fields.get("repo"),
                             a.candidate.raw.repo.as_deref(),
@@ -743,8 +771,8 @@ impl HookHandler<'_> {
                         Rule::GitWorktreeAddBranch
                         | Rule::GitBranch
                         | Rule::GitCheckoutB
-                        | Rule::GitSwitchC
-                        | Rule::HarnessWorktree => true,
+                        | Rule::GitSwitchC => shell_exit_proved && a.candidate.exit_proved,
+                        Rule::HarnessWorktree => true,
                         Rule::GitWorktreeAdd => {
                             wt_key.as_ref().is_some_and(|k| c102_by_repo_wt.contains(k))
                         }
@@ -1493,6 +1521,7 @@ mod tests {
                 raw: RawLocator::with_cwd(path, None),
                 rule: Rule::FileWrite,
                 custom: None,
+                exit_proved: true,
             },
             locator: Locator {
                 type_key: "file",
