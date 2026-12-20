@@ -1845,8 +1845,8 @@ brot skill install --dry-run        # preview thin stub + clean direct hook inst
 - [x] [P34-T01] Wave 1 plan, dual adversarial plan review (Claude + Codex), canonical PR/branch/worktree key unification, migration v14 schema + rekey/merge, exact-once `delivery_key`, narrow hook coalescing, CLI rendering `(×N, last seen <ts>)`, and doctor non-canonical PR reporting
 - [x] [P34-T02] Wave 2 dual-review hardening: `objects.lifetime` / `registrations.lifetime`, strict validation-evidence merge rules, blocker floor retirement + stale satisfied blocker reopening, three-state `GH_REPO`/`GH_HOST`, two-stage raw/canonical in-event dedup, reconcile `superseded` + cadence guard, 4,500-case PR matrix, `hook_evals` & `store/contract` regressions
 - [x] [P34-T03] Final dual-review (Claude + Codex) resolution & `origin/main` integration: preserve DeepSeek migration 13 and promote idempotency to migration 14 (`callId` on DeepSeek), tighten B02 validation predicate, MA01 unverified `CleanHook` coherence, MA02/MI01–MI04 full pre-validation & oldest-first `object_links` parity, MA03/MJ1/m4 direct-clean refusal & full recovery path, MA04/MJ2/m1/n6 standalone `GH_HOST` & unreachable-command shell fixes, MA05 legacy `lifetime = 1` boundary, MA06 hook-close revision CAS, MA07 pre-normalization invocation fingerprint, MI05 `BackoffOp` revision CAS & deferred-local classification, MI06 IPv6/MCP/hostname normalization, `proptest!`, full 3-way parity, and docs (`requirements.md`, `design.md`, `hook-contract.md`, `PROJECTS.md`)
-- [ ] [P34-T04] Follow-up (deferred from PR #82 review): per-candidate partial delivery receipts / deferred work tracking when one candidate in a multi-candidate hook event is temporarily skipped by an active claim (`BROT508`), allowing deferred retry after claim release without replaying already-committed candidates
-- [ ] [P34-T05] Follow-up (deferred from PR #82 review): deferred re-verification queue for verified local-branch hook closes refused by the pre-probe `(id, revision)` CAS guard when the tracked row mutates concurrently during gather-time probing
+- [>] [P34-T04] Follow-up (deferred from PR #82 review → moved to `P37`): per-candidate partial delivery receipts / deferred work tracking when one candidate in a multi-candidate hook event is temporarily skipped by an active claim (`BROT508`), allowing deferred retry after claim release without replaying already-committed candidates
+- [>] [P34-T05] Follow-up (deferred from PR #82 review → moved to `P37`): deferred re-verification queue for verified local-branch hook closes refused by the pre-probe `(id, revision)` CAS guard when the tracked row mutates concurrently during gather-time probing
 
 ### Automated Verification
 - `cargo fmt --all --check`, `just all`, `just check-no-sqlite`, and `just test-slow` pass across the full workspace
@@ -1906,4 +1906,16 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
 
 ### Automated Verification
 - `make check`, `just all`, `just check-no-sqlite`, `just msrv`, and targeted `just test-slow` pass
+
+---
+
+## [?] Project P37: Hook partial-delivery receipts and CAS-close deferred re-verification (version not assigned)
+**Goal/Requirement**: Preserve retryability for partially applied or revision-raced hook deliveries without double-applying already-committed work or reusing stale probe authority.
+- **Origin:** Deferred from P34 (PR #82, `P34-T04` and `P34-T05`).
+- **Scope candidates:**
+  - Track per-candidate partial delivery state (or a deferred work queue) when one candidate in a multi-candidate hook event is temporarily skipped by an active clean claim (`BROT508`), allowing retry after claim release without replaying sibling candidates that already committed (`P34-T04`).
+  - Add a deferred re-verification queue for verified local-branch hook closes refused by the pre-probe `(id, revision)` CAS guard when the tracked row mutates concurrently during gather-time probing (`P34-T05`).
+- **Open questions:**
+  - Should deferred work live in a bounded SQLite queue drained by `reconcile` / subsequent hooks, or per-candidate sub-receipts on `hook_events`?
+  - What TTL or retry cap prevents stale deferred entries from resurrecting work after an operator has already intervened?
 
