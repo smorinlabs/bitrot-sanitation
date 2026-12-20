@@ -140,7 +140,7 @@ fn doctor_fix_words_creation() {
         .clone();
     let out = String::from_utf8(out).unwrap();
     assert!(
-        out.starts_with("created the database (schema v15)\n"),
+        out.starts_with("created the database (schema v16)\n"),
         "{out}"
     );
     assert!(!out.contains("schema migrated"), "{out}");
@@ -160,7 +160,71 @@ fn doctor_fix_words_creation() {
     Connection::open(&e.db)
         .unwrap()
         .execute_batch(
-            "DROP INDEX objects_repo_common_dir; \
+            "PRAGMA foreign_keys = OFF; \
+             DROP INDEX sessions_instance_cwd; \
+             CREATE TABLE sessions_v15 (\
+               id INTEGER PRIMARY KEY, \
+               harness TEXT NOT NULL CHECK (harness IN ('claude-code','codex','opencode','muse','antigravity','borg1','pi','deepseek-harness','other')), \
+               harness_session_id TEXT NOT NULL, \
+               start_cwd TEXT, \
+               start_source TEXT CHECK (start_source IN ('startup','resume','clear','compact','fork','subagent','unknown')), \
+               transcript_path TEXT, \
+               harness_pid INTEGER, \
+               harness_pid_started TEXT, \
+               liveness TEXT NOT NULL DEFAULT 'active' CHECK (liveness IN ('active','ended','presumed-dead')), \
+               liveness_checked_at TEXT, \
+               end_reason TEXT, \
+               started_at TEXT NOT NULL, \
+               ended_at TEXT, \
+               last_event_at TEXT, \
+               last_fyi_at TEXT, \
+               UNIQUE (harness, harness_session_id)\
+             ) STRICT; \
+             INSERT INTO sessions_v15 SELECT id, harness, harness_session_id, start_cwd, start_source, transcript_path, harness_pid, harness_pid_started, liveness, liveness_checked_at, end_reason, started_at, ended_at, last_event_at, last_fyi_at FROM sessions; \
+             DROP TABLE sessions; \
+             ALTER TABLE sessions_v15 RENAME TO sessions; \
+             ALTER TABLE backup_refs DROP COLUMN restore_started_at; \
+             DROP INDEX objects_live_locator; \
+             DROP INDEX objects_locator_history; \
+             DROP INDEX objects_unverified_absent; \
+             DROP INDEX objects_live_status; \
+             CREATE TABLE objects_v15 (\
+               id INTEGER PRIMARY KEY, \
+               type TEXT NOT NULL, \
+               subtype TEXT, \
+               locator_key TEXT NOT NULL, \
+               locator_json TEXT NOT NULL, \
+               status TEXT NOT NULL CHECK (status IN ('active','blocked','ready','cleaning','quarantined','cleaned','gone','keep')), \
+               orphaned INTEGER NOT NULL DEFAULT 0 CHECK (orphaned IN (0,1)), \
+               needs_validation INTEGER NOT NULL DEFAULT 0 CHECK (needs_validation IN (0,1)), \
+               status_checked_at TEXT NOT NULL, \
+               status_reason TEXT NOT NULL, \
+               delete_command TEXT, \
+               check_command TEXT, \
+               check_timeout_ms INTEGER, \
+               created_at TEXT NOT NULL, \
+               updated_at TEXT NOT NULL, \
+               close_verified TEXT CHECK (close_verified IN ('verified','unverified')), \
+               close_rule TEXT, \
+               close_prior_status TEXT CHECK (close_prior_status IN ('active','blocked','ready','cleaning','quarantined','cleaned','gone','keep')), \
+               close_bypass INTEGER NOT NULL DEFAULT 0 CHECK (close_bypass IN (0,1)), \
+               revision INTEGER NOT NULL DEFAULT 0 CHECK (typeof(revision) = 'integer' AND revision >= 0), \
+               lifetime INTEGER NOT NULL DEFAULT 0 CHECK (typeof(lifetime) = 'integer' AND lifetime >= 0), \
+               validation_reason TEXT CHECK (validation_reason IN ('hook-capture','unattributed','imported','recovered','revived')), \
+               creation_sha TEXT, \
+               repo_common_dir TEXT, \
+               creation_proving INTEGER NOT NULL DEFAULT 0 CHECK (creation_proving IN (0,1)), \
+               UNIQUE (type, locator_key)\
+             ) STRICT; \
+             INSERT INTO objects_v15 SELECT id, type, subtype, locator_key, locator_json, status, orphaned, needs_validation, status_checked_at, status_reason, delete_command, check_command, check_timeout_ms, created_at, updated_at, close_verified, close_rule, close_prior_status, close_bypass, revision, lifetime, validation_reason, creation_sha, repo_common_dir, creation_proving FROM objects; \
+             DROP TABLE objects; \
+             ALTER TABLE objects_v15 RENAME TO objects; \
+             CREATE INDEX objects_status ON objects(status); \
+             CREATE INDEX objects_close_unverified ON objects(status, close_verified, updated_at); \
+             CREATE INDEX objects_close_bypass ON objects(close_bypass, updated_at); \
+             CREATE INDEX objects_repo_common_dir ON objects(repo_common_dir); \
+             PRAGMA foreign_keys = ON; \
+             DROP INDEX objects_repo_common_dir; \
              ALTER TABLE objects DROP COLUMN validation_reason; \
              ALTER TABLE objects DROP COLUMN creation_sha; \
              ALTER TABLE objects DROP COLUMN repo_common_dir; \
@@ -190,7 +254,7 @@ fn doctor_fix_words_creation() {
         .stdout
         .clone();
     let out = String::from_utf8(out).unwrap();
-    assert!(out.starts_with("schema migrated (v8 → v15)\n"), "{out}");
+    assert!(out.starts_with("schema migrated (v8 → v16)\n"), "{out}");
     assert!(!out.contains("created the database"), "{out}");
 
     // An existing empty schema-v0 file: still a migration.
@@ -204,7 +268,7 @@ fn doctor_fix_words_creation() {
         .stdout
         .clone();
     let out = String::from_utf8(out).unwrap();
-    assert!(out.starts_with("schema migrated (v0 → v15)\n"), "{out}");
+    assert!(out.starts_with("schema migrated (v0 → v16)\n"), "{out}");
     assert!(!out.contains("created the database"), "{out}");
 }
 
@@ -226,6 +290,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
         .unwrap()
         .execute_batch(
             "PRAGMA foreign_keys = OFF; \
+             DROP INDEX sessions_instance_cwd; \
              CREATE TABLE sessions_v5 (\
                id INTEGER PRIMARY KEY, \
                harness TEXT NOT NULL CHECK (harness IN ('claude-code','codex','opencode','muse','other')), \
@@ -244,9 +309,48 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
                last_fyi_at TEXT, \
                UNIQUE (harness, harness_session_id)\
              ) STRICT; \
-             INSERT INTO sessions_v5 SELECT * FROM sessions; \
+             INSERT INTO sessions_v5 SELECT id, harness, harness_session_id, start_cwd, start_source, transcript_path, harness_pid, harness_pid_started, liveness, liveness_checked_at, end_reason, started_at, ended_at, last_event_at, last_fyi_at FROM sessions; \
              DROP TABLE sessions; \
              ALTER TABLE sessions_v5 RENAME TO sessions; \
+             DROP INDEX objects_live_locator; \
+             DROP INDEX objects_locator_history; \
+             DROP INDEX objects_unverified_absent; \
+             DROP INDEX objects_live_status; \
+             CREATE TABLE objects_v15 (\
+               id INTEGER PRIMARY KEY, \
+               type TEXT NOT NULL, \
+               subtype TEXT, \
+               locator_key TEXT NOT NULL, \
+               locator_json TEXT NOT NULL, \
+               status TEXT NOT NULL CHECK (status IN ('active','blocked','ready','cleaning','quarantined','cleaned','gone','keep')), \
+               orphaned INTEGER NOT NULL DEFAULT 0 CHECK (orphaned IN (0,1)), \
+               needs_validation INTEGER NOT NULL DEFAULT 0 CHECK (needs_validation IN (0,1)), \
+               status_checked_at TEXT NOT NULL, \
+               status_reason TEXT NOT NULL, \
+               delete_command TEXT, \
+               check_command TEXT, \
+               check_timeout_ms INTEGER, \
+               created_at TEXT NOT NULL, \
+               updated_at TEXT NOT NULL, \
+               close_verified TEXT CHECK (close_verified IN ('verified','unverified')), \
+               close_rule TEXT, \
+               close_prior_status TEXT CHECK (close_prior_status IN ('active','blocked','ready','cleaning','quarantined','cleaned','gone','keep')), \
+               close_bypass INTEGER NOT NULL DEFAULT 0 CHECK (close_bypass IN (0,1)), \
+               revision INTEGER NOT NULL DEFAULT 0 CHECK (typeof(revision) = 'integer' AND revision >= 0), \
+               lifetime INTEGER NOT NULL DEFAULT 0 CHECK (typeof(lifetime) = 'integer' AND lifetime >= 0), \
+               validation_reason TEXT CHECK (validation_reason IN ('hook-capture','unattributed','imported','recovered','revived')), \
+               creation_sha TEXT, \
+               repo_common_dir TEXT, \
+               creation_proving INTEGER NOT NULL DEFAULT 0 CHECK (creation_proving IN (0,1)), \
+               UNIQUE (type, locator_key)\
+             ) STRICT; \
+             INSERT INTO objects_v15 SELECT id, type, subtype, locator_key, locator_json, status, orphaned, needs_validation, status_checked_at, status_reason, delete_command, check_command, check_timeout_ms, created_at, updated_at, close_verified, close_rule, close_prior_status, close_bypass, revision, lifetime, validation_reason, creation_sha, repo_common_dir, creation_proving FROM objects; \
+             DROP TABLE objects; \
+             ALTER TABLE objects_v15 RENAME TO objects; \
+             CREATE INDEX objects_status ON objects(status); \
+             CREATE INDEX objects_close_unverified ON objects(status, close_verified, updated_at); \
+             CREATE INDEX objects_close_bypass ON objects(close_bypass, updated_at); \
+             CREATE INDEX objects_repo_common_dir ON objects(repo_common_dir); \
              PRAGMA foreign_keys = ON; \
              DROP INDEX objects_repo_common_dir; \
              ALTER TABLE objects DROP COLUMN validation_reason; \
@@ -287,7 +391,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     let (schema, bytes) = (schema_sql(&e.db), std::fs::read(&e.db).unwrap());
 
     e.run(&["doctor"]).success().stdout(
-        "schema behind (v1 → v15); objects were not checked; run 'brot doctor --fix' to migrate\n",
+        "schema behind (v1 → v16); objects were not checked; run 'brot doctor --fix' to migrate\n",
     );
     let out = e
         .run(&["doctor", "-o", "json"])
@@ -313,8 +417,8 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
 
     e.run(&["doctor", "--fix"])
         .success()
-        .stdout(contains("schema migrated (v1 → v15)\n").and(contains("no objects in scope")));
-    assert_eq!(user_version(&e.db), 15);
+        .stdout(contains("schema migrated (v1 → v16)\n").and(contains("no objects in scope")));
+    assert_eq!(user_version(&e.db), 16);
     let backups = support::files_in(&data.join("backups"));
     assert_eq!(backups.len(), 1, "{backups:?}");
     assert!(

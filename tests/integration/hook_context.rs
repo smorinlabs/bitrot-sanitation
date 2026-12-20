@@ -221,7 +221,7 @@ impl World {
     /// `SessionStart(source="compact")` (delivers `PostCompactContext`).
     fn compact(&self, id: &str) -> Option<String> {
         let before_fyi = read(&self.store, |r| {
-            r.session_by_harness(Harness::ClaudeCode, id)
+            r.session_by_harness(&Harness::ClaudeCode.slug(), id)
         })
         .unwrap()
         .and_then(|s| s.last_fyi_at);
@@ -253,7 +253,7 @@ impl World {
     }
 
     fn last_event(&self, harness: Harness, id: &str) -> Option<String> {
-        read(&self.store, |r| r.session_by_harness(harness, id))
+        read(&self.store, |r| r.session_by_harness(&harness.slug(), id))
             .unwrap()
             .unwrap()
             .last_event_at
@@ -264,7 +264,7 @@ impl World {
     }
 
     fn last_fyi_for(&self, harness: Harness, id: &str) -> Option<String> {
-        read(&self.store, |r| r.session_by_harness(harness, id))
+        read(&self.store, |r| r.session_by_harness(&harness.slug(), id))
             .unwrap()
             .unwrap()
             .last_fyi_at
@@ -437,14 +437,16 @@ fn a_continued_session_inherits_the_lineage_fyi_time() {
     assert!(w.start("A").unwrap().contains(&format!("{early} ")));
     w.fs.remove("/w/late");
     w.evaluate("A");
-    let a = read(&w.store, |r| r.session_by_harness(Harness::ClaudeCode, "A"))
-        .unwrap()
-        .unwrap()
-        .id;
+    let a = read(&w.store, |r| {
+        r.session_by_harness(&Harness::ClaudeCode.slug(), "A")
+    })
+    .unwrap()
+    .unwrap()
+    .id;
     // B exists and continues A before its first start, as after `/clear`.
     bitrot_sanitation_core::store::write(&w.store, |tx| {
         let b = tx.insert_session(
-            Harness::ClaudeCode,
+            &Harness::ClaudeCode.slug(),
             "B",
             bitrot_sanitation_core::model::StartSource::Clear,
             "2026-11-12T09:00:00.000Z",
@@ -616,10 +618,12 @@ fn the_refresh_follows_evaluate_triggers_and_needs_a_checked_blocker() {
     );
     w.path_blocker("A", o, "/w/gate");
     w.start("A");
-    let a = read(&w.store, |r| r.session_by_harness(Harness::ClaudeCode, "A"))
-        .unwrap()
-        .unwrap()
-        .id;
+    let a = read(&w.store, |r| {
+        r.session_by_harness(&Harness::ClaudeCode.slug(), "A")
+    })
+    .unwrap()
+    .unwrap()
+    .id;
     assert_eq!(w.refreshes(), [a]);
 
     let mut off = World::new();
@@ -999,13 +1003,15 @@ fn p21_ts01_post_compact_respects_scope_and_lineage() {
     );
 
     // Continued session C (`C continues A`) inherits A's tracked objects.
-    let a_id = read(&w.store, |r| r.session_by_harness(Harness::ClaudeCode, "A"))
-        .unwrap()
-        .unwrap()
-        .id;
+    let a_id = read(&w.store, |r| {
+        r.session_by_harness(&Harness::ClaudeCode.slug(), "A")
+    })
+    .unwrap()
+    .unwrap()
+    .id;
     bitrot_sanitation_core::store::write(&w.store, |tx| {
         let c = tx.insert_session(
-            Harness::ClaudeCode,
+            &Harness::ClaudeCode.slug(),
             "C",
             bitrot_sanitation_core::model::StartSource::Clear,
             "2026-11-12T09:00:00.000Z",

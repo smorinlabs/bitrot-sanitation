@@ -2133,7 +2133,7 @@ impl Services<'_> {
     ) -> Result<Option<SessionId>, BrotError> {
         Ok(match sref {
             SessionRef::Id(id) => r.session(*id)?.map(|s| s.id),
-            SessionRef::Harness(h, id) => r.session_by_harness(*h, id)?.map(|s| s.id),
+            SessionRef::Harness(h, id) => r.session_by_harness(&h.slug(), id)?.map(|s| s.id),
         })
     }
 
@@ -4155,19 +4155,38 @@ impl Services<'_> {
                 ));
             }
             let actor = self.actor(tx, &req.status.context.caller, &now)?;
-            tx.set_status(
-                item.id,
-                &StatusUpdate {
-                    status: Status::Gone,
-                    reason: "confirmed absent by sweep".to_owned(),
-                    // Preserve `needs_validation` on the row (Q1 invariant).
-                    needs_validation: cur.needs_validation,
-                    checked_at: now.clone(),
-                    now: now.clone(),
-                },
-            )?;
+            let confirmed_pending_close = cur.is_pending_unverified_close();
+            if confirmed_pending_close {
+                Self::confirm_pending_close_tx(tx, &cur, "confirmed absent by sweep", &now)?;
+            } else {
+                let next_planes = crate::model::ObjectPlanes {
+                    intent: crate::model::Intent::Ephemeral,
+                    observed_state: crate::model::ObservedState::Absent,
+                    observed_confidence: Some(crate::model::ObservedConfidence::Verified),
+                    observed_fingerprint: cur.planes.observed_fingerprint.clone(),
+                    observed_reason: Some("confirmed absent by sweep".to_owned()),
+                    observed_at: Some(now.clone()),
+                    ledger_state: crate::model::LedgerState::None,
+                };
+                tx.set_status(
+                    item.id,
+                    &StatusUpdate {
+                        status: Status::Gone,
+                        reason: "confirmed absent by sweep".to_owned(),
+                        // Preserve `needs_validation` on the row (Q1 invariant).
+                        needs_validation: cur.needs_validation,
+                        checked_at: now.clone(),
+                        now: now.clone(),
+                        planes: next_planes,
+                    },
+                )?;
+            }
             let mut detail = json!({
-                "outcome": "reconciled-absent",
+                "outcome": if confirmed_pending_close {
+                    "reconciled-pending-close"
+                } else {
+                    "reconciled-absent"
+                },
                 "via": "sweep",
             });
             if cur.needs_validation {
@@ -4175,14 +4194,21 @@ impl Services<'_> {
                     "proof_kind": "zero-deletion-reconcile",
                 });
             }
-            self.log(tx, actor, Action::Reconcile, Some(item.id), &detail, &now)?;
-            Ok(())
+            self.log(tx, &actor, Action::Reconcile, Some(item.id), &detail, &now)?;
+            Ok(confirmed_pending_close)
         });
         match write_res {
-            Ok(()) => {
+            Ok(confirmed_pending_close) => {
                 item.verdict = SweepVerdict::Reconciled;
                 item.restore_command = None;
-                item.outcome_note = Some("reconciled (confirmed absent -> gone)".to_owned());
+                item.outcome_note = Some(
+                    if confirmed_pending_close {
+                        "reconciled (confirmed pending close -> cleaned)"
+                    } else {
+                        "reconciled (confirmed absent -> gone)"
+                    }
+                    .to_owned(),
+                );
                 false
             }
             Err(e) if is_race_error(e.code) => {
@@ -4203,7 +4229,8 @@ impl Services<'_> {
     /// remote: acquires an exclusive object lock, re-verifies remote URL and
     /// `ls-remote` live (failing into `Raced` if the branch reappeared), prunes
     /// any stale local tracking ref best-effort, and marks the object `cleaned`
-    /// while preserving `needs_validation` on the row (Q1/Q2).
+    /// (preserving `needs_validation` on non-pending rows per Q1/Q2, or
+    /// confirming a pending unverified close via `confirm_pending_close_tx`).
     fn reconcile_absent_remote_branch(
         &self,
         req: &SweepRequest<'_>,
@@ -4297,19 +4324,45 @@ impl Services<'_> {
                 ));
             }
             let actor = self.actor(tx, &req.status.context.caller, &now)?;
-            tx.set_status(
-                item.id,
-                &StatusUpdate {
-                    status: Status::Cleaned,
-                    reason: "remote branch already absent; reconciled by sweep".to_owned(),
-                    // Preserve `needs_validation` on the row (Q1 invariant).
-                    needs_validation: cur.needs_validation,
-                    checked_at: now.clone(),
-                    now: now.clone(),
-                },
-            )?;
+            let confirmed_pending_close = cur.is_pending_unverified_close();
+            if confirmed_pending_close {
+                Self::confirm_pending_close_tx(
+                    tx,
+                    &cur,
+                    "remote branch already absent; reconciled by sweep",
+                    &now,
+                )?;
+            } else {
+                let next_planes = crate::model::ObjectPlanes {
+                    intent: crate::model::Intent::Ephemeral,
+                    observed_state: crate::model::ObservedState::Absent,
+                    observed_confidence: Some(crate::model::ObservedConfidence::Verified),
+                    observed_fingerprint: cur.planes.observed_fingerprint.clone(),
+                    observed_reason: Some(
+                        "remote branch already absent; reconciled by sweep".to_owned(),
+                    ),
+                    observed_at: Some(now.clone()),
+                    ledger_state: crate::model::LedgerState::Disposed,
+                };
+                tx.set_status(
+                    item.id,
+                    &StatusUpdate {
+                        status: Status::Cleaned,
+                        reason: "remote branch already absent; reconciled by sweep".to_owned(),
+                        // Preserve `needs_validation` on non-pending rows (Q1 invariant).
+                        needs_validation: cur.needs_validation,
+                        checked_at: now.clone(),
+                        now: now.clone(),
+                        planes: next_planes,
+                    },
+                )?;
+            }
             let mut detail = json!({
-                "outcome": "reconciled-remote-absent",
+                "outcome": if confirmed_pending_close {
+                    "reconciled-pending-close"
+                } else {
+                    "reconciled-remote-absent"
+                },
                 "via": "sweep",
             });
             if cur.needs_validation {
@@ -4317,7 +4370,7 @@ impl Services<'_> {
                     "proof_kind": "zero-deletion-reconcile",
                 });
             }
-            self.log(tx, actor, Action::Reconcile, Some(item.id), &detail, &now)?;
+            self.log(tx, &actor, Action::Reconcile, Some(item.id), &detail, &now)?;
             Ok(())
         });
         match write_res {
@@ -5521,5 +5574,161 @@ mod tests {
         assert!(err.message().contains("reporting time budget exceeded"));
         assert!(cache2.is_budget_exceeded());
         assert!(forge2.calls().is_empty());
+    }
+
+    #[test]
+    fn v16_sweep_reconcile_confirms_pending_unverified_close_to_cleaned() {
+        use crate::clean::CleanEnv;
+        use crate::context::{Caller, DetectionSource, ResolvedContext};
+        use crate::fakes::{
+            FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun,
+            FakeLiveness, FakeLocks, FakeSignals, FakeTrash, FixedClock, FixedTokens,
+        };
+        use crate::model::{
+            CloseMetadata, CloseVerification, Intent, LedgerState, NewObject, ObjectPlanes,
+            ObservedConfidence, ObservedState, Source,
+        };
+        use crate::ports::Ports;
+        use crate::service::HostFacts;
+        use crate::store::InMemoryStore;
+        use crate::types::builtin_registry;
+
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        fs.dir("/w");
+        let git = FakeGit::new();
+        let types = builtin_registry();
+        let clock = FixedClock::new("2026-12-20T00:00:00Z".parse().unwrap());
+        let host = HostFacts {
+            hostname: "h".to_owned(),
+            os_user: "u".to_owned(),
+            brot_version: "0.12.0".to_owned(),
+        };
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        let now = "2026-12-20T00:00:00Z";
+        let id = store::write(&store, |tx| {
+            let oid = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/w/pending-sweep".to_owned(),
+                locator_json: r#"{"path":"/w/pending-sweep"}"#.to_owned(),
+                status: Status::Active,
+                status_reason: "auto-closed by hook (X201)".to_owned(),
+                needs_validation: true,
+                now: now.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Absent,
+                    observed_confidence: Some(ObservedConfidence::Unverified),
+                    observed_fingerprint: None,
+                    observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                    observed_at: Some(now.to_owned()),
+                    ledger_state: LedgerState::None,
+                },
+            })?;
+            tx.set_provenance(
+                oid,
+                &crate::model::ObjectProvenance {
+                    validation_reason: Some(ValidationReason::HookCapture),
+                    ..Default::default()
+                },
+            )?;
+            tx.set_close_metadata(
+                oid,
+                &CloseMetadata {
+                    verified: Some(CloseVerification::Unverified),
+                    rule: Some("X201".to_owned()),
+                    prior_status: Some(Status::Active),
+                    bypass: false,
+                },
+            )?;
+            Ok(oid)
+        })
+        .unwrap();
+
+        let cfg = Config::default();
+        let forge = FakeForge::new();
+        let forge_effects = FakeForgeEffects::new();
+        let git_run = FakeGitRun::new();
+        let trash = FakeTrash::new();
+        let locks = FakeLocks::new();
+        let signals = FakeSignals::new();
+        let tokens = FixedTokens::new();
+        let checkpoints = FakeCheckpoints::new();
+        let liveness = FakeLiveness::new();
+        let env = CleanEnv {
+            db_dir: PathBuf::from("/data"),
+            db_file: PathBuf::from("/data/brot.db"),
+            uid: FakeFs::UID,
+            home: PathBuf::from("/home/u"),
+            data_dir: PathBuf::from("/data"),
+            config_paths: Vec::new(),
+        };
+        let clean = CleanPorts {
+            fs: &fs,
+            at: &fs,
+            mounts: &fs,
+            git: &git_run,
+            forge: &forge_effects,
+            trash: &trash,
+            locks: &locks,
+            signals: &signals,
+            tokens: &tokens,
+            checkpoints: &checkpoints,
+            env: &env,
+        };
+        let ctx = ResolvedContext {
+            caller: Caller {
+                session: None,
+                source: Source::Human,
+            },
+            via: DetectionSource::AsHumanFlag,
+            explicit_session_flag: false,
+            has_ambient_agent_env: false,
+            stdin_tty: false,
+        };
+        let confirm = |_prompt: &str| Ok(true);
+        let req = SweepRequest {
+            status: StatusRequest {
+                context: &ctx,
+                repo: None,
+                all: true,
+                offline: true,
+                local_only: true,
+                details: false,
+                explain: None,
+                cwd: None,
+                config: &cfg,
+                forge: &forge,
+                liveness: &liveness,
+                clean: &clean,
+                budget: None,
+            },
+            dry_run: false,
+            fetch: false,
+            yes: true,
+            fail_fast: false,
+            no_input: false,
+            confirm: &confirm,
+        };
+        let rep = svc.sweep(&req).unwrap();
+        assert_eq!(rep.summary.reconciled, 1, "report={rep:?}");
+        let after = store::read(&store, |r| r.object(id)).unwrap().unwrap();
+        assert_eq!(after.status, Status::Cleaned);
+        assert_eq!(after.planes.ledger_state, LedgerState::Disposed);
+        assert_eq!(after.planes.observed_state, ObservedState::Absent);
+        assert_eq!(
+            after.planes.observed_confidence,
+            Some(ObservedConfidence::Verified)
+        );
+        assert_eq!(after.close.verified, Some(CloseVerification::Verified));
+        assert!(!after.needs_validation);
+        assert!(!after.needs_close_verification());
     }
 }

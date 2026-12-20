@@ -301,6 +301,10 @@ impl World {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: crate::model::ObjectPlanes::for_initial_status(
+                    status,
+                    "2026-01-01T00:00:00Z",
+                ),
             })
         })
         .unwrap()
@@ -516,6 +520,7 @@ fn ts04_stages_1_and_3_refuse_and_write_nothing() {
                 needs_validation: true,
                 checked_at: o.status_checked_at,
                 now: "2026-01-01T00:00:01Z".to_owned(),
+                planes: o.planes,
             },
         )
     })
@@ -554,6 +559,7 @@ fn stage3_names_blocker_and_validation_together() {
                 needs_validation: true,
                 checked_at: o.status_checked_at,
                 now: "2026-01-01T00:00:01Z".to_owned(),
+                planes: o.planes,
             },
         )
     })
@@ -664,6 +670,7 @@ fn ts09_a_registration_under_the_roots_after_6e_refuses_the_claim() {
                 needs_validation: false,
                 status_reason: "late".to_owned(),
                 now: "2026-01-01T00:00:02Z".to_owned(),
+                planes: crate::model::ObjectPlanes::ephemeral_unknown(),
             })
             .map(drop)
         })
@@ -687,7 +694,7 @@ fn ts09_the_claim_group_is_cleaning_together_and_ends_together() {
             "directory",
             "/w/tree",
             &[("path", "/w/tree")],
-            Status::Ready,
+            Status::Active,
         );
         w.plan_with_root(Effect::MarkOnly, false);
         if fail {
@@ -704,7 +711,7 @@ fn ts09_the_claim_group_is_cleaning_together_and_ends_together() {
         let m = w.row(member);
         if fail {
             assert_eq!(code(r), "BROT103");
-            assert_eq!(m.status, Status::Ready, "its own prior status");
+            assert_eq!(m.status, Status::Active, "its own prior status");
             assert_eq!(w.row(id).status, Status::Active);
         } else {
             r.unwrap();
@@ -728,11 +735,11 @@ fn ts14_an_effect_failure_releases() {
         ErrorCode::GhUnauthenticated,
     ] {
         let w = World::new();
-        let id = w.scripted(Status::Ready);
+        let id = w.scripted(Status::Active);
         w.plan_with_root(Effect::MarkOnly, true);
         w.script().exec = Exec::Fail(BrotError::new(c, "the effect failed"), false);
         assert_eq!(code(w.clean_one(id, &Flags::default())), c.as_str());
-        assert_eq!(w.row(id).status, Status::Ready, "{c:?}");
+        assert_eq!(w.row(id).status, Status::Active, "{c:?}");
         assert_eq!(w.claims(), 0);
         let rows = store::read(&*w.store, |r| r.quarantine_items(&[])).unwrap();
         assert_eq!(rows.len(), 1);
@@ -1337,7 +1344,7 @@ fn ts09_a_claimed_member_refuses_writers_with_brot508() {
         "directory",
         "/w/tree",
         &[("path", "/w/tree")],
-        Status::Ready,
+        Status::Active,
     );
     w.plan_with_root(Effect::MarkOnly, false);
     w.script().exec = Exec::Fail(BrotError::new(ErrorCode::TargetChanged, "stuck"), true);
@@ -1374,6 +1381,10 @@ fn cleaning_elsewhere(w: &World, type_key: &str, path: &str) -> ObjectId {
                 needs_validation: false,
                 checked_at: o.status_checked_at,
                 now: "2026-01-01T00:00:01Z".to_owned(),
+                planes: crate::model::ObjectPlanes::for_initial_status(
+                    Status::Cleaning,
+                    "2026-01-01T00:00:01Z",
+                ),
             },
         )
     })
@@ -1420,6 +1431,10 @@ fn ts12_another_cleaning_object_at_or_under_a_root_refuses_the_claim() {
                     needs_validation: false,
                     status_reason: "cleaning".to_owned(),
                     now: "2026-01-01T00:00:02Z".to_owned(),
+                    planes: crate::model::ObjectPlanes::for_initial_status(
+                        Status::Cleaning,
+                        "2026-01-01T00:00:02Z",
+                    ),
                 })?;
                 let _ = other;
                 Ok(())
@@ -1581,6 +1596,7 @@ fn unevaluated(state: crate::model::BlockerState, age: Option<i64>) -> (World, O
             needs_validation: false,
             status_reason: "seeded".to_owned(),
             now: "2026-01-01T00:00:00Z".to_owned(),
+            planes: crate::model::ObjectPlanes::ephemeral_unknown(),
         })?;
         let b = tx.insert_blocker(
             id,
@@ -2011,6 +2027,10 @@ impl World {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: crate::model::ObjectPlanes::for_initial_status(
+                    status,
+                    "2026-01-01T00:00:00Z",
+                ),
             })
         })
         .unwrap()
@@ -2244,14 +2264,14 @@ fn p27_ts02_open_pr_refuses_and_shares_one_view_during_plan() {
         );
     }
 
-    // A `ready` open PR demotes to `active` in stage 2 (`BROT502`) because
-    // `check()` now refuses with `BROT504:pr-open`.
+    // An `active` open PR refuses directly with `BROT504:pr-open` in stage 4
+    // (in v16 `ready` is retired as a persisted status).
     let w = World::new();
-    let ready_id = w.insert_canonical("pr", READY_URL, Status::Ready);
+    let ready_id = w.insert_canonical("pr", READY_URL, Status::Active);
     w.cw.forge_effects
         .pr(READY_URL, crate::ports::PrState::Open);
     let e = w.clean_one(ready_id, &Flags::default()).unwrap_err();
-    assert_eq!(e.code, ErrorCode::StaleStatus);
+    assert_eq!(e.code, ErrorCode::TypeCheckRefused);
     assert!(e.message.contains("BROT504:pr-open"), "{}", e.message);
     assert_eq!(w.row(ready_id).status, Status::Active);
 }

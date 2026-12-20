@@ -375,7 +375,7 @@ impl Services<'_> {
     fn apply_commands(
         &self,
         tx: &mut dyn StoreTx,
-        actor: Actor,
+        actor: &Actor,
         id: ObjectId,
         update: &CommandsUpdate,
         now: &str,
@@ -497,12 +497,12 @@ impl Services<'_> {
         let now = self.now();
         store::write(self.store, |tx| {
             let actor = self.actor(tx, caller, &now)?;
-            let mut out = self.record_registration(tx, actor, &prepared, &now)?;
+            let mut out = self.record_registration(tx, &actor, &prepared, &now)?;
             if out.created && unattributed_cloud {
                 return Err(refused());
             }
             let id = out.object.id;
-            if self.apply_commands(tx, actor, id, update, &now)? {
+            if self.apply_commands(tx, &actor, id, update, &now)? {
                 out.object = summary(tx, &require_object(tx, id)?)?;
             }
             if out.created
@@ -545,7 +545,7 @@ impl Services<'_> {
             refuse_cleaning(current.status, "update", id)?;
             merged(&current, update)?;
             let actor = self.actor(tx, caller, &now)?;
-            self.apply_commands(tx, actor, id, update, &now)?;
+            self.apply_commands(tx, &actor, id, update, &now)?;
             summary(tx, &require_object(tx, id)?)
         })
     }
@@ -650,7 +650,7 @@ impl Services<'_> {
             } else {
                 observed_actor(tx, caller)?
             };
-            self.log(tx, actor, Action::CheckRun, Some(id), &detail, &now)
+            self.log(tx, &actor, Action::CheckRun, Some(id), &detail, &now)
         })?;
         // A signal stopped the run: the operation stops too. It is not "no
         // answer", which would let mark-cleaned clean the object.

@@ -19,15 +19,17 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use super::guard::{
-    matching_pr_objects, normalize_authority_host, parse_remote_repo_url, path_forms, push_unique,
-    resolve_pr_number, stored_object_path, stored_worktree_repo,
+    normalize_authority_host, parse_remote_repo_url, path_forms, push_unique, resolve_pr_number,
+    stored_object_path, stored_worktree_repo,
 };
+use super::pr_alias::live_pr_aliases;
 use super::{Actor, Services};
 use crate::clean::deny;
 use crate::config::Config;
 use crate::model::{
-    Action, BlockerState, CloseMetadata, CloseVerification, ObjectId, ObjectRow, QuarantineState,
-    Status, StatusUpdate,
+    Action, BlockerState, CloseMetadata, CloseVerification, Intent, LedgerState, ObjectId,
+    ObjectPlanes, ObjectRow, ObservedConfidence, ObservedState, QuarantineState, Status,
+    StatusUpdate,
 };
 use crate::ports::Ports;
 use crate::recognize::{DeleteRule, DeleteTarget};
@@ -779,7 +781,7 @@ fn push_close_key(list: &mut Vec<PreparedCloseKey>, item: PreparedCloseKey) {
 pub(super) fn apply_closes(
     svc: &Services<'_>,
     tx: &mut dyn StoreTx,
-    actor: Actor,
+    actor: &Actor,
     prepared: &PreparedClose,
     event_name: &str,
     now: &str,
@@ -924,15 +926,7 @@ pub(super) fn apply_closes(
         let obj = if entry.type_key == "pr" {
             // Filter out terminal/quarantined aliases BEFORE checking ambiguity
             // so marking a duplicate alias `cleaned` unblocks auto-close (MJ1).
-            let live_matches: Vec<ObjectRow> = matching_pr_objects(tx, &entry.key)?
-                .into_iter()
-                .filter(|o| {
-                    !matches!(
-                        o.status,
-                        Status::Cleaned | Status::Gone | Status::Quarantined
-                    )
-                })
-                .collect();
+            let live_matches: Vec<ObjectRow> = live_pr_aliases(tx, &entry.key)?;
             // If a protected PR collision from v14 still has multiple live rows,
             // defer auto-close rather than closing one alias inconsistently (F04).
             if live_matches.len() > 1 {
@@ -988,7 +982,9 @@ pub(super) fn apply_closes(
 
     for m in matched {
         let prior = m.obj.status;
-        if prior == Status::Cleaning && claimed_ids.contains(&m.obj.id) {
+        if m.obj.planes.ledger_state == LedgerState::Restoring
+            || (prior == Status::Cleaning && claimed_ids.contains(&m.obj.id))
+        {
             continue;
         }
         let open_blockers = tx
@@ -1024,6 +1020,19 @@ pub(super) fn apply_closes(
         let import = tx.newest_action(Action::Import)?;
         let prior_validation_reason =
             super::scope::effective_validation_reason(tx, &m.obj, import.as_ref())?;
+        let confidence = match m.verified {
+            CloseVerification::Verified => ObservedConfidence::Verified,
+            CloseVerification::Unverified => ObservedConfidence::Unverified,
+        };
+        let planes = ObjectPlanes {
+            intent: Intent::Ephemeral,
+            observed_state: ObservedState::Absent,
+            observed_confidence: Some(confidence),
+            observed_fingerprint: m.obj.planes.observed_fingerprint.clone(),
+            observed_reason: Some(reason.clone()),
+            observed_at: Some(now.to_owned()),
+            ledger_state: LedgerState::Disposed,
+        };
         tx.set_status(
             m.obj.id,
             &StatusUpdate {
@@ -1032,6 +1041,7 @@ pub(super) fn apply_closes(
                 needs_validation: false,
                 checked_at: now.to_owned(),
                 now: now.to_owned(),
+                planes,
             },
         )?;
         tx.set_close_metadata(
@@ -1136,7 +1146,8 @@ mod tests {
         let unclaimed_cleaning_p = PathBuf::from("/Users/dev/outside/cleaning-orphaned.txt");
 
         let (sid, q_obj_id, q_item_id, claimed_id, unclaimed_id) = store::write(&store, |tx| {
-            let sid = tx.insert_session(Harness::ClaudeCode, "s1", StartSource::Startup, now)?;
+            let sid =
+                tx.insert_session(&Harness::ClaudeCode.slug(), "s1", StartSource::Startup, now)?;
             let q_id = tx.insert_object(&NewObject {
                 type_key: "file".to_owned(),
                 subtype: None,
@@ -1146,6 +1157,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "quarantined".to_owned(),
                 now: now.to_owned(),
+                planes: ObjectPlanes::for_initial_status(Status::Quarantined, now),
             })?;
             tx.insert_registration(q_id, Some(sid), Source::Agent, "cli", now)?;
             let qid = tx.insert_quarantine_item(&NewQuarantineItem {
@@ -1169,6 +1181,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "cleaning".to_owned(),
                 now: now.to_owned(),
+                planes: ObjectPlanes::for_initial_status(Status::Cleaning, now),
             })?;
             tx.insert_registration(claimed_id, Some(sid), Source::Agent, "cli", now)?;
             tx.insert_claim(&ClaimRow {
@@ -1194,6 +1207,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "cleaning".to_owned(),
                 now: now.to_owned(),
+                planes: ObjectPlanes::for_initial_status(Status::Cleaning, now),
             })?;
             tx.insert_registration(unclaimed_id, Some(sid), Source::Agent, "cli", now)?;
 
@@ -1202,7 +1216,7 @@ mod tests {
         .unwrap();
 
         let actor = Actor {
-            session: Some((sid, Harness::ClaudeCode)),
+            session: Some((sid, Harness::ClaudeCode.slug())),
             source: Source::Hook,
         };
         let cfg = Config::default();
@@ -1224,7 +1238,7 @@ mod tests {
             &ports,
         );
         let closed_orig = store::write(&store, |tx| {
-            apply_closes(&svc, tx, actor, &prep_orig, "post-tool-use", now)
+            apply_closes(&svc, tx, &actor, &prep_orig, "post-tool-use", now)
         })
         .unwrap();
         assert!(
@@ -1276,7 +1290,7 @@ mod tests {
             &ports2,
         );
         let closed = store::write(&store, |tx| {
-            apply_closes(&svc2, tx, actor, &prep_tamper, "post-tool-use", now)
+            apply_closes(&svc2, tx, &actor, &prep_tamper, "post-tool-use", now)
         })
         .unwrap();
         assert_eq!(closed.len(), 2);
@@ -1371,6 +1385,7 @@ mod tests {
                 needs_validation: true,
                 status_reason: "hook".to_owned(),
                 now: "2020-01-01T00:00:00.000Z".to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             tx.set_status(
                 id,
@@ -1380,6 +1395,15 @@ mod tests {
                     needs_validation: false,
                     checked_at: "2020-01-02T00:00:00.000Z".to_owned(),
                     now: "2020-01-02T00:00:00.000Z".to_owned(),
+                    planes: ObjectPlanes {
+                        intent: Intent::Ephemeral,
+                        observed_state: ObservedState::Absent,
+                        observed_confidence: Some(ObservedConfidence::Unverified),
+                        observed_fingerprint: None,
+                        observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                        observed_at: Some("2020-01-02T00:00:00.000Z".to_owned()),
+                        ledger_state: LedgerState::Disposed,
+                    },
                 },
             )?;
             tx.set_close_metadata(
@@ -1393,7 +1417,7 @@ mod tests {
             )?;
             svc.log(
                 tx,
-                Actor {
+                &Actor {
                     session: None,
                     source: Source::Hook,
                 },
@@ -1406,12 +1430,13 @@ mod tests {
         })
         .unwrap();
 
-        // 1. `object-cleaned` checked blocker returns Unknown (not True!) for an unverified close,
-        //    pointing to `brot reconcile --verify-only`.
+        // 1. `object-cleaned` checked blocker returns FalseBecause (not True or Unknown!)
+        //    for an unverified close so previously satisfied blockers reopen, pointing to
+        //    `brot reconcile --verify-only`.
         store::read(&store, |r| {
             let tri = super::super::evaluate::object_cleaned(r, Some(&pr_id.to_string()))?;
             match &tri {
-                crate::types::Tri::Unknown(msg) => {
+                crate::types::Tri::FalseBecause(msg) => {
                     assert!(
                         msg.contains("brot reconcile --verify-only --all")
                             && msg.contains("--network"),
@@ -1508,7 +1533,12 @@ mod tests {
         // 3. Worktree close requires affirmative `linked_worktrees` exclusion (failing git
         //    leaves worktree open; valid owning repo without worktree closes it).
         let (wt_id, file_id, recreated_id, sid) = store::write(&store, |tx| {
-            let sid = tx.insert_session(Harness::ClaudeCode, "s-wt", StartSource::Startup, now)?;
+            let sid = tx.insert_session(
+                &Harness::ClaudeCode.slug(),
+                "s-wt",
+                StartSource::Startup,
+                now,
+            )?;
             let wt_id = tx.insert_object(&NewObject {
                 type_key: "worktree".to_owned(),
                 subtype: None,
@@ -1518,6 +1548,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "test".to_owned(),
                 now: now.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             let file_id = tx.insert_object(&NewObject {
                 type_key: "file".to_owned(),
@@ -1528,6 +1559,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "test".to_owned(),
                 now: now.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             let recreated_id = tx.insert_object(&NewObject {
                 type_key: "file".to_owned(),
@@ -1538,13 +1570,14 @@ mod tests {
                 needs_validation: false,
                 status_reason: "test".to_owned(),
                 now: now.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             Ok((wt_id, file_id, recreated_id, sid))
         })
         .unwrap();
 
         let actor = Actor {
-            session: Some((sid, Harness::ClaudeCode)),
+            session: Some((sid, Harness::ClaudeCode.slug())),
             source: Source::Hook,
         };
         let svc = Services {
@@ -1570,7 +1603,7 @@ mod tests {
             &ports,
         );
         let closed_no_git = store::write(&store, |tx| {
-            apply_closes(&svc, tx, actor, &prep_wt, "post-tool-use", now)
+            apply_closes(&svc, tx, &actor, &prep_wt, "post-tool-use", now)
         })
         .unwrap();
         assert!(
@@ -1585,7 +1618,7 @@ mod tests {
             ..FakeRepo::default()
         });
         let closed_with_git = store::write(&store, |tx| {
-            apply_closes(&svc, tx, actor, &prep_wt, "post-tool-use", now)
+            apply_closes(&svc, tx, &actor, &prep_wt, "post-tool-use", now)
         })
         .unwrap();
         assert_eq!(closed_with_git.len(), 1);
@@ -1627,7 +1660,7 @@ mod tests {
             &ports,
         );
         let closed_wrong_type = store::write(&store, |tx| {
-            apply_closes(&svc, tx, actor, &prep_dir, "post-tool-use", now)
+            apply_closes(&svc, tx, &actor, &prep_dir, "post-tool-use", now)
         })
         .unwrap();
         assert!(
@@ -1653,7 +1686,7 @@ mod tests {
         assert_eq!(prep_recreated.paths.len(), 1);
         fs.file("/tmp/recreated");
         let closed_recreated = store::write(&store, |tx| {
-            apply_closes(&svc, tx, actor, &prep_recreated, "post-tool-use", now)
+            apply_closes(&svc, tx, &actor, &prep_recreated, "post-tool-use", now)
         })
         .unwrap();
         assert!(
@@ -1716,7 +1749,12 @@ mod tests {
         let cfg = Config::default();
 
         let (sid, branch_a, branch_b) = store::write(&store, |tx| {
-            let sid = tx.insert_session(Harness::ClaudeCode, "s-br", StartSource::Startup, now)?;
+            let sid = tx.insert_session(
+                &Harness::ClaudeCode.slug(),
+                "s-br",
+                StartSource::Startup,
+                now,
+            )?;
             let a = tx.insert_object(&NewObject {
                 type_key: "branch".to_owned(),
                 subtype: None,
@@ -1727,6 +1765,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "test".to_owned(),
                 now: now.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             let b = tx.insert_object(&NewObject {
                 type_key: "branch".to_owned(),
@@ -1738,13 +1777,14 @@ mod tests {
                 needs_validation: false,
                 status_reason: "test".to_owned(),
                 now: now.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             Ok((sid, a, b))
         })
         .unwrap();
 
         let actor = Actor {
-            session: Some((sid, Harness::ClaudeCode)),
+            session: Some((sid, Harness::ClaudeCode.slug())),
             source: Source::Hook,
         };
 
@@ -1801,6 +1841,7 @@ mod tests {
                     needs_validation: false,
                     checked_at: now.to_owned(),
                     now: now.to_owned(),
+                    planes: ObjectPlanes::ephemeral_unknown(),
                 },
             )?;
             let c = tx.insert_object(&NewObject {
@@ -1813,13 +1854,14 @@ mod tests {
                 needs_validation: false,
                 status_reason: "brand-new".to_owned(),
                 now: now.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             })?;
             Ok(c)
         })
         .unwrap();
 
         let closed = store::write(&store, |tx| {
-            apply_closes(&svc, tx, actor, &prep, "post-tool-use", now)
+            apply_closes(&svc, tx, &actor, &prep, "post-tool-use", now)
         })
         .unwrap();
         // Only unchanged `branch_b` closes; concurrently mutated `branch_a` and
@@ -1917,5 +1959,422 @@ mod tests {
         )
         .expect_err("worktree snapshot read error must propagate");
         assert_eq!(wt_err.code, ErrorCode::Io);
+    }
+
+    #[test]
+    fn v16_unverified_close_and_restoring_regressions() {
+        use crate::clean::End;
+        use crate::config::DeleteMode;
+        use crate::fakes::{FakeFs, FakeGit, FixedClock};
+        use crate::model::{
+            BlockerState, CloseMetadata, CloseVerification, Intent, LedgerState, NewObject,
+            NewQuarantineItem, ObjectPlanes, ObservedConfidence, ObservedState, QuarantineMarker,
+            QuarantineState, Source, Status,
+        };
+        use crate::service::{ClaimSpec, HostFacts, Services};
+        use crate::store::{self, InMemoryStore};
+        use crate::types::builtin_registry;
+
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let types = builtin_registry();
+        let clock = FixedClock::new("2026-12-20T00:00:00Z".parse().unwrap());
+        let host = HostFacts {
+            hostname: "h".to_owned(),
+            os_user: "u".to_owned(),
+            brot_version: "0.12.0".to_owned(),
+        };
+        let ports = Ports { fs: &fs, git: &git };
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports,
+            clock: &clock,
+            host: &host,
+        };
+        let now = "2026-12-20T00:00:00Z";
+
+        // 1. Hook close skips `LedgerState::Restoring` (even with no clean_claims row),
+        //    while still auto-closing an unclaimed orphaned `LedgerState::Claiming` row.
+        let (restoring_id, orphan_claiming_id) = store::write(&store, |tx| {
+            let r_id = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/w/restoring".to_owned(),
+                locator_json: r#"{"path":"/w/restoring"}"#.to_owned(),
+                status: Status::Cleaning,
+                status_reason: "restoring".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Unknown,
+                    observed_confidence: None,
+                    observed_fingerprint: None,
+                    observed_reason: None,
+                    observed_at: None,
+                    ledger_state: LedgerState::Restoring,
+                },
+            })?;
+            let qid = tx.insert_quarantine_item(&NewQuarantineItem {
+                object_id: r_id,
+                original_path: "/w/restoring".to_owned(),
+                quarantine_path: "/q/restoring".to_owned(),
+                attempt_token: "tok-r".to_owned(),
+                now: now.to_owned(),
+            })?;
+            tx.set_quarantine_marker(qid, QuarantineMarker::Verified, Some(now))?;
+            tx.set_quarantine_state(qid, QuarantineState::Held, now)?;
+            tx.set_quarantine_marker(qid, QuarantineMarker::RestoreStarted, Some(now))?;
+            let c_id = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/w/orphan-claiming".to_owned(),
+                locator_json: r#"{"path":"/w/orphan-claiming"}"#.to_owned(),
+                status: Status::Cleaning,
+                status_reason: "orphaned".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Unknown,
+                    observed_confidence: None,
+                    observed_fingerprint: None,
+                    observed_reason: None,
+                    observed_at: None,
+                    ledger_state: LedgerState::Claiming,
+                },
+            })?;
+            Ok((r_id, c_id))
+        })
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.close.enabled = true;
+        let prep = prepare_with_store(
+            &[
+                DeleteTarget::Path {
+                    path: PathBuf::from("/w/restoring"),
+                    cwd: Some(PathBuf::from("/w")),
+                    recursive: false,
+                    rule: DeleteRule::Rm,
+                },
+                DeleteTarget::Path {
+                    path: PathBuf::from("/w/orphan-claiming"),
+                    cwd: Some(PathBuf::from("/w")),
+                    recursive: false,
+                    rule: DeleteRule::Rm,
+                },
+            ],
+            &cfg,
+            true,
+            false,
+            None,
+            &types,
+            &ports,
+            Some(&store),
+        )
+        .unwrap();
+        let actor = Actor {
+            session: None,
+            source: Source::Hook,
+        };
+        let closed = store::write(&store, |tx| {
+            apply_closes(&svc, tx, &actor, &prep, "post-tool", now)
+        })
+        .unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].id, orphan_claiming_id);
+        let restoring_after = store::read(&store, |r| r.object(restoring_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(restoring_after.status, Status::Cleaning);
+        assert_eq!(
+            restoring_after.planes.ledger_state,
+            LedgerState::Restoring,
+            "hook close must leave Restoring reservation untouched"
+        );
+
+        // 2. Live pending unverified close (`Active`, `Absent/Unverified/None`,
+        //    `close.verified = Unverified`):
+        //    (a) `object_cleaned` returns `Tri::FalseBecause` so a previously
+        //        `Satisfied` blocker reopens to `Open`;
+        //    (b) `mark-cleaned` with `Checks::Skip` (`Unverifiable`) preserves
+        //        `close.verified == Unverified` and sets `observed_state = Unknown`;
+        //    (c) `claim_tx` + `finish_tx(End::Cleaned)` (`MarkOnly`) preserves
+        //        `close.verified == Unverified` across `Claiming` -> `Disposed`.
+        let (pending_mark, pending_claim) = store::write(&store, |tx| {
+            let make_pending = |tx: &mut dyn StoreTx, key: &str, url: &str| {
+                let id = tx.insert_object(&NewObject {
+                    type_key: "pr".to_owned(),
+                    subtype: None,
+                    locator_key: key.to_owned(),
+                    locator_json: format!(r#"{{"url":"{url}"}}"#),
+                    status: Status::Active,
+                    status_reason: "auto-closed by hook (X201)".to_owned(),
+                    needs_validation: true,
+                    now: now.to_owned(),
+                    planes: ObjectPlanes {
+                        intent: Intent::Ephemeral,
+                        observed_state: ObservedState::Absent,
+                        observed_confidence: Some(ObservedConfidence::Unverified),
+                        observed_fingerprint: None,
+                        observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                        observed_at: Some(now.to_owned()),
+                        ledger_state: LedgerState::None,
+                    },
+                })?;
+                tx.set_close_metadata(
+                    id,
+                    &CloseMetadata {
+                        verified: Some(CloseVerification::Unverified),
+                        rule: Some("X201".to_owned()),
+                        prior_status: Some(Status::Active),
+                        bypass: false,
+                    },
+                )?;
+                Ok(id)
+            };
+            let p1 = make_pending(
+                tx,
+                "pr:https://github.com/o/r/pull/501",
+                "https://github.com/o/r/pull/501",
+            )?;
+            let p2 = make_pending(
+                tx,
+                "pr:https://github.com/o/r/pull/502",
+                "https://github.com/o/r/pull/502",
+            )?;
+            Ok((p1, p2))
+        })
+        .unwrap();
+
+        // (a) `object_cleaned` reopens a previously `Satisfied` blocker.
+        store::read(&store, |r| {
+            let tri = super::super::evaluate::object_cleaned(r, Some(&pending_mark.to_string()))?;
+            assert!(
+                matches!(tri, crate::types::Tri::FalseBecause(_)),
+                "expected FalseBecause, got {tri:?}"
+            );
+            assert_eq!(
+                super::super::evaluate::next_state(&tri, BlockerState::Satisfied),
+                BlockerState::Open
+            );
+            Ok(())
+        })
+        .unwrap();
+
+        // (b) `mark-cleaned` with `Checks::Skip` (`Unverifiable`) preserves unverified close guard.
+        let mc = svc
+            .object_mark_cleaned(
+                &crate::service::Caller {
+                    session: None,
+                    source: Source::Human,
+                },
+                pending_mark,
+                None,
+                crate::service::Checks::Skip("offline"),
+            )
+            .unwrap();
+        assert_eq!(mc.verified, crate::service::Verified::Unverifiable);
+        let mark_row = store::read(&store, |r| r.object(pending_mark))
+            .unwrap()
+            .unwrap();
+        assert_eq!(mark_row.status, Status::Cleaned);
+        assert_eq!(mark_row.planes.ledger_state, LedgerState::Disposed);
+        assert_eq!(mark_row.planes.observed_state, ObservedState::Unknown);
+        assert_eq!(mark_row.planes.observed_confidence, None);
+        assert_eq!(
+            mark_row.close.verified,
+            Some(CloseVerification::Unverified),
+            "unverifiable mark-cleaned on live pending close must preserve unverified guard"
+        );
+        assert!(mark_row.needs_close_verification());
+
+        // (c) `claim_tx` + `finish_tx(End::Cleaned)` (`MarkOnly`) preserves unverified close guard.
+        let human_actor = Actor {
+            session: None,
+            source: Source::Human,
+        };
+        store::write(&store, |tx| {
+            svc.claim_tx(
+                tx,
+                &human_actor,
+                &ClaimSpec {
+                    leader: pending_claim,
+                    members: &[],
+                    mode: Some(DeleteMode::Quarantine),
+                    backup_ref: None,
+                    quarantine: None,
+                    override_detail: None,
+                },
+                now,
+            )?;
+            let claimed = tx.object(pending_claim)?.unwrap();
+            assert_eq!(claimed.planes.ledger_state, LedgerState::Claiming);
+            assert_eq!(
+                claimed.close.verified,
+                Some(CloseVerification::Unverified),
+                "claim_tx must preserve unverified close metadata"
+            );
+            svc.finish_tx(
+                tx,
+                &human_actor,
+                pending_claim,
+                End::Cleaned,
+                true,
+                &json!({"mode": "mark-only"}),
+                &[],
+                now,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let finished = store::read(&store, |r| r.object(pending_claim))
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.status, Status::Cleaned);
+        assert_eq!(finished.planes.ledger_state, LedgerState::Disposed);
+        assert_eq!(finished.planes.observed_state, ObservedState::Unknown);
+        assert_eq!(finished.planes.observed_confidence, None);
+        assert_eq!(
+            finished.close.verified,
+            Some(CloseVerification::Unverified),
+            "unverified MarkOnly finish_tx must retain unverified close guard"
+        );
+        assert!(finished.needs_close_verification());
+
+        // (d) Brot-performed disposals (`End::Purged`, non-mark-only `End::Cleaned`,
+        //     and non-leader members) MUST clear `close.verified = Unverified` so
+        //     `needs_close_verification()` becomes false and `object-cleaned` returns True!
+        let (pending_purge_leader, pending_purge_member, pending_forge_clean) =
+            store::write(&store, |tx| {
+                let make = |tx: &mut dyn StoreTx, t: &str, key: &str, loc: &str| {
+                    let id = tx.insert_object(&NewObject {
+                        type_key: t.to_owned(),
+                        subtype: None,
+                        locator_key: key.to_owned(),
+                        locator_json: loc.to_owned(),
+                        status: Status::Active,
+                        status_reason: "auto-closed by hook (X201)".to_owned(),
+                        needs_validation: false,
+                        now: now.to_owned(),
+                        planes: ObjectPlanes {
+                            intent: Intent::Ephemeral,
+                            observed_state: ObservedState::Absent,
+                            observed_confidence: Some(ObservedConfidence::Unverified),
+                            observed_fingerprint: None,
+                            observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                            observed_at: Some(now.to_owned()),
+                            ledger_state: LedgerState::None,
+                        },
+                    })?;
+                    tx.set_close_metadata(
+                        id,
+                        &CloseMetadata {
+                            verified: Some(CloseVerification::Unverified),
+                            rule: Some("X201".to_owned()),
+                            prior_status: Some(Status::Active),
+                            bypass: false,
+                        },
+                    )?;
+                    Ok(id)
+                };
+                let l = make(tx, "directory", "directory:/w/dir", r#"{"path":"/w/dir"}"#)?;
+                let m = make(
+                    tx,
+                    "file",
+                    "file:/w/dir/child",
+                    r#"{"path":"/w/dir/child"}"#,
+                )?;
+                let f = make(
+                    tx,
+                    "pr",
+                    "pr:https://github.com/o/r/pull/503",
+                    r#"{"url":"https://github.com/o/r/pull/503"}"#,
+                )?;
+                Ok((l, m, f))
+            })
+            .unwrap();
+        store::write(&store, |tx| {
+            let pending_q = NewQuarantineItem {
+                object_id: pending_purge_leader,
+                original_path: "/w/dir".to_owned(),
+                quarantine_path: "/q/dir".to_owned(),
+                attempt_token: "tok-p".to_owned(),
+                now: now.to_owned(),
+            };
+            svc.claim_tx(
+                tx,
+                &human_actor,
+                &ClaimSpec {
+                    leader: pending_purge_leader,
+                    members: &[pending_purge_member],
+                    mode: Some(DeleteMode::Hard),
+                    backup_ref: None,
+                    quarantine: Some(&pending_q),
+                    override_detail: None,
+                },
+                now,
+            )?;
+            svc.finish_tx(
+                tx,
+                &human_actor,
+                pending_purge_leader,
+                End::Purged,
+                false,
+                &json!({"mode": "hard"}),
+                &[],
+                now,
+            )?;
+            svc.claim_tx(
+                tx,
+                &human_actor,
+                &ClaimSpec {
+                    leader: pending_forge_clean,
+                    members: &[],
+                    mode: None,
+                    backup_ref: None,
+                    quarantine: None,
+                    override_detail: None,
+                },
+                now,
+            )?;
+            svc.finish_tx(
+                tx,
+                &human_actor,
+                pending_forge_clean,
+                End::Cleaned,
+                false,
+                &json!({"effect": "GhPrClose"}),
+                &[],
+                now,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        for id in [
+            pending_purge_leader,
+            pending_purge_member,
+            pending_forge_clean,
+        ] {
+            let row = store::read(&store, |r| r.object(id)).unwrap().unwrap();
+            assert_eq!(row.status, Status::Cleaned, "{id}");
+            assert_eq!(row.planes.ledger_state, LedgerState::Disposed, "{id}");
+            assert!(
+                row.close.is_empty(),
+                "{id}: brot-performed clean must clear unverified close metadata"
+            );
+            assert!(
+                !row.needs_close_verification(),
+                "{id}: brot-performed clean must not require close verification"
+            );
+            let tri = store::read(&store, |r| {
+                super::super::evaluate::object_cleaned(r, Some(&id.to_string()))
+            })
+            .unwrap();
+            assert_eq!(tri, crate::types::Tri::True, "{id}");
+        }
     }
 }

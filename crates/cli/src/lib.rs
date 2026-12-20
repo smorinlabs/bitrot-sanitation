@@ -1148,7 +1148,7 @@ mod tests {
         version: "0.1.0",
         commit: "abc1234",
         built: "2026-11-13T00:00:00Z",
-        schema_version: 15,
+        schema_version: 16,
         capabilities: CAPABILITIES,
     };
 
@@ -1176,7 +1176,7 @@ mod tests {
         let (_, json) = run_str(&["brot", "--version", "-o", "json"]);
         assert_eq!(
             json,
-            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":15,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\",\"ignored-nested-repositories\",\"cli-skill-guide\",\"skill-setup\",\"status-sweep\",\"check-registry\"]}\n"
+            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":16,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\",\"ignored-nested-repositories\",\"cli-skill-guide\",\"skill-setup\",\"status-sweep\",\"check-registry\"]}\n"
         );
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         insta::assert_json_snapshot!("version_json", value);

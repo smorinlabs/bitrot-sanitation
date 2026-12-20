@@ -2245,7 +2245,14 @@ fn codex_final_regressions_cover_panic_precision_ownership_r63_r75_and_pi() {
     );
 
     // 7. M1: Backslash-prefixed `\[test\](foo.md)` is escaped so no clickable Markdown link forms.
-    let esc_home = tmp.join("esc-home");
+    // Use a short root under `std::env::temp_dir()` so long worktree paths do
+    // not push `dir\[test\](foo.md)` past the snapshot detail truncation cap.
+    let esc_home = std::env::temp_dir().join(format!(
+        "brot-esc-{}-{}",
+        std::process::id(),
+        jiff::Timestamp::now().as_nanosecond()
+    ));
+    let _esc_guard = crate::support::TempDirGuard::new(esc_home.clone());
     let tricky = esc_home.join(r"dir\[test\](foo.md)");
     fs::create_dir_all(&tricky).unwrap();
     fs::write(tricky.join("settings.json"), r#"{"disableAllHooks": true}"#).unwrap();

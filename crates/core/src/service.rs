@@ -14,9 +14,10 @@ use crate::context::{Caller, SessionRef};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, ActionId, ActionRow, BlockerId, BlockerKind, BlockerRow, BlockerState, CloseMetadata,
-    CloseVerification, ConditionKind, Harness, Liveness, NewBlocker, NewObject, NoteRow, ObjectId,
-    ObjectProvenance, ObjectRow, RegistrationId, SessionId, SessionRow, Source, StartSource,
-    Status, StatusUpdate, ValidationReason, format_ts, trust_of,
+    CloseVerification, ConditionKind, HarnessSlug, Intent, LedgerState, Liveness, NewBlocker,
+    NewObject, NoteRow, ObjectId, ObjectPlanes, ObjectProvenance, ObjectRow, ObservedConfidence,
+    ObservedState, RegistrationId, SessionId, SessionRow, Source, StartSource, Status,
+    StatusUpdate, ValidationReason, format_ts, trust_of,
 };
 use crate::ports::{Clock, Ports};
 use crate::status::{StatusFacts, derive_status};
@@ -37,6 +38,7 @@ pub mod fyi;
 pub mod guard;
 pub mod hook;
 mod liveness;
+pub(crate) mod pr_alias;
 mod quarantine;
 pub mod reconcile;
 mod recover;
@@ -354,7 +356,7 @@ pub struct ActionView {
     /// Acting session.
     pub session: Option<SessionId>,
     /// Acting harness.
-    pub harness: Option<Harness>,
+    pub harness: Option<HarnessSlug>,
     /// Actor trust.
     pub trust: Source,
     /// Hostname.
@@ -471,7 +473,7 @@ pub struct SessionSummary {
     /// `ses_<n>`.
     pub id: SessionId,
     /// Harness.
-    pub harness: Harness,
+    pub harness: HarnessSlug,
     /// Harness session ID.
     pub harness_session_id: String,
     /// How it started.
@@ -771,15 +773,15 @@ pub(crate) fn gather_provenance_hints(
 }
 
 /// The acting session, resolved inside a write transaction.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Actor {
-    session: Option<(SessionId, Harness)>,
+    session: Option<(SessionId, HarnessSlug)>,
     source: Source,
 }
 
 impl Actor {
-    fn session_id(self) -> Option<SessionId> {
-        self.session.map(|s| s.0)
+    fn session_id(&self) -> Option<SessionId> {
+        self.session.as_ref().map(|s| s.0)
     }
 }
 
@@ -800,13 +802,19 @@ impl Services<'_> {
                     .ok_or_else(|| not_found(format!("session {id}")))?;
                 Some((s.id, s.harness))
             }
-            Some(SessionRef::Harness(h, hid)) => match tx.session_by_harness(*h, hid)? {
-                Some(s) => Some((s.id, s.harness)),
-                None => Some((tx.insert_session(*h, hid, StartSource::Unknown, now)?, *h)),
-            },
+            Some(SessionRef::Harness(h, hid)) => {
+                let slug = h.slug();
+                match tx.session_by_harness(&slug, hid)? {
+                    Some(s) => Some((s.id, s.harness)),
+                    None => Some((
+                        tx.insert_session(&slug, hid, StartSource::Unknown, now)?,
+                        slug,
+                    )),
+                }
+            }
         };
-        if let Some((id, _)) = session {
-            liveness::revive(tx, id, now)?;
+        if let Some((id, _)) = &session {
+            liveness::revive(tx, *id, now)?;
         }
         Ok(Actor {
             session,
@@ -817,7 +825,7 @@ impl Services<'_> {
     fn log(
         &self,
         tx: &mut dyn StoreTx,
-        actor: Actor,
+        actor: &Actor,
         action: Action,
         object: Option<ObjectId>,
         detail: &Value,
@@ -830,7 +838,7 @@ impl Services<'_> {
             action,
             object_id: object,
             session_id: actor.session_id(),
-            harness: actor.session.map(|s| s.1),
+            harness: actor.session.as_ref().map(|s| s.1.clone()),
             trust: actor.source,
             hostname: self.host.hostname.clone(),
             machine_id,
@@ -840,15 +848,16 @@ impl Services<'_> {
         })
     }
 
-    /// Recompute and write an object's status (design §3.5).
+    /// Recompute and write an object's derived status from its three-plane state
+    /// (ADR-0001 §2.2, design §3.5).
     /// `status_checked_at` moves only when the status changes or `checked`
     /// says this write confirmed it against the facts by an existence check
-    /// (design §2, FR-OBJ-4b);
-    /// `updated_at` moves on every write.
-    fn refresh(
+    /// (design §2, FR-OBJ-4b); `updated_at` moves on every write.
+    fn refresh_planes(
         tx: &mut dyn StoreTx,
         id: ObjectId,
-        requested: Option<(Status, &str)>,
+        planes: ObjectPlanes,
+        requested_reason: Option<&str>,
         needs_validation: Option<bool>,
         checked: bool,
         now: &str,
@@ -860,12 +869,31 @@ impl Services<'_> {
             .filter(|b| b.state == BlockerState::Open)
             .count();
         let (status, reason) = derive_status(&StatusFacts {
+            planes: &planes,
             current: o.status,
             current_reason: &o.status_reason,
-            requested: requested.map(|r| r.0),
-            requested_reason: requested.map_or("", |r| r.1),
+            requested_reason,
             open_blockers: open,
         });
+        let preserve_unverified_close = matches!(
+            (
+                planes.observed_state,
+                planes.observed_confidence,
+                planes.ledger_state,
+            ),
+            (
+                ObservedState::Absent,
+                Some(ObservedConfidence::Unverified),
+                LedgerState::None | LedgerState::Claiming,
+            )
+        ) || (o.close.verified
+            == Some(CloseVerification::Unverified)
+            && matches!(planes.ledger_state, LedgerState::Claiming)
+            && !matches!(
+                (planes.observed_state, planes.observed_confidence),
+                (ObservedState::Exists, Some(ObservedConfidence::Verified))
+                    | (ObservedState::Absent, Some(ObservedConfidence::Verified))
+            ));
         tx.set_status(
             id,
             &StatusUpdate {
@@ -878,12 +906,70 @@ impl Services<'_> {
                     o.status_checked_at.clone()
                 },
                 now: now.to_owned(),
+                planes,
             },
         )?;
-        if !matches!(status, Status::Cleaned | Status::Gone) && !o.close.is_empty() {
+        if !matches!(status, Status::Cleaned | Status::Gone)
+            && !preserve_unverified_close
+            && !o.close.is_empty()
+        {
             tx.set_close_metadata(id, &CloseMetadata::NONE)?;
         }
         summary(tx, &require_object(tx, id)?)
+    }
+
+    /// Confirm a pending unverified close (`Absent / Unverified / None`) once
+    /// absence has been directly verified: upgrade `close.verified` to
+    /// `Verified`, record verified absence + `LedgerState::Disposed`, clear
+    /// `needs_validation`, and derive `Status::Cleaned` (ADR-0001 §2.2 item 2).
+    pub(super) fn confirm_pending_close_tx(
+        tx: &mut dyn StoreTx,
+        current: &ObjectRow,
+        reason: &str,
+        now: &str,
+    ) -> Result<ObjectSummary, BrotError> {
+        let mut next_close = current.close.clone();
+        next_close.verified = Some(CloseVerification::Verified);
+        tx.set_close_metadata(current.id, &next_close)?;
+        let planes = ObjectPlanes {
+            intent: Intent::Ephemeral,
+            observed_state: ObservedState::Absent,
+            observed_confidence: Some(ObservedConfidence::Verified),
+            observed_fingerprint: current.planes.observed_fingerprint.clone(),
+            observed_reason: Some(reason.to_owned()),
+            observed_at: Some(now.to_owned()),
+            ledger_state: LedgerState::Disposed,
+        };
+        Self::refresh_planes(tx, current.id, planes, Some(reason), Some(false), true, now)
+    }
+
+    /// Recompute and write an object's status (design §3.5) by applying an
+    /// optional legacy status transition onto its current planes.
+    fn refresh(
+        tx: &mut dyn StoreTx,
+        id: ObjectId,
+        requested: Option<(Status, &str)>,
+        needs_validation: Option<bool>,
+        checked: bool,
+        now: &str,
+    ) -> Result<ObjectSummary, BrotError> {
+        let o = require_object(tx, id)?;
+        let planes = match requested {
+            Some((target, reason)) => {
+                o.planes
+                    .apply_status_transition(target, Some(reason), Some(now))
+            }
+            None => o.planes.clone(),
+        };
+        Self::refresh_planes(
+            tx,
+            id,
+            planes,
+            requested.map(|r| r.1),
+            needs_validation,
+            checked,
+            now,
+        )
     }
 
     /// Canonicalize a blocker's reference outside any transaction.
@@ -942,7 +1028,7 @@ impl Services<'_> {
     fn insert_blocker(
         &self,
         tx: &mut dyn StoreTx,
-        actor: Actor,
+        actor: &Actor,
         object: ObjectId,
         b: &NewBlocker,
         now: &str,
@@ -1025,28 +1111,27 @@ impl Services<'_> {
     fn record_registration(
         &self,
         tx: &mut dyn StoreTx,
-        actor: Actor,
+        actor: &Actor,
         req: &Prepared<'_>,
         now: &str,
     ) -> Result<Registered, BrotError> {
         let (loc, now) = (&req.loc, now.to_owned());
         let explicit = actor.source.is_explicit();
-        let existing = if loc.type_key == "pr" && guard::has_skipped_v14_pr_collisions(tx)? {
-            let aliases = guard::matching_pr_objects(tx, &loc.key)?;
+        let existing = if loc.type_key == "pr" && pr_alias::has_skipped_v14_pr_collisions(tx)? {
+            let mut aliases = pr_alias::all_pr_aliases(tx, &loc.key)?;
+            aliases.sort_by_key(|o| o.id);
             if let Some(cleaning) = aliases.iter().find(|o| o.status == Status::Cleaning) {
                 refuse_cleaning(cleaning.status, "register", cleaning.id)?;
             }
             // Count only non-terminal aliases so marking a duplicate alias
             // `cleaned` unblocks registration immediately (MJ1, MA03).
-            let live: Vec<&ObjectRow> = aliases
-                .iter()
-                .filter(|o| !matches!(o.status, Status::Cleaned | Status::Gone))
-                .collect();
+            let live: Vec<&ObjectRow> = aliases.iter().filter(|o| o.is_live_locator()).collect();
             match live.as_slice() {
                 [] => aliases
                     .iter()
+                    .rev()
                     .find(|o| o.locator_key == loc.key)
-                    .or_else(|| aliases.first())
+                    .or_else(|| aliases.last())
                     .cloned(),
                 [one] => Some((*one).clone()),
                 _ => {
@@ -1070,7 +1155,13 @@ impl Services<'_> {
                 }
             }
         } else {
-            tx.object_by_locator(loc.type_key, &loc.key)?
+            match tx.object_by_locator(loc.type_key, &loc.key)? {
+                Some(live) => Some(live),
+                None => tx
+                    .objects_by_locator_all(loc.type_key, &loc.key)?
+                    .into_iter()
+                    .next(),
+            }
         };
         if let Some(o) = &existing {
             refuse_cleaning(o.status, "register", o.id)?;
@@ -1252,6 +1343,7 @@ impl Services<'_> {
                     needs_validation: !explicit,
                     status_reason: "registered".to_owned(),
                     now: now.clone(),
+                    planes: ObjectPlanes::ephemeral_unknown(),
                 })?;
                 (
                     id,
@@ -1314,7 +1406,9 @@ impl Services<'_> {
         Ok(match &caller.session {
             None => None,
             Some(SessionRef::Id(id)) => Some(r.session(*id)?.map(|s| s.id)),
-            Some(SessionRef::Harness(h, hid)) => Some(r.session_by_harness(*h, hid)?.map(|s| s.id)),
+            Some(SessionRef::Harness(h, hid)) => {
+                Some(r.session_by_harness(&h.slug(), hid)?.map(|s| s.id))
+            }
         })
     }
 
@@ -1365,11 +1459,7 @@ impl Services<'_> {
                 })
                 .filter(|o| q.types.is_empty() || q.types.contains(&o.type_key))
                 .filter(|o| !q.bypassed_only || o.close.bypass)
-                .filter(|o| {
-                    !q.unverified_close_only
-                        || (o.status == Status::Cleaned
-                            && o.close.verified == Some(CloseVerification::Unverified))
-                })
+                .filter(|o| !q.unverified_close_only || o.needs_close_verification())
                 .filter(|o| {
                     q.older_than.is_none_or(|min_age| {
                         now_ts
@@ -1496,7 +1586,7 @@ impl Services<'_> {
             let actor = self.actor(tx, caller, &now)?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Update,
                 Some(id),
                 &json!({"status": status}),
@@ -1529,7 +1619,7 @@ impl Services<'_> {
                 body: text.to_owned(),
                 created_at: now.clone(),
             })?;
-            self.log(tx, actor, Action::Note, Some(id), &json!({}), &now)?;
+            self.log(tx, &actor, Action::Note, Some(id), &json!({}), &now)?;
             Self::refresh(tx, id, None, None, false, &now)
         })
     }
@@ -1555,7 +1645,7 @@ impl Services<'_> {
             let added = tx.insert_object_link(id, depends_on, &now)?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Link,
                 Some(id),
                 &json!({"depends_on": depends_on, "added": added}),
@@ -1613,7 +1703,7 @@ impl Services<'_> {
         let now = self.now();
         store::write(self.store, |tx| {
             let mut summaries = Vec::with_capacity(unique.len());
-            let mut actor = None;
+            let mut actor: Option<Actor> = None;
             for &id in &unique {
                 let current = require_object(tx, id)?.status;
                 if keep {
@@ -1621,12 +1711,11 @@ impl Services<'_> {
                 } else {
                     refuse_cleaning(current, "validate", id)?;
                 }
-                let act = match actor {
+                let act = match &actor {
                     Some(a) => a,
                     None => {
                         let a = self.actor(tx, caller, &now)?;
-                        actor = Some(a);
-                        a
+                        actor.insert(a)
                     }
                 };
                 self.log(
@@ -1733,11 +1822,11 @@ impl Services<'_> {
                     body: body.to_owned(),
                     created_at: now.clone(),
                 })?;
-                self.log(tx, actor, Action::Note, Some(id), &json!({}), &now)?;
+                self.log(tx, &actor, Action::Note, Some(id), &json!({}), &now)?;
             }
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::CleanManual,
                 Some(id),
                 &json!({"verified": verified}),
@@ -1749,10 +1838,40 @@ impl Services<'_> {
             // revives it.
             let revived = verified == Verified::Exists && current == Status::Gone && ran_check;
             was_revived.set(revived);
-            let requested = if revived {
-                Some((Status::Active, REVIVED))
+            let cur = require_object(tx, id)?;
+            let mut next_planes = cur.planes.clone();
+            let requested_reason = if revived {
+                next_planes.intent = Intent::Ephemeral;
+                next_planes.ledger_state = LedgerState::None;
+                next_planes.observed_state = ObservedState::Exists;
+                next_planes.observed_confidence = Some(ObservedConfidence::Verified);
+                next_planes.observed_reason = Some(REVIVED.to_owned());
+                next_planes.observed_at = Some(now.clone());
+                Some(REVIVED)
             } else {
-                (verified != Verified::Exists).then_some((Status::Cleaned, why.as_str()))
+                match verified {
+                    Verified::Gone => {
+                        next_planes.intent = Intent::Ephemeral;
+                        next_planes.ledger_state = LedgerState::Disposed;
+                        next_planes.observed_state = ObservedState::Absent;
+                        next_planes.observed_confidence = Some(ObservedConfidence::Verified);
+                        next_planes.observed_reason = Some(why.clone());
+                        next_planes.observed_at = Some(now.clone());
+                        Some(why.as_str())
+                    }
+                    Verified::Unverifiable => {
+                        next_planes.intent = Intent::Ephemeral;
+                        next_planes.ledger_state = LedgerState::Disposed;
+                        if cur.is_pending_unverified_close() {
+                            next_planes.observed_state = ObservedState::Unknown;
+                            next_planes.observed_confidence = None;
+                            next_planes.observed_reason = None;
+                            next_planes.observed_at = None;
+                        }
+                        Some(why.as_str())
+                    }
+                    Verified::Exists => None,
+                }
             };
             // The check stamps `status_checked_at` only when it confirms
             // the stored status; a change to `cleaned` stamps it anyway.
@@ -1763,9 +1882,11 @@ impl Services<'_> {
                     Verified::Unverifiable => false,
                 };
             // Preserve an existing `unverified` close guard when `mark-cleaned`
-            // runs on an already-`cleaned` object and gets `Unverifiable`.
-            let preserve_unverified =
-                current == Status::Cleaned && verified == Verified::Unverifiable;
+            // runs on an object awaiting close verification (whether already
+            // `cleaned` or live pending-unverified) and gets `Unverifiable`.
+            let preserve_unverified = (current == Status::Cleaned
+                || cur.needs_close_verification())
+                && verified == Verified::Unverifiable;
             if revived || (verified != Verified::Exists && !preserve_unverified) {
                 tx.set_close_metadata(id, &CloseMetadata::NONE)?;
             }
@@ -1773,7 +1894,6 @@ impl Services<'_> {
             // write by such a caller does (design §5; P09 review m4).
             let flag = (revived && caller.source == Source::Unattributed).then_some(true);
             if flag == Some(true) {
-                let cur = require_object(tx, id)?;
                 tx.set_provenance(
                     id,
                     &ObjectProvenance {
@@ -1783,7 +1903,15 @@ impl Services<'_> {
                 )?;
             }
             Ok(MarkCleaned {
-                object: Self::refresh(tx, id, requested, flag, confirms, &now)?,
+                object: Self::refresh_planes(
+                    tx,
+                    id,
+                    next_planes,
+                    requested_reason,
+                    flag,
+                    confirms,
+                    &now,
+                )?,
                 verified,
                 check_refused: check_refused.clone(),
             })
@@ -1853,7 +1981,7 @@ impl Services<'_> {
                 object,
             )?;
             let actor = self.actor(tx, caller, &now)?;
-            let id = self.insert_blocker(tx, actor, object, &b, &now)?;
+            let id = self.insert_blocker(tx, &actor, object, &b, &now)?;
             Self::refresh(tx, object, None, None, false, &now)?;
             tx.blocker(id)?
                 .map(Into::into)
@@ -1911,7 +2039,7 @@ impl Services<'_> {
                 tx.resolve_blocker(id, actor.session_id(), note, &now)?;
                 self.log(
                     tx,
-                    actor,
+                    &actor,
                     Action::BlockerResolve,
                     Some(b.object_id),
                     &json!({"blocker": id, "note": note}),
@@ -1946,7 +2074,7 @@ impl Services<'_> {
         store::read(self.store, |r| {
             let row = match session {
                 SessionRef::Id(id) => r.session(*id)?,
-                SessionRef::Harness(h, hid) => r.session_by_harness(*h, hid)?,
+                SessionRef::Harness(h, hid) => r.session_by_harness(&h.slug(), hid)?,
             }
             .ok_or_else(|| not_found("such session"))?;
             let id = row.id;
@@ -2046,6 +2174,11 @@ mod tests {
     fn seed_status(w: &World, id: ObjectId, status: Status) {
         store::write(&w.store, |tx| {
             let o = require_object(tx, id)?;
+            let planes = o.planes.apply_status_transition(
+                status,
+                Some("seeded"),
+                Some("2026-11-12T08:00:00.000Z"),
+            );
             tx.set_status(
                 id,
                 &StatusUpdate {
@@ -2054,6 +2187,7 @@ mod tests {
                     needs_validation: o.needs_validation,
                     checked_at: "2026-11-12T08:00:00.000Z".to_owned(),
                     now: "2026-11-12T08:00:00.000Z".to_owned(),
+                    planes,
                 },
             )
         })
@@ -2111,7 +2245,7 @@ mod tests {
 
     #[test]
     fn update_allows_pin_only_from_live_and_unpin_only_from_keep() {
-        for &current in Status::ALL {
+        for &current in Status::ALL.iter().filter(|s| **s != Status::Ready) {
             for target in [Status::Keep, Status::Active] {
                 let w = World::new();
                 let id = w.register(Source::Human).id;
@@ -2119,7 +2253,7 @@ mod tests {
                 let result = w.svc().object_update(&caller(Source::Human), id, target);
                 let allowed = match target {
                     Status::Keep => {
-                        matches!(current, Status::Active | Status::Blocked | Status::Ready)
+                        matches!(current, Status::Active | Status::Blocked)
                     }
                     _ => current == Status::Keep,
                 };
@@ -2255,12 +2389,12 @@ mod tests {
 
     #[test]
     fn validate_keep_follows_the_pin_rule() {
-        for &current in Status::ALL {
+        for &current in Status::ALL.iter().filter(|s| **s != Status::Ready) {
             let w = World::new();
             let id = w.register(Source::Hook).id;
             seed_status(&w, id, current);
             let result = w.svc().object_validate(&caller(Source::Human), id, true);
-            if matches!(current, Status::Active | Status::Blocked | Status::Ready) {
+            if matches!(current, Status::Active | Status::Blocked) {
                 assert_eq!(result.unwrap().status, Status::Keep, "{current}");
             } else {
                 let want = if current == Status::Cleaning {
@@ -2511,7 +2645,7 @@ mod tests {
 
     #[test]
     fn mark_cleaned_still_cleans_a_live_object() {
-        for current in [Status::Active, Status::Blocked, Status::Ready] {
+        for current in [Status::Active, Status::Blocked] {
             let w = World::new();
             let id = register_pr(&w);
             seed_status(&w, id, current);

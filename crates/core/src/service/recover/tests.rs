@@ -275,7 +275,7 @@ impl World {
             let actor = svc.actor(tx, &human(), &now)?;
             svc.claim_tx(
                 tx,
-                actor,
+                &actor,
                 &ClaimSpec {
                     leader: id,
                     members: &[],
@@ -314,7 +314,7 @@ impl World {
                 if let Some(end) = outcome.end {
                     store::write(&self.store, |tx| {
                         let actor = svc.actor(tx, &human(), &now)?;
-                        svc.finish_tx(tx, actor, id, end, &outcome.detail, &[], &now)
+                        svc.finish_tx(tx, &actor, id, end, false, &outcome.detail, &[], &now)
                     })
                     .unwrap();
                 }
@@ -322,7 +322,7 @@ impl World {
             Err(f) if !f.keep_claim => {
                 store::write(&self.store, |tx| {
                     let actor = svc.actor(tx, &human(), &now)?;
-                    svc.release_tx(tx, actor, id, f.error.code, &now)
+                    svc.release_tx(tx, &actor, id, f.error.code, &now)
                 })
                 .unwrap();
             }
@@ -344,6 +344,10 @@ impl World {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: crate::model::ObjectPlanes::for_initial_status(
+                    status,
+                    "2026-01-01T00:00:00Z",
+                ),
             })
         })
         .unwrap()
@@ -1751,6 +1755,24 @@ impl crate::types::ObjectType for Seq {
             a.remove(0)
         })
     }
+    fn check(
+        &self,
+        _: &crate::types::ObjectView<'_>,
+        _: &crate::types::CheckPorts<'_>,
+    ) -> Result<crate::clean::TypeCheck, BrotError> {
+        Ok(crate::clean::TypeCheck::pass())
+    }
+    fn plan_clean(
+        &self,
+        _: &crate::types::ObjectView<'_>,
+        _: DeleteMode,
+        _: &crate::types::PlanPorts<'_>,
+    ) -> Result<crate::clean::CleanPlan, BrotError> {
+        Err(BrotError::new(
+            ErrorCode::Unexpected,
+            "seq test double does not implement plan_clean",
+        ))
+    }
 }
 
 /// Review R2-N7: a held lock skips the `gone` correction, reports the
@@ -2152,4 +2174,181 @@ fn doctor_fix_still_corrects_a_busy_objects_blockers() {
         );
         assert!(checked.unlocked_gone.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn v16_doctor_confirms_pending_close_restores_migrated_restoring_and_assume_lost_respects_sibling()
+{
+    use crate::model::{
+        CloseMetadata, CloseVerification, Intent, LedgerState, NewObject, ObjectPlanes,
+        ObservedConfidence, ObservedState, QuarantineMarker, StatusUpdate,
+    };
+
+    // 1. `doctor --fix` confirms a live pending unverified close whose path is
+    //    absent to `Status::Cleaned` (`Disposed`, `close.verified = Verified`).
+    let w1 = World::new();
+    let p_id = w1.insert("file", json!({"path": "/w/pending-doc"}), Status::Active);
+    store::write(&w1.store, |tx| {
+        tx.set_status(
+            p_id,
+            &StatusUpdate {
+                status: Status::Active,
+                reason: "auto-closed by hook (X201)".to_owned(),
+                needs_validation: true,
+                checked_at: "2026-01-01T00:00:00Z".to_owned(),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Absent,
+                    observed_confidence: Some(ObservedConfidence::Unverified),
+                    observed_fingerprint: None,
+                    observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                    observed_at: Some("2026-01-01T00:00:00Z".to_owned()),
+                    ledger_state: LedgerState::None,
+                },
+            },
+        )?;
+        tx.set_close_metadata(
+            p_id,
+            &CloseMetadata {
+                verified: Some(CloseVerification::Unverified),
+                rule: Some("X201".to_owned()),
+                prior_status: Some(Status::Active),
+                bypass: false,
+            },
+        )
+    })
+    .unwrap();
+    let rep = doctor(&w1, true, None).unwrap();
+    assert!(rep.objects.iter().any(|o| o.id == p_id && o.fixed));
+    let p_after = w1.object(p_id);
+    assert_eq!(p_after.status, Status::Cleaned);
+    assert_eq!(p_after.planes.ledger_state, LedgerState::Disposed);
+    assert_eq!(p_after.planes.observed_state, ObservedState::Absent);
+    assert_eq!(
+        p_after.planes.observed_confidence,
+        Some(ObservedConfidence::Verified)
+    );
+    assert_eq!(p_after.close.verified, Some(CloseVerification::Verified));
+    assert!(!p_after.needs_validation);
+
+    // 2. `--assume-lost` on a historical `Quarantined` object A whose payload
+    //    is missing while live sibling B owns the exact same locator and B's
+    //    file exists on disk must abandon A (`Unknown`/`Abandoned`/`Gone`)
+    //    without colliding on `objects_live_locator`, leaving B untouched.
+    let w2 = World::new();
+    let hist_a = quarantined(&w2);
+    let q_row = w2.live(hist_a).unwrap();
+    w2.fs.remove(&q_row.quarantine_path);
+    // Live sibling B owns the exact same locator `/w/job` and exists on disk.
+    w2.fs.dir("/w/job").write("/w/job/live", b"live");
+    let live_b = store::write(&w2.store, |tx| {
+        tx.insert_object(&NewObject {
+            type_key: "directory".to_owned(),
+            subtype: None,
+            locator_key: "directory:/w/job".to_owned(),
+            locator_json: r#"{"path":"/w/job"}"#.to_owned(),
+            status: Status::Active,
+            status_reason: "recreated".to_owned(),
+            needs_validation: false,
+            now: "2026-01-02T00:00:00Z".to_owned(),
+            planes: ObjectPlanes::ephemeral_unknown(),
+        })
+    })
+    .unwrap();
+    let res = w2
+        .assume(hist_a)
+        .expect("--assume-lost must retire historical quarantined A despite live sibling B");
+    assert_eq!(res.action, "assumed-lost");
+    let a_after = w2.object(hist_a);
+    assert_eq!(a_after.status, Status::Gone);
+    assert_eq!(a_after.planes.ledger_state, LedgerState::Abandoned);
+    assert_eq!(a_after.planes.observed_state, ObservedState::Unknown);
+    assert!(w2.live(hist_a).is_none());
+    let b_after = w2.object(live_b);
+    assert_eq!(b_after.status, Status::Active);
+
+    // 3. Migrated `LedgerState::Restoring` (`Status::Cleaning`, no claim row,
+    //    held quarantine item with `restore_started_at`):
+    //    (a) payload still in quarantine -> `doctor --fix` clears marker AND
+    //        restores `LedgerState::Quarantined` (`Status::Quarantined`)
+    //        without incrementing `lifetime`;
+    //    (b) payload already moved back -> `doctor --fix` completes restore
+    //        to `Status::Active`.
+    let w3 = World::new();
+    let r_clear = quarantined(&w3);
+    let q_clear = w3.live(r_clear).unwrap();
+    let lifetime_before = w3.object(r_clear).lifetime;
+    store::write(&w3.store, |tx| {
+        tx.set_quarantine_marker(
+            q_clear.id,
+            QuarantineMarker::RestoreStarted,
+            Some("2026-01-02T00:00:00Z"),
+        )?;
+        tx.set_status(
+            r_clear,
+            &StatusUpdate {
+                status: Status::Cleaning,
+                reason: "restoring".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-01-02T00:00:00Z".to_owned(),
+                now: "2026-01-02T00:00:00Z".to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Unknown,
+                    observed_confidence: None,
+                    observed_fingerprint: None,
+                    observed_reason: None,
+                    observed_at: None,
+                    ledger_state: LedgerState::Restoring,
+                },
+            },
+        )
+    })
+    .unwrap();
+    let cleared = w3.fix(r_clear);
+    assert_eq!(cleared.action, "restore-marker-cleared");
+    let rc_after = w3.object(r_clear);
+    assert_eq!(rc_after.status, Status::Quarantined);
+    assert_eq!(rc_after.planes.ledger_state, LedgerState::Quarantined);
+    assert_eq!(rc_after.lifetime, lifetime_before);
+    assert!(w3.live(r_clear).unwrap().restore_started_at.is_none());
+
+    let w4 = World::new();
+    let r_done = quarantined(&w4);
+    let q_done = w4.live(r_done).unwrap();
+    w4.fs.remove(&q_done.quarantine_path);
+    store::write(&w4.store, |tx| {
+        tx.set_quarantine_marker(
+            q_done.id,
+            QuarantineMarker::RestoreStarted,
+            Some("2026-01-02T00:00:00Z"),
+        )?;
+        tx.set_status(
+            r_done,
+            &StatusUpdate {
+                status: Status::Cleaning,
+                reason: "restoring".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-01-02T00:00:00Z".to_owned(),
+                now: "2026-01-02T00:00:00Z".to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Unknown,
+                    observed_confidence: None,
+                    observed_fingerprint: None,
+                    observed_reason: None,
+                    observed_at: None,
+                    ledger_state: LedgerState::Restoring,
+                },
+            },
+        )
+    })
+    .unwrap();
+    let completed = w4.fix(r_done);
+    assert_eq!(completed.action, "restore-completed");
+    let rd_after = w4.object(r_done);
+    assert_eq!(rd_after.status, Status::Active);
+    assert_eq!(rd_after.planes.ledger_state, LedgerState::None);
+    assert!(w4.live(r_done).is_none());
 }

@@ -19,7 +19,10 @@ use crate::clean::plan_view::NotEvaluated;
 use crate::config::Config;
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
-use crate::model::{Action, BlockerState, ConditionKind, ObjectRow, Status};
+use crate::model::{
+    Action, BlockerState, ConditionKind, Intent, LedgerState, ObjectRow, ObservedConfidence,
+    ObservedState, Status,
+};
 use crate::ports::{EvalPorts, LivenessPort, LockMode, LockName, LockPort};
 use crate::status::{StatusFacts, derive_status};
 use crate::store;
@@ -222,9 +225,19 @@ impl Services<'_> {
         })?;
 
         // 2b, 2d and 2e.
-        let mut needs_validation = row.needs_validation;
-        let mut requested = super::doctor::gone_request(row.status, &existence)
-            .map(|s| (s, GONE_REASON.to_owned()));
+        let confirming_pending_close = row.is_pending_unverified_close()
+            && matches!(existence, Existence::Gone)
+            && row.status != Status::Keep;
+        let mut needs_validation = if confirming_pending_close {
+            false
+        } else {
+            row.needs_validation
+        };
+        let mut requested = if confirming_pending_close {
+            Some((Status::Cleaned, GONE_REASON.to_owned()))
+        } else {
+            super::doctor::gone_request(row.status, &existence).map(|s| (s, GONE_REASON.to_owned()))
+        };
         if row.status == Status::Gone && existence == Existence::Exists {
             requested = Some((Status::Active, BACK_REASON.to_owned()));
             needs_validation = true;
@@ -259,11 +272,15 @@ impl Services<'_> {
                 .contains(&row.id);
 
         // 2g.
+        let mut candidate_planes = row.planes.clone();
+        if let Some((target, why)) = &requested {
+            candidate_planes = candidate_planes.apply_status_transition(*target, Some(why), None);
+        }
         let (status, reason) = derive_status(&StatusFacts {
+            planes: &candidate_planes,
             current: row.status,
             current_reason: &row.status_reason,
-            requested: requested.as_ref().map(|r| r.0),
-            requested_reason: requested.as_ref().map_or("", |r| r.1.as_str()),
+            requested_reason: requested.as_ref().map(|r| r.1.as_str()),
             open_blockers: open,
         });
         if status != row.status || needs_validation != row.needs_validation {
@@ -277,21 +294,22 @@ impl Services<'_> {
             // the object's lock, which a clean holds from claim to release
             // (review R2-N7). A dry run takes nothing and creates no lock
             // file: it only asks whether the lock is held.
-            let _guard = if status == Status::Gone && row.status != Status::Gone {
-                self.gone_still(t, &stored, row, deps.locks, dry_run)?
-            } else {
-                None
-            };
+            let _guard =
+                if (status == Status::Gone || confirming_pending_close) && row.status != status {
+                    self.gone_still(t, &stored, row, deps.locks, dry_run)?
+                } else {
+                    None
+                };
             // A live object found missing leaves nothing to clean when stage
             // 1 would refuse it as `gone`: a second clean could only refuse
             // (P26 F3, U1). Stage 1's own decision answers, so the two never
             // disagree (a worktree git still lists stays cleanable). A
             // listing that cannot be read is not that refusal.
-            let refused = (status == Status::Gone
+            let refused = ((status == Status::Gone || confirming_pending_close)
                 && matches!(row.status, Status::Active | Status::Blocked | Status::Ready))
             .then(|| {
                 let corrected = ObjectRow {
-                    status: Status::Gone,
+                    status,
                     ..row.clone()
                 };
                 super::clean::stage1(&corrected, t, &stored, deps.check.git, deps.check.at).err()
@@ -302,14 +320,20 @@ impl Services<'_> {
             // A cloud object with a check command keeps stage 1's way out
             // (`mark-cleaned`, P09-T10); no other hint carries over.
             let hint = refused
-                .filter(|_| super::cloud::has_check(row))
+                .filter(|_| !confirming_pending_close && super::cloud::has_check(row))
                 .and_then(|e| e.hint);
             let vanished = |message: String| match &hint {
                 Some(h) => stale(message).with_hint(h.clone()),
                 None => stale(message),
             };
             if dry_run {
-                return Err(if refused_any {
+                return Err(if confirming_pending_close && refused_any {
+                    vanished(format!(
+                        "{}: pending close confirmed absent ({reason}); a clean would record it as \
+                         cleaned; nothing was written",
+                        row.id
+                    ))
+                } else if refused_any {
                     vanished(format!(
                         "{}: it is gone ({reason}); a clean would record it as gone; \
                          nothing was written",
@@ -326,7 +350,13 @@ impl Services<'_> {
                 (status, &reason),
                 needs_validation,
             )?;
-            return Err(if refused_any {
+            return Err(if confirming_pending_close && refused_any {
+                vanished(format!(
+                    "{}: pending close confirmed absent ({reason}); recorded as cleaned; there is \
+                     nothing left to clean",
+                    row.id
+                ))
+            } else if refused_any {
                 vanished(format!(
                     "{}: it is gone ({reason}); recorded as gone; there is nothing left to clean",
                     row.id
@@ -339,7 +369,7 @@ impl Services<'_> {
             let now = self.now();
             store::write(self.store, |tx| {
                 let actor = self.actor(tx, deps.caller, &now)?;
-                self.record_timed(tx, actor, &timed, &now).map(drop)
+                self.record_timed(tx, &actor, &timed, &now).map(drop)
             })?;
         }
         Ok(Fresh {
@@ -437,7 +467,7 @@ impl Services<'_> {
                 // collisions are refused in `pipeline.rs`, MA03).
                 if t.key() == "pr"
                     && crate::store::read(self.store, |r| {
-                        super::guard::has_skipped_v14_pr_collisions(r)
+                        super::pr_alias::has_skipped_v14_pr_collisions(r)
                     })
                     .unwrap_or(false)
                     && crate::dbio::pr_url_from_row_v14(&stored.key, &stored.json())
@@ -488,15 +518,17 @@ impl Services<'_> {
         let now = self.now();
         store::write(self.store, |tx| {
             let current = super::require_object(tx, row.id)?;
-            if current.status != row.status || current.needs_validation != row.needs_validation {
+            if current.status != row.status
+                || current.needs_validation != row.needs_validation
+                || current.is_pending_unverified_close() != row.is_pending_unverified_close()
+            {
                 return Err(stale(format!(
                     "{} changed while it was checked; nothing was written",
                     row.id
                 )));
             }
             let actor = self.actor(tx, caller, &now)?;
-            self.record_timed(tx, actor, timed, &now)?;
-            let requested = (status != row.status).then_some((status, reason));
+            self.record_timed(tx, &actor, timed, &now)?;
             let revived = matches!(current.status, Status::Gone | Status::Cleaned)
                 && status != current.status;
             if needs_validation && (!current.needs_validation || revived) {
@@ -509,14 +541,53 @@ impl Services<'_> {
                         } else {
                             current.provenance.creation_proving
                         },
-                        ..current.provenance
+                        ..current.provenance.clone()
                     },
                 )?;
             }
-            Self::refresh(tx, row.id, requested, Some(needs_validation), true, &now)?;
+            if matches!(status, Status::Cleaned | Status::Gone)
+                && current.is_pending_unverified_close()
+            {
+                Self::confirm_pending_close_tx(tx, &current, reason, &now)?;
+            } else {
+                let next_planes = if status == Status::Gone {
+                    let mut p = current.planes.clone();
+                    p.intent = Intent::Ephemeral;
+                    p.ledger_state = LedgerState::None;
+                    p.observed_state = ObservedState::Absent;
+                    p.observed_confidence = Some(ObservedConfidence::Verified);
+                    p.observed_reason = Some(reason.to_owned());
+                    p.observed_at = Some(now.clone());
+                    p
+                } else if revived {
+                    let mut p = current.planes.clone();
+                    p.intent = Intent::Ephemeral;
+                    p.ledger_state = LedgerState::None;
+                    p.observed_state = ObservedState::Exists;
+                    p.observed_confidence = Some(ObservedConfidence::Verified);
+                    p.observed_reason = Some(reason.to_owned());
+                    p.observed_at = Some(now.clone());
+                    p
+                } else if status != row.status {
+                    current
+                        .planes
+                        .apply_status_transition(status, Some(reason), Some(&now))
+                } else {
+                    current.planes.clone()
+                };
+                Self::refresh_planes(
+                    tx,
+                    row.id,
+                    next_planes,
+                    (status != row.status).then_some(reason),
+                    Some(needs_validation),
+                    true,
+                    &now,
+                )?;
+            }
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Update,
                 Some(row.id),
                 &json!({"source": "clean-stage-2", "from": row.status, "to": status}),

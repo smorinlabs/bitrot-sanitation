@@ -199,6 +199,10 @@ impl Run {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    if live { Status::Active } else { Status::Gone },
+                    "2026-01-01T00:00:00Z",
+                ),
             })
         })
         .expect("insert");
@@ -903,6 +907,7 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::ephemeral_unknown(),
             })
         })
         .unwrap();
@@ -916,6 +921,10 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    borrower_status,
+                    "2026-01-01T00:00:00Z",
+                ),
             })
         })
         .unwrap();
@@ -1197,6 +1206,7 @@ fn p25_review_quarantined_borrower_directory_blocks_provider_clean() {
             needs_validation: false,
             status_reason: "seeded".to_owned(),
             now: "2026-01-01T00:00:00Z".to_owned(),
+            planes: bitrot_sanitation_core::model::ObjectPlanes::ephemeral_unknown(),
         })
     })
     .unwrap();
@@ -1210,6 +1220,7 @@ fn p25_review_quarantined_borrower_directory_blocks_provider_clean() {
             needs_validation: false,
             status_reason: "seeded".to_owned(),
             now: "2026-01-01T00:00:00Z".to_owned(),
+            planes: bitrot_sanitation_core::model::ObjectPlanes::ephemeral_unknown(),
         })
     })
     .unwrap();

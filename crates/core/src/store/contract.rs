@@ -14,6 +14,7 @@ mod db;
 mod doctor;
 mod hook;
 mod hook_stats;
+mod v16;
 
 use super::{Store, read, write};
 use crate::context::{Caller, SessionRef};
@@ -21,8 +22,8 @@ use crate::error::ErrorCode;
 use crate::fakes::{FakeFs, FakeGit, FixedClock};
 use crate::model::{
     Action, ActionRow, BlockerId, BlockerKind, BlockerState, ConditionKind, Harness, Liveness,
-    NewBlocker, NewObject, NoteRow, ObjectId, SessionId, SessionLinkRow, SessionProcess, Source,
-    StartSource, Status, StatusUpdate,
+    NewBlocker, NewObject, NoteRow, ObjectId, ObjectPlanes, SessionId, SessionLinkRow,
+    SessionProcess, Source, StartSource, Status, StatusUpdate,
 };
 use crate::ports::Ports;
 use crate::service::{BlockerSpec, HostFacts, ListQuery, RegisterRequest, Scope, Services};
@@ -106,6 +107,7 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     doctor::run(&make);
     hook::run(&make);
     hook_stats::run(&make);
+    v16::run(&make);
     scope_walk_worked_example(&make());
     scope_walk_terminates_on_cycles(&make());
     session_primitives_round_trip(&make());
@@ -184,6 +186,7 @@ fn provenance_round_trip(store: &dyn Store) {
                 needs_validation: false,
                 checked_at: "2026-12-19T10:00:01.000Z".to_owned(),
                 now: "2026-12-19T10:00:01.000Z".to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             },
         )
     })
@@ -278,7 +281,7 @@ fn session_objects_ignore_evaluation_actions(store: &dyn Store) {
     // evaluating session exists before it evaluates.
     write(store, |tx| {
         tx.insert_session(
-            Harness::ClaudeCode,
+            &Harness::ClaudeCode.slug(),
             "evaluator",
             crate::model::StartSource::Startup,
             "2026-11-12T09:00:00.000Z",
@@ -296,7 +299,7 @@ fn session_objects_ignore_evaluation_actions(store: &dyn Store) {
         .expect("evaluate");
     assert!(evals[0].changed, "a blocker-evaluate action was logged");
     let e = read(store, |r| {
-        r.session_by_harness(Harness::ClaudeCode, "evaluator")
+        r.session_by_harness(&Harness::ClaudeCode.slug(), "evaluator")
     })
     .expect("read")
     .expect("the evaluating session exists")
@@ -514,6 +517,7 @@ fn write_rolls_back_on_error(store: &dyn Store) {
             needs_validation: false,
             status_reason: "registered".to_owned(),
             now: "2026-11-12T09:00:00.000Z".to_owned(),
+            planes: ObjectPlanes::ephemeral_unknown(),
         })?;
         Err(crate::error::BrotError::new(ErrorCode::Usage, "abort"))
     });
@@ -618,7 +622,7 @@ fn action_entries_carry_identity(store: &dyn Store) {
     let a = &acts[0];
     assert_eq!(a.action, Action::Register);
     assert_eq!(a.trust, Source::AgentRequested);
-    assert_eq!(a.harness, Some(Harness::ClaudeCode));
+    assert_eq!(a.harness, Some(Harness::ClaudeCode.slug()));
     assert!(a.session_id.is_some());
     assert_eq!(
         (
@@ -734,7 +738,7 @@ fn primitives_round_trip(store: &dyn Store) {
     assert!(sid.is_empty(), "human calls create no session");
     let s = write(store, |tx| {
         tx.insert_session(
-            Harness::Codex,
+            &Harness::Codex.slug(),
             "t-1",
             StartSource::Startup,
             "2026-11-12T09:00:00.000Z",
@@ -743,7 +747,7 @@ fn primitives_round_trip(store: &dyn Store) {
     .expect("insert session");
     let dup = write(store, |tx| {
         tx.insert_session(
-            Harness::Codex,
+            &Harness::Codex.slug(),
             "t-1",
             StartSource::Startup,
             "2026-11-12T09:00:00.000Z",
@@ -770,11 +774,12 @@ fn primitives_enforce_constraints(store: &dyn Store) {
         needs_validation: false,
         status_reason: "registered".to_owned(),
         now: NOW.to_owned(),
+        planes: ObjectPlanes::ephemeral_unknown(),
     };
     let (a, b, s) = write(store, |tx| {
         let a = tx.insert_object(&new_object("a"))?;
         let b = tx.insert_object(&new_object("b"))?;
-        let s = tx.insert_session(Harness::Codex, "c-1", StartSource::Startup, NOW)?;
+        let s = tx.insert_session(&Harness::Codex.slug(), "c-1", StartSource::Startup, NOW)?;
         Ok((a, b, s))
     })
     .expect("seed");
@@ -853,6 +858,7 @@ fn primitives_enforce_constraints(store: &dyn Store) {
                         needs_validation: false,
                         now: NOW.to_owned(),
                         checked_at: NOW.to_owned(),
+                        planes: ObjectPlanes::for_initial_status(Status::Keep, NOW),
                     },
                 )
             }),
@@ -1000,7 +1006,7 @@ fn sessions(store: &dyn Store, names: &[&str]) -> Vec<SessionId> {
     write(store, |tx| {
         names
             .iter()
-            .map(|n| tx.insert_session(Harness::ClaudeCode, n, StartSource::Startup, T0))
+            .map(|n| tx.insert_session(&Harness::ClaudeCode.slug(), n, StartSource::Startup, T0))
             .collect::<Result<Vec<_>, _>>()
     })
     .expect("insert sessions")
@@ -1265,10 +1271,12 @@ fn scope_and_liveness_services(store: &dyn Store) {
         .expect("4")
         .object
         .id;
-    let d = read(store, |r| r.session_by_harness(Harness::ClaudeCode, "D"))
-        .expect("read")
-        .expect("D")
-        .id;
+    let d = read(store, |r| {
+        r.session_by_harness(&Harness::ClaudeCode.slug(), "D")
+    })
+    .expect("read")
+    .expect("D")
+    .id;
     write(store, |tx| {
         for (s, path) in [(a, "/w/a.jsonl"), (d, "/w/d.jsonl")] {
             tx.set_session_process(
@@ -1344,8 +1352,12 @@ fn only_intent_actions_widen_the_scope(store: &dyn Store) {
         .id;
     for (i, action) in Action::ALL.iter().enumerate() {
         let x = write(store, |tx| {
-            let x =
-                tx.insert_session(Harness::Codex, &format!("x{i}"), StartSource::Startup, T0)?;
+            let x = tx.insert_session(
+                &Harness::Codex.slug(),
+                &format!("x{i}"),
+                StartSource::Startup,
+                T0,
+            )?;
             let machine_id = tx.machine_id()?;
             tx.append_action(&ActionRow {
                 id: None,
@@ -1353,7 +1365,7 @@ fn only_intent_actions_widen_the_scope(store: &dyn Store) {
                 action: *action,
                 object_id: Some(y_obj),
                 session_id: Some(x),
-                harness: Some(Harness::Codex),
+                harness: Some(Harness::Codex.slug()),
                 trust: Source::Agent,
                 hostname: "h".to_owned(),
                 machine_id,
@@ -1385,6 +1397,7 @@ fn blocker_evaluations_round_trip(store: &dyn Store) {
             needs_validation: false,
             status_reason: "registered".to_owned(),
             now: NOW.to_owned(),
+            planes: ObjectPlanes::ephemeral_unknown(),
         })?;
         let checked = |r: &str| NewBlocker {
             kind: BlockerKind::Checked,
@@ -1644,6 +1657,10 @@ fn hook_coalescing_and_idempotency(store: &dyn Store) {
                 needs_validation: false,
                 checked_at: "2026-11-12T09:05:00.000Z".to_owned(),
                 now: "2026-11-12T09:05:00.000Z".to_owned(),
+                planes: ObjectPlanes::for_initial_status(
+                    Status::Cleaned,
+                    "2026-11-12T09:05:00.000Z",
+                ),
             },
         )?;
         tx.set_close_metadata(
@@ -1790,7 +1807,7 @@ fn delivery_key_uniqueness_and_rollback(store: &dyn Store) {
     let row = |key: Option<&str>| HookEventRow {
         id: None,
         session_id: None,
-        harness: Harness::ClaudeCode,
+        harness: Harness::ClaudeCode.slug(),
         event: "post-tool-use".to_owned(),
         outcome: HookOutcome::Ok,
         plugin_version: None,
@@ -1958,6 +1975,10 @@ fn v13_counters_fail_cleanly_on_i64_max_overflow(store: &dyn Store) {
                 needs_validation: false,
                 checked_at: "2026-11-14T00:01:00.000Z".to_owned(),
                 now: "2026-11-14T00:01:00.000Z".to_owned(),
+                planes: ObjectPlanes::for_initial_status(
+                    Status::Cleaned,
+                    "2026-11-14T00:01:00.000Z",
+                ),
             },
         )
     })
@@ -2041,6 +2062,10 @@ fn v13_lifetime_boundaries_and_false_boundaries(store: &dyn Store) {
                 needs_validation: false,
                 checked_at: "2026-11-14T00:00:10.000Z".to_owned(),
                 now: "2026-11-14T00:00:10.000Z".to_owned(),
+                planes: ObjectPlanes::for_initial_status(
+                    Status::Cleaning,
+                    "2026-11-14T00:00:10.000Z",
+                ),
             },
         )?;
         tx.set_status(
@@ -2051,6 +2076,7 @@ fn v13_lifetime_boundaries_and_false_boundaries(store: &dyn Store) {
                 needs_validation: false,
                 checked_at: "2026-11-14T00:00:11.000Z".to_owned(),
                 now: "2026-11-14T00:00:11.000Z".to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             },
         )
     })
@@ -2078,6 +2104,10 @@ fn v13_lifetime_boundaries_and_false_boundaries(store: &dyn Store) {
                 needs_validation: false,
                 checked_at: "2026-11-14T00:00:20.000Z".to_owned(),
                 now: "2026-11-14T00:00:20.000Z".to_owned(),
+                planes: ObjectPlanes::for_initial_status(
+                    Status::Cleaning,
+                    "2026-11-14T00:00:20.000Z",
+                ),
             },
         )?;
         tx.set_status(
@@ -2088,6 +2118,7 @@ fn v13_lifetime_boundaries_and_false_boundaries(store: &dyn Store) {
                 needs_validation: false,
                 checked_at: "2026-11-14T00:00:21.000Z".to_owned(),
                 now: "2026-11-14T00:00:21.000Z".to_owned(),
+                planes: ObjectPlanes::for_initial_status(Status::Gone, "2026-11-14T00:00:21.000Z"),
             },
         )
     })
@@ -2123,6 +2154,10 @@ fn v13_lifetime_boundaries_and_false_boundaries(store: &dyn Store) {
                 needs_validation: false,
                 checked_at: "2026-11-14T00:00:30.000Z".to_owned(),
                 now: "2026-11-14T00:00:30.000Z".to_owned(),
+                planes: ObjectPlanes::for_initial_status(
+                    Status::Quarantined,
+                    "2026-11-14T00:00:30.000Z",
+                ),
             },
         )?;
         let qid = tx.insert_quarantine_item(&crate::model::NewQuarantineItem {
@@ -2151,6 +2186,7 @@ fn v13_lifetime_boundaries_and_false_boundaries(store: &dyn Store) {
                 needs_validation: false,
                 checked_at: "2026-11-14T00:00:32.000Z".to_owned(),
                 now: "2026-11-14T00:00:32.000Z".to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
             },
         )
     })
@@ -2214,6 +2250,10 @@ fn v13_hook_with_note_or_blocker_never_revives_terminal_pr(store: &dyn Store) {
                     needs_validation: false,
                     checked_at: "2026-11-14T00:01:00.000Z".to_owned(),
                     now: "2026-11-14T00:01:00.000Z".to_owned(),
+                    planes: ObjectPlanes::for_initial_status(
+                        terminal_status,
+                        "2026-11-14T00:01:00.000Z",
+                    ),
                 },
             )?;
             tx.set_close_metadata(created.object.id, &close_meta)
@@ -2370,6 +2410,10 @@ fn v13_reconcile_superseded_counts_and_cadence_guard(store: &dyn Store) {
                     needs_validation: false,
                     checked_at: "2026-11-12T09:00:00.000Z".to_owned(),
                     now: "2026-11-12T09:00:00.000Z".to_owned(),
+                    planes: ObjectPlanes::for_initial_status(
+                        Status::Cleaned,
+                        "2026-11-12T09:00:00.000Z",
+                    ),
                 },
             )?;
             tx.set_close_metadata(
@@ -2654,6 +2698,7 @@ fn v14_reconcile_superseded_failed_probe_withholds_cadence_and_blocks_reopen_dur
             needs_validation: false,
             status_reason: "claiming".to_owned(),
             now: "2026-11-14T00:01:00.000Z".to_owned(),
+            planes: ObjectPlanes::for_initial_status(Status::Cleaning, "2026-11-14T00:01:00.000Z"),
         })?;
         let b = tx.insert_object(&NewObject {
             type_key: "pr".to_owned(),
@@ -2664,6 +2709,7 @@ fn v14_reconcile_superseded_failed_probe_withholds_cadence_and_blocks_reopen_dur
             needs_validation: false,
             status_reason: "closed by hook".to_owned(),
             now: "2026-11-14T00:01:00.000Z".to_owned(),
+            planes: ObjectPlanes::for_initial_status(Status::Cleaned, "2026-11-14T00:01:00.000Z"),
         })?;
         tx.set_close_metadata(
             b,

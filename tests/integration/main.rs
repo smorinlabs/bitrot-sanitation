@@ -38,6 +38,7 @@ mod hook_ports;
 #[cfg(unix)]
 mod liveness_adapter;
 mod migrations;
+mod migrations_v16;
 #[cfg(unix)]
 mod opencode_records;
 mod p09_followups;

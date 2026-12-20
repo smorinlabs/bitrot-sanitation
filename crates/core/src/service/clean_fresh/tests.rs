@@ -64,25 +64,53 @@ impl ObjectType for Scripted {
             ..TypeCheck::default()
         })
     }
+    fn plan_clean(
+        &self,
+        _: &ObjectView<'_>,
+        _: crate::config::DeleteMode,
+        _: &crate::types::PlanPorts<'_>,
+    ) -> Result<crate::clean::CleanPlan, BrotError> {
+        Err(BrotError::new(
+            ErrorCode::Unexpected,
+            "scripted test double does not implement plan_clean",
+        ))
+    }
 }
 
-/// A type that has not built its `check` (the trait's default).
-struct Unbuilt;
+/// A type whose `check` fails with an error (surfaces without writing).
+struct FailingCheck;
 
-impl ObjectType for Unbuilt {
+impl ObjectType for FailingCheck {
     fn key(&self) -> &'static str {
-        "unbuilt"
+        "failing-check"
     }
     fn canonicalize(&self, raw: &RawLocator, _: &Ports<'_>) -> Result<Locator, BrotError> {
         Ok(Locator {
-            type_key: "unbuilt",
+            type_key: "failing-check",
             subtype: None,
-            key: format!("unbuilt:{}", raw.input),
+            key: format!("failing-check:{}", raw.input),
             fields: BTreeMap::from([("value".to_owned(), raw.input.clone())]),
         })
     }
     fn locate(&self, _: &Locator, _: &Ports<'_>) -> Result<Existence, BrotError> {
         Ok(Existence::Exists)
+    }
+    fn check(&self, _: &ObjectView<'_>, _: &CheckPorts<'_>) -> Result<TypeCheck, BrotError> {
+        Err(BrotError::new(
+            ErrorCode::Unexpected,
+            "failing-check test error",
+        ))
+    }
+    fn plan_clean(
+        &self,
+        _: &ObjectView<'_>,
+        _: crate::config::DeleteMode,
+        _: &crate::types::PlanPorts<'_>,
+    ) -> Result<crate::clean::CleanPlan, BrotError> {
+        Err(BrotError::new(
+            ErrorCode::Unexpected,
+            "failing-check test error",
+        ))
     }
 }
 
@@ -105,7 +133,7 @@ impl World {
         let script = Arc::new(Mutex::new(Script::default()));
         let mut types = builtin_registry();
         types.register(Box::new(Scripted(Arc::clone(&script))));
-        types.register(Box::new(Unbuilt));
+        types.register(Box::new(FailingCheck));
         let cw = ContractWorld::default();
         cw.fs.dir("/r/x/.git").dir("/r/x-wt").file("/w/f");
         cw.git.repo(FakeRepo {
@@ -166,6 +194,10 @@ impl World {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: crate::model::ObjectPlanes::for_initial_status(
+                    status,
+                    "2026-01-01T00:00:00Z",
+                ),
             })
         })
         .unwrap()
@@ -269,23 +301,20 @@ fn ts04_a_dry_run_reports_the_correction_and_writes_nothing() {
     assert_eq!(w.snapshot(), before);
 }
 
-/// TS04: "a stored `ready` worktree that became dirty is corrected to
-/// `active` and refused with `BROT502`; the next clean refuses with
-/// `BROT504:dirty-tree`" (the type is scripted; stage 4 acts on
-/// `Fresh::check`).
+/// TS04: an `active` worktree that became dirty returns its `DirtyTree`
+/// refusal in `Fresh::check` so stage 4 acts on it (in v16 `ready` is
+/// retired as a persisted status).
 #[test]
-fn ts04_a_ready_object_whose_check_refuses_becomes_active() {
+fn ts04_an_active_object_whose_check_refuses_surfaces_refusal() {
     let w = World::new();
-    let id = w.scripted(Status::Ready);
+    let id = w.scripted(Status::Active);
     w.script.lock().unwrap().refusals = vec![RefusalKey::DirtyTree];
-    assert_eq!(code(w.fresh(id, false)), "BROT502");
-    assert_eq!(w.row(id).status, Status::Active);
     let fresh = w.fresh(id, false).unwrap();
     assert_eq!(fresh.status, Status::Active);
     assert_eq!(fresh.check.keys(), vec![RefusalKey::DirtyTree]);
     assert_eq!(
         w.script.lock().unwrap().checks,
-        2,
+        1,
         "check runs once per call"
     );
 }
@@ -322,17 +351,17 @@ fn ts04_custom_and_cloud_pass_stage_2() {
     assert!(w.fresh(cloud, false).unwrap().check.passes());
 }
 
-/// A type whose `check` is not built yet surfaces `BROT000`, writing
-/// nothing; it is never read as "no refusals".
+/// A type whose `check` fails surfaces its error, writing nothing; it is
+/// never read as "no refusals".
 #[test]
-fn ts04_an_unbuilt_check_surfaces_and_writes_nothing() {
+fn ts04_a_failing_check_surfaces_and_writes_nothing() {
     let w = World::new();
-    let loc = w.locator("unbuilt", &RawLocator::new("u1", "/w"));
+    let loc = w.locator("failing-check", &RawLocator::new("u1", "/w"));
     let id = w.insert(&loc, Status::Active);
     let before = w.snapshot();
     let e = w.fresh(id, false).unwrap_err();
     assert_eq!(e.code.as_str(), "BROT000", "{e:?}");
-    assert!(e.message.contains("not built"), "{e:?}");
+    assert!(e.message.contains("failing-check"), "{e:?}");
     assert_eq!(w.snapshot(), before);
 }
 
@@ -747,7 +776,7 @@ fn u1_a_worktree_whose_listing_cannot_be_read_keeps_rerun_advice() {
 #[test]
 fn u1_a_vanished_object_of_any_type_has_nothing_left() {
     let w = World::new();
-    for status in [Status::Active, Status::Blocked, Status::Ready] {
+    for status in [Status::Active, Status::Blocked] {
         let loc = w.locator("scripted", &RawLocator::new(status.to_string(), "/w"));
         let id = w.insert(&loc, status);
         w.script.lock().unwrap().existence = Some(Existence::Gone);
@@ -780,6 +809,20 @@ impl ObjectType for GoneCloud {
     }
     fn locate(&self, _: &Locator, _: &Ports<'_>) -> Result<Existence, BrotError> {
         Ok(Existence::Gone)
+    }
+    fn check(&self, _: &ObjectView<'_>, _: &CheckPorts<'_>) -> Result<TypeCheck, BrotError> {
+        Ok(TypeCheck::pass())
+    }
+    fn plan_clean(
+        &self,
+        _: &ObjectView<'_>,
+        _: crate::config::DeleteMode,
+        _: &crate::types::PlanPorts<'_>,
+    ) -> Result<crate::clean::CleanPlan, BrotError> {
+        Err(BrotError::new(
+            ErrorCode::Unexpected,
+            "gone-cloud test double does not implement plan_clean",
+        ))
     }
 }
 
@@ -883,8 +926,8 @@ fn ts04_a_gone_correction_waits_for_a_held_lock() {
 #[test]
 fn ts04_the_correction_rereads_the_row_before_writing() {
     let w = World::new();
-    let id = w.scripted(Status::Ready);
-    w.script.lock().unwrap().refusals = vec![RefusalKey::DirtyTree];
+    let id = w.scripted(Status::Active);
+    w.script.lock().unwrap().existence = Some(Existence::Gone);
     let stale_row = w.row(id);
     store::write(&w.store, |tx| {
         Services::refresh(tx, id, Some((Status::Keep, "pinned")), None, true, "t").map(drop)
@@ -939,4 +982,77 @@ fn ts04_the_gone_correction_is_written_under_the_lock() {
         "gone written without the lock"
     );
     assert!(!locks.holds(id), "released before stage 2 returns");
+}
+
+/// Migrated pending unverified close (`Absent / Unverified / None`) verified
+/// absent during stage 2 freshness confirms the close (`Disposed` / `Cleaned`,
+/// `close.verified = Verified`) instead of flipping to `Gone`.
+#[test]
+fn v16_fresh_confirms_pending_unverified_close_instead_of_gone() {
+    use crate::model::{
+        CloseMetadata, CloseVerification, Intent, LedgerState, ObjectPlanes, ObservedConfidence,
+        ObservedState, StatusUpdate,
+    };
+
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    store::write(&w.store, |tx| {
+        tx.set_status(
+            id,
+            &StatusUpdate {
+                status: Status::Active,
+                reason: "auto-closed by hook (X201)".to_owned(),
+                needs_validation: true,
+                checked_at: "2026-01-01T00:00:00Z".to_owned(),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Absent,
+                    observed_confidence: Some(ObservedConfidence::Unverified),
+                    observed_fingerprint: None,
+                    observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                    observed_at: Some("2026-01-01T00:00:00Z".to_owned()),
+                    ledger_state: LedgerState::None,
+                },
+            },
+        )?;
+        tx.set_close_metadata(
+            id,
+            &CloseMetadata {
+                verified: Some(CloseVerification::Unverified),
+                rule: Some("X201".to_owned()),
+                prior_status: Some(Status::Active),
+                bypass: false,
+            },
+        )
+    })
+    .unwrap();
+    w.script.lock().unwrap().existence = Some(Existence::Gone);
+
+    let before = w.snapshot();
+    let dry = w.fresh(id, true).unwrap_err();
+    assert_eq!(dry.code.as_str(), "BROT502");
+    assert!(
+        dry.message.contains("record it as cleaned"),
+        "dry-run should explain pending-close confirmation: {dry:?}"
+    );
+    assert_eq!(w.snapshot(), before);
+
+    let real = w.fresh(id, false).unwrap_err();
+    assert_eq!(real.code.as_str(), "BROT502");
+    assert!(
+        real.message.contains("recorded as cleaned"),
+        "real run should confirm pending close: {real:?}"
+    );
+    let after = w.row(id);
+    assert_eq!(after.status, Status::Cleaned);
+    assert_eq!(after.planes.ledger_state, LedgerState::Disposed);
+    assert_eq!(after.planes.observed_state, ObservedState::Absent);
+    assert_eq!(
+        after.planes.observed_confidence,
+        Some(ObservedConfidence::Verified)
+    );
+    assert_eq!(after.close.verified, Some(CloseVerification::Verified));
+    assert!(!after.needs_validation);
+    assert!(!after.needs_close_verification());
 }

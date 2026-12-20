@@ -14,7 +14,7 @@
 //! nothing changed.
 
 use crate::config::DeleteMode;
-use crate::model::{ObjectId, Status};
+use crate::model::{LedgerState, ObjectId, Status};
 
 pub use super::quarantine::identity::Evidence;
 
@@ -142,6 +142,8 @@ pub struct Facts {
     pub object: ObjectId,
     /// Its stored status.
     pub status: Status,
+    /// Its Plane 3 ledger state (ADR-0001 §2.1).
+    pub ledger_state: LedgerState,
     /// `try_lock` on its lock file succeeded.
     pub lock_free: bool,
     /// Its claim row.
@@ -318,6 +320,18 @@ pub fn decide(f: &Facts) -> Decision {
         && c.leader != f.object
     {
         return Act(Action::NotLeader(c.leader));
+    }
+    if f.ledger_state == LedgerState::Restoring {
+        return match (f.claim, f.row) {
+            (None, Some(r)) if r.state == RowState::Held && r.restore_started => held(f, r),
+            (Some(_), _) => Act(Action::Anomaly("a restoring object with a claim row")),
+            (None, Some(_)) => Act(Action::Anomaly(
+                "a restoring object whose quarantine row is not a held restore",
+            )),
+            (None, None) => Act(Action::Anomaly(
+                "a restoring object without a held quarantine row",
+            )),
+        };
     }
     match f.status {
         Status::Cleaning => cleaning(f),

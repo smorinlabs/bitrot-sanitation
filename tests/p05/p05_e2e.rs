@@ -485,9 +485,9 @@ mod slow {
         let lab = Lab::new("e2e-dry");
         let id = lab.register_path(&f.wt, "worktree");
         std::fs::write(f.wt.join("untracked.txt"), "u\n").unwrap();
-        // A stale stored status: `ready` while the check now refuses
-        // (dirty-tree), so stage 2 would correct it to `active`.
-        lab.set_status(&id, "ready");
+        // A stale stored status: `gone` while the worktree exists on disk,
+        // so stage 2 would correct it to `active` (needs validation).
+        lab.set_status(&id, "gone");
         let check = |what: &str, o: &Out, before: &(p05::Snapshot, GitState)| {
             lab.snapshot().assert_same(&before.0, what);
             assert_eq!(git_state(&lab, &f), before.1, "{what}\n{}", o.text());

@@ -269,7 +269,7 @@ impl World {
             let actor = svc.actor(tx, &human(), &now)?;
             svc.claim_tx(
                 tx,
-                actor,
+                &actor,
                 &ClaimSpec {
                     leader: id,
                     members: &[],
@@ -310,7 +310,7 @@ impl World {
                 if let Some(end) = outcome.end {
                     store::write(&self.store, |tx| {
                         let actor = svc.actor(tx, &human(), &now)?;
-                        svc.finish_tx(tx, actor, id, end, &outcome.detail, &[], &now)
+                        svc.finish_tx(tx, &actor, id, end, false, &outcome.detail, &[], &now)
                     })
                     .unwrap();
                 }
@@ -318,7 +318,7 @@ impl World {
             Err(f) if !f.keep_claim => {
                 store::write(&self.store, |tx| {
                     let actor = svc.actor(tx, &human(), &now)?;
-                    svc.release_tx(tx, actor, id, f.error.code, &now)
+                    svc.release_tx(tx, &actor, id, f.error.code, &now)
                 })
                 .unwrap();
             }
@@ -995,7 +995,7 @@ fn ts05_restore_refuses_under_a_cleaning_object() {
         let actor = svc.actor(tx, &human(), &now)?;
         svc.claim_tx(
             tx,
-            actor,
+            &actor,
             &ClaimSpec {
                 leader: parent,
                 members: &[],

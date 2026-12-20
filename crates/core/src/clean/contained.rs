@@ -173,6 +173,7 @@ pub fn recorded_after_hold(
         actions.iter().filter(|a| id(a) > watermark).collect();
     after.sort_by_key(|a| id(a));
     let rows = read.registrations(row.object_id).map_err(storage)?;
+    let blockers = read.blockers(Some(row.object_id)).map_err(storage)?;
     let mut out = AfterHold::default();
     for a in after {
         match a.action {
@@ -181,14 +182,32 @@ pub fn recorded_after_hold(
                     serde_json::from_str::<serde_json::Value>(&a.detail)
                         .ok()
                         .and_then(|d| d.get("registration")?.as_str()?.parse().ok());
-                // The registration row's own source; the action's trust
-                // level (the same actor) when the row is not named.
-                let source = reg
-                    .and_then(|id| rows.iter().find(|r| r.id == id))
-                    .map_or(a.trust, |r| r.source);
+                // ADR-0001 §2.4 Step 3a.4: if a named registration was moved to
+                // another object (e.g. Migration 16 split), ignore the historical
+                // append-only log entry on `old_id`.
+                let source = match reg {
+                    Some(id) => {
+                        let Some(found) = rows.iter().find(|r| r.id == id) else {
+                            continue;
+                        };
+                        found.source
+                    }
+                    None => a.trust,
+                };
                 out.registrations.push((reg, source));
             }
-            Action::BlockerAdd => out.blockers += 1,
+            Action::BlockerAdd => {
+                let blk: Option<crate::model::BlockerId> =
+                    serde_json::from_str::<serde_json::Value>(&a.detail)
+                        .ok()
+                        .and_then(|d| d.get("blocker")?.as_str()?.parse().ok());
+                if let Some(bid) = blk
+                    && !blockers.iter().any(|b| b.id == bid)
+                {
+                    continue;
+                }
+                out.blockers += 1;
+            }
             _ => {}
         }
     }
@@ -489,6 +508,7 @@ mod tests {
                     needs_validation: false,
                     status_reason: "registered".to_owned(),
                     now: T0.to_owned(),
+                    planes: crate::model::ObjectPlanes::ephemeral_unknown(),
                 })?;
                 tx.insert_registration(id, None, Source::Human, "test", T0)?;
                 Self::status(tx, id, status, false)?;
@@ -511,6 +531,7 @@ mod tests {
                     needs_validation: nv,
                     checked_at: T0.to_owned(),
                     now: T0.to_owned(),
+                    planes: crate::model::ObjectPlanes::for_initial_status(status, T0),
                 },
             )
         }
@@ -663,7 +684,7 @@ mod tests {
             (Status::Keep, false),
             (Status::Blocked, false),
             (Status::Active, true),
-            (Status::Ready, false),
+            (Status::Active, false),
         ] {
             let w = World::new();
             let l = leader(&w);

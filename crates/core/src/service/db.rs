@@ -131,26 +131,54 @@ impl Services<'_> {
         if let Some(meta) = tables.get_mut("meta") {
             meta.retain(|r| crate::dbio::id_floor(r).is_some());
         }
-        // Rekey and merge legacy PR locators BEFORE computing dropped check
-        // commands so merged loser IDs are excluded and malformed rows fail early.
-        let rekey = crate::dbio::rekey_v14_tables(&mut tables)?;
-        // P36 Q1: imported rows never carry source-machine `creation_proving`
-        // or `hook-capture` auto-eligibility into the target machine; any
-        // imported row with `needs_validation != 0` is explicitly marked
-        // `imported` so subsequent low-trust touches cannot bypass Q1 gating.
+        // Check target schema bounds BEFORE version-aware validation/transform
+        // so unsupported schema versions always report the schema-range error.
+        let target_bounds = store::read(self.store, |r| {
+            let target = r.snapshot()?;
+            Ok((target.rows_fit_from, target.schema_version))
+        })?;
+        let fits = target_bounds.0..=target_bounds.1;
+        if !fits.contains(&dump.schema_version) {
+            return Err(usage(format!(
+                "the export is at schema v{} but this database takes v{} to v{}",
+                dump.schema_version, target_bounds.0, target_bounds.1
+            ))
+            .with_hint("import with the brot version that wrote the export"));
+        }
+
+        // Exact ADR-0001 §2.4 item 5 `db import` execution order:
+        // 1. Version-aware table validation.
+        crate::dbio::validate_import_tables(&tables, dump.schema_version)?;
+        // 2. If `schema_version < 14`: run v14 PR locator normalization & merge.
+        let mut rekey = if dump.schema_version < 14 {
+            crate::dbio::rekey_v14_tables(&mut tables)?
+        } else {
+            crate::dbio::RekeyV14Report::default()
+        };
+        // 3. If `schema_version < 16`: run shared v16 three-plane backfill Steps 1–4.
+        // 4. If `schema_version >= 16`: validate all 7 plane columns + M6 CHECK +
+        //    `derive_status` agreement + cross-table integrity in both stores.
+        let import_now = self.now();
+        if dump.schema_version < 16 {
+            crate::dbio::backfill_v16_tables(&mut tables, &self.host.brot_version, &import_now)?;
+        } else {
+            crate::dbio::validate_v16_semantic_integrity(&tables)?;
+        }
+        // 5. AFTER Step 3: P36 Q1 imported-row provenance pass — imported rows
+        //    never carry source-machine `creation_proving` or `hook-capture`
+        //    auto-eligibility into the target machine; any imported row with
+        //    `needs_validation != 0` is explicitly stamped `imported`.
         if let Some(objects) = tables.get_mut("objects") {
             for row in objects.iter_mut() {
-                if row.contains_key("creation_proving") {
-                    row.insert(
-                        "creation_proving".to_owned(),
-                        serde_json::Value::from(0_i64),
-                    );
-                }
+                row.insert(
+                    "creation_proving".to_owned(),
+                    serde_json::Value::from(0_i64),
+                );
                 let nv = row
                     .get("needs_validation")
                     .and_then(serde_json::Value::as_i64)
                     .unwrap_or(0);
-                if nv != 0 && row.contains_key("validation_reason") {
+                if nv != 0 {
                     row.insert(
                         "validation_reason".to_owned(),
                         serde_json::Value::String(
@@ -160,6 +188,10 @@ impl Services<'_> {
                 }
             }
         }
+        // 6. On EVERY import (`v1`–`v15` AND `>= 16`), scan imported PR rows
+        //    (live and historical) and reconstruct `meta['rekey.v14']` whenever
+        //    any non-canonical PR alias exists so alias protection never disables.
+        crate::dbio::reconstruct_rekey_v14_collisions(&tables, &mut rekey);
         let dropped = drop_check_commands(&mut tables);
         let dropped_ids: Vec<ObjectId> = dropped.iter().map(|(id, _)| *id).collect();
         let rows: BTreeMap<String, usize> = tables
@@ -169,8 +201,6 @@ impl Services<'_> {
             .collect();
         store::write(self.store, |tx| {
             let target = tx.snapshot()?;
-            // An older export imports when no migration since changed a
-            // column; a newer one never does.
             let fits = target.rows_fit_from..=target.schema_version;
             if !fits.contains(&dump.schema_version) {
                 return Err(usage(format!(
@@ -191,7 +221,7 @@ impl Services<'_> {
             {
                 tx.meta_set(crate::dbio::REKEY_V14_META_KEY, &summary)?;
             }
-            let now = self.now();
+            let now = import_now.clone();
             let actor = self.actor(tx, caller, &now)?;
             let mut detail = json!({
                 "exported_at": dump.exported_at,
@@ -208,7 +238,7 @@ impl Services<'_> {
             {
                 obj.insert("rekey_v14".to_owned(), json!(rekey));
             }
-            let action = self.log(tx, actor, Action::Import, None, &detail, &now)?;
+            let action = self.log(tx, &actor, Action::Import, None, &detail, &now)?;
             Ok(ImportReport {
                 rows: rows.clone(),
                 exported_at: dump.exported_at.clone(),
@@ -299,7 +329,7 @@ impl Services<'_> {
             let actor = self.actor(tx, caller, &now)?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Prune,
                 None,
                 &json!({ "cutoff": cutoff, "export": export, "objects": ids }),

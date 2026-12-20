@@ -839,14 +839,15 @@ impl HookHandler<'_> {
         keep_ended: bool,
         now: &str,
     ) -> StoreResult<SessionRow> {
-        let sid = match tx.session_by_harness(harness, id)? {
+        let slug = harness.slug();
+        let sid = match tx.session_by_harness(&slug, id)? {
             Some(s) => {
                 if s.liveness == Liveness::Ended && !keep_ended {
                     tx.set_session_end(s.id, None)?;
                 }
                 s.id
             }
-            None => tx.insert_session(harness, id, source, now)?,
+            None => tx.insert_session(&slug, id, source, now)?,
         };
         super::liveness::revive(tx, sid, now)?;
         tx.set_last_event(sid, now)?;
@@ -1021,11 +1022,11 @@ impl HookHandler<'_> {
         let mut earlier = Vec::new();
         for s in tx.sessions()? {
             let ended = s.liveness == Liveness::Ended;
-            let fits = match row.harness {
-                Harness::ClaudeCode => ended && s.end_reason.as_deref() == Some("clear"),
-                Harness::Muse => ended,
-                Harness::Codex => !ended && s.start_source != Some(StartSource::Subagent),
-                Harness::Borg1 => {
+            let fits = match row.harness.known_harness() {
+                Some(Harness::ClaudeCode) => ended && s.end_reason.as_deref() == Some("clear"),
+                Some(Harness::Muse) => ended,
+                Some(Harness::Codex) => !ended && s.start_source != Some(StartSource::Subagent),
+                Some(Harness::Borg1) => {
                     ended && matches!(s.end_reason.as_deref(), Some("clear" | "new_session"))
                 }
                 _ => false,
@@ -1135,9 +1136,10 @@ impl HookHandler<'_> {
             _ => None,
         };
         if let Some(old) = payload_cleared {
-            let dst = match tx.session_by_harness(h, old)? {
+            let slug = h.slug();
+            let dst = match tx.session_by_harness(&slug, old)? {
                 Some(s) => s.id,
-                None => tx.insert_session(h, old, StartSource::Unknown, now)?,
+                None => tx.insert_session(&slug, old, StartSource::Unknown, now)?,
             };
             tx.insert_session_link(
                 &SessionLinkRow {
@@ -1169,9 +1171,10 @@ impl HookHandler<'_> {
         if let Some((parent, link_source, rule)) =
             named.filter(|(p, ..)| *p != row.harness_session_id)
         {
-            let dst = match tx.session_by_harness(h, parent)? {
+            let slug = h.slug();
+            let dst = match tx.session_by_harness(&slug, parent)? {
                 Some(s) => s.id,
-                None => tx.insert_session(h, parent, StartSource::Unknown, now)?,
+                None => tx.insert_session(&slug, parent, StartSource::Unknown, now)?,
             };
             tx.insert_session_link(
                 &SessionLinkRow {
@@ -1207,7 +1210,7 @@ impl HookHandler<'_> {
             return Ok((actor_id, None));
         };
         let who = Actor {
-            session: Some((actor_id, h)),
+            session: Some((actor_id, h.slug())),
             source: Source::Hook,
         };
         let mut busy = 0;
@@ -1223,7 +1226,7 @@ impl HookHandler<'_> {
                 repo_common_dir: repo_common_dir.clone(),
                 creation_proving: *creation_proving,
             };
-            match self.svc.record_registration(tx, who, &prepared, now) {
+            match self.svc.record_registration(tx, &who, &prepared, now) {
                 Ok(_) => {}
                 // `BROT508` (the object is being cleaned, or lies inside a
                 // claimed root) is refused before the registration writes
@@ -1234,7 +1237,7 @@ impl HookHandler<'_> {
             }
         }
         if !closes.is_empty() {
-            super::close::apply_closes(&self.svc, tx, who, closes, self.event_name, now)?;
+            super::close::apply_closes(&self.svc, tx, &who, closes, self.event_name, now)?;
         }
         // An error code and fixed text, never payload-derived (`hook.log`).
         let note = [
@@ -1384,8 +1387,9 @@ impl HookDispatcher for HookHandler<'_> {
                 // example Claude Code's spurious SessionEnd on `--resume` or
                 // `--fork-session`, P20): leave `sessions` untouched and record
                 // the audit row as `ignored`.
+                let h_slug = h.slug();
                 if let Some(child) = event.subagent.as_ref().filter(|c| **c != event.session) {
-                    let Some(existing) = tx.session_by_harness(h, child)? else {
+                    let Some(existing) = tx.session_by_harness(&h_slug, child)? else {
                         return Ok(Applied {
                             ignored: Some(IgnoreReason::UnstartedSession),
                             ..Applied::default()
@@ -1404,7 +1408,7 @@ impl HookDispatcher for HookHandler<'_> {
                     }
                     existing.id
                 } else {
-                    let Some(existing) = tx.session_by_harness(h, &event.session)? else {
+                    let Some(existing) = tx.session_by_harness(&h_slug, &event.session)? else {
                         return Ok(Applied {
                             ignored: Some(IgnoreReason::UnstartedSession),
                             ..Applied::default()
@@ -1471,7 +1475,7 @@ impl HookDispatcher for HookHandler<'_> {
                 // Ignore a SubagentStop for a child brot never saw start (for
                 // example Claude Code's internal ephemeral micro-agents that
                 // emit SubagentStop without SubagentStart).
-                if tx.session_by_harness(h, child)?.is_none() {
+                if tx.session_by_harness(&h.slug(), child)?.is_none() {
                     return Ok(Applied {
                         ignored: Some(IgnoreReason::UnstartedSession),
                         ..Applied::default()

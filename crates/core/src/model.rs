@@ -214,6 +214,319 @@ impl Status {
     pub const fn ends_lifetime(self) -> bool {
         matches!(self, Status::Cleaned | Status::Gone | Status::Quarantined)
     }
+
+    /// Whether this derived status owns the unique live locator slot
+    /// (`status NOT IN ('cleaned', 'gone', 'quarantined')`; ADR-0001 §2.2).
+    #[must_use]
+    pub const fn is_live_locator(self) -> bool {
+        !self.ends_lifetime()
+    }
+}
+
+text_enum!(
+    /// Plane 1: owner intent for a tracked object (ADR-0001 §2.1).
+    Intent {
+        /// Eligible for cleanup when safety checks and policy permit.
+        Ephemeral => "ephemeral",
+        /// Protected from cleanup and from silent `gone` transitions (projects to `keep`).
+        Pinned => "pinned",
+    }
+);
+
+text_enum!(
+    /// Plane 2: latest observed external state of a tracked resource (ADR-0001 §2.1).
+    ObservedState {
+        /// Resource was observed present.
+        Exists => "exists",
+        /// Resource was observed absent.
+        Absent => "absent",
+        /// Existence has not been observed or was inconclusive.
+        Unknown => "unknown",
+    }
+);
+
+text_enum!(
+    /// Plane 2 confidence paired with non-`unknown` observations (ADR-0001 §2.1).
+    ObservedConfidence {
+        /// Directly verified against the filesystem, Git, or forge.
+        Verified => "verified",
+        /// Inferred without direct verification (for example an unverified hook close).
+        Unverified => "unverified",
+    }
+);
+
+text_enum!(
+    /// Plane 3: execution & undo ledger state (ADR-0001 §2.1).
+    LedgerState {
+        /// No active claim, in-flight restore, held quarantine, disposal, or abandonment.
+        None => "none",
+        /// Active cleanup claim in `clean_claims` (or legacy pre-v4 orphaned `cleaning`).
+        Claiming => "claiming",
+        /// Transactional restore reservation in progress (`restore_started_at IS NOT NULL`).
+        Restoring => "restoring",
+        /// Active `held` item exists in `quarantine_items`.
+        Quarantined => "quarantined",
+        /// Completed cleanup / disposal (may still hold `backup_refs` for restore).
+        Disposed => "disposed",
+        /// Operator-declared lost via `doctor --fix --assume-lost`.
+        Abandoned => "abandoned",
+    }
+);
+
+/// Three orthogonal object state planes stored on `objects` (schema v16, ADR-0001 §2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObjectPlanes {
+    /// Plane 1: `ephemeral` or `pinned`.
+    pub intent: Intent,
+    /// Plane 2: `exists`, `absent`, or `unknown`.
+    pub observed_state: ObservedState,
+    /// Plane 2 confidence: `Some(verified|unverified)` when `observed_state != unknown`,
+    /// `None` when `observed_state == unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_confidence: Option<ObservedConfidence>,
+    /// Optional content/revision identity of the last observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_fingerprint: Option<String>,
+    /// Optional diagnostic explanation of the observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_reason: Option<String>,
+    /// Optional RFC 3339 UTC timestamp of the observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
+    /// Plane 3: active lock or disposal/abandonment ledger state.
+    pub ledger_state: LedgerState,
+}
+
+impl Default for ObjectPlanes {
+    fn default() -> Self {
+        Self::ephemeral_unknown()
+    }
+}
+
+impl ObjectPlanes {
+    /// Default planes for a newly registered ephemeral object whose existence
+    /// has not been separately recorded.
+    #[must_use]
+    pub const fn ephemeral_unknown() -> Self {
+        Self {
+            intent: Intent::Ephemeral,
+            observed_state: ObservedState::Unknown,
+            observed_confidence: None,
+            observed_fingerprint: None,
+            observed_reason: None,
+            observed_at: None,
+            ledger_state: LedgerState::None,
+        }
+    }
+
+    /// Enforce the M6 three-valued-logic invariant between `observed_state` and
+    /// `observed_confidence` (ADR-0001 §2.4).
+    ///
+    /// # Errors
+    /// Returns a human-readable constraint description when invalid.
+    pub fn validate(&self) -> Result<(), String> {
+        match (self.observed_state, self.observed_confidence) {
+            (ObservedState::Unknown, None)
+            | (ObservedState::Exists | ObservedState::Absent, Some(_)) => Ok(()),
+            (ObservedState::Unknown, Some(c)) => Err(format!(
+                "observed_confidence must be NULL when observed_state is 'unknown' (got '{c}')"
+            )),
+            (state, None) => Err(format!(
+                "observed_confidence must be NOT NULL when observed_state is '{state}'"
+            )),
+        }
+    }
+
+    /// Produce updated planes when applying a legacy status transition to `self`.
+    ///
+    /// Preserves Plane 2 observations when entering `claiming` or `disposed` so
+    /// stale worktrees keep verified absence and administrative disposals never
+    /// fabricate verified absence.
+    #[must_use]
+    pub fn apply_status_transition(
+        &self,
+        target: Status,
+        reason: Option<&str>,
+        now: Option<&str>,
+    ) -> Self {
+        let mut next = self.clone();
+        match target {
+            Status::Keep => {
+                next.intent = Intent::Pinned;
+                next.ledger_state = LedgerState::None;
+            }
+            Status::Active | Status::Blocked | Status::Ready => {
+                next.intent = Intent::Ephemeral;
+                next.ledger_state = LedgerState::None;
+                if matches!(
+                    (next.observed_state, next.observed_confidence),
+                    (ObservedState::Absent, Some(ObservedConfidence::Verified))
+                ) {
+                    next.observed_state = ObservedState::Unknown;
+                    next.observed_confidence = None;
+                    next.observed_reason = None;
+                    next.observed_at = None;
+                }
+            }
+            Status::Cleaning => {
+                next.ledger_state = LedgerState::Claiming;
+            }
+            Status::Quarantined => {
+                next.intent = Intent::Ephemeral;
+                next.ledger_state = LedgerState::Quarantined;
+                next.observed_state = ObservedState::Absent;
+                next.observed_confidence = Some(ObservedConfidence::Verified);
+                next.observed_reason = reason.map(str::to_owned);
+                next.observed_at = now.map(str::to_owned);
+            }
+            Status::Cleaned => {
+                next.intent = Intent::Ephemeral;
+                next.ledger_state = LedgerState::Disposed;
+            }
+            Status::Gone => {
+                next.intent = Intent::Ephemeral;
+                next.ledger_state = LedgerState::None;
+                next.observed_state = ObservedState::Absent;
+                next.observed_confidence = Some(ObservedConfidence::Verified);
+                next.observed_reason = reason.map(str::to_owned);
+                next.observed_at = now.map(str::to_owned);
+            }
+        }
+        next
+    }
+
+    /// Initial planes matching `status` at object creation time.
+    #[must_use]
+    pub fn for_initial_status(status: Status, now: &str) -> Self {
+        Self::ephemeral_unknown().apply_status_transition(status, None, Some(now))
+    }
+}
+
+/// Validated open-ended harness slug stored in SQLite (`sessions.harness`,
+/// `action_log.harness`, `hook_events.harness`) so unknown future harnesses
+/// round-trip intact without collapsing into `other` (ADR-0001 §2.4).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HarnessSlug(String);
+
+impl HarnessSlug {
+    /// Validate and construct a harness slug.
+    ///
+    /// Rejects empty, whitespace-only, leading/trailing-whitespace, or
+    /// control-character strings.
+    ///
+    /// # Errors
+    /// Returns an error description when `raw` is not a valid harness slug.
+    pub fn try_new(raw: impl Into<String>) -> Result<Self, String> {
+        let s = raw.into();
+        if s.trim().is_empty() {
+            return Err("harness slug must not be empty or whitespace-only".to_owned());
+        }
+        if s != s.trim() {
+            return Err(format!(
+                "harness slug '{s}' must not have leading or trailing whitespace"
+            ));
+        }
+        if s.chars().any(char::is_control) {
+            return Err("harness slug must not contain control characters".to_owned());
+        }
+        Ok(Self(s))
+    }
+
+    /// The stored harness slug text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Resolve to a compiled built-in [`Harness`] variant when supported.
+    #[must_use]
+    pub fn known_harness(&self) -> Option<Harness> {
+        self.0.parse::<Harness>().ok()
+    }
+
+    /// Construct from a built-in [`Harness`].
+    #[must_use]
+    pub fn from_harness(harness: Harness) -> Self {
+        Self(harness.as_str().to_owned())
+    }
+}
+
+impl fmt::Display for HarnessSlug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for HarnessSlug {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for HarnessSlug {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_new(s)
+    }
+}
+
+impl TryFrom<String> for HarnessSlug {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl TryFrom<&str> for HarnessSlug {
+    type Error = String;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::try_new(value)
+    }
+}
+
+impl From<Harness> for HarnessSlug {
+    fn from(harness: Harness) -> Self {
+        Self::from_harness(harness)
+    }
+}
+
+impl From<&Harness> for HarnessSlug {
+    fn from(harness: &Harness) -> Self {
+        Self::from_harness(*harness)
+    }
+}
+
+impl PartialEq<Harness> for HarnessSlug {
+    fn eq(&self, other: &Harness) -> bool {
+        self.0 == other.as_str()
+    }
+}
+
+impl PartialEq<HarnessSlug> for Harness {
+    fn eq(&self, other: &HarnessSlug) -> bool {
+        self.as_str() == other.0
+    }
+}
+
+impl PartialEq<str> for HarnessSlug {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for HarnessSlug {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl Serialize for HarnessSlug {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
 }
 
 text_enum!(
@@ -239,6 +552,14 @@ text_enum!(
         Other => "other",
     }
 );
+
+impl Harness {
+    /// Convert this compiled harness variant into an open-ended [`HarnessSlug`].
+    #[must_use]
+    pub fn slug(self) -> HarnessSlug {
+        HarnessSlug::from_harness(self)
+    }
+}
 
 text_enum!(
     /// How a session started (FR-SES-1).
@@ -503,6 +824,52 @@ pub struct ObjectRow {
     pub lifetime: i64,
     /// Validation provenance and creation-time repository metadata (schema v15, P36).
     pub provenance: ObjectProvenance,
+    /// Three orthogonal object state planes (schema v16, ADR-0001).
+    pub planes: ObjectPlanes,
+}
+
+impl ObjectRow {
+    /// Whether this object currently owns the unique live locator slot
+    /// (`active`, `blocked`, `keep`, `cleaning`; ADR-0001 §2.2).
+    #[must_use]
+    pub const fn is_live_locator(&self) -> bool {
+        self.status.is_live_locator()
+    }
+
+    /// Whether this object is still outstanding (`status NOT IN ('cleaned', 'gone')`).
+    #[must_use]
+    pub const fn is_outstanding(&self) -> bool {
+        self.status.is_outstanding()
+    }
+
+    /// True when an unverified hook close recorded `absent(unverified)` while
+    /// keeping `ledger_state = 'none'` (ADR-0001 §2.2).
+    #[must_use]
+    pub const fn is_pending_unverified_close(&self) -> bool {
+        matches!(
+            (
+                self.planes.observed_state,
+                self.planes.observed_confidence,
+                self.planes.ledger_state,
+            ),
+            (
+                ObservedState::Absent,
+                Some(ObservedConfidence::Unverified),
+                LedgerState::None,
+            )
+        )
+    }
+
+    /// Shared close-verification predicate across `object list --unverified-close`,
+    /// `reconcile` Pass 1, and `evaluate::object_cleaned` (ADR-0001 §2.2).
+    #[must_use]
+    pub const fn needs_close_verification(&self) -> bool {
+        self.is_pending_unverified_close()
+            || matches!(
+                (self.planes.ledger_state, self.close.verified),
+                (LedgerState::Disposed, Some(CloseVerification::Unverified))
+            )
+    }
 }
 
 /// An object's stored commands (design §3.2 `objects.delete_command`,
@@ -548,12 +915,14 @@ pub struct NewObject {
     pub status_reason: String,
     /// Creation time (also `status_checked_at` and `updated_at`).
     pub now: String,
+    /// Initial three-plane state (schema v16, ADR-0001).
+    pub planes: ObjectPlanes,
 }
 
-/// The stored-status fields one write changes together (FR-OBJ-4a, 4b).
+/// The stored-status fields one write changes together (FR-OBJ-4a, 4b; ADR-0001).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusUpdate {
-    /// New status.
+    /// Derived status.
     pub status: Status,
     /// Why.
     pub reason: String,
@@ -564,6 +933,8 @@ pub struct StatusUpdate {
     pub checked_at: String,
     /// Write time (`updated_at`).
     pub now: String,
+    /// Updated three-plane state written atomically with the derived status.
+    pub planes: ObjectPlanes,
 }
 
 /// A stored registration (design §3.2 `registrations`).
@@ -591,15 +962,17 @@ pub struct RegistrationRow {
     pub lifetime: i64,
 }
 
-/// A stored session (design §3.2 `sessions`, the P02 subset).
+/// A stored session (design §3.2 `sessions`, schema v16).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRow {
     /// Identity.
     pub id: SessionId,
-    /// Harness.
-    pub harness: Harness,
+    /// Harness slug (open-ended validated text since schema v16).
+    pub harness: HarnessSlug,
     /// The harness's own session ID.
     pub harness_session_id: String,
+    /// Optional harness instance identifier for multi-instance lineage (schema v16).
+    pub instance_id: Option<String>,
     /// Start working directory.
     pub start_cwd: Option<String>,
     /// How it started.
@@ -747,8 +1120,8 @@ pub struct ActionRow {
     pub object_id: Option<ObjectId>,
     /// The acting session, if any.
     pub session_id: Option<SessionId>,
-    /// The acting session's harness.
-    pub harness: Option<Harness>,
+    /// The acting session's harness slug.
+    pub harness: Option<HarnessSlug>,
     /// The actor's trust.
     pub trust: Source,
     /// Machine hostname (FR-HOOK-5b).
@@ -784,7 +1157,7 @@ pub struct HookEventRow {
     /// The brot session the event belongs to, when one is already stored.
     pub session_id: Option<SessionId>,
     /// The harness named on the command line.
-    pub harness: Harness,
+    pub harness: HarnessSlug,
     /// The event named on the command line, as given (bounded).
     pub event: String,
     /// What happened.
@@ -1040,6 +1413,8 @@ pub struct BackupRefRow {
     pub state: BackupRefState,
     /// When the row became `restored` or `purged`.
     pub closed_at: Option<String>,
+    /// Phase marker: before a standalone backup-ref restore's external effect (schema v16).
+    pub restore_started_at: Option<String>,
 }
 
 /// A new `held` backup-ref row, written when a clean creates a Git backup ref.

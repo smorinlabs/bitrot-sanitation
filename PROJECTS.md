@@ -2023,3 +2023,15 @@ brot check view K301                # maps BROT506:stateful-file (overridable) a
 
 ### Manual Verification
 - On a scratch worktree with an ignored `.env`, `brot object clean <id> --dry-run` shows the refusal and `risk: soft-risk`, and the `.env` survives a clean without the override
+
+---
+
+## [?] Project P42: Phase 2 external `ObjectType` Provider Protocol and external `libbrot` C-ABI/FFI (version not assigned)
+**Goal/Requirement**: Expose an external out-of-process `ObjectType` Provider Protocol (`brot-provider-*` binaries / JSON-RPC / WASM) and an external `libbrot` C-ABI/FFI stability guarantee, strictly gated behind concrete Phase 1 evidence per `docs/adr/0001-three-plane-state-and-libbrot-boundary.md` §4.
+- **Origin:** Gated from Phase 1 (`Q1.A` / ADR-0001 §4, "The Otto Lesson" — no speculative plugin IPC or external FFI before concrete demand and in-tree trait proof). `P35` and `P37` remain separate `[?]` ideas.
+- **Mandatory trigger gates before scoping:**
+  1. **External `ObjectType` Provider Protocol:** At least **1 completed in-tree non-Git, non-filesystem `ObjectType` implementation** (for example, Lima sandbox VMs or Docker containers/volumes) MUST first ship and pass end-to-end tests, with verified evidence proving all six lifecycle verbs (`Discover`, `Fingerprint`, `CheckSafety`, `Snapshot`, `Delete`, `Restore`) inside the `ObjectType` trait boundary (after consolidating `Discover`, `Snapshot`, and `Restore` into `crates/core/src/types/mod.rs`).
+  2. **External `libbrot` ABI:** Triggered ONLY once a concrete second embedder outside the `brot` CLI exists.
+- **Open questions:**
+  - Which transport and capability-handshake format (length-prefixed JSON-RPC over stdio vs. WASM component model) best preserves `brot`'s fail-closed safety guarantees without introducing a resident daemon?
+  - Which subset of `libbrot` types should form the versioned C-ABI surface once a concrete second embedder arrives?

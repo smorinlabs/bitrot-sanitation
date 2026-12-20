@@ -165,15 +165,17 @@ fn judge(
     if age <= stale_after {
         return alive(format!("{pid}; transcript written {}s ago", age.as_secs()));
     }
-    match port.natively_listed(s.harness, &s.harness_session_id) {
-        Err(e) => {
-            return alive(format!(
-                "{pid}; cannot read the {} session list: {e}",
-                s.harness
-            ));
+    if let Some(known) = s.harness.known_harness() {
+        match port.natively_listed(known, &s.harness_session_id) {
+            Err(e) => {
+                return alive(format!(
+                    "{pid}; cannot read the {} session list: {e}",
+                    s.harness
+                ));
+            }
+            Ok(Some(true)) => return alive(format!("{pid}; listed by {}", s.harness)),
+            Ok(Some(false) | None) => {}
         }
-        Ok(Some(true)) => return alive(format!("{pid}; listed by {}", s.harness)),
-        Ok(Some(false) | None) => {}
     }
     (
         Liveness::PresumedDead,
@@ -255,7 +257,7 @@ pub(super) fn revive(tx: &mut dyn StoreTx, session: SessionId, now: &str) -> Res
 fn resolve_session(r: &dyn StoreRead, s: &SessionRef) -> Result<SessionRow, BrotError> {
     match s {
         SessionRef::Id(id) => r.session(*id)?,
-        SessionRef::Harness(h, hid) => r.session_by_harness(*h, hid)?,
+        SessionRef::Harness(h, hid) => r.session_by_harness(&h.slug(), hid)?,
     }
     .ok_or_else(|| not_found("such session"))
 }
@@ -336,7 +338,7 @@ impl Services<'_> {
     fn adopt_one(
         &self,
         tx: &mut dyn StoreTx,
-        actor: super::Actor,
+        actor: &super::Actor,
         id: ObjectId,
         from: Option<SessionId>,
         now: &str,
@@ -366,7 +368,7 @@ impl Services<'_> {
         store::write(self.store, |tx| {
             require_object(tx, id)?;
             let actor = self.actor(tx, caller, &now)?;
-            self.adopt_one(tx, actor, id, None, &now)
+            self.adopt_one(tx, &actor, id, None, &now)
         })
     }
 
@@ -388,7 +390,7 @@ impl Services<'_> {
             let ids: Vec<ObjectId> = tx.related_objects(from)?.iter().map(|o| o.id).collect();
             let objects = ids
                 .into_iter()
-                .map(|id| self.adopt_one(tx, actor, id, Some(from), &now))
+                .map(|id| self.adopt_one(tx, &actor, id, Some(from), &now))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Adopted { from, objects })
         })
@@ -435,7 +437,7 @@ impl Services<'_> {
             let actor = self.actor(tx, caller, &now)?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Link,
                 None,
                 &json!({"src": s, "dst": d, "kind": row.kind, "added": added}),
@@ -521,7 +523,7 @@ mod tests {
         fn session(&self, name: &str, pid: Option<i64>, transcript: bool) -> (SessionId, ObjectId) {
             let o = self.register(name, name);
             let s = store::read(&self.store, |r| {
-                r.session_by_harness(Harness::ClaudeCode, name)
+                r.session_by_harness(&Harness::ClaudeCode.slug(), name)
             })
             .unwrap()
             .unwrap()
@@ -626,7 +628,7 @@ mod tests {
         assert!(!adopted.objects[0].orphaned);
         assert!(!w.orphaned(o));
         let heir = store::read(&w.store, |r| {
-            r.session_by_harness(Harness::ClaudeCode, "heir")
+            r.session_by_harness(&Harness::ClaudeCode.slug(), "heir")
         })
         .unwrap()
         .unwrap();

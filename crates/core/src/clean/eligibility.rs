@@ -305,6 +305,7 @@ mod tests {
             revision: 0,
             lifetime: 0,
             provenance: prov,
+            planes: crate::model::ObjectPlanes::ephemeral_unknown(),
         }
     }
 

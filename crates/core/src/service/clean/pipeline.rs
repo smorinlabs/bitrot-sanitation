@@ -512,8 +512,8 @@ impl Run<'_, '_> {
             let siblings = match &row {
                 Some(o)
                     if o.type_key == "pr"
-                        && !matches!(o.status, Status::Cleaned | Status::Gone)
-                        && super::super::guard::has_skipped_v14_pr_collisions(r)? =>
+                        && o.is_live_locator()
+                        && super::super::pr_alias::has_skipped_v14_pr_collisions(r)? =>
                 {
                     let canon_key =
                         crate::dbio::pr_url_from_row_v14(&o.locator_key, &o.locator_json)
@@ -521,12 +521,9 @@ impl Run<'_, '_> {
                                 || o.locator_key.clone(),
                                 |u| crate::types::pr_locator_key(&u),
                             );
-                    super::super::guard::matching_pr_objects(r, &canon_key)?
+                    super::super::pr_alias::live_pr_aliases(r, &canon_key)?
                         .into_iter()
-                        .filter(|other| {
-                            other.id != o.id
-                                && !matches!(other.status, Status::Cleaned | Status::Gone)
-                        })
+                        .filter(|other| other.id != o.id)
                         .map(|other| other.id)
                         .collect()
                 }
@@ -1089,7 +1086,7 @@ impl Run<'_, '_> {
                     cur.status
                 )));
             }
-            if cur.type_key == "pr" && super::super::guard::has_skipped_v14_pr_collisions(tx)? {
+            if cur.type_key == "pr" && super::super::pr_alias::has_skipped_v14_pr_collisions(tx)? {
                 let canon_key =
                     crate::dbio::pr_url_from_row_v14(&cur.locator_key, &cur.locator_json)
                         .map_or_else(
@@ -1097,12 +1094,9 @@ impl Run<'_, '_> {
                             |u| crate::types::pr_locator_key(&u),
                         );
                 let live_siblings: Vec<ObjectId> =
-                    super::super::guard::matching_pr_objects(tx, &canon_key)?
+                    super::super::pr_alias::live_pr_aliases(tx, &canon_key)?
                         .into_iter()
-                        .filter(|other| {
-                            other.id != id
-                                && !matches!(other.status, Status::Cleaned | Status::Gone)
-                        })
+                        .filter(|other| other.id != id)
                         .map(|other| other.id)
                         .collect();
                 if !live_siblings.is_empty() {
@@ -1156,7 +1150,7 @@ impl Run<'_, '_> {
             let backup_ref = plan.backup_refs.first().map(|r| r.name.as_str());
             svc.claim_tx(
                 tx,
-                actor,
+                &actor,
                 &ClaimSpec {
                     leader: id,
                     members: &p.contained.joining,
@@ -1372,10 +1366,25 @@ impl Run<'_, '_> {
                     .collect()
             })
             .unwrap_or_default();
+        let preserve_unverified_close = end == End::Cleaned
+            && p.approved
+                .plan
+                .effects
+                .iter()
+                .all(|e| matches!(e, Effect::MarkOnly))
+            && (t.key() == "custom" || !p.approved.cleared.is_empty());
         store::write(self.svc.store, |tx| {
             let actor = self.svc.actor(tx, self.caller, &now)?;
-            self.svc
-                .finish_tx(tx, actor, id, end, &detail, &new_backup_refs, &now)
+            self.svc.finish_tx(
+                tx,
+                &actor,
+                id,
+                end,
+                preserve_unverified_close,
+                &detail,
+                &new_backup_refs,
+                &now,
+            )
         })?;
         ports.checkpoints.reach(Checkpoint::AfterFinish);
         let exit = outcome.exit.or_else(|| {
@@ -1423,7 +1432,7 @@ impl Run<'_, '_> {
         let now = self.svc.now();
         let released = store::write(self.svc.store, |tx| {
             let actor = self.svc.actor(tx, self.caller, &now)?;
-            self.svc.release_tx(tx, actor, id, why.code, &now)
+            self.svc.release_tx(tx, &actor, id, why.code, &now)
         });
         match released {
             Ok(()) => {

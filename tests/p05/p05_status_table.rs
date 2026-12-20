@@ -8,9 +8,9 @@
 //! unchanged. The `object restore` row has the four `cleaning` cases.
 //!
 //! Seeds: `cleaning` is a clean stopped by `BROT_TEST_CHECKPOINT=…:abort`
-//! (the claim rows are real and the lock is free); `ready` is written by
-//! SQL, because no command stores it (doctor never computes `ready`,
-//! design §8.3 as built); every other status comes from its command.
+//! (the claim rows are real and the lock is free); persisted `ready` was
+//! retired in schema v16 (ADR-0001 §2.4); every other status comes from its
+//! command.
 #![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
 use crate::p05_support as p05;
 use crate::support;
@@ -20,11 +20,10 @@ use std::path::PathBuf;
 
 use p05::{Lab, Out};
 
-/// The stored statuses of §9.4, in its column order.
-const STATUSES: [&str; 8] = [
+/// The seven persisted stored statuses of schema v16, in column order.
+const STATUSES: [&str; 7] = [
     "active",
     "blocked",
-    "ready",
     "keep",
     "cleaning",
     "quarantined",
@@ -68,14 +67,7 @@ fn seed(label: &str) -> Seeded {
     // satisfy a needle such as "keep" or "gone".
     let gone = lab.file("seed0", "g");
     let mut files: Vec<(&'static str, PathBuf)> = vec![("gone", gone.clone())];
-    for st in [
-        "active",
-        "blocked",
-        "ready",
-        "keep",
-        "quarantined",
-        "cleaned",
-    ] {
+    for st in ["active", "blocked", "keep", "quarantined", "cleaned"] {
         files.push((st, lab.file(st, st)));
     }
     let cleaning_path = lab.file("seed7", "c");
@@ -151,7 +143,6 @@ fn seed(label: &str) -> Seeded {
     // `cleaning` seed.
     std::fs::remove_file(&gone).unwrap();
     lab.ok(&["doctor", "--fix"]);
-    lab.set_status(&obj["ready"].0, "ready");
     lab.ok(&["object", "clean", &obj["quarantined"].0]);
     lab.ok(&["object", "clean", &obj["cleaned"].0, "--mode", "hard"]);
     lab.crash(&["object", "clean", &obj["cleaning"].0], "after-claim");
@@ -179,20 +170,34 @@ fn allowed(lab: &Lab, args: &[&str]) -> Out {
     lab.ok(args)
 }
 
-/// `object clean`: the pipeline for `active`, `blocked` (stage 3 refuses
-/// while a blocker is open) and `ready`; `BROT503` for `keep`,
+/// Schema v16 retires persisted `'ready'` from `objects.status`.
+#[test]
+fn ts16_persisted_ready_is_retired_by_schema_v16() {
+    let lab = Lab::new("st-no-ready");
+    let f = lab.file("a", "a");
+    let id = lab.register_path(&f, "file");
+    let err = lab
+        .db()
+        .execute(
+            "UPDATE objects SET status = 'ready' WHERE id = ?1",
+            [id.trim_start_matches("obj_").parse::<i64>().unwrap()],
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("CHECK constraint failed"), "{err}");
+}
+
+/// `object clean`: the pipeline for `active` and `blocked` (stage 3 refuses
+/// while a blocker is open); `BROT503` for `keep`,
 /// `quarantined` (restore or purge it), `cleaned` and `gone`; `BROT508`
 /// for `cleaning`.
 #[test]
 fn ts16_object_clean() {
     let s = seed("st-clean");
     let lab = &s.lab;
-    for st in ["active", "ready"] {
-        let o = allowed(lab, &["object", "clean", s.id(st)]);
-        assert!(o.stdout.contains("quarantined"), "{st}\n{}", o.text());
-        assert_eq!(lab.status(s.id(st)), "quarantined", "{st}");
-        assert!(!s.path(st).exists(), "{st}");
-    }
+    let o = allowed(lab, &["object", "clean", s.id("active")]);
+    assert!(o.stdout.contains("quarantined"), "active\n{}", o.text());
+    assert_eq!(lab.status(s.id("active")), "quarantined", "active");
+    assert!(!s.path("active").exists(), "active");
     let o = refuses(lab, &["object", "clean", s.id("blocked")], 5, "BROT503");
     assert!(o.stderr.contains("blocker"), "{}", o.text());
     for (st, needle) in [
@@ -376,12 +381,12 @@ fn ts16_object_clean_on_a_gone_worktree_found_present_again() {
 }
 
 /// `object restore`: `BROT301` (no `held` row) for `active`, `blocked`,
-/// `ready`, `keep`, `cleaned` and `gone`; `quarantined` is restored.
+/// `keep`, `cleaned` and `gone`; `quarantined` is restored.
 #[test]
 fn ts16_object_restore() {
     let s = seed("st-restore");
     let lab = &s.lab;
-    for st in ["active", "blocked", "ready", "keep", "cleaned", "gone"] {
+    for st in ["active", "blocked", "keep", "cleaned", "gone"] {
         let o = refuses(lab, &["object", "restore", s.id(st)], 3, "BROT301");
         assert!(
             o.stdout.contains("nothing held") || o.stderr.contains("nothing held"),
@@ -613,14 +618,14 @@ fn ts16_quarantine_purge_by_age() {
     drop(paused);
 }
 
-/// `quarantine purge <id>`: `BROT301` (no `held` row) for six statuses,
+/// `quarantine purge <id>`: `BROT301` (no `held` row) for five statuses,
 /// `BROT508` for `cleaning`, and the `held` row purged now for
 /// `quarantined`, whatever its age.
 #[test]
 fn ts16_quarantine_purge_ids() {
     let s = seed("st-purge-id");
     let lab = &s.lab;
-    for st in ["active", "blocked", "ready", "keep", "cleaned", "gone"] {
+    for st in ["active", "blocked", "keep", "cleaned", "gone"] {
         refuses(
             lab,
             &["quarantine", "purge", "--yes", s.id(st)],
@@ -651,7 +656,7 @@ fn ts16_quarantine_purge_ids() {
 fn ts16_object_mark_cleaned() {
     let s = seed("st-mark");
     let lab = &s.lab;
-    for st in ["active", "blocked", "ready"] {
+    for st in ["active", "blocked"] {
         let before = lab.actions("clean-manual").len();
         let o = lab.run(&["object", "mark-cleaned", s.id(st)]);
         o.assert_code(5, "BROT503");
@@ -713,7 +718,7 @@ fn ts16_pin() {
         let a = run("cleaning");
         let a: Vec<&str> = a.iter().map(String::as_str).collect();
         refuses(lab, &a, 5, "BROT508");
-        for st in ["active", "blocked", "ready"] {
+        for st in ["active", "blocked"] {
             let a = run(st);
             let a: Vec<&str> = a.iter().map(String::as_str).collect();
             allowed(lab, &a);
@@ -728,14 +733,7 @@ fn ts16_pin() {
 fn ts16_unpin() {
     let s = seed("st-unpin");
     let lab = &s.lab;
-    for st in [
-        "active",
-        "blocked",
-        "ready",
-        "quarantined",
-        "cleaned",
-        "gone",
-    ] {
+    for st in ["active", "blocked", "quarantined", "cleaned", "gone"] {
         refuses(
             lab,
             &["object", "update", s.id(st), "--status", "active"],
@@ -788,7 +786,7 @@ fn ts16_blocker_add() {
     for st in STATUSES.iter().filter(|st| **st != "cleaning") {
         allowed(lab, &["blocker", "add", s.id(st), "--text", "wait"]);
     }
-    assert_eq!(lab.count("SELECT count(*) FROM blockers"), 8);
+    assert_eq!(lab.count("SELECT count(*) FROM blockers"), 7);
 }
 
 /// `object register --blocked-by-*` of the same locator: `BROT508` for
@@ -825,7 +823,7 @@ fn ts16_register_with_a_blocker() {
         );
     }
     assert_eq!(lab.status(s.id("quarantined")), "quarantined");
-    assert_eq!(lab.count("SELECT count(*) FROM blockers"), 8);
+    assert_eq!(lab.count("SELECT count(*) FROM blockers"), 7);
 }
 
 /// `object register` of the same locator, no blockers: merges for
@@ -867,7 +865,7 @@ fn ts16_register_same_locator() {
     }
     assert_eq!(
         lab.count("SELECT count(*) FROM objects"),
-        8,
+        7,
         "merged, never new"
     );
 }
@@ -928,8 +926,8 @@ fn ts16_resolve_note_link() {
         let blk = o.json()["blocker"]["id"].as_str().unwrap().to_owned();
         allowed(lab, &["blocker", "resolve", &blk]);
     }
-    assert_eq!(lab.count("SELECT count(*) FROM notes"), 8);
-    assert_eq!(lab.count("SELECT count(*) FROM object_links"), 7);
+    assert_eq!(lab.count("SELECT count(*) FROM notes"), 7);
+    assert_eq!(lab.count("SELECT count(*) FROM object_links"), 6);
 }
 
 /// `blocker resolve` on a `cleaning` object: the blocker exists before the
@@ -975,7 +973,7 @@ fn ts16_existence_reconciliation() {
     let lab = &s.lab;
     let sub = lab.file("sub/inner", "i");
     let id_sub = lab.register_path(&sub, "file");
-    for st in ["active", "blocked", "ready", "keep", "cleaning"] {
+    for st in ["active", "blocked", "keep", "cleaning"] {
         std::fs::remove_file(s.path(st)).unwrap();
     }
     std::fs::remove_dir_all(lab.w.join("sub")).unwrap();
@@ -986,7 +984,7 @@ fn ts16_existence_reconciliation() {
     held.try_lock().unwrap();
     lab.ok(&["doctor", "--fix"]);
     drop(held);
-    for st in ["active", "blocked", "ready"] {
+    for st in ["active", "blocked"] {
         assert_eq!(lab.status(s.id(st)), "gone", "{st}");
     }
     for st in ["keep", "cleaning", "quarantined", "cleaned", "gone"] {
@@ -1013,7 +1011,6 @@ fn ts16_doctor_fix_recovery() {
     for st in [
         "active",
         "blocked",
-        "ready",
         "keep",
         "quarantined",
         "cleaned",
@@ -1046,7 +1043,6 @@ fn ts16_assume_lost() {
     for st in [
         "active",
         "blocked",
-        "ready",
         "keep",
         "quarantined",
         "cleaned",

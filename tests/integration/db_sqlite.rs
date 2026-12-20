@@ -12,18 +12,20 @@ use bitrot_sanitation_core::{BrotError, ErrorCode};
 use rusqlite::Connection;
 
 /// One row in every table, every column set, including the ones no service
-/// writes yet (`harness_pid`, `delete_command`, quarantine, hook events).
+/// writes yet (`harness_pid`, `delete_command`, quarantine, backup_refs, hook events).
 const SEED: &str = r#"
-INSERT INTO sessions VALUES (1,'claude-code','s-1','/w','startup','/t.jsonl',4242,'2026-11-01T00:00:00.000Z','active','2026-11-01T00:00:01.000Z',NULL,'2026-11-01T00:00:00.000Z',NULL,'2026-11-01T00:00:02.000Z','2026-11-01T00:00:03.000Z');
-INSERT INTO sessions VALUES (2,'codex','t-2',NULL,'fork',NULL,NULL,NULL,'presumed-dead',NULL,'gone','2026-11-01T00:00:00.000Z','2026-11-02T00:00:00.000Z',NULL,NULL);
+INSERT INTO sessions (id, harness, harness_session_id, instance_id, start_cwd, start_source, transcript_path, harness_pid, harness_pid_started, liveness, liveness_checked_at, end_reason, started_at, ended_at, last_event_at, last_fyi_at) VALUES (1,'claude-code','s-1','inst-1','/w','startup','/t.jsonl',4242,'2026-11-01T00:00:00.000Z','active','2026-11-01T00:00:01.000Z',NULL,'2026-11-01T00:00:00.000Z',NULL,'2026-11-01T00:00:02.000Z','2026-11-01T00:00:03.000Z');
+INSERT INTO sessions (id, harness, harness_session_id, instance_id, start_cwd, start_source, transcript_path, harness_pid, harness_pid_started, liveness, liveness_checked_at, end_reason, started_at, ended_at, last_event_at, last_fyi_at) VALUES (2,'codex','t-2',NULL,NULL,'fork',NULL,NULL,NULL,'presumed-dead',NULL,'gone','2026-11-01T00:00:00.000Z','2026-11-02T00:00:00.000Z',NULL,NULL);
 INSERT INTO session_links VALUES (2,1,'forked_from','hook','codex.session_meta.forked_from_id','2026-11-01T00:00:00.000Z');
-INSERT INTO objects VALUES (1,'file',NULL,'/w/a','{"path":"/w/a"}','cleaned',0,0,'2026-11-01T00:00:00.000Z','marked cleaned',NULL,NULL,NULL,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z','verified','X301','keep',1,0,1,NULL,NULL,'/w/.git',0);
-INSERT INTO objects VALUES (2,'cloud','run.service','gcp/p/r/s','{}','active',1,1,'2026-11-01T00:00:00.000Z','registered','["gcloud","run","services","delete","s"]','["gcloud","run","services","describe","s"]',30000,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z',NULL,NULL,NULL,0,0,0,'hook-capture','1111111111111111111111111111111111111111','/w/.git',1);
+INSERT INTO objects (id, type, subtype, locator_key, locator_json, status, orphaned, needs_validation, status_checked_at, status_reason, delete_command, check_command, check_timeout_ms, created_at, updated_at, close_verified, close_rule, close_prior_status, close_bypass, revision, lifetime, validation_reason, creation_sha, repo_common_dir, creation_proving, intent, observed_state, observed_confidence, observed_fingerprint, observed_reason, observed_at, ledger_state) VALUES (1,'file',NULL,'/w/a','{"path":"/w/a"}','cleaned',0,0,'2026-11-01T00:00:00.000Z','marked cleaned',NULL,NULL,NULL,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z','verified','X301','keep',1,0,1,NULL,NULL,'/w/.git',0,'ephemeral','absent','verified',NULL,'marked cleaned','2026-11-01T00:00:00.000Z','disposed');
+INSERT INTO objects (id, type, subtype, locator_key, locator_json, status, orphaned, needs_validation, status_checked_at, status_reason, delete_command, check_command, check_timeout_ms, created_at, updated_at, close_verified, close_rule, close_prior_status, close_bypass, revision, lifetime, validation_reason, creation_sha, repo_common_dir, creation_proving, intent, observed_state, observed_confidence, observed_fingerprint, observed_reason, observed_at, ledger_state) VALUES (2,'cloud','run.service','gcp/p/r/s','{}','cleaning',1,1,'2026-11-01T00:00:00.000Z','registered','["gcloud","run","services","delete","s"]','["gcloud","run","services","describe","s"]',30000,'2026-11-01T00:00:00.000Z','2026-11-01T00:00:00.000Z',NULL,NULL,NULL,0,0,0,'hook-capture','1111111111111111111111111111111111111111','/w/.git',1,'ephemeral','unknown',NULL,'fp-2','registered','2026-11-01T00:00:00.000Z','claiming');
 INSERT INTO registrations VALUES (1,1,1,'agent','argv:brot object register a','2026-11-01T00:00:00.000Z',1,NULL,0);
 INSERT INTO notes VALUES (7,1,1,'a note','2026-11-01T00:00:00.000Z');
 INSERT INTO object_links VALUES (2,1,'depends_on','2026-11-01T00:00:00.000Z');
 INSERT INTO blockers VALUES (1,2,'checked','object-cleaned','obj_1',NULL,'satisfied','true','2026-11-01T00:00:00.000Z',1,NULL,NULL,'2026-11-01T00:00:00.000Z',NULL);
 INSERT INTO quarantine_items (id, object_id, original_path, quarantine_path, method, state, created_at, moved_at, closed_at, attempt_token, area_id, capture_started_at, verified_at, destroy_started_at, restore_started_at, size_bytes) VALUES (1,1,'/w/a','/q/a','rename','purged','2026-11-01T00:00:00.000Z','2026-11-01T00:00:01.000Z','2026-11-02T00:00:00.000Z','tok-1','area-1','2026-11-01T00:00:00.500Z','2026-11-01T00:00:00.900Z','2026-11-01T00:00:01.500Z',NULL,4096);
+INSERT INTO backup_refs (id, object_id, quarantine_item_id, repo_common_dir, ref_name, sha, created_at, state, closed_at, restore_started_at) VALUES (1,1,1,'/w/.git','refs/brot/backup/1/1','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','2026-11-01T00:00:00.600Z','purged','2026-11-02T00:00:00.000Z','2026-11-01T00:00:01.200Z');
+INSERT INTO backup_refs (id, object_id, quarantine_item_id, repo_common_dir, ref_name, sha, created_at, state, closed_at, restore_started_at) VALUES (2,2,NULL,'/w/.git','refs/brot/backup/2/1','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','2026-11-01T00:00:00.700Z','held',NULL,NULL);
 INSERT INTO clean_claims VALUES (2,2,'active','registered',1,'quarantine','refs/brot/backup/2/1','2026-11-01T00:00:00.700Z','2026-11-01T00:00:00.000Z');
 INSERT INTO hook_events VALUES (1,1,'claude-code','SessionStart','ok','0.4.0','2026-11-01T00:00:00.000Z',NULL);
 INSERT INTO action_log VALUES (1,'2026-11-01T00:00:00.000Z','register',1,1,'claude-code','agent','h','m','u','0.3.0','{"x":1.5}');
@@ -80,9 +82,14 @@ fn snapshot_covers_exactly_the_schema_tables() {
         .unwrap();
     let snap = store::read(&store, |r| r.snapshot()).unwrap();
     assert_eq!(snap.tables.keys().cloned().collect::<Vec<_>>(), schema);
-    assert_eq!(snap.schema_version, 15);
+    assert_eq!(snap.schema_version, 16);
     let s = &snap.tables["sessions"][0];
     assert_eq!(s["harness_pid"], 4242);
+    assert_eq!(s["instance_id"], "inst-1");
+    assert_eq!(
+        snap.tables["backup_refs"][0]["restore_started_at"],
+        "2026-11-01T00:00:01.200Z"
+    );
     assert_eq!(snap.tables["objects"][1]["check_timeout_ms"], 30000);
     assert_eq!(
         snap.tables["objects"][1]["delete_command"],
@@ -197,6 +204,7 @@ fn prune_removes_every_row_that_refers_to_the_object() {
         ("notes", "object_id"),
         ("object_links", "dst"),
         ("quarantine_items", "object_id"),
+        ("backup_refs", "object_id"),
         ("action_log", "object_id"),
         ("objects", "id"),
     ] {
@@ -232,6 +240,7 @@ fn a_pruned_id_stays_retired_after_reopening() {
             needs_validation: false,
             status_reason: "registered".to_owned(),
             now: "2026-11-14T00:00:00.000Z".to_owned(),
+            planes: bitrot_sanitation_core::model::ObjectPlanes::ephemeral_unknown(),
         })
     })
     .unwrap();
@@ -251,6 +260,18 @@ fn a_pruned_id_stays_retired_after_reopening() {
     })
     .unwrap();
     assert_eq!(blk.0, 2, "blk_1 is never assigned again");
+    let bref = store::write(&store, |tx| {
+        tx.insert_backup_ref(&bitrot_sanitation_core::model::NewBackupRef {
+            object_id: id,
+            quarantine_item_id: None,
+            repo_common_dir: "/w/.git".to_owned(),
+            ref_name: "refs/brot/backup/3/1".to_owned(),
+            sha: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),
+            now: "2026-11-14T00:00:00.000Z".to_owned(),
+        })
+    })
+    .unwrap();
+    assert_eq!(bref.0, 3, "backup_ref 2 is never assigned again");
 }
 
 #[test]
@@ -439,6 +460,7 @@ fn an_exhausted_id_space_fails_clearly() {
             needs_validation: false,
             status_reason: "registered".to_owned(),
             now: "2026-11-14T00:00:00.000Z".to_owned(),
+            planes: bitrot_sanitation_core::model::ObjectPlanes::ephemeral_unknown(),
         })
     })
     .unwrap_err();

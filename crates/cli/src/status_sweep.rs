@@ -713,6 +713,10 @@ mod tests {
                             needs_validation: false,
                             checked_at: "2026-12-19T10:00:00Z".to_owned(),
                             now: "2026-12-19T10:00:00Z".to_owned(),
+                            planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                                Status::Keep,
+                                "2026-12-19T10:00:00Z",
+                            ),
                         },
                     )
                 });
@@ -836,6 +840,10 @@ mod tests {
                     needs_validation: false,
                     checked_at: "2026-12-19T10:00:00Z".to_owned(),
                     now: "2026-12-19T10:00:00Z".to_owned(),
+                    planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                        Status::Quarantined,
+                        "2026-12-19T10:00:00Z",
+                    ),
                 },
             )
         })

@@ -43,11 +43,8 @@ pub(super) fn object_cleaned(r: &dyn StoreRead, reference: Option<&str>) -> Resu
         )));
     };
     Ok(match r.object(id)? {
-        Some(o)
-            if o.status == Status::Cleaned
-                && o.close.verified == Some(crate::model::CloseVerification::Unverified) =>
-        {
-            Tri::Unknown(
+        Some(o) if o.needs_close_verification() => {
+            Tri::FalseBecause(
                 "target auto-close is unverified; run 'brot reconcile --verify-only --all' (add '--network' for PRs or remote branches if network checks are disabled)"
                     .to_owned(),
             )
@@ -232,7 +229,7 @@ impl Services<'_> {
         // The actor was resolved read-only, like doctor's: evaluating
         // revives or creates no session (review E4).
         let mut out = store::write(self.store, |tx| {
-            self.record_timed(tx, actor, &results, &now)
+            self.record_timed(tx, &actor, &results, &now)
         })?;
         out.sort_by_key(|e| e.blocker.id);
         Ok((out, left))
@@ -301,7 +298,7 @@ impl Services<'_> {
     pub(super) fn record_timed(
         &self,
         tx: &mut dyn StoreTx,
-        actor: Actor,
+        actor: &Actor,
         results: &[Timed],
         now: &str,
     ) -> Result<Vec<BlockerEvaluation>, BrotError> {
@@ -1057,7 +1054,7 @@ mod tests {
         w.block(a, ConditionKind::PathAbsent, "/r/x/src/never.rs");
         let sid = store::write(&w.store, |tx| {
             let s = tx
-                .session_by_harness(Harness::ClaudeCode, "dead")?
+                .session_by_harness(&Harness::ClaudeCode.slug(), "dead")?
                 .expect("session")
                 .id;
             tx.set_session_liveness(s, Liveness::PresumedDead, "2026-11-12T09:30:00.000Z")?;

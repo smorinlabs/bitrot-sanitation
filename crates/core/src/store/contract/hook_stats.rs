@@ -3,7 +3,8 @@
 //! `registration_stats`.
 
 use crate::model::{
-    Harness, HookEventRow, HookOutcome, NewObject, SessionId, Source, StartSource, Status,
+    Harness, HookEventRow, HookOutcome, NewObject, ObjectPlanes, SessionId, Source, StartSource,
+    Status,
 };
 use crate::store::{HookEventStats, RegistrationStats, Store, read, write};
 
@@ -22,7 +23,7 @@ fn event(
     HookEventRow {
         id: None,
         session_id: None,
-        harness,
+        harness: harness.slug(),
         event: event.to_owned(),
         outcome,
         plugin_version: version.map(str::to_owned),
@@ -82,7 +83,7 @@ fn hook_event_stats_per_harness(store: &dyn Store) {
     .expect("seed");
     let stats = read(store, |r| r.hook_event_stats("2026-11-14T00:00:00.000Z")).expect("stats");
     let claude = HookEventStats {
-        harness: Harness::ClaudeCode,
+        harness: Harness::ClaudeCode.slug(),
         last: HookEventRow {
             id: Some(4),
             ..event(
@@ -98,7 +99,7 @@ fn hook_event_stats_per_harness(store: &dyn Store) {
         errors: 1,
     };
     let muse = HookEventStats {
-        harness: Harness::Muse,
+        harness: Harness::Muse.slug(),
         last: HookEventRow {
             id: Some(5),
             ..event(
@@ -133,6 +134,7 @@ fn object(n: u32) -> NewObject {
         needs_validation: false,
         status_reason: "registered".to_owned(),
         now: "2026-11-10T00:00:00.000Z".to_owned(),
+        planes: ObjectPlanes::ephemeral_unknown(),
     }
 }
 
@@ -144,13 +146,13 @@ fn registration_stats_since(store: &dyn Store) {
     );
     write(store, |tx| {
         let claude = tx.insert_session(
-            Harness::ClaudeCode,
+            &Harness::ClaudeCode.slug(),
             "c-1",
             StartSource::Startup,
             "2026-11-10T00:00:00.000Z",
         )?;
         let codex = tx.insert_session(
-            Harness::Codex,
+            &Harness::Codex.slug(),
             "x-1",
             StartSource::Startup,
             "2026-11-10T00:00:00.000Z",
@@ -211,7 +213,7 @@ fn registration_stats_since(store: &dyn Store) {
         read(store, |r| r.registration_stats(since)).expect("stats"),
         RegistrationStats {
             unattributed: 1,
-            resolved: vec![(Harness::ClaudeCode, 3)],
+            resolved: vec![(Harness::ClaudeCode.slug(), 3)],
         }
     );
 }

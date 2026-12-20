@@ -728,7 +728,7 @@ impl Services<'_> {
             )?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Restore,
                 Some(id),
                 &json!({ "item": row.id.0, "from": item_path.to_string_lossy(), "to": row.original_path }),
@@ -830,7 +830,7 @@ impl Services<'_> {
             )?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Restore,
                 Some(id),
                 &json!({
@@ -1035,7 +1035,7 @@ impl Services<'_> {
             )?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Restore,
                 Some(id),
                 &json!({
@@ -1195,7 +1195,7 @@ impl Services<'_> {
             )?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Restore,
                 Some(id),
                 &json!({
@@ -1339,7 +1339,7 @@ impl Services<'_> {
             )?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Restore,
                 Some(id),
                 &json!({
@@ -1455,7 +1455,7 @@ impl Services<'_> {
         store::write(self.store, |tx| {
             let actor = self.actor(tx, caller, &now)?;
             if tx.claims(Some(id))?.iter().any(|c| c.object_id == id) {
-                self.release_tx(tx, actor, id, ErrorCode::TargetChanged, &now)?;
+                self.release_tx(tx, &actor, id, ErrorCode::TargetChanged, &now)?;
             } else {
                 tx.set_quarantine_state(row.id, QuarantineState::Abandoned, &now)?;
                 Self::refresh(
@@ -1472,7 +1472,7 @@ impl Services<'_> {
             }
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Restore,
                 Some(id),
                 &json!({ "item": row.id.0, "crashed_clean": true, "to": row.original_path }),
@@ -1775,7 +1775,7 @@ impl Services<'_> {
             tx.set_backup_ref_state(current.id, BackupRefState::Purged, &now)?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Purge,
                 Some(id),
                 &json!({
@@ -1924,8 +1924,16 @@ impl Services<'_> {
             .into_iter()
             .map(|(_, source)| source)
             .collect();
+        // ADR-0001 §2.3.4: never reactivate a purged object onto a locator
+        // already owned by another live row (`objects_live_locator`).
+        let locator_occupied = tx
+            .object(row.object_id)?
+            .map(|o| tx.object_by_locator(&o.type_key, &o.locator_key))
+            .transpose()?
+            .flatten()
+            .is_some_and(|live| live.id != row.object_id);
         tx.set_quarantine_state(row.id, QuarantineState::Purged, now)?;
-        if newer.is_empty() {
+        if newer.is_empty() || locator_occupied {
             Self::refresh(
                 tx,
                 row.object_id,
@@ -1958,7 +1966,7 @@ impl Services<'_> {
         }
         self.log(
             tx,
-            actor,
+            &actor,
             Action::Purge,
             Some(row.object_id),
             &json!({ "item": row.id.0, "quarantine_path": row.quarantine_path }),

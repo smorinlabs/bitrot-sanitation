@@ -14,11 +14,12 @@ use super::{
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
     Action, ActionId, ActionRow, BackupRefId, BackupRefRow, BackupRefState, BlockerId, BlockerKind,
-    BlockerRow, BlockerState, CLAIM_PRIOR_STATUSES, ClaimRow, CloseMetadata, Harness, HookEventRow,
-    Liveness, NewBackupRef, NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands,
-    ObjectId, ObjectLinkRow, ObjectProvenance, ObjectRow, QuarantineItemId, QuarantineMarker,
-    QuarantineRow, QuarantineState, QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd,
-    SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
+    BlockerRow, BlockerState, CLAIM_PRIOR_STATUSES, ClaimRow, CloseMetadata, HarnessSlug,
+    HookEventRow, LedgerState, Liveness, NewBackupRef, NewBlocker, NewObject, NewQuarantineItem,
+    NoteRow, ObjectCommands, ObjectId, ObjectLinkRow, ObjectProvenance, ObjectRow,
+    QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, QuarantineSummary,
+    RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess,
+    SessionRow, Source, StartSource, Status, StatusUpdate,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -148,8 +149,23 @@ impl StoreRead for State {
         Ok(self
             .objects
             .iter()
-            .find(|o| o.type_key == type_key && o.locator_key == locator_key)
+            .find(|o| o.type_key == type_key && o.locator_key == locator_key && o.is_live_locator())
             .cloned())
+    }
+
+    fn objects_by_locator_all(
+        &self,
+        type_key: &str,
+        locator_key: &str,
+    ) -> StoreResult<Vec<ObjectRow>> {
+        let mut matches: Vec<ObjectRow> = self
+            .objects
+            .iter()
+            .filter(|o| o.type_key == type_key && o.locator_key == locator_key)
+            .cloned()
+            .collect();
+        matches.sort_by_key(|a| std::cmp::Reverse(a.id));
+        Ok(matches)
     }
 
     fn objects(&self, session: Option<SessionId>) -> StoreResult<Vec<ObjectRow>> {
@@ -237,13 +253,13 @@ impl StoreRead for State {
 
     fn session_by_harness(
         &self,
-        harness: Harness,
+        harness: &HarnessSlug,
         harness_session_id: &str,
     ) -> StoreResult<Option<SessionRow>> {
         Ok(self
             .sessions
             .iter()
-            .find(|s| s.harness == harness && s.harness_session_id == harness_session_id)
+            .find(|s| &s.harness == harness && s.harness_session_id == harness_session_id)
             .cloned())
     }
 
@@ -331,7 +347,7 @@ impl StoreRead for State {
                     s.errors += usize::from(error);
                 }
                 None => out.push(HookEventStats {
-                    harness: e.harness,
+                    harness: e.harness.clone(),
                     last: e.clone(),
                     plugin_version: e.plugin_version.clone(),
                     events: usize::from(recent),
@@ -339,7 +355,7 @@ impl StoreRead for State {
                 }),
             }
         }
-        out.sort_by_key(|s| s.harness.as_str());
+        out.sort_by(|a, b| a.harness.as_str().cmp(b.harness.as_str()));
         Ok(out)
     }
 
@@ -358,7 +374,7 @@ impl StoreRead for State {
                     let Some(h) = r
                         .session_id
                         .and_then(|id| self.sessions.iter().find(|s| s.id == id))
-                        .map(|s| s.harness)
+                        .map(|s| s.harness.clone())
                     else {
                         continue;
                     };
@@ -370,7 +386,9 @@ impl StoreRead for State {
                 Source::Agent | Source::AgentRequested | Source::Hook | Source::Human => {}
             }
         }
-        stats.resolved.sort_by_key(|(h, _)| h.as_str());
+        stats
+            .resolved
+            .sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
         Ok(stats)
     }
 
@@ -560,9 +578,16 @@ impl StoreRead for State {
 
 impl StoreTx for State {
     fn insert_object(&mut self, o: &NewObject) -> StoreResult<ObjectId> {
-        if self
-            .object_by_locator(&o.type_key, &o.locator_key)?
-            .is_some()
+        if o.status == Status::Ready {
+            return Err(constraint(
+                "CHECK constraint failed: status IN ('active','blocked','cleaning','quarantined','cleaned','gone','keep')",
+            ));
+        }
+        o.planes.validate().map_err(constraint)?;
+        if o.status.is_live_locator()
+            && self
+                .object_by_locator(&o.type_key, &o.locator_key)?
+                .is_some()
         {
             return Err(constraint(
                 "UNIQUE constraint failed: objects.type, objects.locator_key",
@@ -592,11 +617,43 @@ impl StoreTx for State {
             revision: 0,
             lifetime: i64::from(o.status.ends_lifetime()),
             provenance: ObjectProvenance::NONE,
+            planes: o.planes.clone(),
         });
         Ok(id)
     }
 
     fn set_status(&mut self, id: ObjectId, u: &StatusUpdate) -> StoreResult<()> {
+        if u.status == Status::Ready {
+            return Err(constraint(
+                "CHECK constraint failed: status IN ('active','blocked','cleaning','quarantined','cleaned','gone','keep')",
+            ));
+        }
+        u.planes.validate().map_err(constraint)?;
+        let (type_key, locator_key, was_live) = {
+            let o = self
+                .objects
+                .iter()
+                .find(|o| o.id == id)
+                .ok_or_else(|| constraint(format!("no object {id}")))?;
+            (
+                o.type_key.clone(),
+                o.locator_key.clone(),
+                o.is_live_locator(),
+            )
+        };
+        if !was_live
+            && u.status.is_live_locator()
+            && self.objects.iter().any(|other| {
+                other.id != id
+                    && other.type_key == type_key
+                    && other.locator_key == locator_key
+                    && other.is_live_locator()
+            })
+        {
+            return Err(constraint(
+                "UNIQUE constraint failed: objects.type, objects.locator_key",
+            ));
+        }
         let o = self
             .objects
             .iter_mut()
@@ -606,7 +663,10 @@ impl StoreTx for State {
             .revision
             .checked_add(1)
             .ok_or_else(|| constraint("revision overflow"))?;
-        let next_lifetime = if !o.status.ends_lifetime() && u.status.ends_lifetime() {
+        let next_lifetime = if !o.status.ends_lifetime()
+            && o.planes.ledger_state != LedgerState::Restoring
+            && u.status.ends_lifetime()
+        {
             o.lifetime
                 .checked_add(1)
                 .ok_or_else(|| constraint("lifetime overflow"))?
@@ -623,6 +683,7 @@ impl StoreTx for State {
         o.updated_at.clone_from(&u.now);
         o.revision = next_revision;
         o.lifetime = next_lifetime;
+        o.planes = u.planes.clone();
         Ok(())
     }
 
@@ -768,7 +829,7 @@ impl StoreTx for State {
 
     fn insert_session(
         &mut self,
-        harness: Harness,
+        harness: &HarnessSlug,
         harness_session_id: &str,
         start_source: StartSource,
         now: &str,
@@ -789,8 +850,9 @@ impl StoreTx for State {
         ));
         self.sessions.push(SessionRow {
             id,
-            harness,
+            harness: harness.clone(),
             harness_session_id: harness_session_id.to_owned(),
+            instance_id: None,
             start_cwd: None,
             start_source: Some(start_source),
             transcript_path: None,
@@ -805,6 +867,15 @@ impl StoreTx for State {
             last_fyi_at: None,
         });
         Ok(id)
+    }
+
+    fn set_session_instance_id(
+        &mut self,
+        id: SessionId,
+        instance_id: Option<&str>,
+    ) -> StoreResult<()> {
+        self.session_mut(id)?.instance_id = instance_id.map(str::to_owned);
+        Ok(())
     }
 
     fn insert_note(&mut self, note: &NoteRow) -> StoreResult<()> {
@@ -1209,7 +1280,12 @@ impl StoreTx for State {
     fn insert_backup_ref(&mut self, item: &NewBackupRef) -> StoreResult<BackupRefId> {
         self.require_object(item.object_id)?;
         self.require_quarantine_item(item.quarantine_item_id)?;
-        let id = BackupRefId(next_id(self.backup_refs.iter().map(|b| b.id.0)));
+        let id = BackupRefId(next_id(
+            self.backup_refs
+                .iter()
+                .map(|b| b.id.0)
+                .chain(self.floor("backup_refs")),
+        ));
         self.backup_refs.push(BackupRefRow {
             id,
             object_id: item.object_id,
@@ -1220,6 +1296,7 @@ impl StoreTx for State {
             created_at: item.now.clone(),
             state: BackupRefState::Held,
             closed_at: None,
+            restore_started_at: None,
         });
         Ok(id)
     }
@@ -1236,6 +1313,15 @@ impl StoreTx for State {
             BackupRefState::Held => b.closed_at = None,
             BackupRefState::Restored | BackupRefState::Purged => b.closed_at = Some(at.to_owned()),
         }
+        Ok(())
+    }
+
+    fn set_backup_ref_restore_started(
+        &mut self,
+        id: BackupRefId,
+        at: Option<&str>,
+    ) -> StoreResult<()> {
+        self.backup_ref_mut(id)?.restore_started_at = at.map(str::to_owned);
         Ok(())
     }
 }

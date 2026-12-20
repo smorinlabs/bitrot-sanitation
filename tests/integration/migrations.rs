@@ -8,6 +8,76 @@ use bitrot_sanitation::sqlite::{SqliteStore, latest_version};
 use bitrot_sanitation_core::ErrorCode;
 use rusqlite::Connection;
 
+/// What migration 16 changes, taken away again: turns a fresh v16 database
+/// into a v15 one (restoring `sessions` without `instance_id` and with the v13
+/// harness CHECK, dropping `backup_refs.restore_started_at`, and restoring
+/// `objects` with table-wide `UNIQUE(type, locator_key)`, `'ready'` in
+/// `status`, and without the 7 three-plane columns/indexes).
+const UNDO_V16: &str = "PRAGMA foreign_keys = OFF; \
+     DROP INDEX sessions_instance_cwd; \
+     CREATE TABLE sessions_v15 (\
+       id INTEGER PRIMARY KEY, \
+       harness TEXT NOT NULL CHECK (harness IN ('claude-code','codex','opencode','muse','antigravity','borg1','pi','deepseek-harness','other')), \
+       harness_session_id TEXT NOT NULL, \
+       start_cwd TEXT, \
+       start_source TEXT CHECK (start_source IN ('startup','resume','clear','compact','fork','subagent','unknown')), \
+       transcript_path TEXT, \
+       harness_pid INTEGER, \
+       harness_pid_started TEXT, \
+       liveness TEXT NOT NULL DEFAULT 'active' CHECK (liveness IN ('active','ended','presumed-dead')), \
+       liveness_checked_at TEXT, \
+       end_reason TEXT, \
+       started_at TEXT NOT NULL, \
+       ended_at TEXT, \
+       last_event_at TEXT, \
+       last_fyi_at TEXT, \
+       UNIQUE (harness, harness_session_id)\
+     ) STRICT; \
+     INSERT INTO sessions_v15 SELECT id, harness, harness_session_id, start_cwd, start_source, transcript_path, harness_pid, harness_pid_started, liveness, liveness_checked_at, end_reason, started_at, ended_at, last_event_at, last_fyi_at FROM sessions; \
+     DROP TABLE sessions; \
+     ALTER TABLE sessions_v15 RENAME TO sessions; \
+     ALTER TABLE backup_refs DROP COLUMN restore_started_at; \
+     DROP INDEX objects_live_locator; \
+     DROP INDEX objects_locator_history; \
+     DROP INDEX objects_unverified_absent; \
+     DROP INDEX objects_live_status; \
+     CREATE TABLE objects_v15 (\
+       id INTEGER PRIMARY KEY, \
+       type TEXT NOT NULL, \
+       subtype TEXT, \
+       locator_key TEXT NOT NULL, \
+       locator_json TEXT NOT NULL, \
+       status TEXT NOT NULL CHECK (status IN ('active','blocked','ready','cleaning','quarantined','cleaned','gone','keep')), \
+       orphaned INTEGER NOT NULL DEFAULT 0 CHECK (orphaned IN (0,1)), \
+       needs_validation INTEGER NOT NULL DEFAULT 0 CHECK (needs_validation IN (0,1)), \
+       status_checked_at TEXT NOT NULL, \
+       status_reason TEXT NOT NULL, \
+       delete_command TEXT, \
+       check_command TEXT, \
+       check_timeout_ms INTEGER, \
+       created_at TEXT NOT NULL, \
+       updated_at TEXT NOT NULL, \
+       close_verified TEXT CHECK (close_verified IN ('verified','unverified')), \
+       close_rule TEXT, \
+       close_prior_status TEXT CHECK (close_prior_status IN ('active','blocked','ready','cleaning','quarantined','cleaned','gone','keep')), \
+       close_bypass INTEGER NOT NULL DEFAULT 0 CHECK (close_bypass IN (0,1)), \
+       revision INTEGER NOT NULL DEFAULT 0 CHECK (typeof(revision) = 'integer' AND revision >= 0), \
+       lifetime INTEGER NOT NULL DEFAULT 0 CHECK (typeof(lifetime) = 'integer' AND lifetime >= 0), \
+       validation_reason TEXT CHECK (validation_reason IN ('hook-capture','unattributed','imported','recovered','revived')), \
+       creation_sha TEXT, \
+       repo_common_dir TEXT, \
+       creation_proving INTEGER NOT NULL DEFAULT 0 CHECK (creation_proving IN (0,1)), \
+       UNIQUE (type, locator_key)\
+     ) STRICT; \
+     INSERT INTO objects_v15 SELECT id, type, subtype, locator_key, locator_json, status, orphaned, needs_validation, status_checked_at, status_reason, delete_command, check_command, check_timeout_ms, created_at, updated_at, close_verified, close_rule, close_prior_status, close_bypass, revision, lifetime, validation_reason, creation_sha, repo_common_dir, creation_proving FROM objects; \
+     DROP TABLE objects; \
+     ALTER TABLE objects_v15 RENAME TO objects; \
+     CREATE INDEX objects_status ON objects(status); \
+     CREATE INDEX objects_close_unverified ON objects(status, close_verified, updated_at); \
+     CREATE INDEX objects_close_bypass ON objects(close_bypass, updated_at); \
+     CREATE INDEX objects_repo_common_dir ON objects(repo_common_dir); \
+     PRAGMA foreign_keys = ON;";
+
 /// What migration 15 adds, taken away again: turns a fresh v15 database into a
 /// v14 one (without provenance columns and `objects_repo_common_dir`).
 const UNDO_V15: &str = "DROP INDEX objects_repo_common_dir; \
@@ -260,6 +330,7 @@ fn a_v1_database_upgrades_to_latest() {
     let db = support::fresh_db("v1");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
@@ -311,6 +382,7 @@ fn a_v2_database_upgrades_to_v3_with_a_backup() {
     let db = support::fresh_db("v2");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
@@ -438,6 +510,7 @@ fn a_v3_database_upgrades_to_v4_with_a_backup() {
     let db = support::fresh_db("v3");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
@@ -549,6 +622,7 @@ fn a_v4_database_upgrades_to_v5_with_a_backup() {
     let db = support::fresh_db("v4");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
@@ -594,6 +668,7 @@ fn a_v5_database_upgrades_to_v6_preserving_foreign_keys_and_allowing_antigravity
     let db = support::fresh_db("v5");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
@@ -641,7 +716,7 @@ fn a_v5_database_upgrades_to_v6_preserving_foreign_keys_and_allowing_antigravity
     // After migration 6, inserting an Antigravity session through the store works.
     let agy_id = store::write(&store as &dyn Store, |tx| {
         tx.insert_session(
-            Harness::Antigravity,
+            &Harness::Antigravity.slug(),
             "ec33ebf9-0cba-4100-8142-c61503f6c587",
             StartSource::Startup,
             "2026-11-02T00:00:00.000Z",
@@ -720,6 +795,7 @@ fn a_v6_database_upgrades_to_v7_allowing_soft_delete_modes() {
     let db = support::fresh_db("v6");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
@@ -810,6 +886,7 @@ fn a_v7_database_upgrades_to_v8_adding_backup_refs() {
     let db = support::fresh_db("v7");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
@@ -851,6 +928,7 @@ fn a_v7_database_upgrades_to_v8_adding_backup_refs() {
             "created_at",
             "state",
             "closed_at",
+            "restore_started_at",
         ]
     );
     // CHECK constraint enforces state IN ('held','restored','purged').
@@ -890,6 +968,7 @@ fn a_v8_database_upgrades_to_v9_adding_size_bytes() {
     let db = support::fresh_db("v8");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
@@ -916,7 +995,7 @@ fn a_v8_database_upgrades_to_v9_adding_size_bytes() {
 
     drop(SqliteStore::open(&db).unwrap());
     assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
-    assert_eq!(latest_version(), 15);
+    assert_eq!(latest_version(), 16);
     let conn = Connection::open(&db).unwrap();
     let columns: Vec<String> = {
         let mut stmt = conn
@@ -978,6 +1057,7 @@ fn a_v9_database_upgrades_to_v10_adding_auto_close_metadata() {
     let db = support::fresh_db("v9");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
@@ -1067,6 +1147,7 @@ fn a_v10_database_upgrades_to_v11_preserving_foreign_keys_and_allowing_borg1() {
     let db = support::fresh_db("v10");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
@@ -1119,7 +1200,7 @@ fn a_v10_database_upgrades_to_v11_preserving_foreign_keys_and_allowing_borg1() {
     // After migration 11, inserting a Borg One session through the store works.
     let borg_id = store::write(&store as &dyn Store, |tx| {
         tx.insert_session(
-            Harness::Borg1,
+            &Harness::Borg1.slug(),
             "20261217-160000-abcdef12",
             StartSource::Startup,
             "2026-12-17T16:00:00.000Z",
@@ -1165,7 +1246,6 @@ fn a_v10_database_upgrades_to_v11_preserving_foreign_keys_and_allowing_borg1() {
         "notes",
         "blockers",
         "hook_events",
-        "action_log",
         "clean_claims",
         "backup_refs",
     ] {
@@ -1174,6 +1254,25 @@ fn a_v10_database_upgrades_to_v11_preserving_foreign_keys_and_allowing_borg1() {
             .unwrap();
         assert_eq!(n, 1, "{table} row preserved");
     }
+    let seeded_actions: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM action_log WHERE action = 'clean-hook'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(seeded_actions, 1, "seeded action_log row preserved");
+    let detached_actions: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM action_log WHERE action = 'doctor-fix'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        detached_actions, 1,
+        "migration 16 Step 3b records backup_ref_detached audit entry"
+    );
     let close_meta: (Option<String>, Option<String>) = conn
         .query_row(
             "SELECT close_verified, close_rule FROM objects WHERE id = 1",
@@ -1208,6 +1307,7 @@ fn a_v11_database_upgrades_to_v12_preserving_foreign_keys_and_allowing_pi() {
     let db = support::fresh_db("v11");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
@@ -1268,7 +1368,7 @@ fn a_v11_database_upgrades_to_v12_preserving_foreign_keys_and_allowing_pi() {
     // existing Borg One sessions survive unchanged.
     let pi_id = store::write(&store as &dyn Store, |tx| {
         tx.insert_session(
-            Harness::Pi,
+            &Harness::Pi.slug(),
             "11111111-1111-4111-8111-111111111111",
             StartSource::Startup,
             "2026-12-17T17:00:00.000Z",
@@ -1320,7 +1420,6 @@ fn a_v11_database_upgrades_to_v12_preserving_foreign_keys_and_allowing_pi() {
         "notes",
         "blockers",
         "hook_events",
-        "action_log",
         "clean_claims",
         "backup_refs",
         "quarantine_items",
@@ -1330,6 +1429,25 @@ fn a_v11_database_upgrades_to_v12_preserving_foreign_keys_and_allowing_pi() {
             .unwrap();
         assert_eq!(n, 1, "{table} row preserved");
     }
+    let seeded_actions: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM action_log WHERE action = 'clean-hook'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(seeded_actions, 1, "seeded action_log row preserved");
+    let detached_actions: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM action_log WHERE action = 'doctor-fix'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        detached_actions, 1,
+        "migration 16 Step 3b records backup_ref_detached audit entry"
+    );
     let close_meta: (Option<String>, Option<String>, Option<i64>) = conn
         .query_row(
             "SELECT o.close_verified, o.close_rule, q.size_bytes \
@@ -1370,6 +1488,7 @@ fn a_v12_database_upgrades_to_v13_preserving_foreign_keys_and_allowing_deepseek_
     let db = support::fresh_db("v12");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
@@ -1426,10 +1545,10 @@ fn a_v12_database_upgrades_to_v13_preserving_foreign_keys_and_allowing_deepseek_
 
     let store = SqliteStore::open(&db).unwrap();
     assert_eq!(user_version(&db), i64::try_from(latest_version()).unwrap());
-    assert_eq!(latest_version(), 15);
+    assert_eq!(latest_version(), 16);
     let dsh_id = store::write(&store as &dyn Store, |tx| {
         tx.insert_session(
-            Harness::DeepSeekHarness,
+            &Harness::DeepSeekHarness.slug(),
             "00000000-0000-4000-8000-000000000001",
             StartSource::Startup,
             "2026-12-19T00:00:00.000Z",
@@ -1479,7 +1598,6 @@ fn a_v12_database_upgrades_to_v13_preserving_foreign_keys_and_allowing_deepseek_
         "notes",
         "blockers",
         "hook_events",
-        "action_log",
         "clean_claims",
         "backup_refs",
         "quarantine_items",
@@ -1489,6 +1607,25 @@ fn a_v12_database_upgrades_to_v13_preserving_foreign_keys_and_allowing_deepseek_
             .unwrap();
         assert_eq!(n, 1, "{table} row preserved");
     }
+    let seeded_actions: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM action_log WHERE action = 'clean-hook'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(seeded_actions, 1, "seeded action_log row preserved");
+    let detached_actions: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM action_log WHERE action = 'doctor-fix'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        detached_actions, 1,
+        "migration 16 Step 3b records backup_ref_detached audit entry"
+    );
     let close_meta: (Option<String>, Option<String>, Option<i64>) = conn
         .query_row(
             "SELECT o.close_verified, o.close_rule, q.size_bytes \
@@ -1526,6 +1663,7 @@ fn a_v14_database_upgrades_to_v15_adding_provenance_columns() {
     let db = support::fresh_db("v14-p36");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(
         "INSERT INTO objects (
@@ -1548,8 +1686,8 @@ fn a_v14_database_upgrades_to_v15_adding_provenance_columns() {
     drop(conn);
 
     drop(SqliteStore::open(&db).unwrap());
-    assert_eq!(user_version(&db), 15);
-    assert_eq!(latest_version(), 15);
+    assert_eq!(user_version(&db), 16);
+    assert_eq!(latest_version(), 16);
     let conn = Connection::open(&db).unwrap();
     let legacy: (Option<String>, Option<String>, Option<String>, i64) = conn
         .query_row(
@@ -1660,7 +1798,7 @@ fn the_read_only_open_never_creates_migrates_or_writes() {
     assert!(store::read(&store, |r| r.machine_id()).is_ok());
     let write = store.write(&mut |tx| {
         tx.insert_session(
-            bitrot_sanitation_core::model::Harness::Codex,
+            &bitrot_sanitation_core::model::Harness::Codex.slug(),
             "t",
             bitrot_sanitation_core::model::StartSource::Unknown,
             "t",
@@ -1937,6 +2075,7 @@ fn a_v12_database_upgrades_to_v13_rekeying_and_merging_prs() {
     let db = support::fresh_db("v12-rekey");
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
@@ -2004,9 +2143,9 @@ fn a_v12_database_upgrades_to_v13_rekeying_and_merging_prs() {
     .unwrap();
     drop(conn);
 
-    // Opening runs migrations 13–14 atomically with automatic v12 backup and FK check.
+    // Opening runs migrations 13–16 atomically with automatic v12 backup and FK check.
     let store = SqliteStore::open(&db).unwrap();
-    assert_eq!(user_version(&db), 15);
+    assert_eq!(user_version(&db), 16);
     let backups = support::files_in(&db.parent().unwrap().join("backups"));
     assert!(
         backups.iter().any(|b| b
@@ -2365,6 +2504,7 @@ fn fresh_v12_db(label: &str) -> std::path::PathBuf {
     let db = support::fresh_db(label);
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch(UNDO_V13).unwrap();
@@ -2377,6 +2517,7 @@ fn fresh_v13_db(label: &str) -> std::path::PathBuf {
     let db = support::fresh_db(label);
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(UNDO_V16).unwrap();
     conn.execute_batch(UNDO_V15).unwrap();
     conn.execute_batch(UNDO_V14).unwrap();
     conn.execute_batch("PRAGMA user_version = 13;").unwrap();
@@ -2531,10 +2672,9 @@ fn v13_collision_merge_never_drops_mandatory_hook_validation() {
             "SQLite import {label}: needs_validation must remain true"
         );
 
-        // Import into InMemoryStore (schema_version 0).
+        // Import into InMemoryStore (reports current schema v16).
         let mem = InMemoryStore::new();
-        let mut dump_mem = dump;
-        dump_mem.schema_version = 0;
+        let dump_mem = dump;
         let svc_mem = Services {
             store: &mem,
             types: &types,
@@ -2648,7 +2788,7 @@ fn v13_collision_merge_retires_blocker_floor_and_reopens_stale_satisfied_blocker
         serde_json::json!({
             "format": "brot-export",
             "format_version": 1,
-            "schema_version": 0,
+            "schema_version": 12,
             "brot_version": "0.9.0",
             "exported_at": "2026-11-03T00:00:00.000Z",
             "machine_id": "src-m",
@@ -2943,6 +3083,7 @@ fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
             needs_validation: false,
             status_reason: "live".to_owned(),
             now: "2026-11-01T00:00:00.000Z".to_owned(),
+            planes: bitrot_sanitation_core::model::ObjectPlanes::ephemeral_unknown(),
         })?;
         let cleaned = tx.insert_object(&bitrot_sanitation_core::model::NewObject {
             type_key: "pr".to_owned(),
@@ -2953,6 +3094,10 @@ fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
             needs_validation: false,
             status_reason: "already cleaned".to_owned(),
             now: "2026-11-02T00:00:00.000Z".to_owned(),
+            planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                bitrot_sanitation_core::model::Status::Cleaned,
+                "2026-11-02T00:00:00.000Z",
+            ),
         })?;
         Ok((live, cleaned))
     })
@@ -3114,7 +3259,7 @@ fn v13_import_rejects_malformed_exports_and_terminal_merge_prefers_verified() {
         serde_json::json!({
             "format": "brot-export",
             "format_version": 1,
-            "schema_version": 0,
+            "schema_version": 12,
             "brot_version": "0.9.0",
             "exported_at": "2026-11-03T00:00:00.000Z",
             "machine_id": "src-m",
@@ -3165,7 +3310,7 @@ fn v13_import_rejects_malformed_exports_and_terminal_merge_prefers_verified() {
         serde_json::json!({
             "format": "brot-export",
             "format_version": 1,
-            "schema_version": 0,
+            "schema_version": 12,
             "brot_version": "0.9.0",
             "exported_at": "2026-11-05T00:00:00.000Z",
             "machine_id": "src-m",
@@ -3369,8 +3514,7 @@ fn v13_migration_and_import_produce_identical_normalized_state() {
     .unwrap();
 
     // Path C: InMemoryStore db_import.
-    let mut mem_dump = base_dump;
-    mem_dump.schema_version = 0;
+    let mem_dump = base_dump;
     let store_mem = InMemoryStore::new();
     Services {
         store: &store_mem,
@@ -3397,9 +3541,20 @@ fn v13_migration_and_import_produce_identical_normalized_state() {
         .unwrap()
     };
 
-    let a = extract(&store_mig);
+    let mut a = extract(&store_mig);
     let b = extract(&store_sqlimp);
     let c = extract(&store_mem);
+    // ADR-0001 §2.4 item 5 Step 5: `db_import` stamps `ValidationReason::Imported`
+    // on imported rows with `needs_validation = true`, whereas local in-place
+    // SQLite migration leaves local pre-v15 `validation_reason = None`.
+    assert_eq!(b, c, "SQLite import vs InMemoryStore import parity");
+    assert_eq!(a.0[0].provenance.validation_reason, None);
+    assert_eq!(
+        b.0[0].provenance.validation_reason,
+        Some(bitrot_sanitation_core::model::ValidationReason::Imported)
+    );
+    a.0[0].provenance.validation_reason =
+        Some(bitrot_sanitation_core::model::ValidationReason::Imported);
     assert_eq!(a, b, "SQLite migration vs SQLite import parity");
     assert_eq!(a, c, "SQLite migration vs InMemoryStore import parity");
 }
@@ -3431,7 +3586,7 @@ fn a_v13_deepseek_database_upgrades_to_v14_preserving_sessions_and_rekeying_prs(
     }
 
     let store = SqliteStore::open(&db).unwrap();
-    assert_eq!(user_version(&db), 15);
+    assert_eq!(user_version(&db), 16);
     let (sessions, obj, regs) = read(&store, |r| {
         Ok((
             r.sessions()?,
@@ -3832,11 +3987,11 @@ fn v14_ma01_unverified_terminal_merge_coheres_with_reconcile_reopen() {
         );
         assert_eq!(
             report.reopened_closes[0].restored_status,
-            Status::Ready,
+            Status::Active,
             "{label}"
         );
         let after = read(store, |r| r.object(ObjectId(1))).unwrap().unwrap();
-        assert_eq!(after.status, Status::Ready, "{label}");
+        assert_eq!(after.status, Status::Active, "{label}");
         assert!(
             after.needs_validation,
             "{label}: reopened PR must carry Alias 2's prior_needs_validation=true"
@@ -4522,8 +4677,7 @@ fn v14_ma02_mi03_mi04_malformed_imports_rejected_on_both_stores_and_receipts_tra
             "sqlite empty: {label}"
         );
 
-        let mut dump_mem = dump_sql;
-        dump_mem.schema_version = 0;
+        let dump_mem = dump_sql;
         let mem = InMemoryStore::new();
         let e_mem = Services {
             store: &mem,
@@ -4893,8 +5047,7 @@ fn v14_full_three_way_parity_and_real_export_import_blocker_floor_roundtrip() {
     .unwrap();
 
     // Path C: InMemoryStore db_import.
-    let mut mem_dump = base_dump;
-    mem_dump.schema_version = 0;
+    let mem_dump = base_dump;
     let store_mem = InMemoryStore::new();
     Services {
         store: &store_mem,
@@ -4927,9 +5080,20 @@ fn v14_full_three_way_parity_and_real_export_import_blocker_floor_roundtrip() {
         .unwrap()
     };
 
-    let a = extract(&store_mig);
+    let mut a = extract(&store_mig);
     let b = extract(&store_sqlimp);
     let c = extract(&store_mem);
+    // ADR-0001 §2.4 item 5 Step 5: `db_import` stamps `ValidationReason::Imported`
+    // on imported rows with `needs_validation = true`, whereas local in-place
+    // SQLite migration leaves local pre-v15 `validation_reason = None`.
+    assert_eq!(b, c, "SQLite import vs InMemoryStore import full parity");
+    assert_eq!(a.0[0].provenance.validation_reason, None);
+    assert_eq!(
+        b.0[0].provenance.validation_reason,
+        Some(bitrot_sanitation_core::model::ValidationReason::Imported)
+    );
+    a.0[0].provenance.validation_reason =
+        Some(bitrot_sanitation_core::model::ValidationReason::Imported);
     assert_eq!(a, b, "SQLite migration vs SQLite import full parity");
     assert_eq!(a, c, "SQLite migration vs InMemoryStore import full parity");
     // Verify MI02 link order for obj_3: (3->1) BEFORE (3->4)!

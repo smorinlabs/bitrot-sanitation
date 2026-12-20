@@ -20,6 +20,6 @@ expression: value
     "check-registry"
   ],
   "commit": "abc1234",
-  "schema_version": 15,
+  "schema_version": 16,
   "version": "0.1.0"
 }
