@@ -1,6 +1,6 @@
 ---
 name: brot
-description: "Track what this session creates (worktrees, branches, PRs, files, cloud resources) in the brot registry and clean it up safely through brot's checks. Use when registering an object, recording what blocks its cleanup, checking status or cleanup policy, cleaning up, restoring soft-deleted objects, writing the end-of-session report of outstanding objects, adopting orphaned objects, or linking sessions. Not for general session loose ends such as unpushed commits or zombie jobs (session-loose-ends)."
+description: "Track what this session creates (worktrees, branches, PRs, out-of-repo scratch files, cloud resources) in the brot registry and clean it up safely through brot checks instead of raw git worktree remove, git branch -D, or gh pr close. Use whenever removing or cleaning up a git worktree, branch, PR, cloud resource, or session-created scratch file (including post-merge worktree/branch cleanup), verifying hook tracking, recording blockers, checking cleanup policy, restoring soft-deleted objects, adopting orphans, or writing the end-of-session report of outstanding artifacts. Not for removing ordinary in-repo build/cache outputs (dist/, target/, node_modules/), routine code edits, or general session loose ends such as unpushed commits or zombie jobs (session-loose-ends)."
 metadata:
   brot-stub: "1"
   brot-managed-by: "cli"

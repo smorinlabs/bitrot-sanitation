@@ -2808,3 +2808,39 @@ fn skill_p32_v3_final_polish_regressions() {
         "expected Pi disabled guidance in live view header:\n{pi_view}"
     );
 }
+
+/// The CLI stub every `brot skill install` user has on disk from `v0.11.0`
+/// (byte-exact copy of that release's `skill_stub_cli.md`).
+const V0_11_0_CLI_STUB: &str = include_str!("../fixtures/skill/skill_stub_cli_v0.11.0.md");
+
+#[test]
+fn skill_install_upgrades_the_v0_11_0_cli_stub_without_force() {
+    // A template change must keep the previous release's unmodified CLI stub
+    // recognized as brot-owned (`Outdated`), so `install` replaces it without
+    // `--force` instead of preserving it as a foreign hand-edited file.
+    assert_ne!(
+        V0_11_0_CLI_STUB, THIN_STUB_CLI_MD,
+        "the v0.11.0 fixture must differ from the current CLI stub"
+    );
+    let home = crate::support::temp_dir("skill-v0110-upgrade");
+    let skill = home.join(".claude/skills/brot/SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    fs::write(&skill, V0_11_0_CLI_STUB).unwrap();
+    brot_in(&home, &home)
+        .args([
+            "skill",
+            "install",
+            "--harness",
+            "claude-code",
+            "--skill-only",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&skill).unwrap(),
+        THIN_STUB_CLI_MD,
+        "expected the v0.11.0 CLI stub to upgrade to the current CLI stub"
+    );
+}
