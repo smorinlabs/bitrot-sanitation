@@ -33,20 +33,6 @@ pub const AUTO_PURGE_GRACE: Duration = Duration::from_secs(5);
 /// Recursion-guard environment variable set on the detached auto-purge child.
 pub const CHILD_MARKER: &str = "BROT_AUTO_PURGE_CHILD";
 
-/// Session environment variables stripped from the background child so it
-/// never creates or revives an agent session row while purging.
-const SESSION_VARS: &[&str] = &[
-    "BROT_SESSION",
-    "CLAUDE_CODE_SESSION_ID",
-    "CODEX_THREAD_ID",
-    "MUSE_SESSION_ID",
-    "OPENCODE_SESSION_ID",
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "BORG1_SESSION_ID",
-    "PI_SESSION_ID",
-    "DSH_SESSION_ID",
-];
-
 /// Whether this process is a detached background auto-purge child.
 #[must_use]
 pub fn is_child() -> bool {
@@ -187,7 +173,7 @@ pub fn spawn(db_path: &Path, explicit_config: Option<&Path>) -> Result<bool, Bro
         .stdin(Stdio::from(lock))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for var in SESSION_VARS {
+    for var in bitrot_sanitation_core::model::Harness::session_env_vars() {
         cmd.env_remove(var);
     }
     #[cfg(unix)]

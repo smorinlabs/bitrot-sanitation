@@ -192,6 +192,44 @@ fn import_enforces_the_schema_rules<S: Store>(make: &impl Fn() -> S) {
                 ],
             ),
         ),
+        // Migration 14: sessions.harness CHECK allows any lowercase slug, so
+        // dbio::check_harness_columns keeps both stores rejecting unknown slugs.
+        (
+            "unknown session harness slug",
+            "sessions",
+            with(
+                first("sessions"),
+                &[
+                    ("id", serde_json::json!(908)),
+                    ("harness", serde_json::json!("future-harness")),
+                    ("harness_session_id", serde_json::json!("f-1")),
+                ],
+            ),
+        ),
+        (
+            "unknown hook_events harness slug",
+            "hook_events",
+            row(serde_json::json!({
+                "id": 909,
+                "session_id": serde_json::Value::Null,
+                "harness": "future-harness",
+                "event": "session-start",
+                "outcome": "ok",
+                "plugin_version": serde_json::Value::Null,
+                "received_at": ts,
+            })),
+        ),
+        (
+            "unknown action_log harness slug",
+            "action_log",
+            with(
+                first("action_log"),
+                &[
+                    ("id", serde_json::json!(910)),
+                    ("harness", serde_json::json!("future-harness")),
+                ],
+            ),
+        ),
     ];
     for (what, table, bad) in cases {
         let mut t = base.clone();

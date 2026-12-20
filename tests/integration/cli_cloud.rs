@@ -54,7 +54,7 @@ impl Env {
             .env_remove("BROT_OUTPUT")
             .env_remove("BROT_CONFIG")
             .env_remove("BROT_LOG_LEVEL");
-        for key in support::SESSION_ENV {
+        for key in support::session_env() {
             cmd.env_remove(key);
         }
         cmd

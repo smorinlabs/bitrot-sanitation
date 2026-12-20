@@ -18,6 +18,6 @@ expression: value
     "skill-setup"
   ],
   "commit": "abc1234",
-  "schema_version": 13,
+  "schema_version": 15,
   "version": "0.1.0"
 }

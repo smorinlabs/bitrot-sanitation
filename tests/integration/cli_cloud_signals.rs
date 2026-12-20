@@ -73,7 +73,7 @@ impl Env {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        for key in &support::SESSION_ENV[1..] {
+        for key in support::harness_session_env() {
             cmd.env_remove(key);
         }
         cmd

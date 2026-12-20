@@ -423,7 +423,11 @@ fn ts15_a_paused_clean_holds_off_the_other_commands() {
     let _serial = shared();
     let s = Sandbox::new("clean-paused");
     let id = register(&s, "job-p");
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_brot"))
+    let mut cmd_child = std::process::Command::new(env!("CARGO_BIN_EXE_brot"));
+    for key in crate::support::session_env() {
+        cmd_child.env_remove(key);
+    }
+    let mut child = cmd_child
         .args(["object", "clean", &id])
         .args(CLEAR)
         .env("HOME", &s.dir)
@@ -435,14 +439,6 @@ fn ts15_a_paused_clean_holds_off_the_other_commands() {
         .env("BROT_DB", &s.db)
         .env_remove("BROT_CONFIG")
         .env_remove("BROT_OUTPUT")
-        .env_remove("BROT_SESSION")
-        .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env_remove("MUSE_SESSION_ID")
-        .env_remove("OPENCODE_SESSION_ID")
-        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
-        .env_remove("BORG1_SESSION_ID")
-        .env_remove("PI_SESSION_ID")
-        .env_remove("DSH_SESSION_ID")
         .env("CODEX_THREAD_ID", "lane-d-test")
         .env("BROT_TEST_CHECKPOINT", "after-claim:pause")
         .current_dir(&s.dir)
@@ -560,6 +556,9 @@ print("EXIT", code, prompted, "BROT205" if b"BROT205" in buf else "-")
         ];
         args.extend(CLEAR.iter().map(|a| (*a).to_owned()));
         let mut cmd = std::process::Command::new("python3");
+        for key in crate::support::session_env() {
+            cmd.env_remove(key);
+        }
         cmd.arg("-c")
             .arg(PTY)
             .args(&args)
@@ -572,14 +571,6 @@ print("EXIT", code, prompted, "BROT205" if b"BROT205" in buf else "-")
             .env("BROT_DB", &s.db)
             .env_remove("BROT_CONFIG")
             .env_remove("BROT_OUTPUT")
-            .env_remove("BROT_SESSION")
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env_remove("MUSE_SESSION_ID")
-            .env_remove("OPENCODE_SESSION_ID")
-            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
-            .env_remove("BORG1_SESSION_ID")
-            .env_remove("PI_SESSION_ID")
-            .env_remove("DSH_SESSION_ID")
             .env("CODEX_THREAD_ID", "lane-d-test")
             .current_dir(&s.dir);
         match send {

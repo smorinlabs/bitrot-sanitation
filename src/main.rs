@@ -240,14 +240,7 @@ fn runtime_parts(
     register_builtin_types(&mut types);
     let env = CallEnv {
         brot_session: var("BROT_SESSION"),
-        claude_code_session_id: var("CLAUDE_CODE_SESSION_ID"),
-        codex_thread_id: var("CODEX_THREAD_ID"),
-        muse_session_id: var("MUSE_SESSION_ID"),
-        opencode_session_id: var("OPENCODE_SESSION_ID"),
-        antigravity_conversation_id: var("ANTIGRAVITY_CONVERSATION_ID"),
-        borg1_session_id: var("BORG1_SESSION_ID"),
-        pi_session_id: var("PI_SESSION_ID"),
-        dsh_session_id: var("DSH_SESSION_ID"),
+        harness_sessions: bitrot_sanitation_core::model::Harness::collect_session_env(var),
         stdin_tty: io::stdin().is_terminal(),
         stderr_tty: io::stderr().is_terminal(),
         cwd: std::env::current_dir().ok(),

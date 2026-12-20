@@ -38,7 +38,7 @@ impl Sandbox {
             .env("BROT_DB", self.db())
             .env_remove("BROT_CONFIG")
             .env_remove("BROT_OUTPUT");
-        for key in support::SESSION_ENV {
+        for key in support::session_env() {
             cmd.env_remove(key);
         }
         cmd

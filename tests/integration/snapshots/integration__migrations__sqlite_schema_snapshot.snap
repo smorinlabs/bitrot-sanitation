@@ -214,7 +214,12 @@ CREATE TABLE session_links (
 -- table sessions
 CREATE TABLE "sessions" (
   id                  INTEGER PRIMARY KEY,
-  harness             TEXT NOT NULL CHECK (harness IN ('claude-code','codex','opencode','muse','antigravity','borg1','pi','deepseek-harness','other')),
+  harness             TEXT NOT NULL CHECK (
+    length(harness) > 0
+    AND harness NOT GLOB '*[^a-z0-9-]*'
+    AND substr(harness, 1, 1) GLOB '[a-z0-9]'
+    AND substr(harness, length(harness), 1) GLOB '[a-z0-9]'
+  ),
   harness_session_id  TEXT NOT NULL,
   start_cwd           TEXT,
   start_source        TEXT CHECK (start_source IN ('startup','resume','clear','compact','fork','subagent','unknown')),

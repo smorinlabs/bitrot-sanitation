@@ -427,10 +427,7 @@ mod slow {
             .env_remove("BROT_OUTPUT")
             .current_dir(support::isolated_cwd())
             .stdin(std::process::Stdio::null());
-        for key in support::SESSION_ENV
-            .into_iter()
-            .chain(support::HARNESS_CONFIG_ENV)
-        {
+        for key in support::session_env().chain(support::HARNESS_CONFIG_ENV) {
             if key != "XDG_DATA_HOME" && key != "CODEX_THREAD_ID" {
                 c.env_remove(key);
             }

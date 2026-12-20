@@ -42,7 +42,7 @@ impl Env {
             .env_remove("CLAUDE_PLUGIN_ROOT")
             .env_remove("PLUGIN_ROOT")
             .envs(support::config_env());
-        for key in support::SESSION_ENV {
+        for key in support::session_env() {
             cmd.env_remove(key);
         }
         cmd
@@ -766,7 +766,7 @@ fn spawn_open_stdin(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    for key in support::SESSION_ENV {
+    for key in support::session_env() {
         cmd.env_remove(key);
     }
     let started = Instant::now();
@@ -983,7 +983,7 @@ fn a_failed_context_render_keeps_the_session_its_pid_and_its_link() {
         .env_remove("BROT_CONFIG")
         .env_remove("BROT_LOG_LEVEL")
         .envs(support::config_env());
-    for key in support::SESSION_ENV {
+    for key in support::session_env() {
         cmd.env_remove(key);
     }
     let mut child = cmd.spawn().unwrap();
@@ -1182,7 +1182,7 @@ fn the_deadline_fires_while_stdout_is_blocked() {
         .stdin(std::process::Stdio::piped())
         .stdout(writer)
         .stderr(std::process::Stdio::piped());
-    for key in support::SESSION_ENV {
+    for key in support::session_env() {
         cmd.env_remove(key);
     }
     let started = Instant::now();

@@ -1,5 +1,6 @@
 //! Domain model (design §2): identifiers, enums, and stored rows.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -239,6 +240,162 @@ text_enum!(
         Other => "other",
     }
 );
+
+impl PartialOrd for Harness {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Harness {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (*self as u8).cmp(&(*other as u8))
+    }
+}
+
+/// Static metadata describing one [`Harness`] variant: human display name,
+/// shell session attribution environment variable, home-directory exclusion
+/// prefixes (FR-OBJ-9a), and optional extra wording for `doctor`'s `suspect`
+/// attribution hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HarnessSpec {
+    /// Human-facing name, for example `"Claude Code"` or `"Borg One"`.
+    pub display_name: &'static str,
+    /// Environment variable the harness sets in its agent shell (`None` for
+    /// [`Harness::Other`]).
+    pub session_env_var: Option<&'static str>,
+    /// Paths relative to `$HOME` that are never auto-registered as files
+    /// (FR-OBJ-9a).
+    pub home_exclusions: &'static [&'static str],
+    /// Optional suffix appended after `"{var} may not reach the shell"` in
+    /// `doctor`'s `suspect` attribution meaning.
+    pub suspect_hint_extra: Option<&'static str>,
+}
+
+impl Harness {
+    /// Every built-in harness brot integrates with (excluding [`Harness::Other`]),
+    /// in canonical calling-context precedence and `doctor` report order.
+    pub const KNOWN: &'static [Harness] = &[
+        Harness::ClaudeCode,
+        Harness::Codex,
+        Harness::Muse,
+        Harness::OpenCode,
+        Harness::Antigravity,
+        Harness::Borg1,
+        Harness::Pi,
+        Harness::DeepSeekHarness,
+    ];
+
+    /// Static descriptor for this harness.
+    #[must_use]
+    pub const fn spec(self) -> HarnessSpec {
+        match self {
+            Harness::ClaudeCode => HarnessSpec {
+                display_name: "Claude Code",
+                session_env_var: Some("CLAUDE_CODE_SESSION_ID"),
+                home_exclusions: &[".claude"],
+                suspect_hint_extra: None,
+            },
+            Harness::Codex => HarnessSpec {
+                display_name: "Codex",
+                session_env_var: Some("CODEX_THREAD_ID"),
+                home_exclusions: &[".codex"],
+                suspect_hint_extra: Some("; check Codex's shell_environment_policy"),
+            },
+            Harness::Muse => HarnessSpec {
+                display_name: "Muse",
+                session_env_var: Some("MUSE_SESSION_ID"),
+                home_exclusions: &[".local/share/muse"],
+                suspect_hint_extra: None,
+            },
+            Harness::OpenCode => HarnessSpec {
+                display_name: "OpenCode",
+                session_env_var: Some("OPENCODE_SESSION_ID"),
+                home_exclusions: &[
+                    ".config/opencode",
+                    ".local/share/opencode",
+                    ".local/state/opencode",
+                    ".opencode",
+                ],
+                suspect_hint_extra: Some(
+                    " (OpenCode sets it from 2.3.0); otherwise the plugin must prefix each shell command with BROT_SESSION=opencode:<id> (design §10.2, docs/hook-contract.md §2)",
+                ),
+            },
+            Harness::Antigravity => HarnessSpec {
+                display_name: "Antigravity",
+                session_env_var: Some("ANTIGRAVITY_CONVERSATION_ID"),
+                home_exclusions: &[".gemini"],
+                suspect_hint_extra: None,
+            },
+            Harness::Borg1 => HarnessSpec {
+                display_name: "Borg One",
+                session_env_var: Some("BORG1_SESSION_ID"),
+                home_exclusions: &[".borg1"],
+                suspect_hint_extra: None,
+            },
+            Harness::Pi => HarnessSpec {
+                display_name: "Pi",
+                session_env_var: Some("PI_SESSION_ID"),
+                home_exclusions: &[".pi"],
+                suspect_hint_extra: None,
+            },
+            Harness::DeepSeekHarness => HarnessSpec {
+                display_name: "DeepSeek Harness",
+                session_env_var: Some("DSH_SESSION_ID"),
+                home_exclusions: &[".dsh"],
+                suspect_hint_extra: None,
+            },
+            Harness::Other => HarnessSpec {
+                display_name: "the harness",
+                session_env_var: None,
+                home_exclusions: &[],
+                suspect_hint_extra: None,
+            },
+        }
+    }
+
+    /// The harness as people name it.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        self.spec().display_name
+    }
+
+    /// The shell session environment variable for this harness, if any.
+    #[must_use]
+    pub const fn session_env_var(self) -> Option<&'static str> {
+        self.spec().session_env_var
+    }
+
+    /// Every session-attribution environment variable: `"BROT_SESSION"`
+    /// followed by each [`Harness::KNOWN`] variable in precedence order.
+    pub fn session_env_vars() -> impl Iterator<Item = &'static str> {
+        std::iter::once("BROT_SESSION")
+            .chain(Self::KNOWN.iter().filter_map(|h| h.session_env_var()))
+    }
+
+    /// Every harness-specific `$HOME`-relative exclusion prefix (FR-OBJ-9a).
+    pub fn home_exclusions() -> impl Iterator<Item = &'static str> {
+        Self::ALL
+            .iter()
+            .flat_map(|h| h.spec().home_exclusions.iter().copied())
+    }
+
+    /// Collect non-empty per-harness session environment variables using `get`,
+    /// iterating [`Harness::KNOWN`].
+    pub fn collect_session_env(
+        mut get: impl FnMut(&str) -> Option<String>,
+    ) -> BTreeMap<Harness, String> {
+        let mut out = BTreeMap::new();
+        for &h in Self::KNOWN {
+            if let Some(var) = h.session_env_var()
+                && let Some(val) = get(var).filter(|v| !v.is_empty())
+            {
+                out.insert(h, val);
+            }
+        }
+        out
+    }
+}
 
 text_enum!(
     /// How a session started (FR-SES-1).
@@ -1070,5 +1227,75 @@ mod tests {
     fn timestamps_have_milliseconds() {
         let ts: jiff::Timestamp = "2026-11-12T09:14:03.12Z".parse().unwrap();
         assert_eq!(format_ts(ts), "2026-11-12T09:14:03.120Z");
+    }
+
+    #[test]
+    fn harness_known_and_spec_cover_all_variants() {
+        use std::collections::BTreeSet;
+
+        // Every variant of Harness::ALL except Other appears in Harness::KNOWN
+        // exactly once.
+        let mut seen = BTreeSet::new();
+        for &h in Harness::KNOWN {
+            assert_ne!(h, Harness::Other, "Other must not be in Harness::KNOWN");
+            assert!(seen.insert(h), "duplicate harness in Harness::KNOWN: {h}");
+            assert!(
+                h.session_env_var().is_some(),
+                "every KNOWN harness must define session_env_var: {h}"
+            );
+        }
+        let expected: BTreeSet<Harness> = Harness::ALL
+            .iter()
+            .copied()
+            .filter(|&h| h != Harness::Other)
+            .collect();
+        assert_eq!(seen, expected);
+
+        // No duplicate session env var names across KNOWN harnesses.
+        let vars: Vec<&str> = Harness::session_env_vars().collect();
+        assert_eq!(vars[0], "BROT_SESSION");
+        assert_eq!(vars.len(), Harness::KNOWN.len() + 1);
+        let unique_vars: BTreeSet<&str> = vars.iter().copied().collect();
+        assert_eq!(unique_vars.len(), vars.len());
+
+        // Other has no session env var and no home exclusions.
+        assert_eq!(Harness::Other.session_env_var(), None);
+        assert!(Harness::Other.spec().home_exclusions.is_empty());
+
+        // Every Harness::ALL slug satisfies migration 14's structural CHECK
+        // (non-empty lowercase [a-z0-9-], starting and ending with [a-z0-9]).
+        for &h in Harness::ALL {
+            let s = h.as_str();
+            assert!(!s.is_empty(), "{h}");
+            assert!(
+                s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "invalid slug chars: {s}"
+            );
+            assert!(
+                s.as_bytes()[0].is_ascii_lowercase() || s.as_bytes()[0].is_ascii_digit(),
+                "invalid slug start: {s}"
+            );
+            let last = s.as_bytes()[s.len() - 1];
+            assert!(
+                last.is_ascii_lowercase() || last.is_ascii_digit(),
+                "invalid slug end: {s}"
+            );
+        }
+
+        // collect_session_env ignores empty strings and collects known vars.
+        let collected = Harness::collect_session_env(|k| match k {
+            "CLAUDE_CODE_SESSION_ID" => Some(String::new()),
+            "DSH_SESSION_ID" => Some("dsh-1".to_owned()),
+            "PI_SESSION_ID" => Some("pi-1".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            collected,
+            BTreeMap::from([
+                (Harness::Pi, "pi-1".to_owned()),
+                (Harness::DeepSeekHarness, "dsh-1".to_owned()),
+            ])
+        );
     }
 }

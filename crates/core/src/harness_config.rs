@@ -88,6 +88,46 @@ impl Trust {
     }
 }
 
+/// Structured reason a declared hook will not (or may not) run without user
+/// action.
+///
+/// Carried on [`HookSource::block_causes`] with `#[serde(skip)]` so
+/// `doctor -o json` / `-o jsonl` schemas stay backwards-compatible while
+/// `doctor`'s consent advice matches typed causes instead of parsing
+/// human-readable `trust_reason` text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsentBlockCause {
+    /// Plugin or extension is disabled (or its enablement cannot be verified):
+    /// Claude Code `enabledPlugins`, Codex `[plugins].enabled`, Muse
+    /// `installed.json`, OpenCode `"-<pattern>"` disable, Antigravity
+    /// `config.json` / manifest `disabled: true`, Pi `settings.json`
+    /// (`-path`, `!glob`, `extensions: []`), or DeepSeek Harness
+    /// `cordis.patch.yml` (`disabled: true` / dynamic `!!js`).
+    PluginDisabled,
+    /// DeepSeek Harness Cordis plugin disabled (or dynamically gated /
+    /// unreadable) in a non-default bundle patch file (not named
+    /// `cordis.patch.yml`), carrying that patch file's path so advice names
+    /// the exact file to edit.
+    DisabledInPatchFile(String),
+    /// Hook definition requires interactive trust approval (Codex `/hooks`).
+    HookUntrusted,
+    /// One or more plugin hooks lack runtime capability approval (Muse
+    /// `muse plugins approve`).
+    PluginHookUnapproved,
+    /// One or more hook groups inside `hooks.json` have `"enabled": false`
+    /// (Antigravity).
+    HookGroupDisabled,
+    /// One or more hooks in Borg One's `config.toml` omit `format = "claude"`
+    /// (Borg One defaults to `"simple"`).
+    MissingClaudeFormat,
+    /// Project-scoped hooks or extensions require repository/project trust
+    /// (Borg One `~/.borg1/trust.toml`, Pi `<agent_dir>/trust.json`).
+    ProjectUntrusted,
+    /// Pi's global `defaultProjectTrust` is `"never"`, so project extensions
+    /// cannot be trusted interactively via a Trust prompt.
+    ProjectTrustNever,
+}
+
 /// One place that declares a brot hook.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HookSource {
@@ -114,6 +154,11 @@ pub struct HookSource {
     /// Where that consent was read from, or why it is not known: fixed
     /// text, never file content.
     pub trust_reason: String,
+    /// Structured causes when `trust` is [`Trust::NotTrusted`],
+    /// [`Trust::PartlyTrusted`], or [`Trust::Unknown`]; empty when
+    /// [`Trust::Trusted`] or [`Trust::NotApplicable`].
+    #[serde(skip)]
+    pub block_causes: Vec<ConsentBlockCause>,
 }
 
 impl HookSource {
@@ -920,6 +965,7 @@ mod tests {
             events: Vec::new(),
             trust,
             trust_reason: String::new(),
+            block_causes: Vec::new(),
         }
     }
 

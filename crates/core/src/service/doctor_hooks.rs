@@ -7,13 +7,11 @@
 //! reads; they write nothing, and `--fix` changes nothing in them, because
 //! brot never writes harness configuration (FR-HOOK-17).
 
-use std::path::Path;
-
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
 use crate::error::BrotError;
-use crate::harness_config::{Declaration, HookConfig, HookSource, Trust};
+use crate::harness_config::{ConsentBlockCause, Declaration, HookConfig, HookSource, Trust};
 use crate::model::{Harness, HookOutcome, format_ts};
 use crate::ports::HarnessConfigPort;
 use crate::store::{HookEventStats, RegistrationStats, StoreRead};
@@ -33,18 +31,6 @@ pub const ATTRIBUTION_WINDOW: SignedDuration = SignedDuration::from_hours(24 * 7
 const fn is_zero(n: &usize) -> bool {
     *n == 0
 }
-
-/// The harnesses brot has hooks for, in report order.
-const HARNESSES: [Harness; 8] = [
-    Harness::ClaudeCode,
-    Harness::Codex,
-    Harness::Muse,
-    Harness::OpenCode,
-    Harness::Antigravity,
-    Harness::Borg1,
-    Harness::Pi,
-    Harness::DeepSeekHarness,
-];
 
 /// Printed, in both sections, when a scope flag was given.
 pub const MACHINE_WIDE_NOTE: &str =
@@ -184,12 +170,21 @@ pub const UNATTRIBUTED_NOTE: &str =
     "an unattributed registration names no session, so it cannot be assigned to a harness";
 
 /// The possible causes of unattributed registrations, machine-wide.
-pub const UNATTRIBUTED_CAUSES: &str = "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, BORG1_SESSION_ID, PI_SESSION_ID, DSH_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)";
+fn unattributed_causes() -> String {
+    let vars: Vec<&str> = Harness::KNOWN
+        .iter()
+        .filter_map(|h| h.session_env_var())
+        .collect();
+    format!(
+        "an agent shell may not pass its session to brot ({}, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)",
+        vars.join(", ")
+    )
+}
 
 /// What the facade reads for the sections: the harness configuration.
 /// Gathered before any transaction.
 pub(super) fn gather(port: &dyn HarnessConfigPort) -> Vec<(Harness, HookConfig)> {
-    HARNESSES
+    Harness::KNOWN
         .iter()
         .map(|&h| (h, port.hook_config(h)))
         .collect()
@@ -208,124 +203,138 @@ fn since(now: Timestamp, window: SignedDuration) -> String {
     format_ts(now.checked_sub(window).unwrap_or(Timestamp::MIN))
 }
 
-/// The harness as people name it.
-const fn display(h: Harness) -> &'static str {
+/// Fallback consent advice when a declaration carries no structured
+/// [`ConsentBlockCause`] (for example synthetic unit fixtures).
+fn default_consent_advice(h: Harness, plugin: Option<&str>) -> String {
+    let p = plugin.unwrap_or("<plugin>");
     match h {
-        Harness::ClaudeCode => "Claude Code",
-        Harness::Codex => "Codex",
-        Harness::Muse => "Muse",
-        Harness::OpenCode => "OpenCode",
-        Harness::Antigravity => "Antigravity",
-        Harness::Borg1 => "Borg One",
-        Harness::Pi => "Pi",
-        Harness::DeepSeekHarness => "DeepSeek Harness",
-        Harness::Other => "the harness",
-    }
-}
-
-/// How to give consent, per harness. Returns one advice line per distinct
-/// blocked cause so mixed causes (for example, a disabled global Pi extension
-/// alongside an untrusted project Pi extension) all keep actionable advice.
-fn consent_advice(h: Harness, sources: &[HookSource]) -> Vec<String> {
-    let plugin = sources
-        .iter()
-        .find_map(|s| s.plugin.as_deref())
-        .unwrap_or("<plugin>");
-    match h {
-        Harness::ClaudeCode => vec![format!(
-            "enable the plugin in Claude Code: /plugin, then enable {plugin}"
-        )],
-        Harness::Codex => vec!["trust the hook in Codex: run /hooks in a Codex session".to_owned()],
-        Harness::Muse => vec![format!(
-            "approve the plugin's hooks: muse plugins approve {plugin}"
-        )],
-        Harness::Antigravity => vec![match sources.iter().find_map(|s| s.plugin.as_deref()) {
-            Some(p) => format!("enable the plugin in Antigravity: agy plugin enable {p}"),
-            None => format!(
-                "enable the hook in Antigravity's hooks.json (remove \"enabled\": false); see {CONTRACT}"
-            ),
-        }],
-        Harness::OpenCode => vec![match sources.iter().find_map(|s| s.plugin.as_deref()) {
+        Harness::ClaudeCode => {
+            format!("enable the plugin in Claude Code: /plugin, then enable {p}")
+        }
+        Harness::Codex => "trust the hook in Codex: run /hooks in a Codex session".to_owned(),
+        Harness::Muse => format!("approve the plugin's hooks: muse plugins approve {p}"),
+        Harness::OpenCode => match plugin {
             Some(p) => format!(
                 "enable the plugin in OpenCode: remove the \"-{p}\" entry from opencode.json / opencode.jsonc"
             ),
             None => format!(
                 "enable the plugin in OpenCode: remove its disabled \"-…\" entry from opencode.json / opencode.jsonc; see {CONTRACT}"
             ),
-        }],
-        Harness::Borg1 => vec![if sources
-            .iter()
-            .any(|s| s.trust_reason.contains("format = \"claude\""))
-        {
-            format!(
-                "set format = \"claude\" on each brot hook in Borg One's config.toml; see {CONTRACT} §2"
-            )
-        } else {
-            format!(
-                "trust the repository in Borg One (~/.borg1/trust.toml) or declare hooks in ~/.borg1/config.toml; see {CONTRACT} §2"
-            )
-        }],
+        },
+        Harness::Antigravity => match plugin {
+            Some(p) => format!("enable the plugin in Antigravity: agy plugin enable {p}"),
+            None => format!(
+                "enable the hook in Antigravity's hooks.json (remove \"enabled\": false); see {CONTRACT}"
+            ),
+        },
+        Harness::Borg1 => format!(
+            "trust the repository in Borg One (~/.borg1/trust.toml) or declare hooks in ~/.borg1/config.toml; see {CONTRACT} §2"
+        ),
         Harness::Pi => {
-            let mut lines = Vec::new();
-            let has_disabled = sources
-                .iter()
-                .any(|s| s.trust_reason.starts_with("disabled in "));
-            let has_never_policy = sources.iter().any(|s| {
-                s.trust_reason
-                    .starts_with("defaultProjectTrust is \"never\"")
-            });
-            let has_project_trust = sources.iter().any(|s| {
-                !s.trust_reason.starts_with("disabled in ")
-                    && !s
-                        .trust_reason
-                        .starts_with("defaultProjectTrust is \"never\"")
-            });
-            if has_disabled {
-                lines.push(format!(
-                    "enable the brot extension in Pi's settings.json; see {CONTRACT}"
-                ));
-            }
-            if has_never_policy {
-                lines.push(
-                    "Pi's defaultProjectTrust is \"never\"; change defaultProjectTrust in Pi's settings.json or install the trusted brot companion extension globally under ~/.pi/agent/extensions/ (see docs/setup.md)".to_owned(),
-                );
-            }
-            if has_project_trust || lines.is_empty() {
-                lines.push(
-                    "trust the project in Pi (run pi in the project directory and choose Trust, or install the trusted brot companion extension globally under ~/.pi/agent/extensions/)".to_owned(),
-                );
-            }
-            lines
+            "trust the project in Pi (run pi in the project directory and choose Trust, or install the trusted brot companion extension globally under ~/.pi/agent/extensions/)".to_owned()
         }
-        Harness::DeepSeekHarness => {
-            let mut custom_paths: Vec<&str> = Vec::new();
-            let mut has_default = false;
-            for s in sources {
-                if let Some(path) = s.trust_reason.strip_prefix("disabled in ") {
-                    if Path::new(path).file_name().and_then(|n| n.to_str())
-                        == Some("cordis.patch.yml")
-                    {
-                        has_default = true;
-                    } else if !custom_paths.contains(&path) {
-                        custom_paths.push(path);
-                    }
-                }
-            }
-            let mut lines = Vec::new();
-            for path in custom_paths {
-                lines.push(format!(
-                    "enable the brot plugin in {path} (remove disabled: true); see {CONTRACT}"
-                ));
-            }
-            if has_default || lines.is_empty() {
-                lines.push(format!(
-                    "enable the brot plugin in DeepSeek Harness's cordis.patch.yml (remove disabled: true); see {CONTRACT}"
-                ));
-            }
-            lines
-        }
-        Harness::Other => vec![format!("see {CONTRACT}")],
+        Harness::DeepSeekHarness => format!(
+            "enable the brot plugin in DeepSeek Harness's cordis.patch.yml (remove disabled: true); see {CONTRACT}"
+        ),
+        Harness::Other => format!("see {CONTRACT}"),
     }
+}
+
+/// Actionable advice line for one `(Harness, ConsentBlockCause)` pair.
+fn advice_for_cause(h: Harness, cause: &ConsentBlockCause, plugin: Option<&str>) -> String {
+    let p = plugin.unwrap_or("<plugin>");
+    match (h, cause) {
+        (Harness::ClaudeCode, ConsentBlockCause::PluginDisabled) => {
+            format!("enable the plugin in Claude Code: /plugin, then enable {p}")
+        }
+        (Harness::Codex, ConsentBlockCause::PluginDisabled) => format!(
+            "enable the plugin in Codex's config.toml ([plugins] enabled = true); see {CONTRACT} §2"
+        ),
+        (Harness::Codex, ConsentBlockCause::HookUntrusted) => {
+            "trust the hook in Codex: run /hooks in a Codex session".to_owned()
+        }
+        (
+            Harness::Muse,
+            ConsentBlockCause::PluginDisabled | ConsentBlockCause::PluginHookUnapproved,
+        ) => format!("approve the plugin's hooks: muse plugins approve {p}"),
+        (Harness::OpenCode, ConsentBlockCause::PluginDisabled) => match plugin {
+            Some(p) => format!(
+                "enable the plugin in OpenCode: remove the \"-{p}\" entry from opencode.json / opencode.jsonc"
+            ),
+            None => format!(
+                "enable the plugin in OpenCode: remove its disabled \"-…\" entry from opencode.json / opencode.jsonc; see {CONTRACT}"
+            ),
+        },
+        (Harness::Antigravity, ConsentBlockCause::PluginDisabled) => {
+            format!("enable the plugin in Antigravity: agy plugin enable {p}")
+        }
+        (Harness::Antigravity, ConsentBlockCause::HookGroupDisabled) => format!(
+            "enable the hook in Antigravity's hooks.json (remove \"enabled\": false); see {CONTRACT}"
+        ),
+        (Harness::Borg1, ConsentBlockCause::MissingClaudeFormat) => format!(
+            "set format = \"claude\" on each brot hook in Borg One's config.toml; see {CONTRACT} §2"
+        ),
+        (Harness::Borg1, ConsentBlockCause::ProjectUntrusted) => format!(
+            "trust the repository in Borg One (~/.borg1/trust.toml) or declare hooks in ~/.borg1/config.toml; see {CONTRACT} §2"
+        ),
+        (Harness::Pi, ConsentBlockCause::PluginDisabled) => {
+            format!("enable the brot extension in Pi's settings.json; see {CONTRACT}")
+        }
+        (Harness::Pi, ConsentBlockCause::ProjectTrustNever) => {
+            "Pi's defaultProjectTrust is \"never\"; change defaultProjectTrust in Pi's settings.json or install the trusted brot companion extension globally under ~/.pi/agent/extensions/ (see docs/setup.md)".to_owned()
+        }
+        (Harness::Pi, ConsentBlockCause::ProjectUntrusted) => {
+            "trust the project in Pi (run pi in the project directory and choose Trust, or install the trusted brot companion extension globally under ~/.pi/agent/extensions/)".to_owned()
+        }
+        (Harness::DeepSeekHarness, ConsentBlockCause::PluginDisabled) => format!(
+            "enable the brot plugin in DeepSeek Harness's cordis.patch.yml (remove disabled: true); see {CONTRACT}"
+        ),
+        (Harness::DeepSeekHarness, ConsentBlockCause::DisabledInPatchFile(path)) => format!(
+            "enable the brot plugin in {path} (remove disabled: true); see {CONTRACT}"
+        ),
+        // Exhaustive over both `Harness` and `ConsentBlockCause` so adding a
+        // new variant of either forces an explicit arm here.
+        (
+            Harness::ClaudeCode
+            | Harness::Codex
+            | Harness::Muse
+            | Harness::OpenCode
+            | Harness::Antigravity
+            | Harness::Borg1
+            | Harness::Pi
+            | Harness::DeepSeekHarness
+            | Harness::Other,
+            ConsentBlockCause::PluginDisabled
+            | ConsentBlockCause::DisabledInPatchFile(_)
+            | ConsentBlockCause::HookUntrusted
+            | ConsentBlockCause::PluginHookUnapproved
+            | ConsentBlockCause::HookGroupDisabled
+            | ConsentBlockCause::MissingClaudeFormat
+            | ConsentBlockCause::ProjectUntrusted
+            | ConsentBlockCause::ProjectTrustNever,
+        ) => default_consent_advice(h, plugin),
+    }
+}
+
+/// How to give consent, per harness. Returns one advice line per distinct
+/// blocked cause so mixed causes (for example, an untrusted Borg One project
+/// config missing `format = "claude"`, or a disabled global Pi extension
+/// alongside an untrusted project Pi extension) all keep actionable advice.
+fn consent_advice(h: Harness, sources: &[HookSource]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for s in sources {
+        for cause in &s.block_causes {
+            let line = advice_for_cause(h, cause, s.plugin.as_deref());
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    }
+    if lines.is_empty() {
+        let plugin = sources.iter().find_map(|s| s.plugin.as_deref());
+        lines.push(default_consent_advice(h, plugin));
+    }
+    lines
 }
 
 /// The advice for a declared harness on a machine with no database: there
@@ -341,7 +350,7 @@ fn advice(
     errors: usize,
     measured: bool,
 ) -> Vec<String> {
-    let name = display(h);
+    let name = h.display_name();
     let mut out = Vec::new();
     match (config.declaration, trust) {
         (Declaration::NotDeclared, _) if events > 0 => out.push(format!(
@@ -397,24 +406,11 @@ fn advice(
 /// What a `suspect` verdict means (design §10.2).
 fn suspect_meaning(h: Harness) -> String {
     let base = "explicit brot calls from the agent's shell arrive unattributed";
-    match h {
-        Harness::ClaudeCode => format!("{base}: CLAUDE_CODE_SESSION_ID may not reach the shell"),
-        Harness::Codex => format!(
-            "{base}: CODEX_THREAD_ID may not reach the shell; check Codex's shell_environment_policy"
-        ),
-        Harness::Muse => format!("{base}: MUSE_SESSION_ID may not reach the shell"),
-        Harness::OpenCode => format!(
-            "{base}: OPENCODE_SESSION_ID may not reach the shell (OpenCode sets it from 2.3.0); otherwise the plugin must prefix each shell command with BROT_SESSION=opencode:<id> (design §10.2, {CONTRACT} §2)"
-        ),
-        Harness::Antigravity => {
-            format!("{base}: ANTIGRAVITY_CONVERSATION_ID may not reach the shell")
-        }
-        Harness::Borg1 => format!("{base}: BORG1_SESSION_ID may not reach the shell"),
-        Harness::Pi => format!("{base}: PI_SESSION_ID may not reach the shell"),
-        Harness::DeepSeekHarness => {
-            format!("{base}: DSH_SESSION_ID may not reach the shell")
-        }
-        Harness::Other => base.to_owned(),
+    let spec = h.spec();
+    match (spec.session_env_var, spec.suspect_hint_extra) {
+        (Some(var), Some(extra)) => format!("{base}: {var} may not reach the shell{extra}"),
+        (Some(var), None) => format!("{base}: {var} may not reach the shell"),
+        (None, _) => base.to_owned(),
     }
 }
 
@@ -505,9 +501,8 @@ pub(super) fn sections(
         scope_note,
         unattributed: registrations.unattributed,
         note: UNATTRIBUTED_NOTE,
-        unattributed_causes: (registrations.unattributed > 0)
-            .then(|| UNATTRIBUTED_CAUSES.to_owned()),
-        harnesses: HARNESSES
+        unattributed_causes: (registrations.unattributed > 0).then(unattributed_causes),
+        harnesses: Harness::KNOWN
             .iter()
             .map(|&h| attribution_for(h, &weekly, &registrations))
             .collect(),
@@ -571,6 +566,7 @@ mod tests {
             events: vec!["session-start".to_owned(), "post-tool-use".to_owned()],
             trust,
             trust_reason: "test".to_owned(),
+            block_causes: Vec::new(),
         }
     }
 
@@ -679,7 +675,7 @@ mod tests {
                 .iter()
                 .map(|e| e.harness)
                 .collect::<Vec<_>>(),
-            HARNESSES,
+            Harness::KNOWN,
             "fixed order"
         );
 
@@ -1125,11 +1121,13 @@ mod tests {
 
     #[test]
     fn pi_consent_advice_separates_disabled_never_policy_and_project_trust() {
-        // 1. A project path containing "disabled" must not trigger settings.json enablement advice.
+        // 1. A project path containing "disabled" with ProjectUntrusted must not
+        //    trigger settings.json enablement advice.
         let mut path_with_disabled = declared(Trust::NotTrusted);
         path_with_disabled.sources[0].trust_reason =
             "no project trust recorded in /Users/disabled/.pi/agent/trust.json; trust the project in Pi"
                 .to_owned();
+        path_with_disabled.sources[0].block_causes = vec![ConsentBlockCause::ProjectUntrusted];
         let port = FakeHarnessConfig::new();
         port.set(Harness::Pi, path_with_disabled);
         let (hooks, _) = run(&InMemoryStore::new(), &port, false);
@@ -1153,6 +1151,7 @@ mod tests {
         let mut never_policy = declared(Trust::NotTrusted);
         never_policy.sources[0].trust_reason =
             "defaultProjectTrust is \"never\" in /p/settings.json".to_owned();
+        never_policy.sources[0].block_causes = vec![ConsentBlockCause::ProjectTrustNever];
         let port = FakeHarnessConfig::new();
         port.set(Harness::Pi, never_policy);
         let (hooks, _) = run(&InMemoryStore::new(), &port, false);
@@ -1174,9 +1173,11 @@ mod tests {
         // 3. Mixed disabled global extension + untrusted project extension emits both advice lines.
         let mut mixed = declared(Trust::NotTrusted);
         mixed.sources[0].trust_reason = "disabled in /p/settings.json".to_owned();
+        mixed.sources[0].block_causes = vec![ConsentBlockCause::PluginDisabled];
         let mut project_src = source("/repo/.pi/extensions/brot.ts", Trust::NotTrusted);
         project_src.trust_reason =
             "no project trust recorded in /p/trust.json; trust the project in Pi".to_owned();
+        project_src.block_causes = vec![ConsentBlockCause::ProjectUntrusted];
         mixed.sources.push(project_src);
         let port = FakeHarnessConfig::new();
         port.set(Harness::Pi, mixed);
@@ -1199,10 +1200,75 @@ mod tests {
     }
 
     #[test]
+    fn borg1_consent_advice_emits_both_trust_and_format_lines_when_both_blocked() {
+        let mut both = declared(Trust::NotTrusted);
+        both.sources[0].plugin = None;
+        both.sources[0].trust_reason = "repository is not trusted; missing format".to_owned();
+        both.sources[0].block_causes = vec![
+            ConsentBlockCause::ProjectUntrusted,
+            ConsentBlockCause::MissingClaudeFormat,
+        ];
+        let port = FakeHarnessConfig::new();
+        port.set(Harness::Borg1, both);
+        let (hooks, _) = run(&InMemoryStore::new(), &port, false);
+        let e = entry(&hooks, Harness::Borg1);
+        assert_eq!(
+            &e.advice[..2],
+            [
+                "trust the repository in Borg One (~/.borg1/trust.toml) or declare hooks in ~/.borg1/config.toml; see docs/hook-contract.md §2",
+                "set format = \"claude\" on each brot hook in Borg One's config.toml; see docs/hook-contract.md §2",
+            ]
+        );
+    }
+
+    #[test]
+    fn antigravity_consent_advice_distinguishes_plugin_disabled_from_hook_group_disabled() {
+        // An enabled plugin whose hooks.json has enabled: false must advise editing hooks.json,
+        // not `agy plugin enable`.
+        let mut group_off = declared(Trust::NotTrusted);
+        group_off.sources[0].plugin = Some("brot".to_owned());
+        group_off.sources[0].block_causes = vec![ConsentBlockCause::HookGroupDisabled];
+        let port = FakeHarnessConfig::new();
+        port.set(Harness::Antigravity, group_off);
+        let (hooks, _) = run(&InMemoryStore::new(), &port, false);
+        let e = entry(&hooks, Harness::Antigravity);
+        assert_eq!(
+            e.advice.first().map(String::as_str),
+            Some(
+                "enable the hook in Antigravity's hooks.json (remove \"enabled\": false); see docs/hook-contract.md"
+            ),
+            "{:?}",
+            e.advice
+        );
+
+        // Both a disabled plugin and a disabled hook group emit both actionable lines.
+        let mut both = declared(Trust::NotTrusted);
+        both.sources[0].plugin = Some("brot".to_owned());
+        both.sources[0].block_causes = vec![
+            ConsentBlockCause::PluginDisabled,
+            ConsentBlockCause::HookGroupDisabled,
+        ];
+        let port = FakeHarnessConfig::new();
+        port.set(Harness::Antigravity, both);
+        let (hooks, _) = run(&InMemoryStore::new(), &port, false);
+        let e = entry(&hooks, Harness::Antigravity);
+        assert_eq!(
+            &e.advice[..2],
+            [
+                "enable the plugin in Antigravity: agy plugin enable brot",
+                "enable the hook in Antigravity's hooks.json (remove \"enabled\": false); see docs/hook-contract.md",
+            ]
+        );
+    }
+
+    #[test]
     fn deepseek_harness_disabled_advice_names_custom_bundle_patch_path() {
         let mut custom = declared(Trust::NotTrusted);
         custom.sources[0].trust_reason =
             "disabled in /home/u/.dsh/profiles/work/node_modules/my-bundle/hooks.yml".to_owned();
+        custom.sources[0].block_causes = vec![ConsentBlockCause::DisabledInPatchFile(
+            "/home/u/.dsh/profiles/work/node_modules/my-bundle/hooks.yml".to_owned(),
+        )];
         let port = FakeHarnessConfig::new();
         port.set(Harness::DeepSeekHarness, custom);
         let (hooks, _) = run(&InMemoryStore::new(), &port, false);
@@ -1218,6 +1284,7 @@ mod tests {
 
         let mut standard = declared(Trust::NotTrusted);
         standard.sources[0].trust_reason = "disabled in /home/u/.dsh/cordis.patch.yml".to_owned();
+        standard.sources[0].block_causes = vec![ConsentBlockCause::PluginDisabled];
         let port = FakeHarnessConfig::new();
         port.set(Harness::DeepSeekHarness, standard);
         let (hooks, _) = run(&InMemoryStore::new(), &port, false);
