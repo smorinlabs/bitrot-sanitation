@@ -1931,4 +1931,44 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
   - Is matching the path shape `.venv/lib/python*/site-packages/certifi/cacert.pem` sufficient, or should an exemption also verify file contents contain only public `BEGIN CERTIFICATE` blocks (refusing any `PRIVATE KEY` header)?
   - Should other Python venv layouts (such as Windows `Lib/site-packages`, `venv/`, or `conda` environments) and other vendored CA bundles (`pip/_vendor/certifi/cacert.pem`) be covered or intentionally excluded?
   - How frequently do real local Python worktrees hit `certifi/cacert.pem` in `brot status` / `brot sweep`?
+- **Evidence (2026-12-20, the run that opened P40):** `K301` blocked all four Python Muse-migration worktrees that had a `.venv/` (`lost-sessions`, `py-launch-blueprint`, `repo-ffwd`, `hailwire`) on `cacert.pem` and nothing else, with two copies in each `.venv/` (for example `.venv/lib/python3.13/site-packages/certifi/cacert.pem`). Since P40, an explicit `brot object clean` of such a worktree refuses too (`BROT506:stateful-file`) until this project decides; `--override BROT506:stateful-file` clears it.
 
+---
+
+## [~] Project P40: Refuse gitignored stateful files in explicit worktree cleans, plus `K301` override and allow-list follow-ups (version not assigned)
+**Goal/Requirement**: An explicit `brot object clean` of a live worktree must not delete a gitignored `.env*`, `*.pem`, `*.db`, or `*.sqlite*` file silently. It raises an overridable refusal that names every such path, so the files git ignores are no longer an unconditional accepted loss when they hold state.
+- **Origin (2026-12-20, brot 0.11.0 at `1e48a21`):** during the Muse-migration cleanup, a validated worktree in a scratch repro repository was cleaned by `brot object clean` under `[clean] policy = auto` at `risk: low`, and its gitignored `.env` was deleted. The archive capture kept only `manifest.json`. The `P36` `B1` gate (`K301`) runs only for `brot sweep` and for auto-qualified `needs_validation` objects; `FR-DEL-4` exempts explicit validated cleans on purpose, and owner decision D-B lists "the files git ignores" as an accepted loss.
+- **E1 (`P40-T01`):** step 6 scans the step-6a walk of a live worktree plan for gitignored entries, and paths under gitignored directories, with a hard-forbidden stateful component (`is_forbidden_stateful_name`, the same rule and `.build/` compiler `build.db` exemption as `K301`). Any hit raises soft-risk `BROT506:stateful-file`, `selects_force = false`. Its evidence lists each path, cut at the first stateful component (a `.env/` folder is one entry). Symlinks are skipped, because brot unlinks only the link. A stateful file written after the plan is approved changes the walk, so step 10b already stops the clean with `BROT509` (`P40-TS05`).
+- **E2 (`P40-T01`):** `K301` maps `BROT506:stateful-file`, so `brot check view K301` names a key that `--override` accepts. The `brot sweep` / auto-qualification hard `BROT506` (no override, first finding only) is unchanged.
+- **E3 (`P40-T01`, `P40-T05`):** `brot status` and an explicit clean now agree on stateful files. They still differ on ignored entries that are only missing from `[sweep] ignored-allowlist`: status says `Data at risk`, while an explicit clean deletes them per D-B. That stays as designed until the owner decides `P40-T05`.
+- **E5 (partly done on `main` already):** `DEFAULT_IGNORED_ALLOWLIST` already includes `.pytest_cache/`, `.hypothesis/`, `.mypy_cache/`, `.ruff_cache/`, and `.import_linter_cache/`. What remains is `P40-T03` and `P40-T04`.
+- **Proposed owner decision D-I** (`docs/design.md` §15): a D-B departure. Gitignored stateful files in a live worktree become overridable `BROT506:stateful-file`; ordinary ignored files remain an accepted loss.
+
+**Out of Scope**
+- Refusing explicit cleans on ignored entries that are merely missing from the allow-list (owner decision, `P40-T05`).
+- The `certifi/cacert.pem` exemption (`P38`).
+- Listing every finding in the `brot sweep` / auto-qualification hard error.
+- The other checks that advertise a bare overridable code with no `--override` key: `K302` (`BROT505`), `K306` (`BROT509`), `K403` (`BROT503`).
+
+### Tests & Tasks
+- [ ] [P40-TS01] Failing tests first: `tests/p05/p40_stateful_ignored.rs` covers an ignored `.env` refusing with the file kept (TS01), a stateful file inside an unlisted ignored folder with every path listed (TS02), the `--force-agent --override BROT506:stateful-file --reason` success (TS03), ordinary ignored files still deleted under D-B (TS04), and a late `.env` stopped at step 10b with `BROT509` (TS05). `crates/core/src/checks.rs` checks that `K301` maps a parseable, overridable key (TS06). TS04 and TS05 already passed on `main`; they pin behavior the fix must keep.
+- [ ] [P40-T01] Implement the step-6 scan (`crates/core/src/clean/sanity.rs`, `crates/core/src/clean/ignored.rs::stateful_prefix`), `RefusalKey::StatefulFile`, and the `K301` mapping
+- [ ] [P40-T02] Amend `FR-DEL-4`, `docs/design.md` (§9.1 step 6, §9.2, §15 D-I, traceability), and the P05 Deliverable slow test, which cleaned a worktree's ignored `.env` as the example of an accepted loss
+- [ ] [P40-TS03] Tests for an additive allow-list key: a user `[sweep] ignored-allowlist` currently replaces the defaults, so a user who adds one cache silently drops the others
+- [ ] [P40-T03] Add `[sweep] ignored-allowlist-extra` (extends the effective list; project layer stays tighten-only)
+- [ ] [P40-T04] Decide and implement the `.hypothesis/` split: `.hypothesis/examples/` is Hypothesis's saved database of failing examples, not a pure cache. Also consider treating folders that carry a valid `CACHEDIR.TAG` as caches
+- [ ] [P40-T05] Owner decision: should explicit cleans also refuse on ignored entries missing from the allow-list (full `status`/`clean` parity, reversing D-B for ordinary ignored files)?
+- [ ] Regression Test Status
+
+### Deliverable
+```sh
+brot object clean obj_1 --dry-run   # refusal: BROT506:stateful-file — .env, local/.env.production
+brot object clean obj_1 --force-agent --override BROT506:stateful-file --reason "owner approved"
+brot check view K301                # maps BROT506:stateful-file (overridable) and BROT506
+```
+
+### Automated Verification
+- `make check`, `just all`, and `just test-slow-p05` pass
+
+### Manual Verification
+- On a scratch worktree with an ignored `.env`, `brot object clean <id> --dry-run` shows the refusal and `risk: soft-risk`, and the `.env` survives a clean without the override
