@@ -864,6 +864,31 @@ impl BranchPrInfo {
     }
 }
 
+/// One pull request returned by a repository-wide batch query
+/// ([`ForgeEffects::repo_prs`]), pairing [`BranchPrInfo`] with its head and
+/// base branch names so `brot status` can serve many branches and PRs in one
+/// repository from a single `gh pr list` subprocess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoPrEntry {
+    /// Same-schema branch PR metadata.
+    pub pr: BranchPrInfo,
+    /// Head branch name (`headRefName`).
+    pub head_ref_name: String,
+    /// Base branch name (`baseRefName`).
+    pub base_ref_name: String,
+}
+
+/// Result of a repository-wide pull request batch query ([`ForgeEffects::repo_prs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoPrBatch {
+    /// Pull requests returned (newest first).
+    pub prs: Vec<RepoPrEntry>,
+    /// `true` when the repository had at most the batch limit of PRs so `prs`
+    /// is complete; `false` when truncated (callers must fall back to
+    /// per-branch queries when completeness is required).
+    pub complete: bool,
+}
+
 /// GitHub branch-protection and active repository-ruleset state (`P36` Rung 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BranchProtection {
@@ -944,6 +969,17 @@ pub trait ForgeEffects: Send + Sync {
         _branch: &str,
     ) -> Result<BranchProtection, ForgeFailure> {
         Ok(BranchProtection::default())
+    }
+
+    /// Optional repository-wide batch pull request query (`gh pr list --repo
+    /// <o/r> --state all --limit 101`) used by `brot status` to collapse N
+    /// per-branch / per-PR `gh` calls in one repository into one subprocess.
+    ///
+    /// Returns `None` when unsupported so callers fall back transparently to
+    /// [`prs_for_branch`](Self::prs_for_branch), [`pr_info`](Self::pr_info),
+    /// and [`open_prs_by_base`](Self::open_prs_by_base).
+    fn repo_prs(&self, _repo_slug: &str) -> Option<Result<RepoPrBatch, ForgeFailure>> {
+        None
     }
 
     /// Close the PR, the one network effect of step 10c (`gh pr close`, without

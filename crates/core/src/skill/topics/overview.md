@@ -66,7 +66,7 @@ For exact flags and live state, query the CLI directly: `brot --help`,
 | Thought | Reality |
 |---|---|
 | "It's just a scratch file, `rm` is fine" | Raw `rm` skips safety checks, trips `[guard]`, and logs a bypass or stale state. Use `brot sweep` or `brot object clean`. |
-| "The branch is pushed, so it's safe to delete" | Pushed != Done. Open PRs (`K201`) and unmerged tips (`K104`/`K202`) stay in `Data at risk`; run `brot status` first. |
+| "The branch is pushed, so it's safe to delete" | Pushed != Done. Open PRs (`K201`) and unmerged tips (`K104`/`K202`) stay in `Not finished`; run `brot status` first. |
 | "Dry run looks fine, pass `--on-behalf-of user --yes`" | Check `effective_policy` and `risk_class`. Only explicit user confirmation authorizes `--on-behalf-of user --yes`. |
 | "A hard stop, I'll pass `--force-agent`" | Hard stops cannot be bypassed; `brot sweep` forbids override flags, and `object clean --force-agent` needs explicit user `--reason`. |
 | "This orphaned worktree is dead, clean it" | Agents never sweep others' orphans. Ask first and adopt (`brot object adopt <obj>`) or let a human run `brot sweep` at a TTY. |

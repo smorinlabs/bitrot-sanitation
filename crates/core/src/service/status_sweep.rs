@@ -17,8 +17,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::json;
@@ -45,7 +46,8 @@ use crate::model::{
 };
 use crate::ports::{
     BranchPrInfo, BranchProtection, CleanPorts, EvalPorts, ForgeEffects, ForgeFailure, ForgePort,
-    GitCall, GitClass, GitOutput, GitRunPort, LivenessPort, LockMode, LockName, PrInfo, PrState,
+    GitCall, GitClass, GitEnd, GitOutput, GitRunPort, LivenessPort, LockMode, LockName, PrInfo,
+    PrState, RepoPrBatch,
 };
 use crate::store::{self, StoreRead};
 use crate::types::{
@@ -53,7 +55,12 @@ use crate::types::{
 };
 
 /// Maximum concurrent evaluation workers (`std::thread::scope`, zero `tokio`).
-const MAX_CONCURRENCY: usize = 4;
+const MAX_CONCURRENCY: usize = 8;
+
+/// Default overall reporting wall-clock budget for `brot status` (25 seconds).
+/// Items still pending once the budget expires cleanly report `unknown`
+/// (`reporting time budget exceeded`) instead of hanging for minutes.
+pub const DEFAULT_STATUS_BUDGET: Duration = Duration::from_secs(25);
 
 /// High-level diagnostic bucket for one object in `status` / `sweep`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -61,29 +68,44 @@ const MAX_CONCURRENCY: usize = 4;
 pub enum StatusBucket {
     /// Ready to auto-reconcile or auto-clean safely with zero overrides.
     Ready,
-    /// Active work, dirty tree, open PR, stateful/unknown ignored files, deny-list, cwd, or protected branch.
+    /// Dirty trees, stateful/unknown ignored files, nested repos, escaping symlinks,
+    /// deny-list, caller cwd, locked/active git ops, or remote URL drift.
     DataAtRisk,
-    /// Requires manual `brot object validate <id>`.
-    NeedsValidation,
-    /// Open blockers, active/co-owned session, checked-out branch, cloud/custom manual check, or remote sweep opt-out.
+    /// Active work not yet merged: open PRs, stacked open PRs, unmerged branches,
+    /// unpushed commits, or branches that have not advanced past `creation_sha`.
+    NotFinished,
+    /// Needs manual review or validation: `brot object validate <id>` (`K402`),
+    /// legacy locally-merged branch missing `creation_sha`, or detached HEAD.
+    NeedsReview,
+    /// Open blockers, checked-out branch, default/protected/reused branch,
+    /// remote sweep opt-out, view-only caller, or cloud/custom external check.
     Blocked,
-    /// Check could not complete (offline, gh failure, rate-limited, unreadable cache); always fail-closed.
+    /// Owned by another live session, outside agent's disposal authority, or
+    /// linked only via an inferred session rule (`K401`).
+    OtherSessions,
+    /// Check could not complete (offline, gh failure, rate-limited, reporting
+    /// time budget exceeded, unreadable cache); always fail-closed.
     Unknown,
     /// Pinned (`keep`) or active clean claim (`cleaning`).
     Pinned,
+    /// Already moved to quarantine (`quarantined`); held for purge.
+    Quarantined,
 }
 
 impl StatusBucket {
-    /// Human-readable section heading.
+    /// Human-readable kebab-case label.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Ready => "ready",
             Self::DataAtRisk => "data-at-risk",
-            Self::NeedsValidation => "needs-validation",
+            Self::NotFinished => "not-finished",
+            Self::NeedsReview => "needs-review",
             Self::Blocked => "blocked",
+            Self::OtherSessions => "other-sessions",
             Self::Unknown => "unknown",
             Self::Pinned => "pinned",
+            Self::Quarantined => "quarantined",
         }
     }
 }
@@ -231,14 +253,20 @@ pub struct StatusSweepSummary {
     pub errors: usize,
     /// Items in `DataAtRisk`.
     pub data_at_risk: usize,
-    /// Items in `NeedsValidation`.
-    pub needs_validation: usize,
+    /// Items in `NotFinished`.
+    pub not_finished: usize,
+    /// Items in `NeedsReview`.
+    pub needs_review: usize,
     /// Items in `Blocked`.
     pub blocked: usize,
+    /// Items in `OtherSessions`.
+    pub other_sessions: usize,
     /// Items in `Unknown` (fail-closed).
     pub unknown: usize,
-    /// Items in `Pinned`.
+    /// Items in `Pinned` (`keep` / `cleaning` / active claim).
     pub pinned: usize,
+    /// Items in `Quarantined` (held for purge).
+    pub quarantined: usize,
 }
 
 /// Complete report returned by `brot status` and `brot sweep`.
@@ -263,6 +291,9 @@ pub struct StatusSweepReport {
     pub fetched_repos: Vec<String>,
     /// Whether the GitHub rate-limit circuit breaker tripped during evaluation.
     pub rate_limited: bool,
+    /// Whether the overall reporting time budget expired before every item finished.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub budget_exceeded: bool,
     /// Whether `status` recommends `brot sweep --fetch` for unmerged branches with remotes.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub suggest_fetch: bool,
@@ -311,6 +342,9 @@ pub struct StatusRequest<'a> {
     pub liveness: &'a dyn LivenessPort,
     /// Clean ports (read-only subsets used during `status`).
     pub clean: &'a CleanPorts<'a>,
+    /// Optional reporting wall-clock budget override (`None` uses [`DEFAULT_STATUS_BUDGET`]
+    /// in `status` / `sweep --dry-run`, and unbounded in live `sweep`).
+    pub budget: Option<Duration>,
 }
 
 /// Inputs for `brot sweep`.
@@ -365,6 +399,7 @@ pub fn preflight_missing_db(
         local_only: req.local_only,
         fetched_repos: Vec::new(),
         rate_limited: false,
+        budget_exceeded: false,
         suggest_fetch: false,
         summary: StatusSweepSummary::default(),
         items: Vec::new(),
@@ -556,7 +591,15 @@ struct ScopePlan {
     worktree_by_path: BTreeMap<PathBuf, ObjectId>,
 }
 
-type PrListCache = Mutex<BTreeMap<(String, String), Result<Vec<BranchPrInfo>, ForgeFailure>>>;
+type PrListCache = SingleFlight<(String, String), Result<Vec<BranchPrInfo>, ForgeFailure>>;
+type RepoBatchCache = SingleFlight<String, Option<Result<RepoPrBatch, ForgeFailure>>>;
+type GitReadKey = (
+    PathBuf,
+    Option<PathBuf>,
+    Vec<(String, String)>,
+    u8,
+    Vec<String>,
+);
 type ScopeTuple = (
     ResolvedScope,
     ScopeDiagnostic,
@@ -566,20 +609,172 @@ type ScopeTuple = (
     BTreeMap<ObjectId, String>,
 );
 
-/// Thread-safe deduplicating probe cache with a shared GitHub rate-limit
-/// circuit breaker (`std::sync::Mutex` + `AtomicBool`, zero `tokio`).
+/// Panic-safe in-flight coalescing cache (`std::sync::{Mutex, Condvar}`, zero `tokio`).
+/// Concurrent workers requesting the same key wait for the first caller's probe
+/// instead of spawning duplicate `git` or `gh` subprocesses.
+struct SingleFlight<K, V> {
+    state: Mutex<BTreeMap<K, FlightEntry<V>>>,
+    cv: Condvar,
+}
+
+enum FlightEntry<V> {
+    InFlight,
+    Ready(V),
+}
+
+struct FlightGuard<'a, K: Ord + Clone, V> {
+    sf: &'a SingleFlight<K, V>,
+    key: Option<K>,
+}
+
+impl<K: Ord + Clone, V> Drop for FlightGuard<'_, K, V> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut map = self
+                .sf
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(map.get(&key), Some(FlightEntry::InFlight)) {
+                map.remove(&key);
+            }
+            self.sf.cv.notify_all();
+        }
+    }
+}
+
+impl<K: Ord + Clone, V: Clone> SingleFlight<K, V> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(BTreeMap::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn get_or_compute(&self, key: K, compute: impl FnOnce() -> V) -> V {
+        {
+            let mut map = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                match map.get(&key) {
+                    Some(FlightEntry::Ready(v)) => return v.clone(),
+                    Some(FlightEntry::InFlight) => {
+                        map = self
+                            .cv
+                            .wait(map)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    None => {
+                        map.insert(key.clone(), FlightEntry::InFlight);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut guard = FlightGuard {
+            sf: self,
+            key: Some(key.clone()),
+        };
+        let value = compute();
+        let mut map = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(key, FlightEntry::Ready(value.clone()));
+        guard.key = None;
+        self.cv.notify_all();
+        value
+    }
+
+    fn get_or_try_cache(
+        &self,
+        key: K,
+        compute: impl FnOnce() -> io::Result<V>,
+        should_cache: impl FnOnce(&V) -> bool,
+    ) -> io::Result<V> {
+        {
+            let mut map = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                match map.get(&key) {
+                    Some(FlightEntry::Ready(v)) => return Ok(v.clone()),
+                    Some(FlightEntry::InFlight) => {
+                        map = self
+                            .cv
+                            .wait(map)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    None => {
+                        map.insert(key.clone(), FlightEntry::InFlight);
+                        break;
+                    }
+                }
+            }
+        }
+        let mut guard = FlightGuard {
+            sf: self,
+            key: Some(key.clone()),
+        };
+        let res = compute();
+        let mut map = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &res {
+            Ok(val) if should_cache(val) => {
+                map.insert(key, FlightEntry::Ready(val.clone()));
+            }
+            _ => {
+                map.remove(&key);
+            }
+        }
+        guard.key = None;
+        self.cv.notify_all();
+        res
+    }
+}
+
+fn git_class_tag(class: GitClass) -> u8 {
+    match class {
+        GitClass::Read => 1,
+        GitClass::Completeness => 2,
+        GitClass::Write => 3,
+        GitClass::WorktreeRemove => 4,
+    }
+}
+
+fn parse_github_pr_url(url: &str) -> Option<(String, u64)> {
+    let slug = super::github_pr_slug(url)?;
+    let trimmed = url.trim().trim_end_matches('/');
+    let num_str = trimmed.rsplit('/').next()?;
+    let num = num_str.parse::<u64>().ok().filter(|n| *n > 0)?;
+    Some((slug, num))
+}
+
+/// Thread-safe deduplicating & repo-batching probe cache with in-flight
+/// coalescing, an overall reporting time budget, and a shared GitHub
+/// rate-limit circuit breaker (`std::sync`, zero `tokio`).
 struct ProbeCache<'a> {
     forge_effects: &'a dyn ForgeEffects,
     forge_port: &'a dyn ForgePort,
     git: &'a dyn GitRunPort,
     offline: bool,
+    deadline: Option<Instant>,
     rate_limited: AtomicBool,
-    pr_infos: Mutex<BTreeMap<String, Result<PrInfo, ForgeFailure>>>,
+    budget_exceeded: AtomicBool,
+    multi_object_repos: BTreeSet<PathBuf>,
+    batch_slugs: Mutex<BTreeSet<String>>,
+    repo_batches: RepoBatchCache,
+    pr_infos: SingleFlight<String, Result<PrInfo, ForgeFailure>>,
     branch_prs: PrListCache,
     base_prs: PrListCache,
-    protections: Mutex<BTreeMap<(String, String), Result<BranchProtection, ForgeFailure>>>,
-    pr_states: Mutex<BTreeMap<String, Result<PrState, String>>>,
-    ls_remotes: Mutex<BTreeMap<(PathBuf, Vec<String>), GitOutput>>,
+    protections: SingleFlight<(String, String), Result<BranchProtection, ForgeFailure>>,
+    pr_states: SingleFlight<String, Result<PrState, String>>,
+    git_reads: SingleFlight<GitReadKey, GitOutput>,
 }
 
 impl<'a> ProbeCache<'a> {
@@ -588,29 +783,167 @@ impl<'a> ProbeCache<'a> {
         forge_port: &'a dyn ForgePort,
         git: &'a dyn GitRunPort,
         offline: bool,
+        deadline: Option<Instant>,
+        candidates: &[ObjectRow],
     ) -> Self {
-        Self {
+        let mut repo_counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let mut local_repo_counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let mut slug_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for row in candidates {
+            if matches!(
+                row.status,
+                Status::Quarantined | Status::Keep | Status::Cleaning | Status::Cleaned
+            ) {
+                continue;
+            }
+            if !matches!(row.type_key.as_str(), "branch" | "worktree" | "pr") {
+                continue;
+            }
+            let map = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                &row.locator_json,
+            )
+            .ok();
+            let common_dir = row
+                .provenance
+                .repo_common_dir
+                .as_deref()
+                .or_else(|| {
+                    map.as_ref()
+                        .and_then(|m| m.get("repo"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .map(|p| normalize(Path::new(p)));
+            let parsed_slug = map
+                .as_ref()
+                .and_then(|m| m.get("url"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|u| {
+                    if row.type_key == "pr" {
+                        super::github_pr_slug(u)
+                    } else {
+                        parse_github_slug(u)
+                    }
+                });
+            if let Some(dir) = &common_dir {
+                *repo_counts.entry(dir.clone()).or_insert(0) += 1;
+            }
+            if let Some(slug) = parsed_slug {
+                *slug_counts.entry(slug.to_ascii_lowercase()).or_insert(0) += 1;
+            } else if let Some(dir) = common_dir {
+                *local_repo_counts.entry(dir).or_insert(0) += 1;
+            }
+        }
+        let multi_object_repos: BTreeSet<PathBuf> = repo_counts
+            .into_iter()
+            .filter(|(_, n)| *n >= 2)
+            .map(|(p, _)| p)
+            .collect();
+        let total_gh_candidates: usize =
+            local_repo_counts.values().sum::<usize>() + slug_counts.values().sum::<usize>();
+        let batch_slugs: BTreeSet<String> = slug_counts
+            .iter()
+            .filter(|(_, n)| **n >= 2)
+            .map(|(s, _)| s.clone())
+            .collect();
+        let cache = Self {
             forge_effects,
             forge_port,
             git,
             offline,
+            deadline,
             rate_limited: AtomicBool::new(false),
-            pr_infos: Mutex::new(BTreeMap::new()),
-            branch_prs: Mutex::new(BTreeMap::new()),
-            base_prs: Mutex::new(BTreeMap::new()),
-            protections: Mutex::new(BTreeMap::new()),
-            pr_states: Mutex::new(BTreeMap::new()),
-            ls_remotes: Mutex::new(BTreeMap::new()),
+            budget_exceeded: AtomicBool::new(false),
+            multi_object_repos,
+            batch_slugs: Mutex::new(batch_slugs),
+            repo_batches: SingleFlight::new(),
+            pr_infos: SingleFlight::new(),
+            branch_prs: SingleFlight::new(),
+            base_prs: SingleFlight::new(),
+            protections: SingleFlight::new(),
+            pr_states: SingleFlight::new(),
+            git_reads: SingleFlight::new(),
+        };
+        if !offline && total_gh_candidates >= 2 && !cache.is_budget_exceeded() {
+            let has_explicit_slugs = !slug_counts.is_empty();
+            for (common_dir, count) in local_repo_counts {
+                if count < 2 && !has_explicit_slugs {
+                    continue;
+                }
+                if cache.is_budget_exceeded() {
+                    break;
+                }
+                if let Some(slug) = repo_origin_github_slug(&common_dir, &cache) {
+                    let entry = slug_counts.entry(slug.to_ascii_lowercase()).or_insert(0);
+                    *entry += count;
+                    if *entry >= 2 {
+                        cache.enable_batch_slug(&slug);
+                    }
+                }
+            }
         }
+        cache
     }
 
     fn is_rate_limited(&self) -> bool {
         self.rate_limited.load(Ordering::Relaxed)
     }
 
+    fn is_budget_exceeded(&self) -> bool {
+        if self.budget_exceeded.load(Ordering::Relaxed) {
+            return true;
+        }
+        if let Some(dl) = self.deadline
+            && Instant::now() >= dl
+        {
+            self.budget_exceeded.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    fn is_multi_object_repo(&self, common_dir: &Path) -> bool {
+        self.multi_object_repos.contains(&normalize(common_dir))
+    }
+
+    fn enable_batch_slug(&self, slug: &str) {
+        self.batch_slugs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(slug.to_ascii_lowercase());
+    }
+
+    fn should_batch_slug(&self, slug: &str) -> bool {
+        self.batch_slugs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&slug.to_ascii_lowercase())
+    }
+
+    fn repo_batch(&self, slug: &str) -> Option<Result<RepoPrBatch, ForgeFailure>> {
+        if !self.should_batch_slug(slug) {
+            return None;
+        }
+        let key = slug.to_ascii_lowercase();
+        self.repo_batches.get_or_compute(key, || {
+            if let Err(e) = self.check_breaker() {
+                return Some(Err(e));
+            }
+            let res = self.forge_effects.repo_prs(slug);
+            if let Some(ref r) = res {
+                self.note_result(r);
+            }
+            res
+        })
+    }
+
     fn check_breaker(&self) -> Result<(), ForgeFailure> {
         if self.offline {
             return Err(ForgeFailure::Network("offline (--offline)".to_owned()));
+        }
+        if self.is_budget_exceeded() {
+            return Err(ForgeFailure::Network(
+                "reporting time budget exceeded".to_owned(),
+            ));
         }
         if self.is_rate_limited() {
             return Err(ForgeFailure::RateLimited(
@@ -636,22 +969,23 @@ impl ForgeEffects for ProbeCache<'_> {
 
     fn pr_info(&self, url: &str) -> Result<PrInfo, ForgeFailure> {
         self.check_breaker()?;
-        if let Some(cached) = self
-            .pr_infos
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(url)
-            .cloned()
+        if let Some((slug, number)) = parse_github_pr_url(url)
+            && let Some(batch_res) = self.repo_batch(&slug)
         {
-            return cached;
+            let batch = batch_res?;
+            if let Some(entry) = batch.prs.iter().find(|e| e.pr.number == number) {
+                return Ok(PrInfo {
+                    state: entry.pr.state,
+                    head_ref: Some(entry.head_ref_name.clone()),
+                });
+            }
         }
-        let res = self.forge_effects.pr_info(url);
-        self.note_result(&res);
-        self.pr_infos
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(url.to_owned(), res.clone());
-        res
+        self.pr_infos.get_or_compute(url.to_owned(), || {
+            self.check_breaker()?;
+            let res = self.forge_effects.pr_info(url);
+            self.note_result(&res);
+            res
+        })
     }
 
     fn prs_for_branch(
@@ -660,23 +994,27 @@ impl ForgeEffects for ProbeCache<'_> {
         branch: &str,
     ) -> Result<Vec<BranchPrInfo>, ForgeFailure> {
         self.check_breaker()?;
-        let key = (repo_slug.to_owned(), branch.to_owned());
-        if let Some(cached) = self
-            .branch_prs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned()
-        {
-            return cached;
+        if let Some(batch_res) = self.repo_batch(repo_slug) {
+            match batch_res {
+                Ok(batch) if batch.complete => {
+                    return Ok(batch
+                        .prs
+                        .into_iter()
+                        .filter(|e| e.head_ref_name == branch)
+                        .map(|e| e.pr)
+                        .collect());
+                }
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
         }
-        let res = self.forge_effects.prs_for_branch(repo_slug, branch);
-        self.note_result(&res);
-        self.branch_prs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, res.clone());
-        res
+        let key = (repo_slug.to_owned(), branch.to_owned());
+        self.branch_prs.get_or_compute(key, || {
+            self.check_breaker()?;
+            let res = self.forge_effects.prs_for_branch(repo_slug, branch);
+            self.note_result(&res);
+            res
+        })
     }
 
     fn open_prs_by_base(
@@ -685,23 +1023,27 @@ impl ForgeEffects for ProbeCache<'_> {
         base_branch: &str,
     ) -> Result<Vec<BranchPrInfo>, ForgeFailure> {
         self.check_breaker()?;
-        let key = (repo_slug.to_owned(), base_branch.to_owned());
-        if let Some(cached) = self
-            .base_prs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned()
-        {
-            return cached;
+        if let Some(batch_res) = self.repo_batch(repo_slug) {
+            match batch_res {
+                Ok(batch) if batch.complete => {
+                    return Ok(batch
+                        .prs
+                        .into_iter()
+                        .filter(|e| e.pr.state == PrState::Open && e.base_ref_name == base_branch)
+                        .map(|e| e.pr)
+                        .collect());
+                }
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
         }
-        let res = self.forge_effects.open_prs_by_base(repo_slug, base_branch);
-        self.note_result(&res);
-        self.base_prs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, res.clone());
-        res
+        let key = (repo_slug.to_owned(), base_branch.to_owned());
+        self.base_prs.get_or_compute(key, || {
+            self.check_breaker()?;
+            let res = self.forge_effects.open_prs_by_base(repo_slug, base_branch);
+            self.note_result(&res);
+            res
+        })
     }
 
     fn branch_protection(
@@ -711,22 +1053,12 @@ impl ForgeEffects for ProbeCache<'_> {
     ) -> Result<BranchProtection, ForgeFailure> {
         self.check_breaker()?;
         let key = (repo_slug.to_owned(), branch.to_owned());
-        if let Some(cached) = self
-            .protections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned()
-        {
-            return cached;
-        }
-        let res = self.forge_effects.branch_protection(repo_slug, branch);
-        self.note_result(&res);
-        self.protections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, res.clone());
-        res
+        self.protections.get_or_compute(key, || {
+            self.check_breaker()?;
+            let res = self.forge_effects.branch_protection(repo_slug, branch);
+            self.note_result(&res);
+            res
+        })
     }
 
     fn pr_close(&self, _url: &str) -> Result<(), ForgeFailure> {
@@ -741,36 +1073,43 @@ impl ForgePort for ProbeCache<'_> {
         if self.offline {
             return Err(io::Error::other("offline (--offline)"));
         }
+        if self.is_budget_exceeded() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "reporting time budget exceeded",
+            ));
+        }
         if self.is_rate_limited() {
             return Err(io::Error::other("rate-limited"));
         }
-        if let Some(cached) = self
-            .pr_states
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(url)
-            .cloned()
+        if let Some((slug, number)) = parse_github_pr_url(url)
+            && let Some(Ok(batch)) = self.repo_batch(&slug)
+            && let Some(entry) = batch.prs.iter().find(|e| e.pr.number == number)
         {
-            return cached.map_err(io::Error::other);
+            return Ok(entry.pr.state);
         }
-        let res = self.forge_port.pr_state(url);
-        let stored = match &res {
-            Ok(s) => Ok(*s),
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.to_ascii_lowercase().contains("rate limit")
-                    || msg.to_ascii_lowercase().contains("http 429")
-                {
-                    self.rate_limited.store(true, Ordering::Relaxed);
-                }
-                Err(msg)
-            }
-        };
         self.pr_states
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(url.to_owned(), stored);
-        res
+            .get_or_compute(url.to_owned(), || {
+                if self.is_budget_exceeded() {
+                    return Err("reporting time budget exceeded".to_owned());
+                }
+                if self.is_rate_limited() {
+                    return Err("rate-limited".to_owned());
+                }
+                match self.forge_port.pr_state(url) {
+                    Ok(s) => Ok(s),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.to_ascii_lowercase().contains("rate limit")
+                            || msg.to_ascii_lowercase().contains("http 429")
+                        {
+                            self.rate_limited.store(true, Ordering::Relaxed);
+                        }
+                        Err(msg)
+                    }
+                }
+            })
+            .map_err(io::Error::other)
     }
 
     fn cancelled(&self) -> bool {
@@ -785,34 +1124,45 @@ impl ForgePort for ProbeCache<'_> {
 impl GitRunPort for ProbeCache<'_> {
     fn run(&self, call: &GitCall<'_>) -> io::Result<GitOutput> {
         let is_ls_remote = call.args.first() == Some(&"ls-remote");
-        if is_ls_remote {
-            if self.offline {
-                return Err(io::Error::other("offline (--offline)"));
-            }
-            let key = (
+        if is_ls_remote && self.offline {
+            return Err(io::Error::other("offline (--offline)"));
+        }
+        if self.is_budget_exceeded() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "reporting time budget exceeded",
+            ));
+        }
+        if matches!(call.class, GitClass::Read | GitClass::Completeness) && call.stdin.is_none() {
+            let key: GitReadKey = (
                 call.cwd.to_path_buf(),
-                call.args
+                call.git_dir.map(Path::to_path_buf),
+                call.config
                     .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect::<Vec<_>>(),
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                git_class_tag(call.class),
+                call.args.iter().map(|s| (*s).to_owned()).collect(),
             );
-            if let Some(cached) = self
-                .ls_remotes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&key)
-                .cloned()
-            {
-                return Ok(cached);
-            }
-            let out = self.git.run(call)?;
-            if out.success() {
-                self.ls_remotes
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(key, out.clone());
-            }
-            return Ok(out);
+            return self.git_reads.get_or_try_cache(
+                key,
+                || {
+                    if self.is_budget_exceeded() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "reporting time budget exceeded",
+                        ));
+                    }
+                    self.git.run(call)
+                },
+                |out| {
+                    if is_ls_remote {
+                        out.success()
+                    } else {
+                        out.end != GitEnd::TimedOut
+                    }
+                },
+            );
         }
         self.git.run(call)
     }
@@ -843,6 +1193,7 @@ impl Services<'_> {
                 local_only: req.local_only,
                 fetched_repos: Vec::new(),
                 rate_limited: false,
+                budget_exceeded: false,
                 suggest_fetch: false,
                 summary: StatusSweepSummary::default(),
                 items: Vec::new(),
@@ -855,7 +1206,15 @@ impl Services<'_> {
                 exit_error: None,
             });
         }
-        let cache = ProbeCache::new(req.clean.forge, req.forge, req.clean.git, req.offline);
+        let deadline = Some(Instant::now() + req.budget.unwrap_or(DEFAULT_STATUS_BUDGET));
+        let cache = ProbeCache::new(
+            req.clean.forge,
+            req.forge,
+            req.clean.git,
+            req.offline,
+            deadline,
+            &plan.candidates,
+        );
         let deny = DenyList::build(req.clean.env, req.config)?;
         let items = self.evaluate_candidates(req, &plan, &cache, &deny)?;
         Ok(build_report(
@@ -866,6 +1225,7 @@ impl Services<'_> {
             plan.diagnostic,
             items,
             cache.is_rate_limited(),
+            cache.is_budget_exceeded(),
             None,
         ))
     }
@@ -890,11 +1250,15 @@ impl Services<'_> {
             if matches!(plan.resolved, ResolvedScope::UnregisteredSession) {
                 return Ok(unregistered_sweep_report(req, plan.diagnostic));
             }
+            let deadline =
+                Some(Instant::now() + req.status.budget.unwrap_or(DEFAULT_STATUS_BUDGET));
             let cache = ProbeCache::new(
                 req.status.clean.forge,
                 req.status.forge,
                 req.status.clean.git,
                 req.status.offline,
+                deadline,
+                &plan.candidates,
             );
             let deny = DenyList::build(req.status.clean.env, req.status.config)?;
             let items = self.evaluate_candidates(&req.status, &plan, &cache, &deny)?;
@@ -906,6 +1270,7 @@ impl Services<'_> {
                 plan.diagnostic,
                 items,
                 cache.is_rate_limited(),
+                cache.is_budget_exceeded(),
                 None,
             ));
         }
@@ -931,11 +1296,14 @@ impl Services<'_> {
             }
         }
 
+        let deadline = req.status.budget.map(|d| Instant::now() + d);
         let cache = ProbeCache::new(
             req.status.clean.forge,
             req.status.forge,
             req.status.clean.git,
             req.status.offline,
+            deadline,
+            &plan.candidates,
         );
         let deny = DenyList::build(req.status.clean.env, req.status.config)?;
         let mut items = self.evaluate_candidates(&req.status, &plan, &cache, &deny)?;
@@ -956,6 +1324,7 @@ impl Services<'_> {
                 plan.diagnostic,
                 items,
                 cache.is_rate_limited(),
+                cache.is_budget_exceeded(),
                 None,
             ));
         }
@@ -998,6 +1367,7 @@ impl Services<'_> {
                     plan.diagnostic,
                     items,
                     cache.is_rate_limited(),
+                    cache.is_budget_exceeded(),
                     None,
                 ));
             }
@@ -1011,6 +1381,7 @@ impl Services<'_> {
                     plan.diagnostic,
                     items,
                     cache.is_rate_limited(),
+                    cache.is_budget_exceeded(),
                     Some(consent_err),
                 ));
             }
@@ -1183,6 +1554,8 @@ impl Services<'_> {
                             req.status.forge,
                             req.status.clean.git,
                             req.status.offline,
+                            None,
+                            std::slice::from_ref(&row),
                         );
                         match self.evaluate_status_item(
                             &row,
@@ -1352,6 +1725,7 @@ impl Services<'_> {
             plan.diagnostic,
             items,
             cache.is_rate_limited(),
+            cache.is_budget_exceeded(),
             exit_error,
         ))
     }
@@ -1773,23 +2147,30 @@ impl Services<'_> {
         if plan.candidates.is_empty() {
             return Ok(Vec::new());
         }
-        if plan.candidates.len() == 1 || req.offline {
-            let mut out = Vec::with_capacity(plan.candidates.len());
-            for row in &plan.candidates {
-                out.push(self.evaluate_status_item(row, req, plan, cache, deny)?);
-            }
-            return Ok(out);
+        if plan.candidates.len() == 1 {
+            return Ok(vec![self.evaluate_status_item(
+                &plan.candidates[0],
+                req,
+                plan,
+                cache,
+                deny,
+            )?]);
         }
         let workers = plan.candidates.len().min(MAX_CONCURRENCY);
-        let chunk_size = plan.candidates.len().div_ceil(workers);
-        let chunks: Vec<&[ObjectRow]> = plan.candidates.chunks(chunk_size).collect();
+        let next_idx = AtomicUsize::new(0);
+        let candidates = &plan.candidates;
         let results: Vec<Result<Vec<StatusSweepItem>, BrotError>> = std::thread::scope(|s| {
-            let handles: Vec<_> = chunks
-                .into_iter()
-                .map(|chunk| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let next_ref = &next_idx;
                     s.spawn(move || {
-                        let mut local = Vec::with_capacity(chunk.len());
-                        for row in chunk {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= candidates.len() {
+                                break;
+                            }
+                            let row = &candidates[idx];
                             local.push(self.evaluate_status_item(row, req, plan, cache, deny)?);
                         }
                         Ok(local)
@@ -1856,10 +2237,15 @@ impl Services<'_> {
         let mut pr_url: Option<String> = None;
         let mut is_zero_deletion = false;
         let mut proof: Option<EndOfLifeProof> = None;
+        let mut legacy_missing_creation_sha = false;
+        let view_only = plan.diagnostic.view_only;
+        let expand_checks = req.details || req.explain.is_some();
 
         // 1. K404: cleanable lifecycle status.
+        let mut k404_blocked = false;
         match row.status {
             Status::Keep => {
+                k404_blocked = true;
                 checks.push(CheckOutcome::block(
                     "K404",
                     "object is pinned keep",
@@ -1868,6 +2254,7 @@ impl Services<'_> {
                 ));
             }
             Status::Cleaning => {
+                k404_blocked = true;
                 checks.push(CheckOutcome::block(
                     "K404",
                     "object has an active clean in progress",
@@ -1876,6 +2263,7 @@ impl Services<'_> {
                 ));
             }
             Status::Cleaned | Status::Quarantined => {
+                k404_blocked = true;
                 checks.push(CheckOutcome::block(
                     "K404",
                     format!("object is already {}", row.status),
@@ -1884,6 +2272,7 @@ impl Services<'_> {
                 ));
             }
             _ if claim.is_some() => {
+                k404_blocked = true;
                 checks.push(CheckOutcome::block(
                     "K404",
                     "object has an active clean claim",
@@ -1899,10 +2288,109 @@ impl Services<'_> {
             }
         }
 
+        // Short-circuit locally-decided `K404` items (`quarantined`, `keep`, `cleaning`,
+        // `cleaned`, active claim): zero git/GitHub/filesystem probes needed.
+        if k404_blocked {
+            let (bucket, deciding_check) =
+                classify_item(&checks, &display_type, row.status, view_only, false);
+            return Ok(StatusSweepItem {
+                id: row.id,
+                type_key: display_type,
+                locator: stored.display().to_owned(),
+                status: row.status,
+                needs_validation: row.needs_validation,
+                validation_reason,
+                bucket,
+                verdict: SweepVerdict::Skipped,
+                deciding_check,
+                planned_action: PlannedAction::Skip,
+                mode: None,
+                pr_url: None,
+                restore_command: None,
+                outcome_note: None,
+                error_code: None,
+                checks,
+                checked_out_in: None,
+                stale_tracking_hint: false,
+                worktree_path,
+                is_remote_branch,
+                stored_locator: Some(stored),
+                row: Some(row.clone()),
+            });
+        }
+
         // 2. K401: disposal authority & live session ownership.
         let authority_check = evaluate_disposal_authority(row, &owners, plan, req.context);
         let has_disposal_authority = authority_check.state == CheckState::Pass;
+        let other_session_blocked = authority_check.state == CheckState::Block && !view_only;
         checks.push(authority_check);
+
+        // Short-circuit objects owned by another active session or outside an agent's
+        // disposal authority in compact mode (still fully inspected for `--details` /
+        // `--explain` and for view-only callers).
+        if other_session_blocked && !expand_checks {
+            let (bucket, deciding_check) =
+                classify_item(&checks, &display_type, row.status, view_only, false);
+            return Ok(StatusSweepItem {
+                id: row.id,
+                type_key: display_type,
+                locator: stored.display().to_owned(),
+                status: row.status,
+                needs_validation: row.needs_validation,
+                validation_reason,
+                bucket,
+                verdict: SweepVerdict::Skipped,
+                deciding_check,
+                planned_action: PlannedAction::Skip,
+                mode: None,
+                pr_url: None,
+                restore_command: None,
+                outcome_note: None,
+                error_code: None,
+                checks,
+                checked_out_in: None,
+                stale_tracking_hint: false,
+                worktree_path,
+                is_remote_branch,
+                stored_locator: Some(stored),
+                row: Some(row.clone()),
+            });
+        }
+
+        // Enforce overall reporting time budget before spawning git/GitHub/fs probes.
+        if cache.is_budget_exceeded() {
+            checks.push(CheckOutcome::unknown(
+                "K306",
+                "reporting time budget exceeded",
+                Vec::new(),
+            ));
+            let (bucket, deciding_check) =
+                classify_item(&checks, &display_type, row.status, view_only, false);
+            return Ok(StatusSweepItem {
+                id: row.id,
+                type_key: display_type,
+                locator: stored.display().to_owned(),
+                status: row.status,
+                needs_validation: row.needs_validation,
+                validation_reason,
+                bucket,
+                verdict: SweepVerdict::Skipped,
+                deciding_check,
+                planned_action: PlannedAction::Skip,
+                mode: None,
+                pr_url: None,
+                restore_command: None,
+                outcome_note: None,
+                error_code: None,
+                checks,
+                checked_out_in: None,
+                stale_tracking_hint: false,
+                worktree_path,
+                is_remote_branch,
+                stored_locator: Some(stored),
+                row: Some(row.clone()),
+            });
+        }
 
         // 3. K403: open blockers (evaluated read-only without running cloud check commands).
         let blocker_check = self.evaluate_blockers_readonly(row, &blockers, cache, req.offline)?;
@@ -2037,6 +2525,7 @@ impl Services<'_> {
                     &mut pr_url,
                     &mut checked_out_in,
                     &mut stale_tracking_hint,
+                    &mut legacy_missing_creation_sha,
                 )?;
             }
             ("worktree", _) => {
@@ -2053,6 +2542,7 @@ impl Services<'_> {
                     &mut proof,
                     &mut pr_url,
                     &mut stale_tracking_hint,
+                    &mut legacy_missing_creation_sha,
                 )?;
             }
             ("file" | "directory", _) => {
@@ -2110,7 +2600,13 @@ impl Services<'_> {
             }
         }
 
-        let (bucket, mut deciding_check) = classify_item(&checks, &display_type);
+        let (bucket, mut deciding_check) = classify_item(
+            &checks,
+            &display_type,
+            row.status,
+            view_only,
+            legacy_missing_creation_sha,
+        );
         let mut outcome_note = None;
         if let Some(wt_path) = &checked_out_in {
             let dep_id = plan
@@ -2383,7 +2879,7 @@ impl Services<'_> {
             "remote URL and single pushurl match locator",
         ));
 
-        // K106: local default-branch hard stop (remote tracking HEAD + local HEAD).
+        // K106: remote default-branch hard stop (`refs/remotes/<remote>/HEAD` and live `ls-remote --symref`).
         let tracking = format!("refs/remotes/{remote_name}/{branch_name}");
         let remote_head = format!("refs/remotes/{remote_name}/HEAD");
         match branch::is_symbolic(&common, &remote_head, cache) {
@@ -2401,26 +2897,6 @@ impl Services<'_> {
                 checks.push(CheckOutcome::unknown(
                     "K106",
                     format!("could not read {remote_head}: {}", e.message),
-                    Vec::new(),
-                ));
-                return Ok(());
-            }
-        }
-        match branch::is_symbolic(&common, "HEAD", cache) {
-            Ok(Some(local_head)) if local_head == full_ref => {
-                checks.push(CheckOutcome::block(
-                    "K106",
-                    format!("matches local default branch HEAD ({local_head})"),
-                    "BROT504:default-branch",
-                    vec![local_head],
-                ));
-                return Ok(());
-            }
-            Ok(_) => {}
-            Err(e) => {
-                checks.push(CheckOutcome::unknown(
-                    "K106",
-                    format!("could not read local HEAD: {}", e.message),
                     Vec::new(),
                 ));
                 return Ok(());
@@ -2548,6 +3024,9 @@ impl Services<'_> {
             ));
             return Ok(());
         };
+        if cache.is_multi_object_repo(&common) {
+            cache.enable_batch_slug(&slug);
+        }
 
         if req.config.clean.check_pr_merge == CheckPrMerge::Never {
             checks.push(CheckOutcome::unknown(
@@ -2751,6 +3230,7 @@ impl Services<'_> {
         pr_url: &mut Option<String>,
         checked_out_in: &mut Option<PathBuf>,
         stale_tracking_hint: &mut bool,
+        legacy_missing_creation_sha: &mut bool,
     ) -> Result<(), BrotError> {
         let t = self.types.get("branch")?;
         match t.locate(stored, &self.ports) {
@@ -2782,7 +3262,7 @@ impl Services<'_> {
         let common = PathBuf::from(stored.fields.get("repo").map_or("", String::as_str));
         let full_ref = stored.fields.get("ref").map_or("", String::as_str);
 
-        // K106: refuse local default branch (primary HEAD or refs/remotes/<remote>/HEAD).
+        // K106: refuse local default branch (remote HEAD symref, or init.defaultBranch / main / master).
         match branch::is_default_branch(&common, full_ref, cache) {
             Ok(Some(why)) => {
                 checks.push(CheckOutcome::block(
@@ -2791,6 +3271,9 @@ impl Services<'_> {
                     "BROT504:default-branch",
                     vec![full_ref.to_owned()],
                 ));
+                if !req.details && req.explain.is_none() {
+                    return Ok(());
+                }
             }
             Ok(None) => {
                 checks.push(CheckOutcome::pass("K106", "not default branch"));
@@ -2802,6 +3285,13 @@ impl Services<'_> {
                     Vec::new(),
                 ));
             }
+        }
+
+        if !req.offline
+            && cache.is_multi_object_repo(&common)
+            && let Ok(Some(slug)) = branch::github_slug_for_ref(&common, full_ref, cache)
+        {
+            cache.enable_batch_slug(&slug);
         }
 
         let tc = match branch::check(obj_view, check_ports) {
@@ -2920,6 +3410,7 @@ impl Services<'_> {
             checks,
             proof,
             pr_url,
+            legacy_missing_creation_sha,
         );
 
         Ok(())
@@ -2943,6 +3434,7 @@ impl Services<'_> {
         proof: &mut Option<EndOfLifeProof>,
         pr_url: &mut Option<String>,
         stale_tracking_hint: &mut bool,
+        legacy_missing_creation_sha: &mut bool,
     ) -> Result<(), BrotError> {
         let common = PathBuf::from(stored.fields.get("repo").map_or("", String::as_str));
         let wt_path = PathBuf::from(stored.fields.get("path").map_or("", String::as_str));
@@ -3036,6 +3528,14 @@ impl Services<'_> {
                 }
                 Err(e) => (None, Some(e.message)),
             };
+
+        if !req.offline
+            && cache.is_multi_object_repo(&common)
+            && let Some(br) = listed_branch.as_deref()
+            && let Ok(Some(slug)) = branch::github_slug_for_ref(&common, br, cache)
+        {
+            cache.enable_batch_slug(&slug);
+        }
 
         let tc = match worktree_checks::check(obj_view, check_ports) {
             Ok(tc) => tc,
@@ -3182,88 +3682,106 @@ impl Services<'_> {
                 checks,
                 proof,
                 pr_url,
+                legacy_missing_creation_sha,
             );
         }
 
         // B1: fail-closed recursive gitignored worktree verification (`K301` + `K302`).
+        let expand_checks = req.details || req.explain.is_some();
+        let blocked_by_hard_fs = checks
+            .iter()
+            .any(|c| matches!(c.code, "K305" | "K304") && c.state == CheckState::Block);
         if !tc.stale_entry {
-            match worktree_checks::list_ignored_entries(cache, &wt_path) {
-                Ok(ignored_entries) => {
-                    match ignored::verify_worktree_ignored(
-                        &wt_path,
-                        &ignored_entries,
-                        &req.config.sweep.ignored_allowlist,
-                        req.clean.at,
-                    ) {
-                        IgnoredVerdict::Clean { verified_entries } => {
-                            let msg = if verified_entries == 0 {
-                                "no gitignored files".to_owned()
-                            } else {
-                                format!(
-                                    "{verified_entries} allow-listed cache entry(ies) verified clean"
-                                )
-                            };
-                            checks.push(CheckOutcome::pass("K301", msg));
-                        }
-                        IgnoredVerdict::Blocked { findings } => {
-                            let ev: Vec<String> = findings
-                                .iter()
-                                .map(ignored::IgnoredFinding::describe)
-                                .collect();
-                            let has_nested_git = findings
-                                .iter()
-                                .any(|f| f.reason == IgnoredBlockReason::NestedGitRepo);
-                            checks.push(CheckOutcome::block(
-                                "K301",
-                                format!("ignored file(s) at risk: {}", ev[0]),
-                                "BROT506",
-                                ev.clone(),
-                            ));
-                            if has_nested_git {
+            if expand_checks || !blocked_by_hard_fs {
+                match worktree_checks::list_ignored_entries(cache, &wt_path) {
+                    Ok(ignored_entries) => {
+                        match ignored::verify_worktree_ignored(
+                            &wt_path,
+                            &ignored_entries,
+                            &req.config.sweep.ignored_allowlist,
+                            req.clean.at,
+                        ) {
+                            IgnoredVerdict::Clean { verified_entries } => {
+                                let msg = if verified_entries == 0 {
+                                    "no gitignored files".to_owned()
+                                } else {
+                                    format!(
+                                        "{verified_entries} allow-listed cache entry(ies) verified clean"
+                                    )
+                                };
+                                checks.push(CheckOutcome::pass("K301", msg));
+                            }
+                            IgnoredVerdict::Blocked { findings } => {
+                                let ev: Vec<String> = findings
+                                    .iter()
+                                    .map(ignored::IgnoredFinding::describe)
+                                    .collect();
+                                let has_nested_git = findings
+                                    .iter()
+                                    .any(|f| f.reason == IgnoredBlockReason::NestedGitRepo);
                                 checks.push(CheckOutcome::block(
-                                    "K302",
-                                    "nested git repository inside ignored directory",
-                                    "BROT506:ignored-repository",
-                                    ev,
+                                    "K301",
+                                    format!("ignored file(s) at risk: {}", ev[0]),
+                                    "BROT506",
+                                    ev.clone(),
                                 ));
+                                if has_nested_git {
+                                    checks.push(CheckOutcome::block(
+                                        "K302",
+                                        "nested git repository inside ignored directory",
+                                        "BROT506:ignored-repository",
+                                        ev,
+                                    ));
+                                }
+                            }
+                            IgnoredVerdict::Unknown { reason } => {
+                                checks.push(CheckOutcome::unknown("K301", reason, Vec::new()));
                             }
                         }
-                        IgnoredVerdict::Unknown { reason } => {
-                            checks.push(CheckOutcome::unknown("K301", reason, Vec::new()));
-                        }
                     }
-                }
-                Err(e) => {
-                    checks.push(CheckOutcome::unknown(
-                        "K301",
-                        format!("could not list gitignored files: {}", e.message),
-                        Vec::new(),
-                    ));
+                    Err(e) => {
+                        checks.push(CheckOutcome::unknown(
+                            "K301",
+                            format!("could not list gitignored files: {}", e.message),
+                            Vec::new(),
+                        ));
+                    }
                 }
             }
 
             // Stage 6 sanity pass (escaping symlinks, nested repos, deny list, cwd).
-            let machine_id = store::read(self.store, |r| r.machine_id())?;
-            let plan_ports = PlanPorts {
-                check: *check_ports,
-                forge: cache,
-                machine_id: &machine_id,
-            };
-            match self
-                .types
-                .get("worktree")?
-                .plan_clean(obj_view, DeleteMode::Archive, &plan_ports)
-            {
-                Ok(plan) if !plan.roots.is_empty() => {
-                    self.record_sanity_checks(&plan, check_ports, deny, req.cwd, checks);
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    checks.push(CheckOutcome::unknown(
-                        "K302",
-                        format!("could not plan worktree sanity walk: {}", e.message),
-                        Vec::new(),
-                    ));
+            // Skip the redundant full-tree walk (and its O(N^2) sibling-worktree
+            // alternates scan) when B1 already found a nested repo (`K302`) or when
+            // compact mode already has a blocking/unknown check. Every candidate that
+            // could be `Ready` still runs the full Stage 6 sanity check here AND inside
+            // `object_clean` during `sweep`.
+            let already_has_nested_repo = checks
+                .iter()
+                .any(|c| c.code == "K302" && c.state == CheckState::Block);
+            let already_stopped = checks.iter().any(|c| c.state.stops_sweep());
+            if !already_has_nested_repo && (expand_checks || !already_stopped) {
+                let machine_id = store::read(self.store, |r| r.machine_id())?;
+                let plan_ports = PlanPorts {
+                    check: *check_ports,
+                    forge: cache,
+                    machine_id: &machine_id,
+                };
+                match self.types.get("worktree")?.plan_clean(
+                    obj_view,
+                    DeleteMode::Archive,
+                    &plan_ports,
+                ) {
+                    Ok(plan) if !plan.roots.is_empty() => {
+                        self.record_sanity_checks(&plan, check_ports, deny, req.cwd, checks);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        checks.push(CheckOutcome::unknown(
+                            "K302",
+                            format!("could not plan worktree sanity walk: {}", e.message),
+                            Vec::new(),
+                        ));
+                    }
                 }
             }
         } else {
@@ -3945,6 +4463,7 @@ fn verify_git_eol_proof(
     checks: &mut Vec<CheckOutcome>,
     proof_out: &mut Option<EndOfLifeProof>,
     pr_url_out: &mut Option<String>,
+    legacy_missing_creation_sha: &mut bool,
 ) {
     if has_pr_open || has_unmerged {
         return;
@@ -4080,6 +4599,7 @@ fn verify_git_eol_proof(
                 }
                 None => {
                     // Legacy branch without creation_sha fails safe to review in sweep!
+                    *legacy_missing_creation_sha = true;
                     checks.push(CheckOutcome::block(
                         "K104",
                         format!(
@@ -4270,6 +4790,9 @@ fn evaluate_disposal_authority(
 fn classify_item(
     checks: &[CheckOutcome],
     display_type: &str,
+    row_status: Status,
+    view_only: bool,
+    legacy_missing_creation_sha: bool,
 ) -> (StatusBucket, Option<DecidingCheck>) {
     let pick = |c: &CheckOutcome| {
         Some(DecidingCheck {
@@ -4280,18 +4803,29 @@ fn classify_item(
         })
     };
 
-    // 1. Pinned (`K404` block).
+    // 1. Quarantined vs Pinned (`K404` block).
     if let Some(c) = checks
         .iter()
         .find(|c| c.code == "K404" && c.state == CheckState::Block)
     {
+        if row_status == Status::Quarantined {
+            return (StatusBucket::Quarantined, pick(c));
+        }
         return (StatusBucket::Pinned, pick(c));
     }
 
-    // 2. Data at risk (K101/K102/K104/K105/K106/K107/K108/K201..K206/K301..K305 block).
+    // 2. Other sessions (`K401` block when NOT a view-only caller).
+    if !view_only
+        && let Some(c) = checks
+            .iter()
+            .find(|c| c.code == "K401" && c.state == CheckState::Block)
+    {
+        return (StatusBucket::OtherSessions, pick(c));
+    }
+
+    // 3. Data at risk (dirty trees, ignored files, nested repos, symlinks, deny/cwd, locked/op, remote URL drift).
     const DATA_AT_RISK: &[&str] = &[
-        "K305", "K304", "K301", "K302", "K303", "K101", "K102", "K105", "K106", "K107", "K108",
-        "K201", "K202", "K203", "K204", "K205", "K206", "K104",
+        "K305", "K304", "K301", "K302", "K303", "K101", "K102", "K108",
     ];
     for code in DATA_AT_RISK {
         if let Some(c) = checks
@@ -4302,13 +4836,40 @@ fn classify_item(
         }
     }
 
-    // 3. Unknown (fail-closed: offline, rate-limited, tool/read failure).
+    // 4. Hard-stop protected/default/reused branch guards (`Blocked` — outranks NotFinished).
+    for code in ["K106", "K107", "K206", "K205"] {
+        if let Some(c) = checks
+            .iter()
+            .find(|c| c.code == code && c.state == CheckState::Block)
+        {
+            return (StatusBucket::Blocked, pick(c));
+        }
+    }
+
+    // 5. Not finished (open PRs, stacked open PRs, unmerged/unpushed branches).
+    for code in ["K201", "K203", "K204", "K202"] {
+        if let Some(c) = checks
+            .iter()
+            .find(|c| c.code == code && c.state == CheckState::Block)
+        {
+            return (StatusBucket::NotFinished, pick(c));
+        }
+    }
+    if !legacy_missing_creation_sha
+        && let Some(c) = checks
+            .iter()
+            .find(|c| c.code == "K104" && c.state == CheckState::Block)
+    {
+        return (StatusBucket::NotFinished, pick(c));
+    }
+
+    // 6. Unknown (fail-closed: offline, rate-limited, reporting budget exceeded, tool/read failure).
     if let Some(c) = checks.iter().find(|c| c.state == CheckState::Unknown) {
         return (StatusBucket::Unknown, pick(c));
     }
 
-    // 4. Blocked (K403 blockers, K401 authority, K103 checked-out, K405 remote opt-out, or cloud/custom skip).
-    for code in ["K403", "K401", "K103", "K405"] {
+    // 7. Blocked (open blockers, checked-out branch, remote opt-out, view-only K401, or cloud/custom external check).
+    for code in ["K403", "K103", "K405", "K401"] {
         if let Some(c) = checks
             .iter()
             .find(|c| c.code == code && c.state == CheckState::Block)
@@ -4324,15 +4885,24 @@ fn classify_item(
         return (StatusBucket::Blocked, pick(c));
     }
 
-    // 5. Needs validation (`K402` block).
-    if let Some(c) = checks
-        .iter()
-        .find(|c| c.code == "K402" && c.state == CheckState::Block)
+    // 8. Needs review (legacy locally-merged branch missing creation_sha, detached HEAD, or K402 validation).
+    if legacy_missing_creation_sha
+        && let Some(c) = checks
+            .iter()
+            .find(|c| c.code == "K104" && c.state == CheckState::Block)
     {
-        return (StatusBucket::NeedsValidation, pick(c));
+        return (StatusBucket::NeedsReview, pick(c));
+    }
+    for code in ["K105", "K402"] {
+        if let Some(c) = checks
+            .iter()
+            .find(|c| c.code == code && c.state == CheckState::Block)
+        {
+            return (StatusBucket::NeedsReview, pick(c));
+        }
     }
 
-    // 6. Ready to sweep / reconcile! Pick the most informative positive check.
+    // 9. Ready to sweep / reconcile! Pick the most informative positive check.
     for code in ["K202", "K203", "K104", "K306", "K402"] {
         if let Some(c) = checks
             .iter()
@@ -4538,6 +5108,7 @@ fn build_report(
     scope: ScopeDiagnostic,
     items: Vec<StatusSweepItem>,
     rate_limited: bool,
+    budget_exceeded: bool,
     exit_error: Option<BrotError>,
 ) -> StatusSweepReport {
     let mut summary = StatusSweepSummary {
@@ -4561,10 +5132,13 @@ fn build_report(
             match item.bucket {
                 StatusBucket::Ready => {}
                 StatusBucket::DataAtRisk => summary.data_at_risk += 1,
-                StatusBucket::NeedsValidation => summary.needs_validation += 1,
+                StatusBucket::NotFinished => summary.not_finished += 1,
+                StatusBucket::NeedsReview => summary.needs_review += 1,
                 StatusBucket::Blocked => summary.blocked += 1,
+                StatusBucket::OtherSessions => summary.other_sessions += 1,
                 StatusBucket::Unknown => summary.unknown += 1,
                 StatusBucket::Pinned => summary.pinned += 1,
+                StatusBucket::Quarantined => summary.quarantined += 1,
             }
         }
     }
@@ -4589,6 +5163,7 @@ fn build_report(
         local_only: req.local_only,
         fetched_repos,
         rate_limited,
+        budget_exceeded,
         suggest_fetch: command == "status" && suggest_fetch,
         summary,
         items,
@@ -4617,11 +5192,13 @@ fn compute_next_action(
             summary.ready
         ));
     }
-    if summary.needs_validation > 0 {
+    if summary.needs_review > 0 {
         let ids: Vec<String> = items
             .iter()
             .filter(|i| {
-                i.bucket == StatusBucket::NeedsValidation && i.verdict == SweepVerdict::Skipped
+                i.bucket == StatusBucket::NeedsReview
+                    && i.verdict == SweepVerdict::Skipped
+                    && i.needs_validation
             })
             .take(5)
             .map(|i| i.id.to_string())
@@ -4656,6 +5233,7 @@ fn unregistered_sweep_report(req: &SweepRequest<'_>, scope: ScopeDiagnostic) -> 
         local_only: req.status.local_only,
         fetched_repos: Vec::new(),
         rate_limited: false,
+        budget_exceeded: false,
         suggest_fetch: false,
         summary: StatusSweepSummary::default(),
         items: Vec::new(),
@@ -4797,7 +5375,7 @@ mod tests {
             CheckOutcome::block("K402", "needs validation", "BROT503", Vec::new()),
             CheckOutcome::unknown("K201", "offline", Vec::new()),
         ];
-        let (b, dc) = classify_item(&checks, "branch");
+        let (b, dc) = classify_item(&checks, "branch", Status::Active, false, false);
         assert_eq!(b, StatusBucket::Unknown);
         assert_eq!(dc.unwrap().code, "K201");
 
@@ -4806,8 +5384,142 @@ mod tests {
             CheckOutcome::block("K301", ".env stateful", "BROT506", Vec::new()),
             CheckOutcome::unknown("K201", "offline", Vec::new()),
         ];
-        let (b, dc) = classify_item(&checks, "worktree");
+        let (b, dc) = classify_item(&checks, "worktree", Status::Active, false, false);
         assert_eq!(b, StatusBucket::DataAtRisk);
         assert_eq!(dc.unwrap().code, "K301");
+
+        // Quarantined vs Keep (Pinned)
+        let k404 = vec![CheckOutcome::block(
+            "K404",
+            "object is already quarantined",
+            "BROT503",
+            Vec::new(),
+        )];
+        let (b, _) = classify_item(&k404, "worktree", Status::Quarantined, false, false);
+        assert_eq!(b, StatusBucket::Quarantined);
+        let (b, _) = classify_item(&k404, "worktree", Status::Keep, false, false);
+        assert_eq!(b, StatusBucket::Pinned);
+
+        // Open PR / unmerged -> NotFinished; legacy missing creation_sha -> NeedsReview
+        let open_pr = vec![
+            CheckOutcome::pass("K404", "cleanable"),
+            CheckOutcome::block("K201", "open PR #1", "BROT504:pr-open", Vec::new()),
+        ];
+        let (b, _) = classify_item(&open_pr, "branch", Status::Active, false, false);
+        assert_eq!(b, StatusBucket::NotFinished);
+
+        let legacy_k104 = vec![
+            CheckOutcome::pass("K404", "cleanable"),
+            CheckOutcome::block(
+                "K104",
+                "merged into main, but no creation_sha recorded",
+                "BROT504:unmerged",
+                Vec::new(),
+            ),
+        ];
+        let (b, _) = classify_item(&legacy_k104, "branch", Status::Active, false, true);
+        assert_eq!(b, StatusBucket::NeedsReview);
+
+        // Default branch K106 -> Blocked (even if K104 also blocks)
+        let default_br = vec![
+            CheckOutcome::pass("K404", "cleanable"),
+            CheckOutcome::block(
+                "K106",
+                "default branch",
+                "BROT504:default-branch",
+                Vec::new(),
+            ),
+            CheckOutcome::block("K104", "not merged", "BROT504:unmerged", Vec::new()),
+        ];
+        let (b, dc) = classify_item(&default_br, "branch", Status::Active, false, false);
+        assert_eq!(b, StatusBucket::Blocked);
+        assert_eq!(dc.unwrap().code, "K106");
+
+        // Other session K401 -> OtherSessions (non-view-only) vs Blocked (view-only)
+        let other = vec![
+            CheckOutcome::pass("K404", "cleanable"),
+            CheckOutcome::block(
+                "K401",
+                "owned by active session ses_2",
+                "BROT402",
+                Vec::new(),
+            ),
+        ];
+        let (b, _) = classify_item(&other, "worktree", Status::Active, false, false);
+        assert_eq!(b, StatusBucket::OtherSessions);
+        let (b, _) = classify_item(&other, "worktree", Status::Active, true, false);
+        assert_eq!(b, StatusBucket::Blocked);
+    }
+
+    #[test]
+    fn probe_cache_batches_repo_prs_coalesces_inflight_and_enforces_budget() {
+        use crate::fakes::{FakeForge, FakeForgeEffects, FakeGitRun};
+        use crate::ports::{RepoPrBatch, RepoPrEntry};
+
+        let forge_effects = FakeForgeEffects::new();
+        forge_effects.repo_prs_batch(
+            "o/r",
+            RepoPrBatch {
+                prs: vec![
+                    RepoPrEntry {
+                        pr: BranchPrInfo {
+                            number: 10,
+                            url: "https://github.com/o/r/pull/10".to_owned(),
+                            state: PrState::Merged,
+                            head_ref_oid: "a".repeat(40),
+                            merged_at: Some("2026-12-19T10:00:00Z".to_owned()),
+                            is_cross_repository: Some(false),
+                            head_repo_owner: Some("o".to_owned()),
+                        },
+                        head_ref_name: "feat/one".to_owned(),
+                        base_ref_name: "main".to_owned(),
+                    },
+                    RepoPrEntry {
+                        pr: BranchPrInfo {
+                            number: 11,
+                            url: "https://github.com/o/r/pull/11".to_owned(),
+                            state: PrState::Open,
+                            head_ref_oid: "b".repeat(40),
+                            merged_at: None,
+                            is_cross_repository: Some(false),
+                            head_repo_owner: Some("o".to_owned()),
+                        },
+                        head_ref_name: "feat/two".to_owned(),
+                        base_ref_name: "feat/one".to_owned(),
+                    },
+                ],
+                complete: true,
+            },
+        );
+        let forge_port = FakeForge::new();
+        let git = FakeGitRun::new();
+        let cache = ProbeCache::new(&forge_effects, &forge_port, &git, false, None, &[]);
+        cache.enable_batch_slug("o/r");
+
+        // Concurrent queries for multiple branches, stacked base PRs, and PR URLs
+        // in `o/r` must issue ONLY ONE `list-repo-prs` call total!
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| cache.prs_for_branch("o/r", "feat/one").unwrap());
+            let h2 = s.spawn(|| cache.prs_for_branch("o/r", "feat/two").unwrap());
+            let h3 = s.spawn(|| cache.open_prs_by_base("o/r", "feat/one").unwrap());
+            let h4 = s.spawn(|| cache.pr_info("https://github.com/o/r/pull/10").unwrap());
+            assert_eq!(h1.join().unwrap().len(), 1);
+            assert_eq!(h2.join().unwrap().len(), 1);
+            assert_eq!(h3.join().unwrap().len(), 1);
+            assert_eq!(h4.join().unwrap().state, PrState::Merged);
+        });
+        assert_eq!(
+            forge_effects.calls(),
+            vec![("list-repo-prs".to_owned(), "o/r".to_owned())]
+        );
+
+        // Expired deadline fails closed immediately without spawning any forge call.
+        let forge2 = FakeForgeEffects::new();
+        let expired = Instant::now().checked_sub(Duration::from_secs(1));
+        let cache2 = ProbeCache::new(&forge2, &forge_port, &git, false, expired, &[]);
+        let err = cache2.prs_for_branch("o/r", "feat/one").unwrap_err();
+        assert!(err.message().contains("reporting time budget exceeded"));
+        assert!(cache2.is_budget_exceeded());
+        assert!(forge2.calls().is_empty());
     }
 }
