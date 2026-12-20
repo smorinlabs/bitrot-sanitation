@@ -611,6 +611,7 @@ impl HookHandler<'_> {
                             raw: RawLocator::with_cwd(p_str, cwd.clone()),
                             rule: Rule::HarnessWorktree,
                             custom: None,
+                            exit_proved: true,
                         });
                     }
                     if let Some(br) = branch.as_deref().filter(|b| !b.is_empty()) {
@@ -626,6 +627,7 @@ impl HookHandler<'_> {
                             raw,
                             rule: Rule::HarnessWorktree,
                             custom: None,
+                            exit_proved: true,
                         });
                     }
                     out
@@ -640,6 +642,7 @@ impl HookHandler<'_> {
                         raw: RawLocator::with_cwd(url.clone(), cwd.clone()),
                         rule: Rule::McpPrCreate,
                         custom: None,
+                        exit_proved: true,
                     }]
                 }
             }
@@ -652,38 +655,86 @@ impl HookHandler<'_> {
                 closes,
             };
         }
-        // Stage 1 in-event dedup: drop exact raw duplicates before git/FS
+        // Stage 1 in-event dedup: coalesce exact raw duplicates before git/FS
         // canonicalization while preserving all RawLocator fields (including
-        // `remote` and `subtype`) and distinct origins (F08, M2).
-        let mut seen_raw = std::collections::HashSet::new();
-        let candidates: Vec<Candidate> = candidates
-            .into_iter()
-            .filter(|c| seen_raw.insert((c.type_key, c.raw.clone(), c.origin(self.event_name))))
-            .collect();
+        // `remote` and `subtype`), distinct origins (F08, M2), and preferring
+        // an exit-proved occurrence over an earlier unproved duplicate (P36-T06).
+        let mut seen_raw: std::collections::HashMap<_, usize> = std::collections::HashMap::new();
+        let mut deduped_raw: Vec<Candidate> = Vec::with_capacity(candidates.len());
+        for c in candidates {
+            let key = (c.type_key, c.raw.clone(), c.origin(self.event_name));
+            match seen_raw.entry(key) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(deduped_raw.len());
+                    deduped_raw.push(c);
+                }
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    let slot = &mut deduped_raw[*e.get()];
+                    if !slot.exit_proved && c.exit_proved {
+                        *slot = c;
+                    }
+                }
+            }
+        }
+        let candidates = deduped_raw;
         let exclusions = Exclusions::new(self.home, &rec_cfg.file_exclude_prefixes);
         let filtered = filter_candidates(candidates, self.svc.types, &self.svc.ports, &exclusions);
         match type_checked(filtered.accepted, &self.svc.ports) {
             Ok((accepted, contradicted)) => {
-                // Stage 2 in-event dedup: drop canonical duplicates produced
+                // Stage 2 in-event dedup: coalesce canonical duplicates produced
                 // by the same rule origin within one tool call (for example
-                // two URL forms of the same PR in one command's stdout).
-                let mut seen_canon = std::collections::HashSet::new();
-                let accepted: Vec<Accepted> = accepted
-                    .into_iter()
-                    .filter(|a| {
-                        seen_canon.insert((
-                            a.locator.type_key,
-                            a.locator.key.clone(),
-                            a.candidate.origin(self.event_name),
-                        ))
-                    })
-                    .collect();
+                // two URL forms of the same PR in one command's stdout, or a
+                // repeated creation using a different raw path spelling),
+                // preferring an exit-proved representative so later proved
+                // creations and paired worktrees retain proof (P36-T06).
+                let mut seen_canon: std::collections::HashMap<_, usize> =
+                    std::collections::HashMap::new();
+                let mut deduped_canon: Vec<Accepted> = Vec::with_capacity(accepted.len());
+                for a in accepted {
+                    let key = (
+                        a.locator.type_key,
+                        a.locator.key.clone(),
+                        a.candidate.origin(self.event_name),
+                    );
+                    match seen_canon.entry(key) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(deduped_canon.len());
+                            deduped_canon.push(a);
+                        }
+                        std::collections::hash_map::Entry::Occupied(e) => {
+                            let slot = &mut deduped_canon[*e.get()];
+                            if !slot.candidate.exit_proved && a.candidate.exit_proved {
+                                *slot = a;
+                            }
+                        }
+                    }
+                }
+                let accepted = deduped_canon;
+                // P36-T06 fail-closed creation proof: for shell tool calls, the
+                // harness MUST confirm exit 0 (not pending/unknown as on Codex
+                // plain-string responses or Muse/DeepSeek background runs) AND
+                // the recognizer MUST confirm the subcommand's exit status could
+                // not be masked by compound shell syntax (`Candidate::exit_proved`).
+                let shell_exit_proved = match tool {
+                    ToolUse::Shell {
+                        failed,
+                        exit_known,
+                        pending,
+                        ..
+                    } => !failed && *exit_known && !pending,
+                    // Structured non-shell tools (`EnterWorktree`, etc.) only
+                    // emit candidates on a confirmed non-error response.
+                    _ => true,
+                };
                 // Gather creation_sha, repo_common_dir, and creation_proving outside
                 // the DB transaction. For `git worktree add -b`, the paired C102
                 // branch candidate proves ONLY the worktree at its matching canonical
                 // path created a new branch and shares its commit SHA without a
                 // second git spawn (strictly keyed by `(repo, canonical_wt_path)` so
-                // compound commands cannot taint a non-creation-proving `C101` worktree).
+                // compound commands cannot taint a non-creation-proving `C101` worktree,
+                // and gated on `shell_exit_proved && exit_proved` so a masked failing
+                // `git worktree add -b <existing> <wt>; true` neither taints the
+                // worktree nor borrows an unrelated branch's SHA).
                 let canon_path = |p: &Path| {
                     self.svc
                         .ports
@@ -694,7 +745,11 @@ impl HookHandler<'_> {
                 let c102_by_repo_wt: std::collections::BTreeSet<(String, std::path::PathBuf)> =
                     accepted
                         .iter()
-                        .filter(|a| a.candidate.rule == Rule::GitWorktreeAddBranch)
+                        .filter(|a| {
+                            a.candidate.rule == Rule::GitWorktreeAddBranch
+                                && shell_exit_proved
+                                && a.candidate.exit_proved
+                        })
                         .filter_map(|a| {
                             let repo = a.locator.fields.get("repo")?.clone();
                             let raw_wt = a.candidate.raw.repo.as_deref()?;
@@ -705,9 +760,9 @@ impl HookHandler<'_> {
                     (String, std::path::PathBuf),
                     String,
                 > = std::collections::BTreeMap::new();
-                // Pre-gather `creation_sha` for paired C102 branches so C101
-                // worktrees (which appear earlier in `accepted`) can borrow ONLY
-                // their exact paired C102 branch SHA without an extra spawn.
+                // Pre-gather `creation_sha` for paired exit-proved C102 branches
+                // so C101 worktrees (which appear earlier in `accepted`) can borrow
+                // ONLY their exact paired C102 branch SHA without an extra spawn.
                 let mut hints_by_idx: Vec<(Option<String>, Option<String>)> =
                     Vec::with_capacity(accepted.len());
                 for a in &accepted {
@@ -718,6 +773,8 @@ impl HookHandler<'_> {
                         false,
                     );
                     if a.candidate.rule == Rule::GitWorktreeAddBranch
+                        && shell_exit_proved
+                        && a.candidate.exit_proved
                         && let (Some(repo), Some(raw_wt), Some(sha)) = (
                             a.locator.fields.get("repo"),
                             a.candidate.raw.repo.as_deref(),
@@ -743,8 +800,8 @@ impl HookHandler<'_> {
                         Rule::GitWorktreeAddBranch
                         | Rule::GitBranch
                         | Rule::GitCheckoutB
-                        | Rule::GitSwitchC
-                        | Rule::HarnessWorktree => true,
+                        | Rule::GitSwitchC => shell_exit_proved && a.candidate.exit_proved,
+                        Rule::HarnessWorktree => true,
                         Rule::GitWorktreeAdd => {
                             wt_key.as_ref().is_some_and(|k| c102_by_repo_wt.contains(k))
                         }
@@ -1493,6 +1550,7 @@ mod tests {
                 raw: RawLocator::with_cwd(path, None),
                 rule: Rule::FileWrite,
                 custom: None,
+                exit_proved: true,
             },
             locator: Locator {
                 type_key: "file",

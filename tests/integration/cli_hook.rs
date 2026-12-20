@@ -2574,3 +2574,224 @@ fn borg1_hook_e2e_context_compact_monitor_guard_and_shell_attribution() {
     );
     assert!(env.log().is_empty(), "{:?}", env.log());
 }
+
+/// P36-T06 end-to-end real-git + SQLite + `brot status` regression test:
+/// running a masked compound shell command like `git branch <existing>; true`
+/// exits 0 in a real shell even though `git branch` fails, and MUST stamp
+/// `creation_proving = 0` so `brot status` / `brot sweep` keep the pre-existing
+/// branch in `needs-validation` instead of granting Q1 auto-sweep authority.
+#[test]
+fn p36_t06_masked_compound_branch_stays_needs_validation_e2e() {
+    let env = Env::new("hook-p36-t06").with_db();
+    let repo = env.dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "init\n").unwrap();
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    // Pre-existing branches and a pre-existing linked worktree (merged into main
+    // so only Gate 1 `creation_proving` separates `needs-validation` from `ready`).
+    for br in [
+        "feat/pre-existing",
+        "feat/pre-existing-co",
+        "feat/pre-existing-sw",
+        "feat/pre-existing-wt-br",
+    ] {
+        git(&repo, &["branch", br]);
+    }
+    let pre_wt = env.dir.join("pre-existing-wt");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            pre_wt.to_str().unwrap(),
+            "feat/pre-existing-wt-br",
+        ],
+    );
+    // Advance main with a commit from pre-existing? Even better: advance
+    // `feat/pre-existing` by one commit and fast-forward merge into `main` so
+    // it has a different tip if needed, while `creation_sha` would equal tip.
+    // Even if tip == main, checking `creation_proving = 0` AND `brot status`
+    // bucket == `needs-validation` proves Gate 1 stays closed.
+    let run_sh = |cmd: &str| {
+        let out = std::process::Command::new("sh")
+            .current_dir(&repo)
+            .args(["-c", cmd])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "expected shell exit 0 for `{cmd}`, got {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let repo_canon = std::fs::canonicalize(&repo).unwrap();
+    let pre_wt_canon = std::fs::canonicalize(&pre_wt).unwrap();
+    let mut call_seq = 0usize;
+    let mut fire_hook = |cmd: &str| {
+        call_seq += 1;
+        let payload = serde_json::json!({
+            "session_id": "s-p36-t06-e2e",
+            "tool_use_id": format!("toolu_e2e_{call_seq}"),
+            "cwd": repo_canon,
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd },
+            "tool_response": { "stdout": "", "stderr": "", "interrupted": false }
+        });
+        env.hook(
+            &["claude-code", "post-tool-use"],
+            payload.to_string().as_bytes(),
+        );
+    };
+
+    // Masked failing commands really exit 0 in `sh -c`!
+    let masked_cmds = [
+        "git branch feat/pre-existing; true".to_owned(),
+        "git checkout -b feat/pre-existing-co; true".to_owned(),
+        "git switch -c feat/pre-existing-sw; true".to_owned(),
+        format!(
+            "git worktree add -b feat/pre-existing-wt-br {}; true",
+            pre_wt_canon.display()
+        ),
+    ];
+    for cmd in &masked_cmds {
+        run_sh(cmd);
+        fire_hook(cmd);
+    }
+
+    // Genuine newly-created branches in clean single and `&&` commands.
+    for cmd in [
+        "git branch feat/brand-new",
+        "git branch feat/brand-new-and && echo ok",
+    ] {
+        run_sh(cmd);
+        fire_hook(cmd);
+    }
+
+    // Verify exact SQLite `creation_proving` values.
+    let conn = Connection::open(&env.db).unwrap();
+    let cp_branch = |name: &str| -> i64 {
+        conn.query_row(
+            "SELECT creation_proving FROM objects WHERE type = 'branch' AND locator_key LIKE ?1",
+            [format!("%#refs/heads/{name}")],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|e| panic!("missing branch {name}: {e}"))
+    };
+    let cp_wt: i64 = conn
+        .query_row(
+            "SELECT creation_proving FROM objects WHERE type = 'worktree' AND locator_key LIKE ?1",
+            [format!("worktree:{}?repo=%", pre_wt_canon.display())],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    for masked_br in [
+        "feat/pre-existing",
+        "feat/pre-existing-co",
+        "feat/pre-existing-sw",
+        "feat/pre-existing-wt-br",
+    ] {
+        assert_eq!(
+            cp_branch(masked_br),
+            0,
+            "masked existing branch `{masked_br}` MUST have creation_proving = 0"
+        );
+    }
+    assert_eq!(
+        cp_wt, 0,
+        "masked pre-existing worktree MUST have creation_proving = 0"
+    );
+    assert_eq!(
+        cp_branch("feat/brand-new"),
+        1,
+        "clean `git branch feat/brand-new` MUST have creation_proving = 1"
+    );
+    assert_eq!(
+        cp_branch("feat/brand-new-and"),
+        1,
+        "clean `git branch feat/brand-new-and && echo ok` MUST have creation_proving = 1"
+    );
+
+    // Advance and fast-forward merge BOTH `feat/pre-existing` (masked) and
+    // `feat/brand-new` (exit-proved) into `main` so both satisfy local EOL
+    // checks; `brot status --offline --json` MUST keep `feat/pre-existing` in
+    // `needs-review` (Gate 1 / K402 blocked, `needs_validation = true`) while
+    // promoting `feat/brand-new` to `ready` (Gate 1 satisfied).
+    for (br, file) in [
+        ("feat/pre-existing", "work-pre.txt"),
+        ("feat/brand-new", "work-new.txt"),
+    ] {
+        git(&repo, &["checkout", "-q", br]);
+        std::fs::write(repo.join(file), "done\n").unwrap();
+        git(&repo, &["add", file]);
+        git(&repo, &["commit", "-q", "-m", file]);
+        git(&repo, &["checkout", "-q", "main"]);
+        git(&repo, &["merge", "-q", "--no-ff", "-m", file, br]);
+    }
+
+    let status_out = env
+        .cmd()
+        .current_dir(&repo_canon)
+        .env("CLAUDE_CODE_SESSION_ID", "s-p36-t06-e2e")
+        .args(["status", "--offline", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        status_out.status.code(),
+        Some(0),
+        "brot status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_doc: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    let find_status_item = |branch: &str| {
+        status_doc["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| {
+                i["locator"]
+                    .as_str()
+                    .is_some_and(|k| k.ends_with(&format!("#refs/heads/{branch}")))
+            })
+            .unwrap_or_else(|| panic!("{branch} in brot status: {status_doc}"))
+    };
+    let pre_item = find_status_item("feat/pre-existing");
+    assert_eq!(
+        pre_item["bucket"], "needs-review",
+        "masked pre-existing branch MUST stay in needs-review even after merge: {pre_item}"
+    );
+    assert_eq!(
+        pre_item["needs_validation"], true,
+        "masked pre-existing branch MUST keep needs_validation=true: {pre_item}"
+    );
+    assert_eq!(
+        pre_item["deciding_check"]["code"], "K402",
+        "masked pre-existing branch MUST be blocked by K402: {pre_item}"
+    );
+    let new_item = find_status_item("feat/brand-new");
+    assert_eq!(
+        new_item["bucket"], "ready",
+        "clean exit-proved brand-new branch MUST reach ready after local merge: {new_item}"
+    );
+    assert!(env.log().is_empty(), "{:?}", env.log());
+}

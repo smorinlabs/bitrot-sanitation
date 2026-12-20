@@ -121,6 +121,7 @@ fn branch_candidate(name: &str, dir: Option<&Path>, rule: Rule) -> Option<Candid
         raw: RawLocator::with_cwd(full_ref(name), Some(dir?.to_path_buf())),
         rule,
         custom: None,
+        exit_proved: false,
     })
 }
 
@@ -202,6 +203,8 @@ fn worktree_add(args: &[Option<String>], dir: Option<&Path>) -> Vec<Candidate> {
         "--no-relative-paths",
     ];
     let mut new_branch: Option<&str> = None;
+    let mut saw_detach = false;
+    let mut saw_force_branch = false;
     // Track positional count and only require the first positional (`<path>`)
     // to be statically known; an unresolvable trailing `<commit-ish>` (such as
     // `git worktree add --detach /tmp/wt "$BASE"`) does not affect `<path>`.
@@ -235,18 +238,30 @@ fn worktree_add(args: &[Option<String>], dir: Option<&Path>) -> Vec<Candidate> {
             }
             i += 2;
         } else if FLAGS.contains(&a) || a.starts_with("--reason=") {
+            if matches!(a, "-d" | "--detach") {
+                saw_detach = true;
+            }
             i += 1;
         } else if let Some(cluster) =
             parse_short_cluster(args, i, &['f', 'd', 'q'], Some('b'), Some('B'))
         {
+            // Inspect only short option characters before any `-b`/`-B` value payload
+            // so `-bdev` does not mistake `'d'` inside the branch name for `-d`.
+            let flags_prefix = a[1..].split(['b', 'B']).next().unwrap_or("");
+            if flags_prefix.contains('d') {
+                saw_detach = true;
+            }
             match cluster {
                 ShortCluster::BoolOnly => i += 1,
                 ShortCluster::Value(v, used) => {
-                    new_branch = Some(v);
+                    if new_branch.replace(v).is_some() {
+                        return Vec::new();
+                    }
                     i += used;
                 }
                 ShortCluster::IgnoredValue(used) => {
                     // `-B` may reset an existing branch: not provably new.
+                    saw_force_branch = true;
                     i += used;
                 }
             }
@@ -254,6 +269,12 @@ fn worktree_add(args: &[Option<String>], dir: Option<&Path>) -> Vec<Candidate> {
             // --orphan and anything unknown.
             return Vec::new();
         }
+    }
+    // Git rejects mutually exclusive `-b`, `-B`, and `-d`/`--detach`.
+    if (new_branch.is_some() && (saw_detach || saw_force_branch))
+        || (saw_detach && saw_force_branch)
+    {
+        return Vec::new();
     }
     let Some(path) = path_arg else {
         return Vec::new();
@@ -269,6 +290,7 @@ fn worktree_add(args: &[Option<String>], dir: Option<&Path>) -> Vec<Candidate> {
         raw: RawLocator::with_cwd(path, dir.map(Path::to_path_buf)),
         rule: Rule::GitWorktreeAdd,
         custom: None,
+        exit_proved: false,
     }];
     if let Some(name) = new_branch.filter(|n| !n.is_empty()) {
         // The new worktree shares its repository's refs, so it names the
@@ -280,6 +302,7 @@ fn worktree_add(args: &[Option<String>], dir: Option<&Path>) -> Vec<Candidate> {
             raw,
             rule: Rule::GitWorktreeAddBranch,
             custom: None,
+            exit_proved: false,
         });
     }
     out
@@ -529,6 +552,7 @@ fn push_remote(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
             raw,
             rule: Rule::GitPushRemoteBranch,
             custom: None,
+            exit_proved: false,
         });
     }
     out
@@ -622,6 +646,7 @@ fn clone_dir(args: &[String], dir: Option<&Path>) -> Vec<Candidate> {
         raw: RawLocator::with_cwd(target, dir.map(Path::to_path_buf)),
         rule: Rule::GitClone,
         custom: None,
+        exit_proved: false,
     }]
 }
 
@@ -687,5 +712,6 @@ pub(super) fn gh_repo_clone(args: &[Option<String>], dir: Option<&Path>) -> Vec<
         raw: RawLocator::with_cwd(target, dir.map(Path::to_path_buf)),
         rule: Rule::GitClone,
         custom: None,
+        exit_proved: false,
     }]
 }
