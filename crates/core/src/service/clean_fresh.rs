@@ -497,11 +497,18 @@ impl Services<'_> {
             let actor = self.actor(tx, caller, &now)?;
             self.record_timed(tx, actor, timed, &now)?;
             let requested = (status != row.status).then_some((status, reason));
-            if needs_validation && !current.needs_validation {
+            let revived = matches!(current.status, Status::Gone | Status::Cleaned)
+                && status != current.status;
+            if needs_validation && (!current.needs_validation || revived) {
                 tx.set_provenance(
                     row.id,
                     &crate::model::ObjectProvenance {
                         validation_reason: Some(crate::model::ValidationReason::Revived),
+                        creation_proving: if revived {
+                            false
+                        } else {
+                            current.provenance.creation_proving
+                        },
                         ..current.provenance
                     },
                 )?;

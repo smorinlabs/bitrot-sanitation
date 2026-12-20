@@ -211,25 +211,36 @@ pub(crate) fn agent_sweepable_sessions(
     root: SessionId,
     liveness: &BTreeMap<SessionId, crate::model::Liveness>,
 ) -> Result<(BTreeSet<SessionId>, BTreeSet<SessionId>), BrotError> {
+    // Pass 1: exact transitive closure of verified `continues` links from `root`
+    // so a diamond via `spawned` can never prevent own-chain promotion.
     let mut own_continuations = BTreeSet::new();
-    let mut sweepable = BTreeSet::new();
-    let mut queue = VecDeque::new();
+    let mut cont_queue = VecDeque::new();
     own_continuations.insert(root);
-    sweepable.insert(root);
-    queue.push_back((root, true));
+    cont_queue.push_back(root);
+    while let Some(cur) = cont_queue.pop_front() {
+        for l in outgoing(r, cur)? {
+            if l.link_source != "inferred"
+                && l.kind == "continues"
+                && own_continuations.insert(l.dst)
+            {
+                cont_queue.push_back(l.dst);
+            }
+        }
+    }
 
-    while let Some((cur, is_own_chain)) = queue.pop_front() {
+    // Pass 2: sweepable set seeded with `own_continuations`, expanding across
+    // verified `continues` and non-active (`ended`/`presumed-dead`) `spawned` links.
+    let mut sweepable = own_continuations.clone();
+    let mut queue: VecDeque<SessionId> = own_continuations.iter().copied().collect();
+    while let Some(cur) = queue.pop_front() {
         for l in outgoing(r, cur)? {
             if l.link_source == "inferred" {
                 continue;
             }
             match l.kind.as_str() {
                 "continues" => {
-                    if is_own_chain {
-                        own_continuations.insert(l.dst);
-                    }
                     if sweepable.insert(l.dst) {
-                        queue.push_back((l.dst, is_own_chain));
+                        queue.push_back(l.dst);
                     }
                 }
                 "spawned" => {
@@ -238,7 +249,7 @@ pub(crate) fn agent_sweepable_sessions(
                         .copied()
                         .unwrap_or(crate::model::Liveness::Active);
                     if sub_live != crate::model::Liveness::Active && sweepable.insert(l.dst) {
-                        queue.push_back((l.dst, false));
+                        queue.push_back(l.dst);
                     }
                 }
                 _ => {}

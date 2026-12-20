@@ -713,7 +713,7 @@ impl HookHandler<'_> {
                 for a in &accepted {
                     let h = super::gather_provenance_hints(
                         &a.locator,
-                        event.cwd.as_deref(),
+                        a.candidate.raw.cwd.as_deref().or(event.cwd.as_deref()),
                         &self.svc.ports,
                         false,
                     );

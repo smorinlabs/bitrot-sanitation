@@ -333,9 +333,11 @@ pub fn run_with_context(
     let mut manifests = Vec::with_capacity(plan.roots.len());
     let mut denials = Vec::new();
     for root in &plan.roots {
+        let mut caller_cwd_denied = false;
         if let Some(cwd) = ctx.caller_cwd.as_deref()
             && path_contains_cwd(&root.path, cwd, fs)
         {
+            caller_cwd_denied = true;
             push_unique_denial(
                 &mut denials,
                 FoundDenial {
@@ -361,8 +363,16 @@ pub fn run_with_context(
             );
             continue;
         }
-        let manifest = expand(root, ports, &mounts)?;
-        manifests.push((root.path.clone(), manifest));
+        // When `caller_cwd_denied` is already recorded, attempt expansion
+        // best-effort so child deny-list entries (such as a loaded `.brot/`
+        // config under `cwd`) are still reported alongside `caller-cwd`, while
+        // any unreadable child I/O error never masks the guaranteed `BROT505`
+        // `caller-cwd` refusal.
+        match expand(root, ports, &mounts) {
+            Ok(manifest) => manifests.push((root.path.clone(), manifest)),
+            Err(_) if caller_cwd_denied => continue,
+            Err(e) => return Err(e),
+        }
     }
     evaluate_manifests(plan, manifests, ports, &resolved, ctx, denials)
 }
@@ -387,6 +397,7 @@ pub fn reverify_with_manifests(
         if let Some(cwd) = ctx.caller_cwd.as_deref()
             && path_contains_cwd(&root.path, cwd, fs)
         {
+            denied_roots.insert(root.path.as_path());
             push_unique_denial(
                 &mut denials,
                 FoundDenial {

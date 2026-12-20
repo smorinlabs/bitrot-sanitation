@@ -323,14 +323,72 @@ pub(crate) fn verify_push_url(
     Ok(())
 }
 
-/// Run a single non-interactive `git fetch --no-prune` in `common_dir`
-/// updating `refs/remotes/*` only (never fast-forwarding any local branch;
-/// `P36` `brot sweep --fetch`).
+/// Run a single non-interactive `git fetch --no-prune --no-tags --no-write-fetch-head`
+/// in `common_dir`, strictly updating `refs/remotes/*` only (never writing
+/// `refs/tags/*`, `FETCH_HEAD`, or any local `refs/heads/*` branch even if a
+/// custom `remote.<name>.fetch` refspec maps outside `refs/remotes/`; `P36`
+/// `brot sweep --fetch`).
 ///
 /// # Errors
 /// `BROT102` on transport/timeout failure, `BROT103` on other git errors.
 pub(crate) fn fetch_no_prune(common_dir: &Path, git: &dyn GitRunPort) -> Result<(), BrotError> {
-    let args = ["fetch", "--no-prune"];
+    // Identify target remote (`origin` if configured, else single remote).
+    let rem_c = call::plain(common_dir, GitClass::Read, &["remote"]);
+    let rem_out = call::finished(git, &rem_c)?;
+    let remotes: Vec<String> = if rem_out.success() {
+        String::from_utf8_lossy(&rem_out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let target_remote = if remotes.iter().any(|r| r == "origin") {
+        Some("origin".to_owned())
+    } else if remotes.len() == 1 {
+        remotes.into_iter().next()
+    } else {
+        None
+    };
+
+    // Inspect configured `remote.<name>.fetch` refspecs: if every configured
+    // refspec writes strictly under `refs/remotes/`, preserve them (keeping
+    // single-branch / partial mappings intact); if any refspec targets outside
+    // `refs/remotes/` (for example `refs/heads/*`), override with an explicit
+    // remote-tracking refspec so local branches can never move.
+    let explicit_refspec = if let Some(ref remote) = target_remote {
+        let key = format!("remote.{remote}.fetch");
+        let cfg_args = ["config", "--get-all", "--", &key];
+        let cfg_c = call::plain(common_dir, GitClass::Read, &cfg_args);
+        let cfg_out = call::finished(git, &cfg_c)?;
+        let unsafe_dest = cfg_out.success()
+            && String::from_utf8_lossy(&cfg_out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .any(|spec| {
+                    let dst = spec.split_once(':').map_or("", |(_, d)| d);
+                    !dst.starts_with("refs/remotes/")
+                });
+        unsafe_dest.then(|| format!("+refs/heads/*:refs/remotes/{remote}/*"))
+    } else {
+        None
+    };
+
+    let mut args: Vec<&str> = vec!["fetch", "--no-prune", "--no-tags", "--no-write-fetch-head"];
+    if let (Some(remote), Some(refspec)) = (target_remote.as_deref(), explicit_refspec.as_deref()) {
+        // `--refmap=` disables configured `remote.<r>.fetch` opportunistic ref
+        // updates so only the explicit `refs/remotes/<r>/*` refspec applies.
+        args.push("--refmap=");
+        args.push("--");
+        args.push(remote);
+        args.push(refspec);
+    } else if let Some(remote) = target_remote.as_deref() {
+        args.push("--");
+        args.push(remote);
+    }
     let c = call::plain(common_dir, GitClass::Write, &args);
     let out = git.run(&c).map_err(|e| call::start_error(&c, &e))?;
     if !out.success() {

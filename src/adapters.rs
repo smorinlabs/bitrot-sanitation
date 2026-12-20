@@ -1026,8 +1026,11 @@ impl GitPort for HookGit {
     }
 
     fn ref_exists(&self, repo: &Path, full_ref: &str) -> io::Result<bool> {
-        // Run `show-ref --verify -- <ref>` (same 1 git spawn as `GitCli::ref_exists`)
-        // and cache its resolved tip SHA so provenance `rev_parse` needs 0 extra spawns.
+        // Run `show-ref --verify -- <ref>` (same 1 git spawn as `GitCli::ref_exists`
+        // on the hot existing-ref path) and cache its resolved tip SHA so
+        // provenance `rev_parse` needs 0 extra spawns. On any non-zero exit,
+        // delegate to `GitCli::ref_exists` (`--quiet`) so missing refs return
+        // `Ok(false)` while broken refs or non-repo failures propagate `Err`.
         let out = GitCli::run(repo, &["show-ref", "--verify", "--", full_ref])?;
         if out.success() {
             if let Ok(text) = std::str::from_utf8(&out.stdout)
@@ -1040,7 +1043,7 @@ impl GitPort for HookGit {
             }
             Ok(true)
         } else {
-            Ok(false)
+            GitCli.ref_exists(repo, full_ref)
         }
     }
 

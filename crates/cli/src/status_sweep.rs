@@ -374,7 +374,12 @@ fn write_bucket_section(
             .as_ref()
             .map(|c| format!("[{}] {}", c.code, c.detail))
             .unwrap_or_default();
-        let action_tail = if bucket == StatusBucket::Ready {
+        let action_tail = if is_sweep_exec
+            && item.verdict == SweepVerdict::Skipped
+            && let Some(note) = &item.outcome_note
+        {
+            format!(" ({note})")
+        } else if bucket == StatusBucket::Ready {
             match item.planned_action {
                 PlannedAction::Reconcile => " -> reconcile".to_owned(),
                 PlannedAction::Clean => format!(

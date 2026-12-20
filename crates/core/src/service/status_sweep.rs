@@ -1138,10 +1138,22 @@ impl Services<'_> {
 
         // Pass 3: Local branches — including LIVE re-evaluation of branches
         // that were checked out in a worktree removed in Pass 2!
+        // Skip items already finalized in Pass 1 (e.g. absent local branches
+        // that were already reconciled to `gone`).
         let branch_idxs: Vec<usize> = items
             .iter()
             .enumerate()
-            .filter(|(_, i)| i.type_key == "branch" && !i.is_remote_branch)
+            .filter(|(_, i)| {
+                i.type_key == "branch"
+                    && !i.is_remote_branch
+                    && !matches!(
+                        i.verdict,
+                        SweepVerdict::Reconciled
+                            | SweepVerdict::Swept
+                            | SweepVerdict::Raced
+                            | SweepVerdict::Error
+                    )
+            })
             .map(|(idx, _)| idx)
             .collect();
         for idx in branch_idxs {
@@ -2178,14 +2190,21 @@ impl Services<'_> {
         if blockers.is_empty() {
             return Ok(CheckOutcome::skip("K403", "no blockers"));
         }
-        let open: Vec<&crate::model::BlockerRow> = blockers
+        // Re-evaluate both Open blockers (agent + checked) AND Satisfied
+        // checked blockers (matching `object clean` / `evaluate::evaluation_candidates`
+        // so a reappeared `path-absent` target blocks cleanly). Explicitly
+        // `Resolved` blockers stay excluded.
+        let active: Vec<&crate::model::BlockerRow> = blockers
             .iter()
-            .filter(|b| b.state == BlockerState::Open)
+            .filter(|b| {
+                b.state == BlockerState::Open
+                    || (b.state == BlockerState::Satisfied && b.kind == BlockerKind::Checked)
+            })
             .collect();
-        if open.is_empty() {
+        if active.is_empty() {
             return Ok(CheckOutcome::pass(
                 "K403",
-                format!("all {} blocker(s) resolved/satisfied", blockers.len()),
+                format!("all {} blocker(s) resolved", blockers.len()),
             ));
         }
         let mut blocking_evidence = Vec::new();
@@ -2194,7 +2213,7 @@ impl Services<'_> {
             local: self.ports,
             forge: cache,
         };
-        for b in &open {
+        for b in &active {
             let text = b.text.as_deref().unwrap_or("");
             match b.kind {
                 BlockerKind::Agent => {
@@ -2208,10 +2227,35 @@ impl Services<'_> {
                     let reference = b.reference.as_deref().unwrap_or("");
                     match cond_kind {
                         ConditionKind::CloudGone => {
-                            blocking_evidence.push(format!(
-                                "{}: cloud-gone blocker open (skip: external check command)",
-                                b.id
-                            ));
+                            if b.state == BlockerState::Open {
+                                blocking_evidence.push(format!(
+                                    "{}: cloud-gone blocker open (skip: external check command)",
+                                    b.id
+                                ));
+                            } else {
+                                // Satisfied cloud-gone blocker: trust only when evaluated within
+                                // the 15-minute freshness window (matches `object clean` stage 7),
+                                // otherwise fail closed as `unknown` without running check commands.
+                                let fresh = b.last_result.as_deref() == Some("true")
+                                    && b.last_evaluated_at
+                                        .as_deref()
+                                        .and_then(|ts| ts.parse::<jiff::Timestamp>().ok())
+                                        .and_then(|ts| {
+                                            self.clock
+                                                .now()
+                                                .duration_since(ts)
+                                                .as_secs()
+                                                .try_into()
+                                                .ok()
+                                        })
+                                        .is_some_and(|secs: u64| secs < 15 * 60);
+                                if !fresh {
+                                    unknown_reasons.push(format!(
+                                        "{}: stale cloud-gone blocker (skip: external check command; run 'brot blocker evaluate')",
+                                        b.id
+                                    ));
+                                }
+                            }
                         }
                         ConditionKind::ObjectCleaned => {
                             match store::read(self.store, |r| {
@@ -2709,8 +2753,8 @@ impl Services<'_> {
         stale_tracking_hint: &mut bool,
     ) -> Result<(), BrotError> {
         let t = self.types.get("branch")?;
-        match t.locate(stored, &self.ports)? {
-            Existence::Gone => {
+        match t.locate(stored, &self.ports) {
+            Ok(Existence::Gone) => {
                 *is_zero_deletion = true;
                 checks.push(CheckOutcome::pass(
                     "K306",
@@ -2718,12 +2762,20 @@ impl Services<'_> {
                 ));
                 return Ok(());
             }
-            Existence::Unknown(why) => {
+            Ok(Existence::Unknown(why)) => {
                 checks.push(CheckOutcome::unknown("K306", why, Vec::new()));
                 return Ok(());
             }
-            Existence::Exists => {
+            Ok(Existence::Exists) => {
                 checks.push(CheckOutcome::pass("K306", "local branch exists"));
+            }
+            Err(e) => {
+                checks.push(CheckOutcome::unknown(
+                    "K306",
+                    format!("presence probe failed: {}", e.message),
+                    Vec::new(),
+                ));
+                return Ok(());
             }
         }
 
@@ -3240,8 +3292,8 @@ impl Services<'_> {
         is_zero_deletion: &mut bool,
     ) -> Result<(), BrotError> {
         let t = self.types.get(&row.type_key)?;
-        match t.locate(stored, &self.ports)? {
-            Existence::Gone => {
+        match t.locate(stored, &self.ports) {
+            Ok(Existence::Gone) => {
                 *is_zero_deletion = true;
                 checks.push(CheckOutcome::pass(
                     "K306",
@@ -3249,12 +3301,20 @@ impl Services<'_> {
                 ));
                 return Ok(());
             }
-            Existence::Unknown(why) => {
+            Ok(Existence::Unknown(why)) => {
                 checks.push(CheckOutcome::unknown("K306", why, Vec::new()));
                 return Ok(());
             }
-            Existence::Exists => {
+            Ok(Existence::Exists) => {
                 checks.push(CheckOutcome::pass("K306", "path exists on disk"));
+            }
+            Err(e) => {
+                checks.push(CheckOutcome::unknown(
+                    "K306",
+                    format!("presence probe failed: {}", e.message),
+                    Vec::new(),
+                ));
+                return Ok(());
             }
         }
         let path = PathBuf::from(stored.fields.get("path").map_or("", String::as_str));
@@ -3499,14 +3559,35 @@ impl Services<'_> {
             return self.reconcile_absent_remote_branch(req, item);
         }
 
-        // Confirmed-absent local file/dir/branch/worktree: re-verify absence live
-        // right before marking `gone` (never deletes anything on disk!).
+        // Confirmed-absent local file/dir/branch/worktree: acquire exclusive
+        // object lock, re-verify absence live, and apply a revision CAS check
+        // so concurrent recreation + re-registration resolves as `Raced`.
         let Some(stored) = item.stored_locator.as_ref() else {
             item.verdict = SweepVerdict::Error;
             item.error_code = Some(ErrorCode::Unexpected.as_str());
             item.outcome_note = Some("missing locator for reconciliation".to_owned());
             return true;
         };
+        let _lock = match req
+            .status
+            .clean
+            .locks
+            .try_lock(LockName::Object(item.id), LockMode::Exclusive)
+        {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                item.verdict = SweepVerdict::Raced;
+                item.outcome_note = Some("raced: object lock is busy".to_owned());
+                return false;
+            }
+            Err(e) => {
+                item.verdict = SweepVerdict::Error;
+                item.error_code = Some(ErrorCode::Io.as_str());
+                item.outcome_note = Some(format!("failed to lock {}: {e}", item.id));
+                return true;
+            }
+        };
+        let observed_revision = item.row.as_ref().map(|r| r.revision);
         let still_absent = match self.types.get(&item.type_key) {
             Ok(t) => match t.locate(stored, &self.ports) {
                 Ok(Existence::Gone) => true,
@@ -3544,12 +3625,14 @@ impl Services<'_> {
             if !cur.status.is_outstanding()
                 || cur.status == Status::Keep
                 || cur.status == Status::Cleaning
+                || tx.claim(item.id)?.is_some()
+                || observed_revision.is_some_and(|rev| cur.revision != rev)
             {
                 return Err(BrotError::new(
                     ErrorCode::CleanClaimRefused,
                     format!(
-                        "{} changed status to {} before reconciliation",
-                        item.id, cur.status
+                        "{} changed (status={}, rev={}) before reconciliation",
+                        item.id, cur.status, cur.revision
                     ),
                 ));
             }
@@ -3565,17 +3648,16 @@ impl Services<'_> {
                     now: now.clone(),
                 },
             )?;
-            self.log(
-                tx,
-                actor,
-                Action::Reconcile,
-                Some(item.id),
-                &json!({
-                    "outcome": "reconciled-absent",
-                    "via": "sweep",
-                }),
-                &now,
-            )?;
+            let mut detail = json!({
+                "outcome": "reconciled-absent",
+                "via": "sweep",
+            });
+            if cur.needs_validation {
+                detail["auto_validated_proof"] = json!({
+                    "proof_kind": "zero-deletion-reconcile",
+                });
+            }
+            self.log(tx, actor, Action::Reconcile, Some(item.id), &detail, &now)?;
             Ok(())
         });
         match write_res {

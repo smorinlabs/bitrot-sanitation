@@ -158,6 +158,15 @@ pub struct CheckSpec {
     pub since: &'static str,
 }
 
+/// Per-refusal override rule for one `block` mapping of a [`CheckSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RefusalMappingRule {
+    /// Existing `RefusalKey` or `ErrorCode` string (e.g. `BROT504:dirty-tree`).
+    pub key: &'static str,
+    /// Whether this specific refusal/error code is never overridable.
+    pub never_overridable: bool,
+}
+
 impl CheckSpec {
     /// Human-readable refusal/error mapping strings (`BROT504:dirty-tree`, `BROT505`, etc.).
     #[must_use]
@@ -170,6 +179,39 @@ impl CheckSpec {
             }
         }
         out
+    }
+
+    /// Per-refusal override rules derived from each mapped [`RefusalKey`]'s
+    /// authoritative `never_overridable()` predicate (and `self.never_overridable`
+    /// for non-refusal error codes).
+    #[must_use]
+    pub fn refusal_mapping_rules(&self) -> Vec<RefusalMappingRule> {
+        let mut out: Vec<RefusalMappingRule> = self
+            .block_refusals
+            .iter()
+            .map(|k| RefusalMappingRule {
+                key: k.as_str(),
+                never_overridable: k.never_overridable(),
+            })
+            .collect();
+        if let Some(code) = self.block_error_code {
+            let s = code.as_str();
+            if !out.iter().any(|r| r.key == s) {
+                out.push(RefusalMappingRule {
+                    key: s,
+                    never_overridable: self.never_overridable,
+                });
+            }
+        }
+        out
+    }
+
+    /// Whether this check's mapped refusal keys include both overridable and
+    /// never-overridable keys (for example `K101` and `K102`).
+    #[must_use]
+    pub fn has_mixed_overridability(&self) -> bool {
+        let rules = self.refusal_mapping_rules();
+        rules.iter().any(|r| r.never_overridable) && rules.iter().any(|r| !r.never_overridable)
     }
 }
 
@@ -639,8 +681,8 @@ pub const CHECKS: &[CheckSpec] = &[
         category: CheckCategory::Session,
         summary: "Live remote-branch deletion is enabled by flags, config, and reversible backup-ref mode",
         applies_to: &["remote-branch"],
-        when_pass: "sweep.remote-branches is auto, neither --local-only nor --offline is set, and backup-ref mode is active (never hard).",
-        when_block: "Live remote-branch deletion is opted out via [sweep] remote-branches = \"off\", delete.mode-by-type.remote-branch = \"print\"/\"hard\", or --local-only.",
+        when_pass: "sweep.remote-branches is auto, neither --local-only nor --offline is set, and reversible backup-ref mode is active (sweep clamps hard mode to backup-ref).",
+        when_block: "Live remote-branch deletion is opted out via [sweep] remote-branches = \"off\", delete.mode-by-type.remote-branch = \"print\", or --local-only (sweep clamps \"hard\" to reversible \"backup-ref\").",
         when_unknown: "Offline mode prevents live remote-branch verification.",
         when_skip: "Object is not a live remote branch (or remote branch is already absent and only needs local reconciliation).",
         block_refusals: &[],

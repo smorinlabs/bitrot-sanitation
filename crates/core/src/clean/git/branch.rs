@@ -723,13 +723,25 @@ fn unmerged(
                     .cmp(&a.merged_at)
                     .then_with(|| b.number.cmp(&a.number))
             });
+            let mut ancestor_match: Option<BranchPrInfo> = None;
             for pr in &merged {
                 if let Some(exact_sha_match) = matches_merged_pr(&b.common_dir, sha, pr, git)? {
-                    return Ok(UnmergedResult::MergedViaPr {
-                        pr: pr.clone(),
-                        exact_sha_match,
-                    });
+                    if exact_sha_match {
+                        return Ok(UnmergedResult::MergedViaPr {
+                            pr: pr.clone(),
+                            exact_sha_match: true,
+                        });
+                    }
+                    if ancestor_match.is_none() {
+                        ancestor_match = Some(pr.clone());
+                    }
                 }
+            }
+            if let Some(pr) = ancestor_match {
+                return Ok(UnmergedResult::MergedViaPr {
+                    pr,
+                    exact_sha_match: false,
+                });
             }
             if let Some(pr) = merged.first() {
                 let pr_sha = if pr.head_ref_oid.is_empty() {

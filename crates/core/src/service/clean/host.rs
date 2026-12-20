@@ -145,6 +145,117 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
             check.proof.clone()
         };
 
+        // P36 Q3 Step 10b re-verification for `brot sweep`: verify caller
+        // disposal authority over the leader AND every same-path claim-group
+        // member (even on validated objects) so concurrent adoption or same-path
+        // co-ownership by another active session releases the claim cleanly.
+        if self.run.req.from_sweep {
+            for member_id in
+                std::iter::once(c.view.id).chain(c.plan.contained.joining.iter().copied())
+            {
+                if !crate::service::scope::caller_has_disposal_authority(
+                    self.run.svc,
+                    self.run.caller,
+                    self.run.req.human_tty_session_target,
+                    member_id,
+                    self.run.req.liveness,
+                    self.run.req.config,
+                )? {
+                    return Err(changed(format!(
+                        "{member_id} is outside caller disposal authority on Step 10b recheck; the claim was released"
+                    )));
+                }
+            }
+        }
+
+        // P36 Rung 4 Step 10b re-verification for live remote-branch deletion
+        // under `brot sweep`: re-confirm protected globs, <=1 merged PR reuse,
+        // zero open stacked PRs targeting this branch, and no branch protection
+        // or active rulesets immediately before pushing.
+        if self.run.req.from_sweep && remote_branch && !c.plan.is_zero_deletion {
+            let full_ref = c.view.locator.fields.get("ref").map_or("", String::as_str);
+            let branch_name = full_ref.strip_prefix("refs/heads/").unwrap_or(full_ref);
+            let url = c.view.locator.fields.get("url").map_or("", String::as_str);
+            if let Some(glob) = self
+                .run
+                .req
+                .config
+                .sweep
+                .matched_protected_glob(branch_name)
+            {
+                return Err(changed(format!(
+                    "{} matches protected branch pattern '{glob}' on Step 10b recheck; the claim was released",
+                    c.view.id
+                )));
+            }
+            let Some(slug) = crate::clean::git::branch::parse_github_slug(url) else {
+                return Err(changed(format!(
+                    "{} is not a GitHub remote on Step 10b recheck; the claim was released",
+                    c.view.id
+                )));
+            };
+            let prs = self
+                .run
+                .ports
+                .forge
+                .prs_for_branch(&slug, branch_name)
+                .map_err(|f| {
+                    changed(format!(
+                        "{} Rung 4 PR check unavailable on Step 10b recheck ({}); the claim was released",
+                        c.view.id,
+                        f.message()
+                    ))
+                })?;
+            let same_repo: Vec<_> = prs.into_iter().filter(|p| p.is_same_repo(&slug)).collect();
+            let audit = crate::clean::git::remote::audit_rung4_guards(
+                &slug,
+                branch_name,
+                &same_repo,
+                &self.run.req.config.sweep,
+                self.run.ports.forge,
+            );
+            if audit.same_repo_merged_pr_count > 1 {
+                return Err(changed(format!(
+                    "{} branch name reused across {} merged PRs on Step 10b recheck; the claim was released",
+                    c.view.id, audit.same_repo_merged_pr_count
+                )));
+            }
+            match audit.stacked_open_prs {
+                Ok(stacked) if stacked.is_empty() => {}
+                Ok(stacked) => {
+                    return Err(changed(format!(
+                        "{} gained {} open stacked PR(s) (first #{}) before push; the claim was released",
+                        c.view.id,
+                        stacked.len(),
+                        stacked[0].number
+                    )));
+                }
+                Err(f) => {
+                    return Err(changed(format!(
+                        "{} stacked-PR check failed on Step 10b recheck ({}); the claim was released",
+                        c.view.id,
+                        f.message()
+                    )));
+                }
+            }
+            match audit.branch_protection {
+                Ok(prot) if !prot.is_protected() => {}
+                Ok(_) => {
+                    return Err(changed(format!(
+                        "{} gained GitHub branch protection or active ruleset before push; the claim was released",
+                        c.view.id
+                    )));
+                }
+                Err(f) => {
+                    return Err(changed(format!(
+                        "{} branch-protection check failed on Step 10b recheck ({}); the claim was released",
+                        c.view.id,
+                        f.message()
+                    )));
+                }
+            }
+        }
+
         // P36 Q1 Step 10b re-verification: when a `needs_validation` row was
         // admitted via shared auto-eligibility, confirm the live re-check still
         // satisfies every gate (disposal authority, exact merged PR SHA / local

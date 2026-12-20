@@ -1837,7 +1837,7 @@ As built (P29): `delete.auto-purge` (`background` default, `notify`, `off`), `de
 
 As built (P36):
 - **Migration 15** (`src/migrations/015_status_sweep_provenance.sql`) adds `validation_reason`, `creation_sha`, `repo_common_dir`, and `creation_proving` to `objects` (strictly additive, default `NULL`/`0`).
-- **Config `[sweep]`** adds `remote-branches` (`"auto"` default, `"off"`; user/system-only), `ignored-allowlist` (default `["target/", "node_modules/", ".venv/", "__pycache__/", ".build/", ".DS_Store"]`; user/system-only, forbidding stateful patterns like `.env*`, `*.sqlite*`, `*.db`, `*.pem`), `ignored-disallow` (project-layer tightening that removes entries from the effective allow-list), and `protected-branches` (globs such as `develop`, `staging`, `release/*`; additive across layers).
+- **Config `[sweep]`** adds `remote-branches` (`"auto"` default, `"off"`; user/system-only), `ignored-allowlist` (default `["target/", "node_modules/", ".venv/", "__pycache__/", ".build/", ".DS_Store"]`; forbids stateful patterns like `.env*`, `*.sqlite*`, `*.db`, `*.pem`; project configs may only tighten by supplying a subset of the inherited allow-list, never adding patterns), and `protected-branches` (globs such as `develop`, `staging`, `release/*`; additive across layers).
 - **Read-only Check Registry (`K101`–`K405`)** lives in `crates/core/src/checks.rs` (`brot check list|view <code|id>`), never configurable and never under `brot rule`, pairing fixed codes with safety-direction slugs, 4-state semantics (`pass | block | unknown | skip`), and `RefusalKey` mappings.
 - **Shared evaluator & front-door engine** (`crates/core/src/clean/{eligibility,ignored}.rs`, `crates/core/src/service/status_sweep.rs`, `crates/cli/src/status_sweep.rs`) powers `brot status`, `brot sweep`, and `object clean` Stage 3 / Step 10b from one provenance/eligibility evaluator, bounded `std::thread::scope` concurrency (zero `tokio`), `ProbeCache` deduplication + GitHub rate-limit circuit breaker, B1 recursive gitignored cache verification, Rung 4 remote-branch hardenings, and Q3 session/repo scope diagnostics. Capabilities `"status-sweep"` and `"check-registry"` are advertised by `brot --version -o json`.
 
@@ -1848,7 +1848,7 @@ policy = "auto"                     # confirm-each | confirm-batch | auto-low-ri
 check-pr-merge = "auto"             # auto | never (project config may tighten auto -> never, never loosen)
 [sweep]
 remote-branches = "auto"            # auto | off (user/system config only)
-ignored-allowlist = ["target/", "node_modules/", ".venv/", "__pycache__/", ".build/", ".DS_Store"] # user/system only; projects may only tighten via ignored-disallow
+ignored-allowlist = ["target/", "node_modules/", ".venv/", "__pycache__/", ".build/", ".DS_Store"] # projects may only tighten to a subset of the inherited list
 protected-branches = ["develop", "staging", "production", "prod", "release/*", "hotfix/*"] # additive globs
 [guard]
 mode = "off"                        # off | warn | block (project config may tighten, never weaken)

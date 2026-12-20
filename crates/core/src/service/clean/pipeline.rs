@@ -732,6 +732,28 @@ impl Run<'_, '_> {
             fresh.check.proof.clone()
         };
 
+        // P36 Q3: when invoked from `brot sweep`, verify caller disposal
+        // authority over the leader AND every same-path claim-group member
+        // (even for validated objects) so sweep never sweeps a co-owned or
+        // same-path object outside the caller's authority.
+        if self.req.from_sweep {
+            for member_id in std::iter::once(id).chain(contained.joining.iter().copied()) {
+                if !crate::service::scope::caller_has_disposal_authority(
+                    svc,
+                    self.caller,
+                    self.req.human_tty_session_target,
+                    member_id,
+                    self.req.liveness,
+                    self.req.config,
+                )? {
+                    return Err(BrotError::new(
+                        ErrorCode::TargetChanged,
+                        format!("{member_id} is outside caller disposal authority during sweep"),
+                    ));
+                }
+            }
+        }
+
         let is_zero_deletion = approved
             .plan
             .effects

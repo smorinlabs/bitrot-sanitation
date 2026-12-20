@@ -899,7 +899,16 @@ fn p36_ts06_rung4_remote_branch_hardenings_offline_rate_limit_and_fetch() {
             ("STUB_GH_BRANCH_PROTECTION", "{\"protected\":true}"),
         ],
     );
-    assert_eq!(st_prot.json()["items"][0]["deciding_check"]["code"], "K206");
+    let prot_item = &st_prot.json()["items"][0];
+    assert_eq!(prot_item["bucket"], "data-at-risk", "{prot_item}");
+    assert_eq!(prot_item["deciding_check"]["code"], "K206", "{prot_item}");
+    assert_eq!(prot_item["deciding_check"]["state"], "block", "{prot_item}");
+    assert!(
+        prot_item["deciding_check"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("protection")),
+        "expected branch-protection block detail, not parse failure: {prot_item}"
+    );
 
     let st_rules = run_brot(
         &db,
@@ -912,9 +921,12 @@ fn p36_ts06_rung4_remote_branch_hardenings_offline_rate_limit_and_fetch() {
             ("STUB_GH_BRANCH_RULES", "[{\"type\":\"deletion\"}]"),
         ],
     );
+    let rules_item = &st_rules.json()["items"][0];
+    assert_eq!(rules_item["bucket"], "data-at-risk", "{rules_item}");
+    assert_eq!(rules_item["deciding_check"]["code"], "K206", "{rules_item}");
     assert_eq!(
-        st_rules.json()["items"][0]["deciding_check"]["code"],
-        "K206"
+        rules_item["deciding_check"]["state"], "block",
+        "{rules_item}"
     );
 
     let st_api_err = run_brot(
@@ -2469,5 +2481,231 @@ fn p36_adversarial_regression_absent_remote_repush_race_never_pushes_under_local
     assert!(
         git(&fx.bare, &["show-ref"]).contains(&format!("{sha} refs/heads/feat/race-absent")),
         "re-pushed remote branch must survive race"
+    );
+}
+
+#[test]
+fn p36_coderabbit_regressions_absent_branch_satisfied_blocker_and_fetch_no_tags() {
+    let dir = support::temp_dir("p36-cr-reg");
+    let db = dir.join("brot.db");
+    let cfg = dir.join("cfg");
+    std::fs::create_dir_all(cfg.join("brot")).unwrap();
+
+    let fx = GhRemoteFixture::new("p36-cr-repo");
+
+    // Seed the database so `brot hook` records captures.
+    let _ = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &["object", "list", "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-cr")],
+    );
+
+    // 1. Thread [12] & [15]: An already-absent local branch reconciled in Pass 1 must
+    //    NOT be re-processed into `raced` by Pass 3, and a hook-captured absent item
+    //    records `auto_validated_proof` in `action_log`.
+    fx.repo.git(&["branch", "feat/vanished-local", "main"]);
+    let payload = json!({
+        "session_id": "agent-cr",
+        "cwd": fx.repo_s(),
+        "tool_name": "Bash",
+        "tool_input": { "command": "git branch feat/vanished-local" },
+        "tool_response": { "stdout": "", "stderr": "", "interrupted": false }
+    });
+    run_hook(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        "claude-code",
+        "post-tool-use",
+        &payload,
+    );
+    fx.repo.git(&["branch", "-D", "feat/vanished-local"]);
+
+    let sw = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &["sweep", "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-cr")],
+    );
+    assert_eq!(sw.code, Some(0), "{}", sw.stderr);
+    let sw_doc = sw.json();
+    let br_item = sw_doc["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| {
+            i["locator"]
+                .as_str()
+                .is_some_and(|s| s.contains("feat/vanished-local"))
+        })
+        .unwrap();
+    assert_eq!(
+        br_item["verdict"], "reconciled",
+        "absent local branch must stay reconciled (not overwritten to raced in Pass 3): {br_item}"
+    );
+    {
+        let conn = Connection::open(&db).unwrap();
+        let num: i64 = br_item["id"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("obj_")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let detail: String = conn
+            .query_row(
+                "SELECT detail FROM action_log WHERE object_id = ?1 AND action = 'reconcile' ORDER BY id DESC LIMIT 1",
+                [num],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(
+            parsed["auto_validated_proof"]["proof_kind"], "zero-deletion-reconcile",
+            "local auto-reconcile of needs_validation row must log auto_validated_proof: {detail}"
+        );
+    }
+
+    // 2. Thread [13]: A previously `satisfied` `path-absent` blocker whose path reappeared
+    //    must block K403 in `status` (re-evaluated live, not skipped!).
+    let target_f = dir.join("blocked-by-reappear.txt");
+    let guard_f = dir.join("reappeared-guard.txt");
+    std::fs::write(&target_f, "t\n").unwrap();
+    let reg_f = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &[
+            "object",
+            "register",
+            target_f.to_str().unwrap(),
+            "--type",
+            "file",
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-cr")],
+    );
+    assert_eq!(reg_f.code, Some(0), "{}", reg_f.stderr);
+    let f_id = reg_f.json()["object"]["id"].as_str().unwrap().to_owned();
+    let add_blk = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &[
+            "blocker",
+            "add",
+            &f_id,
+            "--condition",
+            "path-absent",
+            "--ref",
+            guard_f.to_str().unwrap(),
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-cr")],
+    );
+    assert_eq!(add_blk.code, Some(0), "{}", add_blk.stderr);
+    // Evaluate once while `guard_f` is absent -> marks blocker `satisfied`.
+    let eval = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &["blocker", "evaluate", "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-cr")],
+    );
+    assert_eq!(eval.code, Some(0), "{}", eval.stderr);
+    // Now `guard_f` reappears on disk! `brot status` MUST re-evaluate and block K403.
+    std::fs::write(&guard_f, "back!\n").unwrap();
+    let st_reappear = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &["status", "--explain", &f_id, "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-cr")],
+    );
+    assert_eq!(st_reappear.code, Some(0), "{}", st_reappear.stderr);
+    assert_eq!(st_reappear.json()["items"][0]["bucket"], "blocked");
+    assert_eq!(
+        st_reappear.json()["items"][0]["deciding_check"]["code"],
+        "K403"
+    );
+
+    // 3. Thread [18]: `brot sweep --fetch` passes `--no-tags` and never writes tags or
+    //    fast-forwards local branches even with a custom `refs/heads/*` fetch refspec!
+    let main_sha = fx.repo.git(&["rev-parse", "refs/heads/main"]);
+    git(&fx.bare, &["tag", "v99-remote-only", &main_sha]);
+    // Push a second commit to bare `refs/heads/main` from a temp clone while local `main` stays behind.
+    let other = dir.join("other-clone");
+    git(
+        &dir,
+        &[
+            "clone",
+            "-q",
+            fx.bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    git(&other, &["config", "user.email", "o@e"]);
+    git(&other, &["config", "user.name", "O"]);
+    std::fs::write(other.join("remote-ahead.txt"), "ahead\n").unwrap();
+    git(&other, &["add", "remote-ahead.txt"]);
+    git(&other, &["commit", "-q", "-m", "remote ahead"]);
+    git(&other, &["push", "-q", "origin", "main"]);
+    // Configure an aggressive local-branch-targeting refspec on origin and switch off `main`.
+    fx.repo.git(&["switch", "-q", "-c", "feat/stay"]);
+    let reg_stay = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &[
+            "object",
+            "register",
+            "feat/stay",
+            "--type",
+            "branch",
+            "--repo",
+            fx.repo_s(),
+            "--json",
+        ],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-cr")],
+    );
+    assert_eq!(reg_stay.code, Some(0), "{}", reg_stay.stderr);
+    fx.repo.git(&[
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        "+refs/heads/main:refs/heads/main",
+    ]);
+    let sw_fetch = run_brot(
+        &db,
+        &cfg,
+        &fx.repo.path,
+        &["sweep", "--fetch", "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-cr")],
+    );
+    assert_eq!(sw_fetch.code, Some(0), "{}", sw_fetch.stderr);
+    assert!(
+        !sw_fetch.json()["fetched_repos"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "expected fx.repo to be fetched: {}",
+        sw_fetch.stdout
+    );
+    assert!(
+        fx.repo.git(&["tag", "-l", "v99-remote-only"]).is_empty(),
+        "sweep --fetch must not write remote tags into refs/tags/*"
+    );
+    assert_eq!(
+        fx.repo.git(&["rev-parse", "refs/heads/main"]),
+        main_sha,
+        "sweep --fetch must NEVER move local refs/heads/main"
+    );
+    assert_ne!(
+        fx.repo.git(&["rev-parse", "refs/remotes/origin/main"]),
+        main_sha,
+        "sweep --fetch must refresh refs/remotes/origin/main"
     );
 }

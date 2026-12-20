@@ -60,7 +60,13 @@ if [ "${1:-}" = "api" ]; then
   fi
   case "${2:-}" in
     */rules/branches/*) printf '%s\n' "${STUB_GH_BRANCH_RULES:-[]}" ;;
-    */branches/*) printf '%s\n' "${STUB_GH_BRANCH_PROTECTION:-{\"protected\":false}}" ;;
+    */branches/*)
+      if [ -n "${STUB_GH_BRANCH_PROTECTION:-}" ]; then
+        printf '%s\n' "$STUB_GH_BRANCH_PROTECTION"
+      else
+        printf '%s\n' '{"protected":false}'
+      fi
+      ;;
   esac
 fi
 printf '%s' "${STUB_GH_STDERR:-}" >&2

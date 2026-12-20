@@ -29,10 +29,14 @@ read-only) and `brot sweep` (zero-override safe cleanup), dropping down to
   If hooks are silent, report unverified once per cause and load
   `brot skill view degraded-modes -o table`.
 - **Follow `[clean] policy`:** Policy governs consent only, never the safety
-  ceiling. Under `confirm-batch` (or `confirm-each` / `auto-low-risk` on
-  `soft-risk`), show the preview (`brot sweep --dry-run` or
-  `brot object clean <obj> --dry-run -o json`), get explicit approval, and pass
-  `--on-behalf-of user --yes`. Never pass `--on-behalf-of user` unapproved.
+  ceiling. Under `confirm-batch`, show `brot sweep --dry-run`, get explicit
+  approval, and run `brot sweep --on-behalf-of user --yes`. Under
+  `confirm-each` (where `brot sweep` stays report-only for non-TTY agents) or
+  `auto-low-risk` on `soft-risk`, preview and get approval per object
+  (`brot object clean <obj> --dry-run -o json`), then run separate
+  `brot object clean <obj> --on-behalf-of user --yes` calls (or have the user
+  run `brot sweep` interactively at a TTY). Never pass `--on-behalf-of user`
+  unapproved.
 - **Respect refusals and read-only checks:** Inspect check definitions with
   `brot check list` and `brot check view <id>`. Never bypass `hard-stop` or
   deny-list (`BROT505`). Never pass `--force-agent` unasked — only on explicit

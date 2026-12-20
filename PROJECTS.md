@@ -1890,6 +1890,7 @@ brot skill install --dry-run        # preview thin stub + clean direct hook inst
 - [x] [P36-T04] Implement `brot status` and `brot sweep` core engine (`crates/core/src/service/status_sweep.rs`) and CLI (`crates/cli/src/status_sweep.rs`)
 - [x] [P36-TS05] Wave 5 TDD & verification: `brot skill` guide tests (budget + clap snippet check), `CAPABILITIES` + snapshots, `CONFORMANCE.md`, `docs/design.md`, `docs/requirements.md` (§17 traceability), `README.md`, and full `make check` / `just all` / `just check-no-sqlite` / `just msrv` / targeted `just test-slow`
 - [x] [P36-T05] Update `crates/core/src/skill/`, `CAPABILITIES`, documentation, and `CONFORMANCE.md`
+- [ ] [P36-T06] Follow-up (deferred from PR #86 review): require command-specific creation evidence (e.g., PreToolUse ref-existence snapshot or per-subcommand exit evidence) before setting `creation_proving = 1` on `Rule::GitBranch` (`C103`) inside compound shell commands like `git branch <existing>; true` where a trailing command masks `git branch`'s non-zero exit
 - [x] Regression Test Status
       2026-12-19, macOS arm64 (branched from `origin/main` `73ac9bd`): `make check`, `just all` (`fmt-check`, `clippy --all-targets -- -D warnings`, `typecheck`, `nextest`, doctests, `cargo deny`, `no-tokio`), `just check-no-sqlite`, `just msrv` (Rust 1.96), `just test-slow-p05` (all 144 slow `p05` tests), and `hook_bench::slow::hook_latency_is_within_budget` all pass.
 

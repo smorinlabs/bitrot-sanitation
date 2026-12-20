@@ -6,7 +6,7 @@
 
 use std::io::{self, Write};
 
-use bitrot_sanitation_core::checks::{self, CheckCategory, CheckSpec};
+use bitrot_sanitation_core::checks::{self, CheckCategory, CheckSpec, RefusalMappingRule};
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 use serde::Serialize;
 use serde_json::json;
@@ -76,8 +76,12 @@ pub struct CheckDetailView {
     pub states: CheckStatesDoc,
     /// Existing `RefusalKey` / `ErrorCode` values mapped from `block`.
     pub block_maps_to: Vec<&'static str>,
-    /// Whether `block` is a hard stop (`--override` cannot bypass).
+    /// Per-mapping overridability rules (authoritative for mixed checks like K101/K102).
+    pub block_mapping_rules: Vec<RefusalMappingRule>,
+    /// Whether every `block` mapping is a hard stop (`--override` cannot bypass).
     pub never_overridable: bool,
+    /// Whether mapped refusals mix overridable and never-overridable keys.
+    pub mixed_overridability: bool,
 }
 
 /// Execute `brot check <list|view>` without touching config or database.
@@ -139,7 +143,9 @@ fn detail_of(spec: &'static CheckSpec) -> CheckDetailView {
             skip: spec.when_skip,
         },
         block_maps_to: spec.refusal_mappings(),
-        never_overridable: spec.never_overridable,
+        block_mapping_rules: spec.refusal_mapping_rules(),
+        never_overridable: spec.never_overridable && !spec.has_mixed_overridability(),
+        mixed_overridability: spec.has_mixed_overridability(),
     }
 }
 
@@ -200,12 +206,26 @@ pub(crate) fn detail_table(v: &CheckDetailView, out: &mut dyn Write) -> io::Resu
         "  configurable: no (fixed safety invariant; since {})",
         v.since
     )?;
-    let maps = if v.block_maps_to.is_empty() {
+    let maps = if v.block_mapping_rules.is_empty() {
         "none".to_owned()
+    } else if v.mixed_overridability {
+        v.block_mapping_rules
+            .iter()
+            .map(|r| {
+                if r.never_overridable {
+                    format!("{} (never overridable)", r.key)
+                } else {
+                    format!("{} (overridable)", r.key)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     } else {
         v.block_maps_to.join(", ")
     };
-    let hard = if v.never_overridable {
+    let hard = if v.mixed_overridability {
+        "mixed (per refusal key; never-overridable keys cannot be bypassed)"
+    } else if v.never_overridable {
         "hard-stop (never overridable)"
     } else {
         "overridable in explicit 'brot object clean --override'"
@@ -257,10 +277,25 @@ mod tests {
             "{view_by_code}"
         );
         assert!(
-            view_by_code.contains("BROT504:dirty-tree"),
+            view_by_code.contains("BROT504:dirty-tree (overridable)"),
+            "{view_by_code}"
+        );
+        assert!(
+            view_by_code.contains("BROT504:hidden-changes (never overridable)"),
             "{view_by_code}"
         );
         assert!(view_by_code.contains("unknown:"), "{view_by_code}");
+
+        let view_k101_json: serde_json::Value =
+            serde_json::from_str(&h.ok(&["brot", "check", "view", "k101", "--json"])).unwrap();
+        assert_eq!(view_k101_json["check"]["mixed_overridability"], true);
+        assert_eq!(
+            view_k101_json["check"]["block_mapping_rules"],
+            serde_json::json!([
+                {"key": "BROT504:dirty-tree", "never_overridable": false},
+                {"key": "BROT504:hidden-changes", "never_overridable": true},
+            ])
+        );
 
         let view_json: serde_json::Value =
             serde_json::from_str(&h.ok(&["brot", "check", "view", "github.no-open-pr", "--json"]))
