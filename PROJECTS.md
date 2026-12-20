@@ -1862,7 +1862,7 @@ brot skill install --dry-run        # preview thin stub + clean direct hook inst
 
 ---
 
-## [x] Project P36: Front-door `brot status`, `brot sweep`, and `brot check` registry (version not assigned)
+## [x] Project P36: Front-door `brot status`, `brot sweep`, and `brot check` registry (v0.12.0)
 **Goal/Requirement**: Ship `brot status` (strictly read-only), `brot sweep` (policy-governed safe sweep with worktree→branch live re-evaluation and Rung 4 hardened remote-branch cleanup), and `brot check list|view` (read-only safety check registry `K101`–`K405`), backed by explicit validation provenance (`validation_reason`), `creation_sha`, `repo_common_dir`, Pushed ≠ Done fixes across local branches and worktrees, `B1` recursive build-cache allow-list checks, and a single shared auto-eligibility evaluator across `status`, `sweep`, and `object clean` (Stage 3 + Step 10b).
 - **Plan:** `docs/plans/2026-12-19-p36-status-sweep.md`
 - **Schema:** Migration 15 (`src/migrations/015_status_sweep_provenance.sql`, strictly additive nullable columns on `objects` + `objects_repo_common_dir` index, stacked cleanly above P34's Migration 14).
