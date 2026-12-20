@@ -102,7 +102,7 @@ fn assert_no_network_git(calls: &[StubCall]) {
 
 fn repo_with_github_origin(label: &str, url: &str) -> (Repo, String) {
     const PLACEHOLDER: &str = "__BROT_P30_ORIGIN__";
-    let template = support::ensure_template_dir("p30-gh-origin-v1", |staging| {
+    let template = support::acquire_template_dir("p30-gh-origin-v1", |staging| {
         let repo_dir = staging.join("repo");
         std::fs::create_dir(&repo_dir).unwrap();
         support::repo::git(&repo_dir, &["init", "-q", "-b", "main"]);

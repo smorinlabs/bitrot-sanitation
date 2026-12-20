@@ -26,7 +26,7 @@ struct GitFixture {
 
 fn init_repo(label: &str) -> GitFixture {
     const PLACEHOLDER: &str = "__BROT_P28_ORIGIN__";
-    let template = support::ensure_template_dir("p28-backup-repo-v1", |staging| {
+    let template = support::acquire_template_dir("p28-backup-repo-v1", |staging| {
         git(
             staging,
             &["init", "-q", "--bare", "-b", "main", "origin.git"],

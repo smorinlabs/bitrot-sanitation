@@ -61,6 +61,12 @@ pub fn git_cmd(dir: &Path) -> Command {
         "protocol.file.allow=always",
         "-c",
         "advice.detachedHead=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
     ])
     .current_dir(dir);
     for v in [
@@ -131,7 +137,7 @@ impl Repo {
     /// its own copied bare `origin.git` to avoid 6 git spawns per test).
     pub fn new(label: &str) -> Self {
         const PLACEHOLDER: &str = "__BROT_TEMPLATE_ORIGIN_URL__";
-        let template = crate::support::ensure_template_dir("wts-repo-v1", |staging| {
+        let template = crate::support::acquire_template_dir("wts-repo-v1", |staging| {
             git(staging, &["init", "-q", "--bare", "origin.git"]);
             git(staging, &["clone", "-q", "origin.git", "main"]);
             let main = staging.join("main");

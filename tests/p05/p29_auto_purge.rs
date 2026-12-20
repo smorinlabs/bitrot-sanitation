@@ -53,7 +53,7 @@ fn ref_exists(repo: &Path, full_ref: &str) -> bool {
 
 fn init_repo(label: &str) -> (PathBuf, PathBuf) {
     const PLACEHOLDER: &str = "__BROT_P29_ORIGIN__";
-    let template = support::ensure_template_dir("p29-auto-purge-repo-v1", |staging| {
+    let template = support::acquire_template_dir("p29-auto-purge-repo-v1", |staging| {
         git(
             staging,
             &["init", "-q", "--bare", "-b", "main", "origin.git"],

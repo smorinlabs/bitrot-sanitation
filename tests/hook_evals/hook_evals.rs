@@ -1306,7 +1306,7 @@ impl EvalWorld {
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            let template = support::ensure_template_dir("hook-eval-repo-bare-v1", |staging| {
+            let template = support::acquire_template_dir("hook-eval-repo-bare-v1", |staging| {
                 let t_repo = staging.join("repo");
                 let t_bare = staging.join("origin.git");
                 fs::create_dir_all(&t_repo).expect("mkdir template repo");
@@ -1331,7 +1331,7 @@ impl EvalWorld {
             );
             Some(bare)
         } else {
-            let template = support::ensure_template_dir("hook-eval-repo-v1", |staging| {
+            let template = support::acquire_template_dir("hook-eval-repo-v1", |staging| {
                 let t_repo = staging.join("repo");
                 fs::create_dir_all(&t_repo).expect("mkdir template repo");
                 git_in(&t_repo, &["init", "-q", "-b", "main"]);
