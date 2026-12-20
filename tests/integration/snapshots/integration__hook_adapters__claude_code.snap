@@ -1,5 +1,6 @@
 ---
 source: tests/integration/hook_adapters.rs
+assertion_line: 286
 expression: snapshot(&c)
 ---
 {
@@ -30,6 +31,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-env.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_01JUaGk3LrNnQ3cjUWq2sBXf",
       "cwd": "/Users/USER/src/demo",
       "harness": "claude-code",
       "kind": {
@@ -51,6 +53,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-ls.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_01TqN5V8eCW3ojKi4bcS3mUF",
       "cwd": "/Users/USER/src/demo",
       "harness": "claude-code",
       "kind": {
@@ -72,6 +75,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-worktree.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_012ZTaDRRt8a3f2GAr9MTGdQ",
       "cwd": "/Users/USER/src/demo",
       "harness": "claude-code",
       "kind": {
@@ -103,6 +107,7 @@ expression: snapshot(&c)
   "PostToolUse.write-create.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_01UDpv31FK4pg7D5TsnCo1X4",
       "cwd": "/Users/USER/src/demo",
       "harness": "claude-code",
       "kind": {
@@ -125,6 +130,7 @@ expression: snapshot(&c)
   "PostToolUse.write-update.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "toolu_0128nEGqKMmAmMVqCBcchMfr",
       "cwd": "/Users/USER/src/demo",
       "harness": "claude-code",
       "kind": {
@@ -147,6 +153,7 @@ expression: snapshot(&c)
   "PostToolUseFailure.bash-false.json": {
     "event": "post-tool-use-failure",
     "parsed": {
+      "call_id": "toolu_01LB1GiUSf7oFTmNuUts7CwL",
       "cwd": "/Users/USER/src/demo",
       "harness": "claude-code",
       "kind": {

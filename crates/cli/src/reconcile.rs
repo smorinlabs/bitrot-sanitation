@@ -68,6 +68,7 @@ pub(crate) fn run(
                     reconciled_open: Vec::new(),
                     open_confirmed_alive: 0,
                     open_skipped: 0,
+                    superseded: 0,
                     within_sla: 0,
                     past_sla: 0,
                     sla_items: Vec::new(),
@@ -144,6 +145,9 @@ pub(crate) fn table(r: &ReconcileReport, out: &mut dyn Write) -> io::Result<()> 
     }
     if r.deadline_expired {
         header.push_str("  (deadline expired)");
+    }
+    if r.superseded > 0 {
+        header.push_str(&format!("  superseded={}", r.superseded));
     }
     row!(out, "{header}")?;
 

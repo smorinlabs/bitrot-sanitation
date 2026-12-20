@@ -22,7 +22,10 @@ use crate::ports::Ports;
 use crate::recognize::DeleteTarget;
 use crate::rules::GuardRuleAction;
 use crate::store::{StoreRead, StoreResult};
-use crate::types::{RawLocator, TypeRegistry, canonical_pr_url, display_locator};
+use crate::types::{
+    RawLocator, TypeRegistry, canonical_pr_url, display_locator, local_branch_locator_key,
+    pr_locator_key, remote_branch_locator_key,
+};
 
 /// Maximum objects listed individually in a guard message.
 const MAX_SHOWN_OBJECTS: usize = 5;
@@ -106,7 +109,7 @@ pub struct PreparedGuard {
     pub paths: Vec<PreparedPath>,
     /// Resolved `git worktree remove` and stale `git worktree prune` targets.
     pub worktrees: Vec<PreparedWorktree>,
-    /// Canonical `branch:<common_dir>[?remote=<r>]#<ref>` locator keys to look up.
+    /// Canonical `branch:<common_dir>#<ref>[@<remote>=<url>]` locator keys to look up.
     pub branches: Vec<PreparedKey>,
     /// Canonical `pr:<url>` locator keys to look up.
     pub prs: Vec<PreparedKey>,
@@ -317,7 +320,7 @@ pub fn prepare(
                 if let Some(common) = common_for(dir)
                     && let Some(common_str) = common.to_str()
                 {
-                    let key = format!("branch:{common_str}#{ref_name}");
+                    let key = local_branch_locator_key(common_str, ref_name);
                     push_prepared_key(&mut out.branches, key, action, rule_id);
                 }
             }
@@ -337,8 +340,7 @@ pub fn prepare(
                     && let Ok(remote_url) = ports.git.remote_url(&common, remote)
                     && let Some(common_str) = common.to_str()
                 {
-                    let url = crate::types::strip_credentials(&remote_url);
-                    let key = format!("branch:{common_str}#{ref_name}@{remote}={url}");
+                    let key = remote_branch_locator_key(common_str, ref_name, remote, &remote_url);
                     push_prepared_key(&mut out.branches, key, action, rule_id);
                 }
             }
@@ -353,14 +355,14 @@ pub fn prepare(
                     continue;
                 }
                 let resolved = if let Some(u) = url {
-                    Some(u.clone())
+                    canonical_pr_url(u).ok()
                 } else if let Some(n) = *number {
                     resolve_pr_number(n, repo.as_deref(), cwd.as_deref(), &mut common_for, ports)
                 } else {
                     None
                 };
                 if let Some(u) = resolved {
-                    let key = format!("pr:{u}");
+                    let key = pr_locator_key(&u);
                     push_prepared_key(&mut out.prs, key, action, rule_id);
                 }
             }
@@ -376,16 +378,21 @@ pub fn prepare(
                 let Some(dir) = cwd.as_deref() else {
                     continue;
                 };
-                let target_host = hostname.as_deref().unwrap_or("github.com");
+                let Some(target_host) = (match hostname.as_deref() {
+                    Some(h) => normalize_authority_host("https", h),
+                    None => Some("github.com".to_owned()),
+                }) else {
+                    continue;
+                };
                 if let Some(common) = common_for(dir)
                     && let Ok(remote_url) = ports.git.remote_url(&common, "origin")
                     && let Some((origin_host, owner, repo)) = parse_remote_repo_url(&remote_url)
-                    && origin_host.eq_ignore_ascii_case(target_host)
+                    && origin_host.eq_ignore_ascii_case(&target_host)
                     && format!("{owner}/{repo}").eq_ignore_ascii_case(owner_repo)
                     && let Some(common_str) = common.to_str()
                 {
-                    let url = crate::types::strip_credentials(&remote_url);
-                    let key = format!("branch:{common_str}#{ref_name}@origin={url}");
+                    let key =
+                        remote_branch_locator_key(common_str, ref_name, "origin", &remote_url);
                     push_prepared_key(&mut out.branches, key, action, rule_id);
                 }
             }
@@ -579,13 +586,13 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
     }
 
     for entry in &prepared.prs {
-        if let Some(obj) = r.object_by_locator("pr", &entry.key)?
-            && obj.status.is_outstanding()
-        {
-            for &rid in &entry.rule_ids {
-                record_hit(entry.action, rid, None);
+        for obj in matching_pr_objects(r, &entry.key)? {
+            if obj.status.is_outstanding() {
+                for &rid in &entry.rule_ids {
+                    record_hit(entry.action, rid, None);
+                }
+                objects.push(obj);
             }
-            objects.push(obj);
         }
     }
 
@@ -816,30 +823,175 @@ pub(super) fn resolve_pr_number(
     canonical_pr_url(&format!("https://{host}/{owner}/{repo}/pull/{number}")).ok()
 }
 
-fn parse_repo_flag(spec: &str) -> Option<(&str, &str, &str)> {
-    let parts: Vec<&str> = spec
-        .trim()
+/// True when `meta['rekey.v14']` records at least one skipped PR collision,
+/// meaning non-canonical duplicate `pr` rows may still exist in `objects`.
+/// Returns `false` immediately on clean databases with zero table scans.
+pub(super) fn has_skipped_v14_pr_collisions(r: &dyn StoreRead) -> StoreResult<bool> {
+    let Some(raw) = r.meta_get(crate::dbio::REKEY_V14_META_KEY)? else {
+        return Ok(false);
+    };
+    let count = serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("skipped_collisions")?.as_u64())
+        .unwrap_or(0);
+    Ok(count > 0)
+}
+
+/// Return all `pr` rows whose canonical v14 key equals `canonical_key`.
+///
+/// On clean databases (`skipped_collisions == 0`), performs a single O(1)
+/// `object_by_locator` lookup. When v14 skipped a protected PR collision,
+/// scans `pr` rows so `guard`, `close`, `clean`, and `register` still see every
+/// non-canonical alias safely (F04, MA03).
+pub(super) fn matching_pr_objects(
+    r: &dyn StoreRead,
+    canonical_key: &str,
+) -> StoreResult<Vec<ObjectRow>> {
+    if !has_skipped_v14_pr_collisions(r)? {
+        return Ok(r
+            .object_by_locator("pr", canonical_key)?
+            .into_iter()
+            .collect());
+    }
+    let mut matches: Vec<ObjectRow> = r
+        .objects(None)?
+        .into_iter()
+        .filter(|o| {
+            o.type_key == "pr"
+                && (o.locator_key == canonical_key
+                    || crate::dbio::pr_url_from_row_v14(&o.locator_key, &o.locator_json)
+                        .is_some_and(|u| pr_locator_key(&u) == canonical_key))
+        })
+        .collect();
+    matches.sort_by_key(|o| o.id);
+    Ok(matches)
+}
+
+fn collapse_forge_host(host: &str) -> &str {
+    match host {
+        "www.github.com" | "ssh.github.com" => "github.com",
+        other => other,
+    }
+}
+
+fn parse_repo_flag(spec: &str) -> Option<(String, String, String)> {
+    let trimmed = spec.trim();
+    if trimmed.contains("://") {
+        return parse_remote_repo_url(trimmed);
+    }
+    // Check `host:port/owner/repo[.git]` BEFORE SCP syntax (`[user@]host:owner/repo`)
+    // so `-R ghe.corp:8443/Acme/Demo` and `-R [::1]:8443/Acme/Demo` resolve to the
+    // HTTPS host:port rather than being misparsed as SCP (m1).
+    if let Some((first_seg, rest)) = trimmed.split_once('/')
+        && !first_seg.contains('@')
+        && first_seg.contains(':')
+    {
+        let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if let [owner, repo] = segs.as_slice()
+            && let Some(host) = normalize_authority_host("https", first_seg)
+        {
+            let repo = repo.strip_suffix(".git").unwrap_or(repo);
+            if !owner.is_empty() && !repo.is_empty() {
+                return Some((host, (*owner).to_owned(), repo.to_owned()));
+            }
+        }
+    }
+    if trimmed.contains(':') {
+        return parse_remote_repo_url(trimmed);
+    }
+    let parts: Vec<&str> = trimmed
         .trim_matches('/')
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
     match parts.as_slice() {
-        [owner, repo] => Some(("github.com", *owner, repo.trim_end_matches(".git"))),
-        [host, owner, repo] => Some((*host, *owner, repo.trim_end_matches(".git"))),
+        [owner, repo] => {
+            let repo = repo.strip_suffix(".git").unwrap_or(repo);
+            (!owner.is_empty() && !repo.is_empty()).then(|| {
+                (
+                    "github.com".to_owned(),
+                    (*owner).to_owned(),
+                    repo.to_owned(),
+                )
+            })
+        }
+        [host, owner, repo] => {
+            let repo = repo.strip_suffix(".git").unwrap_or(repo);
+            let host_lc = host.to_ascii_lowercase();
+            (!host_lc.is_empty() && !owner.is_empty() && !repo.is_empty()).then(|| {
+                (
+                    collapse_forge_host(&host_lc).to_owned(),
+                    (*owner).to_owned(),
+                    repo.to_owned(),
+                )
+            })
+        }
         _ => None,
     }
 }
 
+/// Extract web forge host (preserving non-default HTTP/HTTPS ports and
+/// validated RFC 5952 IPv6 brackets) from an authority component for `scheme`.
+///
+/// Transport ports on non-HTTP(S) schemes (`ssh`, `git`, `git+ssh`, ...) are
+/// ALWAYS stripped because an SSH port (for example `:2222` or `ssh.github.com:443`)
+/// is never a web HTTPS PR port (M1). Known GitHub host aliases (`www.github.com`,
+/// `ssh.github.com`) collapse to `github.com`.
+pub(super) fn normalize_authority_host(scheme: &str, authority: &str) -> Option<String> {
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if hostport.is_empty() || hostport.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = hostport.to_ascii_lowercase();
+    let (host_part, port): (String, Option<u16>) = if lower.starts_with('[') {
+        let close = lower.find(']')?;
+        let ip: std::net::Ipv6Addr = lower[1..close].parse().ok()?;
+        let after = &lower[close + 1..];
+        if after.is_empty() {
+            (format!("[{ip}]"), None)
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let p: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
+            (format!("[{ip}]"), Some(p))
+        }
+    } else if let Some((h, port_str)) = lower.rsplit_once(':') {
+        if h.is_empty()
+            || h.contains(':')
+            || port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let p: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
+        (h.to_owned(), Some(p))
+    } else {
+        (lower, None)
+    };
+    if host_part.is_empty() {
+        return None;
+    }
+    let collapsed = collapse_forge_host(&host_part);
+    let kept_port = match scheme {
+        "https" => port.filter(|&p| p != 443),
+        "http" => port.filter(|&p| p != 443 && p != 80),
+        _ => None,
+    };
+    Some(match kept_port {
+        Some(p) => format!("{collapsed}:{p}"),
+        None => collapsed.to_owned(),
+    })
+}
+
 pub(super) fn parse_remote_repo_url(url: &str) -> Option<(String, String, String)> {
     let s = url.trim();
-    if let Some((_, rest)) = s.split_once("://") {
+    if let Some((scheme, rest)) = s.split_once("://") {
+        let scheme_lc = scheme.to_ascii_lowercase();
         let rest = rest.split(['?', '#']).next().unwrap_or("");
         let (authority, path) = rest.split_once('/')?;
-        let host = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, h)| h)
-            .split(':')
-            .next()?;
+        let host = normalize_authority_host(&scheme_lc, authority)?;
         let segs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
         let [owner, repo] = segs.as_slice() else {
             return None;
@@ -848,15 +1000,30 @@ pub(super) fn parse_remote_repo_url(url: &str) -> Option<(String, String, String
         if host.is_empty() || owner.is_empty() || repo.is_empty() {
             return None;
         }
-        return Some((
-            host.to_ascii_lowercase(),
-            (*owner).to_owned(),
-            repo.to_owned(),
-        ));
+        return Some((host, (*owner).to_owned(), repo.to_owned()));
     }
-    // SCP-like syntax: `[user@]host:owner/repo[.git]`.
-    let (left, path) = s.split_once(':')?;
-    let host = left.rsplit_once('@').map_or(left, |(_, h)| h);
+    // SCP-like syntax: `[user@]host:owner/repo[.git]`, including bracketed IPv6
+    // literals such as `git@[::1]:owner/repo.git` (MI06).
+    let (user_part, after_at) = match s.rsplit_once('@') {
+        Some((u, rest)) => (Some(u), rest),
+        None => (None, s),
+    };
+    if user_part.is_some_and(|u| u.contains('/') || u.contains(':')) {
+        return None;
+    }
+    let (host_raw, path) = if after_at.starts_with('[') {
+        let close = after_at.find(']')?;
+        let host = &after_at[..=close];
+        let path = after_at[close + 1..].strip_prefix(':')?;
+        (host, path)
+    } else {
+        let (host, path) = after_at.split_once(':')?;
+        if host.contains('/') {
+            return None;
+        }
+        (host, path)
+    };
+    let host = normalize_authority_host("ssh", host_raw)?;
     let segs: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     let [owner, repo] = segs.as_slice() else {
         return None;
@@ -865,11 +1032,7 @@ pub(super) fn parse_remote_repo_url(url: &str) -> Option<(String, String, String
     if host.is_empty() || owner.is_empty() || repo.is_empty() {
         return None;
     }
-    Some((
-        host.to_ascii_lowercase(),
-        (*owner).to_owned(),
-        repo.to_owned(),
-    ))
+    Some((host, (*owner).to_owned(), repo.to_owned()))
 }
 
 fn unsafe_char(c: char) -> bool {
@@ -957,6 +1120,105 @@ mod tests {
             ))
         );
         assert_eq!(parse_remote_repo_url("/local/path/repo"), None);
+    }
+
+    #[test]
+    fn remote_repo_url_strips_ssh_ports_and_maps_ssh_github_and_repo_flag_ports() {
+        // SSH / git transport ports are never HTTPS web PR ports (M1).
+        assert_eq!(
+            parse_remote_repo_url("ssh://git@ghe.corp:2222/Org/Repo.git"),
+            Some(("ghe.corp".to_owned(), "Org".to_owned(), "Repo".to_owned()))
+        );
+        assert_eq!(
+            parse_remote_repo_url("git+ssh://git@ghe.corp:2222/Org/Repo.git"),
+            Some(("ghe.corp".to_owned(), "Org".to_owned(), "Repo".to_owned()))
+        );
+        assert_eq!(
+            parse_remote_repo_url("git://ghe.corp:9419/Org/Repo.git"),
+            Some(("ghe.corp".to_owned(), "Org".to_owned(), "Repo".to_owned()))
+        );
+        assert_eq!(
+            parse_remote_repo_url("ssh://git@ssh.github.com:443/Acme/Demo.git"),
+            Some((
+                "github.com".to_owned(),
+                "Acme".to_owned(),
+                "Demo".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_remote_repo_url("git@ssh.github.com:Acme/Demo.git"),
+            Some((
+                "github.com".to_owned(),
+                "Acme".to_owned(),
+                "Demo".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_remote_repo_url("ssh://git@[::1]:2222/Acme/Demo.git"),
+            Some(("[::1]".to_owned(), "Acme".to_owned(), "Demo".to_owned()))
+        );
+        // Non-default HTTP/HTTPS ports are preserved; :443 on http:// is stripped.
+        assert_eq!(
+            parse_remote_repo_url("https://ghe.corp:8443/Org/Repo.git"),
+            Some((
+                "ghe.corp:8443".to_owned(),
+                "Org".to_owned(),
+                "Repo".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_remote_repo_url("http://ghe.corp:443/Org/Repo.git"),
+            Some(("ghe.corp".to_owned(), "Org".to_owned(), "Repo".to_owned()))
+        );
+        assert_eq!(
+            parse_remote_repo_url("https://[::1]:8443/Org/Repo.git"),
+            Some(("[::1]:8443".to_owned(), "Org".to_owned(), "Repo".to_owned()))
+        );
+        // `parse_repo_flag` recognizes `host:port/owner/repo` before SCP routing (m1).
+        assert_eq!(
+            parse_repo_flag("ghe.corp:8443/Acme/Demo"),
+            Some((
+                "ghe.corp:8443".to_owned(),
+                "Acme".to_owned(),
+                "Demo".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_repo_flag("ghe.corp:443/Acme/Demo"),
+            Some(("ghe.corp".to_owned(), "Acme".to_owned(), "Demo".to_owned()))
+        );
+        assert_eq!(
+            parse_repo_flag("[::1]:8443/Acme/Demo"),
+            Some((
+                "[::1]:8443".to_owned(),
+                "Acme".to_owned(),
+                "Demo".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_repo_flag("git@ghe.corp:Acme/Demo.git"),
+            Some(("ghe.corp".to_owned(), "Acme".to_owned(), "Demo".to_owned()))
+        );
+        assert_eq!(
+            parse_repo_flag("www.github.com/Acme/Demo"),
+            Some((
+                "github.com".to_owned(),
+                "Acme".to_owned(),
+                "Demo".to_owned()
+            ))
+        );
+        // MI06: bracketed IPv6 validation and SCP IPv6 remote URLs.
+        assert_eq!(
+            parse_remote_repo_url("git@[::1]:Acme/Demo.git"),
+            Some(("[::1]".to_owned(), "Acme".to_owned(), "Demo".to_owned()))
+        );
+        assert_eq!(parse_remote_repo_url("https://[]/Acme/Demo.git"), None);
+        assert_eq!(parse_remote_repo_url("git@[]:Acme/Demo.git"), None);
+        assert_eq!(
+            normalize_authority_host("https", "ghe.corp:443").as_deref(),
+            Some("ghe.corp")
+        );
+        assert_eq!(normalize_authority_host("https", "[]"), None);
     }
 
     #[test]

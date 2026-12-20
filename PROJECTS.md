@@ -1822,6 +1822,37 @@ brot skill install --dry-run        # preview thin stub + clean direct hook inst
 
 ---
 
+## [x] Project P34: Canonical PR resolution, hook coalescing, and exact-once delivery deduplication (schema v14; v0.12.0)
+**Goal/Requirement**: Ensure repeated or differently spelled hook observations of the same real-world resource (pull requests, files, branches, worktrees) resolve to one canonical identity and are idempotent—never failing, never creating duplicate objects or noisy `register` rows, preserving original timestamps (`created_at`), incrementing a repeat counter (`seen_count` / `last_seen_at`), and preventing concurrent or retried hook deliveries from double-applying side effects.
+- **Plans:** `docs/plans/2026-12-19-hook-resolution-and-idempotency.md` (Wave 1), `docs/plans/2026-12-19-hook-resolution-wave2.md` (Wave 2 + final dual-review hardening).
+- **Schema v14 (`src/migrations/014_registration_idempotency.sql` + `rekey_v14_sqlite`, preserving DeepSeek Harness migration 13):**
+  - Adds `objects.revision`, `objects.lifetime` (all pre-v14 objects initialized to `1`), `registrations.seen_count`, `registrations.last_seen_at`, `registrations.lifetime` (`0` for pre-v14 rows), `hook_events.delivery_key`, and partial unique index `hook_events_delivery_key`; `ROWS_FIT_FROM` remains `1`.
+  - Shared frozen v14 PR canonicalizer and safe duplicate-PR merger (`crates/core/src/dbio.rs` + `src/dbio.rs`), preceded by strict full-schema import pre-validation (`validate_import_tables`) across both SQLite and `InMemoryStore`.
+- **Canonical resolution & three-way key agreement:**
+  - Single canonical PR URL parser (`https://`, lowercased host/owner/repo, RFC 5952 IPv6 validation, `:443` stripped unconditionally, `:80` stripped on `http://`, `www.github.com` → `github.com`, no trailing paths/query/fragment/leading zeros/`+` signs) shared across `register`, `guard`, `close`, and `blocker`.
+  - Transport-port stripping (`ssh`, `git`, `git+ssh`, SCP including `git@[::1]:o/r.git`, `ssh.github.com` → `github.com`), `gh api --hostname` normalization, and three-state shell `GH_REPO`/`GH_HOST` tracking (with unreachable-command isolation, assignment-only conservatism, and `unset` hygiene).
+- **Exact-once delivery deduplication & narrow hook coalescing (amending `FR-OBJ-10` / `FR-OBJ-11`):**
+  - Tool-call `call_id` extraction across all 8 harnesses (Claude Code, Codex, Muse, OpenCode, Antigravity, Borg One, Pi, DeepSeek Harness) with a versioned pre-normalization FNV-1a invocation fingerprint (zero raw payload persisted, `H1`) and transactional `delivery_key` check (`DuplicateDelivery`, suppressing `after_commit`, omitting `pending` background events).
+  - Narrow hook-only coalescing on `(session_id, source = Hook, origin, lifetime)` for live unquarantined objects without notes/blockers (`seen_count += 1`, monotonic `last_seen_at >= created_at`, `objects.revision += 1`, rendered as `(×N, last seen <ts>)`), plus terminal PR non-revival for `Source::Hook`.
+- **Protected collision safety & CAS concurrency guards:**
+  - Canonical-PR alias fallback when `meta['rekey.v14'].skipped_collisions > 0`: refuses ambiguous live `register` and direct `object clean` (`BROT508`), protects all aliases in `guard`, defers auto-close, unblocks cleanly once the duplicate alias is marked cleaned (including direct cleanup of a surviving non-canonical alias), and auto-clears in `doctor --fix` once zero non-canonical PR rows remain.
+  - Pre-probe `(object_id, revision)` CAS on locally verified hook closes (`branch`, git-verified `worktree`) and on all four `reconcile` write paths plus `BackoffOp` scheduling, reporting `ReconcileReport.superseded` and guarding background cadence stamps.
+
+**Out of Scope / Deferred**
+- Narrowing protected collision checks to live-only quarantine/backup rows, rewriting embedded IDs inside `action_log.detail` JSON, bounded `hook_events` retention GC, and indexed local-registration provenance lookup (documented in Wave 2 plan).
+
+### Tests & Tasks
+- [x] [P34-T01] Wave 1 plan, dual adversarial plan review (Claude + Codex), canonical PR/branch/worktree key unification, migration v14 schema + rekey/merge, exact-once `delivery_key`, narrow hook coalescing, CLI rendering `(×N, last seen <ts>)`, and doctor non-canonical PR reporting
+- [x] [P34-T02] Wave 2 dual-review hardening: `objects.lifetime` / `registrations.lifetime`, strict validation-evidence merge rules, blocker floor retirement + stale satisfied blocker reopening, three-state `GH_REPO`/`GH_HOST`, two-stage raw/canonical in-event dedup, reconcile `superseded` + cadence guard, 4,500-case PR matrix, `hook_evals` & `store/contract` regressions
+- [x] [P34-T03] Final dual-review (Claude + Codex) resolution & `origin/main` integration: preserve DeepSeek migration 13 and promote idempotency to migration 14 (`callId` on DeepSeek), tighten B02 validation predicate, MA01 unverified `CleanHook` coherence, MA02/MI01–MI04 full pre-validation & oldest-first `object_links` parity, MA03/MJ1/m4 direct-clean refusal & full recovery path, MA04/MJ2/m1/n6 standalone `GH_HOST` & unreachable-command shell fixes, MA05 legacy `lifetime = 1` boundary, MA06 hook-close revision CAS, MA07 pre-normalization invocation fingerprint, MI05 `BackoffOp` revision CAS & deferred-local classification, MI06 IPv6/MCP/hostname normalization, `proptest!`, full 3-way parity, and docs (`requirements.md`, `design.md`, `hook-contract.md`, `PROJECTS.md`)
+- [ ] [P34-T04] Follow-up (deferred from PR #82 review): per-candidate partial delivery receipts / deferred work tracking when one candidate in a multi-candidate hook event is temporarily skipped by an active claim (`BROT508`), allowing deferred retry after claim release without replaying already-committed candidates
+- [ ] [P34-T05] Follow-up (deferred from PR #82 review): deferred re-verification queue for verified local-branch hook closes refused by the pre-probe `(id, revision)` CAS guard when the tracked row mutates concurrently during gather-time probing
+
+### Automated Verification
+- `cargo fmt --all --check`, `just all`, `just check-no-sqlite`, and `just test-slow` pass across the full workspace
+
+---
+
 ## [?] Project P35: Just-in-time `brot skill view <topic>` pointers in hook and refusal output (version not assigned)
 **Goal/Requirement**: Append concise, targeted `brot skill view <topic>` pointers to `SessionStart`, `PostCompact`, `[guard]` pre-tool warn/block messages, and `brot object clean` refusal hints so agents (especially in hooks-only / standalone setups or right after compaction) jump straight to the exact Layer 2 guide module on demand.
 - **Origin:** Deferred from P33 (`v0.11.0`, `docs/plans/2026-12-18-p32-skill-command.md`) to keep existing hook/clean `insta` snapshots untouched during the initial `brot skill` cutover. *(P34 is reserved by PR #82.)*

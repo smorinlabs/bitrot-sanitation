@@ -207,6 +207,13 @@ impl Status {
     pub const fn is_outstanding(self) -> bool {
         !matches!(self, Status::Cleaned | Status::Gone)
     }
+
+    /// Whether entering this status from a non-terminal/non-quarantined status
+    /// ends the current resource lifetime for hook registration coalescing.
+    #[must_use]
+    pub const fn ends_lifetime(self) -> bool {
+        matches!(self, Status::Cleaned | Status::Gone | Status::Quarantined)
+    }
 }
 
 text_enum!(
@@ -432,6 +439,13 @@ pub struct ObjectRow {
     pub commands: ObjectCommands,
     /// Auto-close provenance and bypass eval metadata (schema v10).
     pub close: CloseMetadata,
+    /// Monotonic mutation counter bumped on every object mutation and every
+    /// coalesced hook registration (schema v14), used by `reconcile` CAS guards.
+    pub revision: i64,
+    /// Resource lifetime generation incremented whenever the object transitions
+    /// from a live status into `cleaned`, `gone`, or `quarantined` (schema v14),
+    /// used to scope hook registration coalescing to the current lifetime.
+    pub lifetime: i64,
 }
 
 /// An object's stored commands (design §3.2 `objects.delete_command`,
@@ -508,8 +522,16 @@ pub struct RegistrationRow {
     pub source: Source,
     /// Hook event and rule, or argv.
     pub origin: String,
-    /// Time.
+    /// Time of first registration (preserved on coalesced hook repeats).
     pub created_at: String,
+    /// Number of times this registration was observed (`1` initially; incremented
+    /// on coalesced hook repeats, schema v14).
+    pub seen_count: i64,
+    /// Timestamp of the most recent coalesced observation, if seen more than once
+    /// (schema v14).
+    pub last_seen_at: Option<String>,
+    /// Object `lifetime` generation when this registration was recorded (schema v14).
+    pub lifetime: i64,
 }
 
 /// A stored session (design §3.2 `sessions`, the P02 subset).
@@ -714,6 +736,10 @@ pub struct HookEventRow {
     pub plugin_version: Option<String>,
     /// When the hook process received the event.
     pub received_at: String,
+    /// Exact-once delivery deduplication key for committed `ToolUsed` events
+    /// (JSON 5-tuple `[harness, acting_session, event, call_id, tool_fingerprint]`),
+    /// `None` otherwise (schema v14).
+    pub delivery_key: Option<String>,
 }
 
 /// A `quarantine_items` row, the `<n>` of design §9 "Identifiers": it names

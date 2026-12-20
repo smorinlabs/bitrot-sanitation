@@ -36,6 +36,10 @@ pub fn git_cmd(dir: &Path) -> Command {
         "init.defaultBranch=main",
         "-c",
         "protocol.file.allow=always",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
     ])
     .arg("-C")
     .arg(dir)

@@ -236,22 +236,31 @@ fn parse_mcp_pr_close_target(v: &Value, cwd: Option<PathBuf>) -> Option<PreToolT
         .or_else(|| v.pointer("/tool_input/pullNumber"))
         .or_else(|| v.pointer("/tool_input/number"))
         .and_then(|n| {
-            n.as_u64()
-                .or_else(|| n.as_str().and_then(|s| s.parse::<u64>().ok()))
+            n.as_u64().filter(|&num| num > 0).or_else(|| {
+                n.as_str()
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&num| num > 0)
+            })
         });
-    let (url, repo) = match (
-        str_at(v, "/tool_input/url").and_then(|u| crate::types::canonical_pr_url(u).ok()),
-        owner,
-        repo_name,
-        number,
-    ) {
+    // If an explicit `url` field is supplied and cannot be canonicalized,
+    // preserve it as unresolved rather than falling back to bare `number` +
+    // `origin` (MI06).
+    let raw_url = v.pointer("/tool_input/url").filter(|u| !u.is_null());
+    let parsed_url = match raw_url {
+        Some(u) => {
+            let s = u.as_str()?;
+            Some(crate::types::canonical_pr_url_or_api(s).ok()?)
+        }
+        None => None,
+    };
+    let (url, repo) = match (parsed_url, owner, repo_name, number) {
         (Some(u), _, _, _) => (Some(u), None),
         (None, Some(o), Some(r), Some(n)) if !o.is_empty() && !r.is_empty() && n > 0 => {
             let slug = format!("{o}/{r}").to_ascii_lowercase();
-            (
-                Some(format!("https://github.com/{slug}/pull/{n}")),
-                Some(slug),
-            )
+            let built =
+                crate::types::canonical_pr_url(&format!("https://github.com/{slug}/pull/{n}")).ok();
+            (built, Some(slug))
         }
         (None, Some(o), Some(r), _) if !o.is_empty() && !r.is_empty() => {
             (None, Some(format!("{o}/{r}").to_ascii_lowercase()))
@@ -305,13 +314,16 @@ fn extract_mcp_pr_url(response: Option<&Value>, payload: &Value) -> Option<Strin
             "/html_url",
             "/url",
             "/pull_request/html_url",
+            "/pull_request/url",
             "/data/html_url",
+            "/data/url",
             "/result/html_url",
+            "/result/url",
         ] {
             if let Some(u) = str_at(val, ptr)
-                && crate::types::canonical_pr_url(u).is_ok()
+                && let Ok(canon) = crate::types::canonical_pr_url_or_api(u)
             {
-                return Some(u.to_owned());
+                return Some(canon);
             }
         }
         // Fallback: owner + repo (or repository_full_name) + number from response or input.
@@ -330,12 +342,10 @@ fn extract_mcp_pr_url(response: Option<&Value>, payload: &Value) -> Option<Strin
             && let (Some(o), Some(r)) = (owner, repo)
             && !o.is_empty()
             && !r.is_empty()
+            && let Ok(canon) =
+                crate::types::canonical_pr_url(&format!("https://github.com/{o}/{r}/pull/{n}"))
         {
-            return Some(format!(
-                "https://github.com/{}/{}/pull/{n}",
-                o.to_ascii_lowercase(),
-                r.to_ascii_lowercase()
-            ));
+            return Some(canon);
         }
     }
     // Plain-text fallback: scan for a canonical PR URL token in string response.
@@ -343,8 +353,8 @@ fn extract_mcp_pr_url(response: Option<&Value>, payload: &Value) -> Option<Strin
         for tok in
             text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | '}'))
         {
-            if crate::types::canonical_pr_url(tok).is_ok() {
-                return Some(tok.to_owned());
+            if let Ok(canon) = crate::types::canonical_pr_url(tok) {
+                return Some(canon);
             }
         }
     }
@@ -407,6 +417,41 @@ mod tests {
                                 if u == "https://github.com/acme/ops-tools/pull/91"
                         )
                 )
+        ));
+
+        // MI06: reject signed `"+42"` PR number strings.
+        let signed = serde_json::json!({
+            "session_id": "cx-1",
+            "cwd": "/tmp",
+            "tool_name": "mcp__codex_apps__github_update_pull_request",
+            "tool_input": {
+                "repository_full_name": "acme/ops-tools",
+                "pr_number": "+42",
+                "state": "closed"
+            },
+            "tool_response": "{}"
+        });
+        assert!(matches!(
+            parse("pre-tool", signed.to_string().as_bytes()).unwrap(),
+            Parsed::Ignored(_)
+        ));
+
+        // MI06: invalid explicit `url` stays unresolved instead of falling back
+        // to bare `number` + `origin`.
+        let bad_url_with_num = serde_json::json!({
+            "session_id": "cx-1",
+            "cwd": "/tmp",
+            "tool_name": "mcp__codex_apps__github_update_pull_request",
+            "tool_input": {
+                "url": "https://not-a-valid-pr-url.example/oops",
+                "pr_number": 91,
+                "state": "closed"
+            },
+            "tool_response": "{}"
+        });
+        assert!(matches!(
+            parse("pre-tool", bad_url_with_num.to_string().as_bytes()).unwrap(),
+            Parsed::Ignored(_)
         ));
     }
 }

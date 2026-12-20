@@ -158,6 +158,148 @@ impl HookReport {
     }
 }
 
+/// Feed canonical JSON bytes (sorted object keys, no insignificant whitespace)
+/// into an FNV-1a 64-bit accumulator so retries with reordered JSON keys or
+/// formatting differences hash identically while distinct inputs (e.g. two
+/// `Write` calls to the same path with different `content`) hash differently.
+fn fnv1a_json(hash: &mut u64, v: &serde_json::Value) {
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    match v {
+        serde_json::Value::Null => feed(hash, b"n"),
+        serde_json::Value::Bool(b) => feed(hash, if *b { b"t" } else { b"f" }),
+        serde_json::Value::Number(n) => {
+            feed(hash, b"#");
+            feed(hash, n.to_string().as_bytes());
+            feed(hash, b";");
+        }
+        serde_json::Value::String(s) => {
+            feed(hash, b"\"");
+            feed(hash, &(s.len() as u64).to_le_bytes());
+            feed(hash, s.as_bytes());
+            feed(hash, b"\"");
+        }
+        serde_json::Value::Array(items) => {
+            feed(hash, b"[");
+            for item in items {
+                fnv1a_json(hash, item);
+                feed(hash, b",");
+            }
+            feed(hash, b"]");
+        }
+        serde_json::Value::Object(map) => {
+            feed(hash, b"{");
+            let mut entries: Vec<(&str, &serde_json::Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            for (k, val) in entries {
+                feed(hash, &(k.len() as u64).to_le_bytes());
+                feed(hash, k.as_bytes());
+                feed(hash, b":");
+                fnv1a_json(hash, val);
+                feed(hash, b",");
+            }
+            feed(hash, b"}");
+        }
+    }
+}
+
+/// Stable versioned 64-bit FNV-1a invocation fingerprint combining the
+/// normalized `ToolUse` with canonicalized pre-normalization tool input and
+/// response subtrees from the raw JSON payload (zero raw paths, contents, or
+/// arguments persisted in `hook_events.delivery_key`, H1).
+///
+/// Guards against harnesses or model providers that reuse sequential tool-call
+/// IDs (`call_1`, `toolu_1`) across distinct invocations—even when lossy
+/// normalization maps both calls to the same `ToolUse` (for example two
+/// `Write` calls to the same path with different file contents, MA07)—while
+/// remaining invariant to outer retry metadata, JSON whitespace/key order, and
+/// `MUSE_SESSION_ID` env toggles (M5, F11).
+fn tool_fingerprint(tool: &super::event::ToolUse, raw_payload: &[u8]) -> Option<String> {
+    const INVOCATION_KEYS: &[&str] = &[
+        "args",
+        "arguments",
+        "content",
+        "error",
+        "exitCode",
+        "input",
+        "isError",
+        "is_error",
+        "output",
+        "response",
+        "result",
+        "structuredContent",
+        "tool",
+        "toolCall",
+        "toolInput",
+        "toolName",
+        "toolResponse",
+        "tool_info",
+        "tool_input",
+        "tool_name",
+        "tool_response",
+    ];
+    let bytes = serde_json::to_vec(tool).ok()?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |h: &mut u64, data: &[u8]| {
+        for &b in data {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    feed(&mut hash, b"brot-delivery-fp-v2\0");
+    feed(&mut hash, &bytes);
+    feed(&mut hash, b"\0");
+    if let Ok(serde_json::Value::Object(root)) =
+        serde_json::from_slice::<serde_json::Value>(raw_payload)
+    {
+        for &key in INVOCATION_KEYS {
+            if let Some(val) = root.get(key) {
+                feed(&mut hash, key.as_bytes());
+                feed(&mut hash, b"=");
+                fnv1a_json(&mut hash, val);
+                feed(&mut hash, b"\0");
+            }
+        }
+    }
+    Some(format!("{hash:016x}"))
+}
+
+/// Construct an injective exact-once delivery key for committed `ToolUsed`
+/// events that carry a tool-call identifier (schema v14).
+///
+/// - Keyed on `[harness, acting_session, bounded_event, call_id, tool_fingerprint]`
+///   where `acting_session = subagent.unwrap_or(session)`. Using the acting
+///   session keeps Muse deliveries stable even when `MUSE_SESSION_ID` toggles
+///   between retries while isolating sibling subagents (F11).
+/// - Omitted for pre-tool events (guards must always evaluate live state) and
+///   for `ToolUse::Shell { pending: true, .. }` (Muse `background_running` /
+///   DeepSeek `background`/`promoted`) so a later completion delivery with the
+///   same `call_id` is not suppressed.
+fn delivery_key(event: &HookEvent, bounded_event: &str, raw_payload: &[u8]) -> Option<String> {
+    let super::event::EventKind::ToolUsed { ref tool } = event.kind else {
+        return None;
+    };
+    if matches!(tool, super::event::ToolUse::Shell { pending: true, .. }) {
+        return None;
+    }
+    let call_id = event.call_id.as_deref()?;
+    let acting_session = event.subagent.as_deref().unwrap_or(&event.session);
+    let fingerprint = tool_fingerprint(tool, raw_payload)?;
+    serde_json::to_string(&[
+        event.harness.as_str(),
+        acting_session,
+        bounded_event,
+        call_id,
+        fingerprint.as_str(),
+    ])
+    .ok()
+}
+
 /// Parse, dispatch, and record one event. Never fails: every failure is in
 /// the report. `store` is `None` when the facade found no usable database
 /// (missing, behind, locked at open); the event is then parsed and
@@ -167,14 +309,16 @@ pub fn handle<D: HookDispatcher>(
     dispatcher: &D,
     req: &HookRequest<'_>,
 ) -> HookReport {
-    let row = |outcome, session| HookEventRow {
+    let bounded_event = bounded(req.event, MAX_NAME);
+    let row = |outcome, session, key| HookEventRow {
         id: None,
         session_id: session,
         harness: req.harness,
-        event: bounded(req.event, MAX_NAME),
+        event: bounded_event.clone(),
         outcome,
         plugin_version: req.plugin_version.clone(),
         received_at: req.received_at.clone(),
+        delivery_key: key,
     };
     let mut report = HookReport {
         outcome: HookOutcome::Ok,
@@ -201,24 +345,63 @@ pub fn handle<D: HookDispatcher>(
         return report;
     };
     let Some(event) = event else {
-        match crate::store::write(store, |tx| tx.insert_hook_event(&row(report.outcome, None))) {
+        match crate::store::write(store, |tx| {
+            tx.insert_hook_event(&row(report.outcome, None, None))
+        }) {
             Ok(_) => report.recorded = true,
             Err(e) => report.problem = Some(not_recorded(report.problem.take(), e.code)),
         }
         return report;
     };
 
+    // Fast read-only duplicate delivery pre-check: skips `gather` (git/FS I/O)
+    // completely when this exact tool-call delivery was already committed.
+    let key = delivery_key(&event, &bounded_event, req.payload);
+    let actor_session_key = event.subagent.as_deref().unwrap_or(&event.session);
+    if let Some(ref k) = key
+        && crate::store::read(store, |r| r.has_delivery_key(k)).unwrap_or(false)
+    {
+        report.outcome = HookOutcome::Ignored;
+        report.ignored = Some(IgnoreReason::DuplicateDelivery);
+        match crate::store::write(store, |tx| {
+            let sid = tx
+                .session_by_harness(event.harness, actor_session_key)?
+                .map(|s| s.id);
+            tx.insert_hook_event(&row(HookOutcome::Ignored, sid, None))
+        }) {
+            Ok(_) => report.recorded = true,
+            Err(e) => report.problem = Some(not_recorded(None, e.code)),
+        }
+        return report;
+    }
+
     let facts = dispatcher.gather(&event);
     let mut applied_ran = false;
     let result = crate::store::write(store, |tx| {
         applied_ran = true;
+        // Atomic re-check inside `BEGIN IMMEDIATE` so concurrent duplicate
+        // deliveries never both apply side effects.
+        if let Some(ref k) = key
+            && tx.has_delivery_key(k)?
+        {
+            let sid = tx
+                .session_by_harness(event.harness, actor_session_key)?
+                .map(|s| s.id);
+            tx.insert_hook_event(&row(HookOutcome::Ignored, sid, None))?;
+            return Ok(Applied {
+                session: sid,
+                ignored: Some(IgnoreReason::DuplicateDelivery),
+                ..Applied::default()
+            });
+        }
         let applied = dispatcher.apply(tx, &event, &facts, &req.received_at)?;
         let outcome = if applied.ignored.is_some() {
             HookOutcome::Ignored
         } else {
             HookOutcome::Ok
         };
-        tx.insert_hook_event(&row(outcome, applied.session))?;
+        let persisted_key = (outcome == HookOutcome::Ok).then(|| key.clone()).flatten();
+        tx.insert_hook_event(&row(outcome, applied.session, persisted_key))?;
         Ok(applied)
     });
     match result {
@@ -228,7 +411,9 @@ pub fn handle<D: HookDispatcher>(
                 report.outcome = HookOutcome::Ignored;
                 report.ignored = Some(reason);
             }
-            dispatcher.after_commit(&event, &applied);
+            if applied.ignored != Some(IgnoreReason::DuplicateDelivery) {
+                dispatcher.after_commit(&event, &applied);
+            }
             report.problem = applied.skipped;
             report.output = applied.output;
         }
@@ -241,7 +426,7 @@ pub fn handle<D: HookDispatcher>(
                 e.code
             ));
             if crate::store::write(store, |tx| {
-                tx.insert_hook_event(&row(HookOutcome::Error, None))
+                tx.insert_hook_event(&row(HookOutcome::Error, None, None))
             })
             .is_ok()
             {
@@ -434,5 +619,88 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].outcome, HookOutcome::Ignored);
         assert_eq!(rows[0].session_id, None);
+    }
+
+    #[test]
+    fn antigravity_tool_call_arguments_and_name_distinguish_delivery_keys() {
+        let env = HookEnv::default();
+        let p_write_to_v1 = br#"{"conversationId":"c-agy","cwd":"/w","toolCall":{"id":"call_1","name":"write_to_file","args":{"TargetFile":"/w/out.txt","CodeContent":"v1"}}}"#;
+        let p_write_to_v2 = br#"{"conversationId":"c-agy","cwd":"/w","toolCall":{"id":"call_1","name":"write_to_file","args":{"TargetFile":"/w/out.txt","CodeContent":"v2"}}}"#;
+        let p_write_file_v1 = br#"{"conversationId":"c-agy","cwd":"/w","toolCall":{"id":"call_1","name":"write_file","args":{"Path":"/w/out.txt","Content":"v1"}}}"#;
+        let p_write_to_v1_reordered = br#"{"cwd":"/w","toolCall":{"args":{"CodeContent":"v1","TargetFile":"/w/out.txt"},"name":"write_to_file","id":"call_1"},"conversationId":"c-agy"}"#;
+
+        let key_of = |raw: &[u8]| {
+            let Parsed::Event(ev) =
+                super::super::parse(Harness::Antigravity, "post-tool-use", raw, &env).unwrap()
+            else {
+                panic!("expected antigravity event");
+            };
+            delivery_key(&ev, "post-tool-use", raw).expect("expected delivery key")
+        };
+
+        let k1 = key_of(p_write_to_v1);
+        let k2 = key_of(p_write_to_v2);
+        let k3 = key_of(p_write_file_v1);
+        let k1_retry = key_of(p_write_to_v1_reordered);
+
+        assert_eq!(k1, k1_retry, "identical retry must deduplicate");
+        assert_ne!(k1, k2, "different file contents must not collide");
+        assert_ne!(k1, k3, "different Antigravity tools must not collide");
+    }
+
+    #[test]
+    fn muse_opencode_pi_and_borg1_accept_call_id_fallback_with_native_precedence() {
+        let env = HookEnv::default();
+        let cases: &[(Harness, &str, &[u8], &[u8])] = &[
+            (
+                Harness::Muse,
+                "post-tool-use",
+                br#"{"session_id":"s1","call_id":"fb_1","tool_name":"bash","tool_input":{"command":"echo ok"},"tool_response":{"stdout":"ok"}}"#,
+                br#"{"session_id":"s1","tool_use_id":"nat_1","call_id":"fb_1","tool_name":"bash","tool_input":{"command":"echo ok"},"tool_response":{"stdout":"ok"}}"#,
+            ),
+            (
+                Harness::OpenCode,
+                "tool-after",
+                br#"{"sessionID":"s1","call_id":"fb_1","tool":"shell","input":{"command":"echo ok"},"result":{"output":{"stdout":"ok","exitCode":0}}}"#,
+                br#"{"sessionID":"s1","callID":"nat_1","call_id":"fb_1","tool":"shell","input":{"command":"echo ok"},"result":{"output":{"stdout":"ok","exitCode":0}}}"#,
+            ),
+            (
+                Harness::Pi,
+                "post-tool-use",
+                br#"{"sessionId":"s1","call_id":"fb_1","toolName":"bash","input":{"command":"echo ok"},"content":"ok","isError":false}"#,
+                br#"{"sessionId":"s1","toolCallId":"nat_1","call_id":"fb_1","toolName":"bash","input":{"command":"echo ok"},"content":"ok","isError":false}"#,
+            ),
+            (
+                Harness::Borg1,
+                "post-tool-use",
+                br#"{"session_id":"s1","call_id":"fb_1","tool_name":"Bash","tool_input":{"command":"echo ok"},"tool_response":{"stdout":"ok"}}"#,
+                br#"{"session_id":"s1","tool_use_id":"nat_1","call_id":"fb_1","tool_name":"Bash","tool_input":{"command":"echo ok"},"tool_response":{"stdout":"ok"}}"#,
+            ),
+        ];
+
+        for &(harness, event_name, fallback_raw, native_raw) in cases {
+            let Parsed::Event(fb_ev) =
+                super::super::parse(harness, event_name, fallback_raw, &env).unwrap()
+            else {
+                panic!("expected fallback event for {harness:?}");
+            };
+            assert_eq!(
+                fb_ev.call_id.as_deref(),
+                Some("fb_1"),
+                "{harness:?} must accept call_id fallback"
+            );
+            assert!(delivery_key(&fb_ev, event_name, fallback_raw).is_some());
+
+            let Parsed::Event(nat_ev) =
+                super::super::parse(harness, event_name, native_raw, &env).unwrap()
+            else {
+                panic!("expected native event for {harness:?}");
+            };
+            assert_eq!(
+                nat_ev.call_id.as_deref(),
+                Some("nat_1"),
+                "{harness:?} native field must take precedence over call_id"
+            );
+        }
     }
 }

@@ -304,6 +304,14 @@ pub struct SlaItem {
     pub past_sla: bool,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if signature"
+)]
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Complete report returned by [`Services::reconcile`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReconcileReport {
@@ -333,6 +341,10 @@ pub struct ReconcileReport {
     pub open_confirmed_alive: usize,
     /// Pass 2: open objects skipped (network disabled, cap, unreachable, cloud/custom).
     pub open_skipped: usize,
+    /// Decisions skipped at commit time because a concurrent mutation bumped
+    /// the object's state or `revision` while probes ran. Absent from JSON when 0.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub superseded: usize,
     /// Pass 3: count of outstanding objects within SLA (or with SLA disabled).
     pub within_sla: usize,
     /// Pass 3: count of outstanding objects past their effective SLA.
@@ -437,10 +449,23 @@ fn load_backoff(r: &dyn StoreRead) -> BTreeMap<i64, String> {
 
 #[derive(Debug, Clone)]
 enum BackoffOp {
-    /// Failed network probe recorded at `ts` (never overwrites a newer failure).
-    Fail(String),
-    /// Completed probe at `ts` (clears only an older failure `<= ts`).
-    Clear(String),
+    /// Failed network probe recorded at `ts` for an object observed at `observed_revision`.
+    Fail { ts: String, observed_revision: i64 },
+    /// Completed probe at `ts` for an object observed at `observed_revision`.
+    Clear { ts: String, observed_revision: i64 },
+}
+
+impl BackoffOp {
+    const fn observed_revision(&self) -> i64 {
+        match self {
+            Self::Fail {
+                observed_revision, ..
+            }
+            | Self::Clear {
+                observed_revision, ..
+            } => *observed_revision,
+        }
+    }
 }
 
 fn merge_and_save_backoff(
@@ -451,7 +476,7 @@ fn merge_and_save_backoff(
     let mut current = load_backoff(tx);
     for (&id, op) in ops {
         match op {
-            BackoffOp::Fail(ts) => {
+            BackoffOp::Fail { ts, .. } => {
                 if current
                     .get(&id)
                     .is_none_or(|cur| cur.as_str() < ts.as_str())
@@ -459,7 +484,7 @@ fn merge_and_save_backoff(
                     current.insert(id, ts.clone());
                 }
             }
-            BackoffOp::Clear(ts) => {
+            BackoffOp::Clear { ts, .. } => {
                 if current
                     .get(&id)
                     .is_some_and(|cur| cur.as_str() <= ts.as_str())
@@ -621,9 +646,11 @@ enum OpenDecision {
     },
     Alive {
         id: ObjectId,
+        needs_net: bool,
         observed_status: Status,
         observed_updated_at: String,
         observed_checked_at: String,
+        observed_revision: i64,
     },
     Skipped,
 }
@@ -851,7 +878,13 @@ impl Services<'_> {
                 if req.forge.expired() {
                     if needs_net && matches!(probe, ProbeOutcome::Unknown) {
                         let fail_ts = format_ts(self.clock.now());
-                        backoff_ops.insert(row.id.0, BackoffOp::Fail(fail_ts));
+                        backoff_ops.insert(
+                            row.id.0,
+                            BackoffOp::Fail {
+                                ts: fail_ts,
+                                observed_revision: row.revision,
+                            },
+                        );
                     }
                     deadline_expired = true;
                     verify_skipped += 1;
@@ -862,8 +895,13 @@ impl Services<'_> {
                 match probe {
                     ProbeOutcome::Absent(reason) => {
                         if backoff.contains_key(&row.id.0) || needs_net {
-                            backoff_ops
-                                .insert(row.id.0, BackoffOp::Clear(format_ts(self.clock.now())));
+                            backoff_ops.insert(
+                                row.id.0,
+                                BackoffOp::Clear {
+                                    ts: format_ts(self.clock.now()),
+                                    observed_revision: row.revision,
+                                },
+                            );
                         }
                         verify_decisions.push(VerifyDecision::Confirm {
                             row: Box::new(row.clone()),
@@ -873,8 +911,13 @@ impl Services<'_> {
                     }
                     ProbeOutcome::Alive => {
                         if backoff.contains_key(&row.id.0) || needs_net {
-                            backoff_ops
-                                .insert(row.id.0, BackoffOp::Clear(format_ts(self.clock.now())));
+                            backoff_ops.insert(
+                                row.id.0,
+                                BackoffOp::Clear {
+                                    ts: format_ts(self.clock.now()),
+                                    observed_revision: row.revision,
+                                },
+                            );
                         }
                         let reason = if row.type_key == "pr" {
                             "PR is still open on forge".to_owned()
@@ -892,8 +935,13 @@ impl Services<'_> {
                     }
                     ProbeOutcome::Unknown => {
                         if needs_net {
-                            backoff_ops
-                                .insert(row.id.0, BackoffOp::Fail(format_ts(self.clock.now())));
+                            backoff_ops.insert(
+                                row.id.0,
+                                BackoffOp::Fail {
+                                    ts: format_ts(self.clock.now()),
+                                    observed_revision: row.revision,
+                                },
+                            );
                         }
                         verify_skipped += 1;
                         verify_decisions.push(VerifyDecision::Skipped);
@@ -995,7 +1043,13 @@ impl Services<'_> {
                 }
                 if req.forge.expired() {
                     if needs_net && matches!(probe, ProbeOutcome::Unknown) {
-                        backoff_ops.insert(row.id.0, BackoffOp::Fail(format_ts(self.clock.now())));
+                        backoff_ops.insert(
+                            row.id.0,
+                            BackoffOp::Fail {
+                                ts: format_ts(self.clock.now()),
+                                observed_revision: row.revision,
+                            },
+                        );
                     }
                     deadline_expired = true;
                     open_skipped += 1;
@@ -1004,8 +1058,13 @@ impl Services<'_> {
                 match probe {
                     ProbeOutcome::Absent(reason) => {
                         if backoff.contains_key(&row.id.0) || needs_net {
-                            backoff_ops
-                                .insert(row.id.0, BackoffOp::Clear(format_ts(self.clock.now())));
+                            backoff_ops.insert(
+                                row.id.0,
+                                BackoffOp::Clear {
+                                    ts: format_ts(self.clock.now()),
+                                    observed_revision: row.revision,
+                                },
+                            );
                         }
                         let new_status = if row.type_key == "pr" {
                             Status::Cleaned
@@ -1021,20 +1080,32 @@ impl Services<'_> {
                     }
                     ProbeOutcome::Alive => {
                         if backoff.contains_key(&row.id.0) || needs_net {
-                            backoff_ops
-                                .insert(row.id.0, BackoffOp::Clear(format_ts(self.clock.now())));
+                            backoff_ops.insert(
+                                row.id.0,
+                                BackoffOp::Clear {
+                                    ts: format_ts(self.clock.now()),
+                                    observed_revision: row.revision,
+                                },
+                            );
                         }
                         open_decisions.push(OpenDecision::Alive {
                             id: row.id,
+                            needs_net,
                             observed_status: row.status,
                             observed_updated_at: row.updated_at.clone(),
                             observed_checked_at: row.status_checked_at.clone(),
+                            observed_revision: row.revision,
                         });
                     }
                     ProbeOutcome::Unknown => {
                         if needs_net {
-                            backoff_ops
-                                .insert(row.id.0, BackoffOp::Fail(format_ts(self.clock.now())));
+                            backoff_ops.insert(
+                                row.id.0,
+                                BackoffOp::Fail {
+                                    ts: format_ts(self.clock.now()),
+                                    observed_revision: row.revision,
+                                },
+                            );
                         }
                         open_skipped += 1;
                         open_decisions.push(OpenDecision::Skipped);
@@ -1050,6 +1121,11 @@ impl Services<'_> {
         let mut reopened_closes: Vec<ReopenedClose> = Vec::new();
         let mut reconciled_open: Vec<ReconciledOpen> = Vec::new();
         let mut open_confirmed_alive = 0usize;
+        let mut superseded = 0usize;
+        let mut local_applied = 0usize;
+        let mut local_superseded = 0usize;
+        let mut network_applied = 0usize;
+        let mut network_superseded = 0usize;
         let mut alive_ids: BTreeSet<ObjectId> = BTreeSet::new();
         // Deferred local vanished-item reconciliations executed one-by-one under
         // `LockName::Object(id)` when advisory locks are available (mirroring `doctor --fix`).
@@ -1133,6 +1209,24 @@ impl Services<'_> {
         } else {
             store::write(self.store, |tx| {
                 let actor = super::doctor::observed_actor(tx, caller)?;
+                // Filter backoff updates against live revisions BEFORE applying
+                // Pass 1 / Pass 2 writes so a superseded failed probe never
+                // delays a concurrently mutated or re-registered object (MI05).
+                let mut valid_backoff_ops: BTreeMap<i64, BackoffOp> = BTreeMap::new();
+                for (&id, op) in &backoff_ops {
+                    if tx
+                        .object(ObjectId(id))?
+                        .is_some_and(|cur| cur.revision == op.observed_revision())
+                    {
+                        valid_backoff_ops.insert(id, op.clone());
+                    } else if matches!(op, BackoffOp::Fail { .. }) {
+                        // A failed network probe whose object mutated/coalesced concurrently
+                        // left `OpenDecision::Skipped`, so count its rejection here to
+                        // withhold `META_LAST_NETWORK_AT` when no network probe applied.
+                        superseded += 1;
+                        network_superseded += 1;
+                    }
+                }
 
                 for dec in &verify_decisions {
                     match dec {
@@ -1142,15 +1236,18 @@ impl Services<'_> {
                             reason,
                         } => {
                             let Some(cur) = tx.object(row.id)? else {
+                                superseded += 1;
                                 continue;
                             };
                             // CAS guard: never apply verification to a superseded close.
                             if cur.status != Status::Cleaned
                                 || cur.close != row.close
                                 || cur.updated_at != row.updated_at
+                                || cur.revision != row.revision
                                 || latest_clean_hook(tx, &cur)?.action_id
                                     != *observed_clean_action_id
                             {
+                                superseded += 1;
                                 continue;
                             }
                             let mut next_close = cur.close.clone();
@@ -1193,16 +1290,42 @@ impl Services<'_> {
                             reason,
                         } => {
                             let Some(cur) = tx.object(row.id)? else {
+                                superseded += 1;
                                 continue;
                             };
                             // CAS guard: never reopen a superseded close.
                             if cur.status != Status::Cleaned
                                 || cur.close != row.close
                                 || cur.updated_at != row.updated_at
+                                || cur.revision != row.revision
                                 || latest_clean_hook(tx, &cur)?.action_id
                                     != *observed_clean_action_id
                             {
+                                superseded += 1;
                                 continue;
+                            }
+                            // Never reopen a `Cleaned` legacy PR alias while a canonical
+                            // sibling currently holds an active `Cleaning` claim.
+                            if cur.type_key == "pr"
+                                && super::guard::has_skipped_v14_pr_collisions(tx)?
+                            {
+                                let canon_key = crate::dbio::pr_url_from_row_v14(
+                                    &cur.locator_key,
+                                    &cur.locator_json,
+                                )
+                                .map_or_else(
+                                    || cur.locator_key.clone(),
+                                    |u| crate::types::pr_locator_key(&u),
+                                );
+                                if super::guard::matching_pr_objects(tx, &canon_key)?
+                                    .into_iter()
+                                    .any(|other| {
+                                        other.id != cur.id && other.status == Status::Cleaning
+                                    })
+                                {
+                                    superseded += 1;
+                                    continue;
+                                }
                             }
                             let open_blockers = tx
                                 .blockers(Some(cur.id))?
@@ -1281,19 +1404,34 @@ impl Services<'_> {
                                 &now,
                             )? {
                                 reconciled_open.push(rec);
+                                if *needs_net {
+                                    network_applied += 1;
+                                } else {
+                                    local_applied += 1;
+                                }
+                            } else {
+                                superseded += 1;
+                                if *needs_net {
+                                    network_superseded += 1;
+                                } else {
+                                    local_superseded += 1;
+                                }
                             }
                         }
                         OpenDecision::Alive {
                             id,
+                            needs_net,
                             observed_status,
                             observed_updated_at,
                             observed_checked_at,
+                            observed_revision,
                         } => {
-                            // CAS guard: never overwrite newer status/timestamps.
+                            // CAS guard: never overwrite newer status/timestamps/revision.
                             if let Some(cur) = tx.object(*id)?
                                 && cur.status == *observed_status
                                 && cur.updated_at == *observed_updated_at
                                 && cur.status_checked_at == *observed_checked_at
+                                && cur.revision == *observed_revision
                                 && is_reconcilable_open(cur.status)
                             {
                                 tx.set_status(
@@ -1308,32 +1446,50 @@ impl Services<'_> {
                                 )?;
                                 open_confirmed_alive += 1;
                                 alive_ids.insert(cur.id);
+                                if *needs_net {
+                                    network_applied += 1;
+                                } else {
+                                    local_applied += 1;
+                                }
+                            } else {
+                                superseded += 1;
+                                if *needs_net {
+                                    network_superseded += 1;
+                                } else {
+                                    local_superseded += 1;
+                                }
                             }
                         }
                         OpenDecision::Skipped => {}
                     }
                 }
 
-                if !backoff_ops.is_empty() {
-                    merge_and_save_backoff(tx, &backoff_ops, self.clock.now())?;
+                if !valid_backoff_ops.is_empty() {
+                    merge_and_save_backoff(tx, &valid_backoff_ops, self.clock.now())?;
                 }
 
                 // Update background cadence throttle stamps when the pass finished cleanly.
                 // Defer `META_LAST_LOCAL_AT` until after any locked local corrections finish
                 // so a busy lock, expiry, or write error leaves the local scan eligible for retry.
+                // Never advance a cadence stamp when every eligible decision in that pass
+                // was superseded by concurrent mutations.
                 let stamp_window_eligible = !deadline_expired
                     && !req.verify_only
                     && req.older_than.is_none()
                     && req.scope == Scope::All;
                 if stamp_window_eligible {
+                    let local_all_superseded = local_superseded > 0 && local_applied == 0;
+                    let network_all_superseded = network_superseded > 0 && network_applied == 0;
                     if local_pass_due
                         && deferred_local.is_empty()
+                        && !local_all_superseded
                         && (!req.background || local_open_checked > 0)
                     {
                         tx.meta_set(META_LAST_LOCAL_AT, &now)?;
                     }
                     if network_pass_due
                         && !net_cap_reached
+                        && !network_all_superseded
                         && (!req.background || network_open_checked > 0)
                     {
                         tx.meta_set(META_LAST_NETWORK_AT, &now)?;
@@ -1388,18 +1544,34 @@ impl Services<'_> {
                         open_skipped += 1;
                         continue;
                     }
-                    if !matches!(probe, ProbeOutcome::Absent(_)) {
-                        continue;
+                    match probe {
+                        ProbeOutcome::Absent(_) => {}
+                        ProbeOutcome::Alive => {
+                            superseded += 1;
+                            local_superseded += 1;
+                            continue;
+                        }
+                        ProbeOutcome::Unknown => {
+                            deferred_incomplete = true;
+                            open_skipped += 1;
+                            continue;
+                        }
                     }
                     if let Some(rec) = store::write(self.store, |tx| {
                         let actor = super::doctor::observed_actor(tx, caller)?;
                         self.apply_open_reconcile_in_tx(tx, actor, &row, new_status, &reason, &now)
                     })? {
                         reconciled_open.push(rec);
+                        local_applied += 1;
+                    } else {
+                        superseded += 1;
+                        local_superseded += 1;
                     }
                 }
+                let local_all_superseded = local_superseded > 0 && local_applied == 0;
                 if !deferred_incomplete
                     && !deadline_expired
+                    && !local_all_superseded
                     && !req.verify_only
                     && req.older_than.is_none()
                     && req.scope == Scope::All
@@ -1523,6 +1695,7 @@ impl Services<'_> {
             reconciled_open,
             open_confirmed_alive,
             open_skipped,
+            superseded,
             within_sla,
             past_sla,
             sla_items,
@@ -1547,6 +1720,7 @@ impl Services<'_> {
         if cur.status != observed.status
             || cur.updated_at != observed.updated_at
             || cur.status_checked_at != observed.status_checked_at
+            || cur.revision != observed.revision
             || !is_reconcilable_open(cur.status)
         {
             return Ok(None);
@@ -2706,6 +2880,8 @@ mod tests {
             updated_at: "2026-12-18T00:00:00Z".to_owned(),
             commands: ObjectCommands::default(),
             close: CloseMetadata::NONE,
+            revision: 0,
+            lifetime: 0,
         };
         let noop_forge = crate::fakes::FakeForge::default();
         match probe_network(&rb_row, &noop_forge, Some(&git_run)) {

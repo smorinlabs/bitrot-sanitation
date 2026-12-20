@@ -117,6 +117,7 @@ impl World {
             host: &self.host,
         };
         let fails = self.config_fails;
+        let rec = self.config.recognize.clone();
         let cfg = self.config.clone();
         let recognize = move |_: Option<&Path>| {
             if fails {
@@ -125,7 +126,7 @@ impl World {
                     "config does not parse",
                 ))
             } else {
-                Ok(RecognizeConfig::default())
+                Ok(rec.clone())
             }
         };
         let guard_config = move |_: Option<&Path>| {
@@ -640,10 +641,16 @@ fn a_hook_revival_of_a_cleaned_object_needs_validation_again() {
         )
     })
     .unwrap();
-    w.fixture(
+    // A second distinct tool call (new `tool_use_id`) recreates the worktree
+    // after it was cleaned and revives the object with `needs_validation = true`.
+    let mut second: serde_json::Value =
+        serde_json::from_slice(&fixture("claude-code/PostToolUse.bash-worktree.json")).unwrap();
+    second["tool_use_id"] = serde_json::json!("toolu_revival_second_call");
+    w.hook(
         Harness::ClaudeCode,
         "post-tool-use",
-        "claude-code/PostToolUse.bash-worktree.json",
+        second.to_string().as_bytes(),
+        &env_of("claude-code/PostToolUse.bash-worktree.json"),
     );
     let o = read(&w.store, |r| r.object(o.id)).unwrap().unwrap();
     assert_eq!((o.status, o.needs_validation), (Status::Active, true));
@@ -797,10 +804,16 @@ fn a_candidate_being_cleaned_drops_only_that_candidate() {
         )
     })
     .unwrap();
+    // A second distinct tool call (new `tool_use_id`) drops only the `cleaning`
+    // candidate (`BROT508`); the active branch candidate still runs and
+    // coalesces into its existing local hook registration (`seen_count == 2`).
+    let mut second: serde_json::Value =
+        serde_json::from_slice(&fixture("claude-code/PostToolUse.bash-worktree.json")).unwrap();
+    second["tool_use_id"] = serde_json::json!("toolu_cleaning_second_call");
     let r = w.hook(
         Harness::ClaudeCode,
         "post-tool-use",
-        &fixture("claude-code/PostToolUse.bash-worktree.json"),
+        second.to_string().as_bytes(),
         &env_of("claude-code/PostToolUse.bash-worktree.json"),
     );
     assert_eq!((r.outcome, r.recorded), (HookOutcome::Ok, true));
@@ -809,7 +822,22 @@ fn a_candidate_being_cleaned_drops_only_that_candidate() {
         Some("BROT508: 1 candidate(s) of the event were not registered")
     );
     assert_eq!(w.registrations(&wt).len(), 1, "the cleaning one is not");
-    assert_eq!(w.registrations(&branch).len(), 2, "the other one is");
+    assert_eq!(
+        w.registrations(&wt)[0].seen_count,
+        1,
+        "the cleaning one is not bumped either"
+    );
+    let branch_regs = w.registrations(&branch);
+    assert_eq!(
+        branch_regs.len(),
+        1,
+        "the active one coalesces into its existing hook registration"
+    );
+    assert_eq!(
+        branch_regs[0].seen_count, 2,
+        "the active one's repeat is counted"
+    );
+    assert!(branch_regs[0].last_seen_at.is_some());
     let events = read(&w.store, |r| r.hook_events()).unwrap();
     assert_eq!(events.last().unwrap().outcome, HookOutcome::Ok);
 }
@@ -2977,6 +3005,8 @@ fn p24_guard_message_sanitizes_control_and_bidi_chars_and_bounds_length() {
             updated_at: "t".to_owned(),
             commands: ObjectCommands::default(),
             close: bitrot_sanitation_core::model::CloseMetadata::NONE,
+            revision: 0,
+            lifetime: 0,
         });
     }
     let found = GuardMatch {
@@ -3331,5 +3361,1241 @@ fn borg1_post_tool_use_registers_worktree_branch_pr_and_created_files_only() {
             "hook",
             "payload.parent_session_id",
         )]
+    );
+}
+
+/// Exact-once hook delivery deduplication across all 7 harnesses, plus
+/// non-collision for `PreToolUse` vs `PostToolUse` and sibling subagents, plus
+/// two-stage in-event PR deduplication.
+#[test]
+fn v13_exact_once_delivery_dedup_across_all_seven_harnesses_and_in_event_dedup() {
+    let cases: &[(Harness, &str, &str)] = &[
+        (
+            Harness::ClaudeCode,
+            "post-tool-use",
+            "claude-code/PostToolUse.bash-worktree.json",
+        ),
+        (
+            Harness::Codex,
+            "post-tool-use",
+            "codex/PostToolUse.bash-worktree.json",
+        ),
+        (
+            Harness::Muse,
+            "post-tool-use",
+            "muse/PostToolUse.bash-worktree.json",
+        ),
+        (
+            Harness::Borg1,
+            "post-tool-use",
+            "borg1/PostToolUse.bash-worktree.json",
+        ),
+        (
+            Harness::Antigravity,
+            "post-tool-use",
+            "antigravity/PostToolUse.run-command-worktree.json",
+        ),
+        (
+            Harness::OpenCode,
+            "tool-after",
+            "opencode/tool.execute.after.shell-worktree.json",
+        ),
+        (
+            Harness::Pi,
+            "post-tool-use",
+            "pi/PostToolUse.bash-worktree.json",
+        ),
+        (
+            Harness::DeepSeekHarness,
+            "tool-after",
+            "deepseek-harness/ToolAfter.bash-worktree.json",
+        ),
+    ];
+
+    for &(harness, event, rel) in cases {
+        let w = World::new().with_repo();
+        let first = w.fixture(harness, event, rel);
+        assert_eq!(
+            (first.outcome, first.recorded),
+            (HookOutcome::Ok, true),
+            "{harness}"
+        );
+        let obj_count = w.objects().len();
+        assert!(obj_count >= 1, "{harness}: expected registered object(s)");
+
+        // Replaying the exact same payload (same call_id) is ignored as
+        // `DuplicateDelivery`, leaves `seen_count == 1`, and writes one
+        // `ignored` audit row with `delivery_key = None`.
+        let dup = w.fixture(harness, event, rel);
+        let dup_needs_log = dup.needs_log();
+        assert_eq!(
+            (dup.outcome, dup.ignored, dup.recorded, dup_needs_log),
+            (
+                HookOutcome::Ignored,
+                Some(bitrot_sanitation_core::hook::IgnoreReason::DuplicateDelivery),
+                true,
+                false
+            ),
+            "{harness}"
+        );
+        assert_eq!(w.objects().len(), obj_count, "{harness}");
+        for o in w.objects() {
+            let regs = w.registrations(&o);
+            assert_eq!(regs.len(), 1, "{harness}");
+            assert_eq!(regs[0].seen_count, 1, "{harness}");
+            assert_eq!(regs[0].last_seen_at, None, "{harness}");
+        }
+        let events = read(&w.store, |r| r.hook_events()).unwrap();
+        assert_eq!(events.len(), 2, "{harness}");
+        assert!(events[0].delivery_key.is_some(), "{harness}");
+        assert_eq!(events[1].outcome, HookOutcome::Ignored, "{harness}");
+        assert_eq!(events[1].delivery_key, None, "{harness}");
+    }
+
+    // Two-stage in-event PR dedup: one `gh pr create` command whose stdout
+    // prints two equivalent URL spellings registers one PR once (`seen_count == 1`).
+    let w = World::new();
+    let payload = serde_json::json!({
+        "session_id": CC_ID,
+        "tool_use_id": "toolu_pr_in_event_1",
+        "cwd": DEMO,
+        "tool_name": "Bash",
+        "tool_input": { "command": "gh pr create --fill" },
+        "tool_response": {
+            "stdout": "https://WWW.GitHub.com:443/Acme/Demo/pull/0042/files\nhttp://github.com/acme/demo/pull/42\n"
+        }
+    });
+    let r1 = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r1.outcome, HookOutcome::Ok);
+    let objs = w.objects();
+    assert_eq!(objs.len(), 1);
+    assert_eq!(
+        objs[0].locator_key,
+        "pr:https://github.com/acme/demo/pull/42"
+    );
+    let regs = w.registrations(&objs[0]);
+    assert_eq!(regs.len(), 1);
+    assert_eq!(regs[0].seen_count, 1, "in-event dedup prevents self-bump");
+
+    // Second distinct tool call (`toolu_pr_in_event_2`) for another URL variant
+    // coalesces cleanly into the same PR registration (`seen_count == 2`).
+    let payload2 = serde_json::json!({
+        "session_id": CC_ID,
+        "tool_use_id": "toolu_pr_in_event_2",
+        "cwd": DEMO,
+        "tool_name": "Bash",
+        "tool_input": { "command": "gh pr create --fill" },
+        "tool_response": {
+            "stdout": "https://GITHUB.COM/ACME/DEMO/pull/42\n"
+        }
+    });
+    let r2 = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        payload2.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r2.outcome, HookOutcome::Ok);
+    assert_eq!(w.objects().len(), 1);
+    let regs = w.registrations(&w.objects()[0]);
+    assert_eq!(regs.len(), 1);
+    assert_eq!(regs[0].seen_count, 2);
+
+    // PreToolUse and PostToolUse with the SAME `tool_use_id` do not collide.
+    let pre_payload = serde_json::json!({
+        "session_id": CC_ID,
+        "tool_use_id": "toolu_shared_pre_post",
+        "cwd": DEMO,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "gh pr create --fill" }
+    });
+    let post_payload = serde_json::json!({
+        "session_id": CC_ID,
+        "tool_use_id": "toolu_shared_pre_post",
+        "cwd": DEMO,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "gh pr create --fill" },
+        "tool_response": { "stdout": "https://github.com/acme/demo/pull/99\n" }
+    });
+    let _ = w.hook(
+        Harness::ClaudeCode,
+        "pre-tool",
+        pre_payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    let post = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        post_payload.to_string().as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(post.outcome, HookOutcome::Ok);
+    assert_eq!(w.objects().len(), 2, "PR #99 registered after PreToolUse");
+
+    // Sibling subagents with identical `call_id` do not collide.
+    for (sub, pr_num) in [("sub-a", 101), ("sub-b", 102)] {
+        let p = serde_json::json!({
+            "session_id": CC_ID,
+            "agent_id": sub,
+            "tool_use_id": "call-1",
+            "cwd": DEMO,
+            "tool_name": "Bash",
+            "tool_input": { "command": "gh pr create --fill" },
+            "tool_response": { "stdout": format!("https://github.com/acme/demo/pull/{pr_num}\n") }
+        });
+        let r = w.hook(
+            Harness::ClaudeCode,
+            "post-tool-use",
+            p.to_string().as_bytes(),
+            &HookEnv::default(),
+        );
+        assert_eq!(r.outcome, HookOutcome::Ok, "{sub}");
+    }
+    assert_eq!(w.objects().len(), 4);
+}
+
+/// Concurrent SQLite hook invocations firing duplicate `call_id`s and distinct
+/// `call_id`s for equivalent PR URL spellings serialize cleanly via SQLite
+/// `BEGIN IMMEDIATE` without duplicates or errors.
+#[test]
+fn v13_concurrent_sqlite_hooks_dedup_and_coalesce_atomically() {
+    use bitrot_sanitation::sqlite::SqliteStore;
+    use std::sync::{Arc, Barrier};
+
+    let db = crate::support::fresh_db("v13-concurrent-hooks");
+    drop(SqliteStore::open(&db).unwrap());
+
+    // 4 threads fire the exact same `tool_use_id` (only 1 should apply),
+    // and 4 threads fire distinct `tool_use_id`s with different URL spellings
+    // of the SAME PR (all 4 should coalesce into `seen_count == 5`).
+    let total_threads = 8;
+    let barrier = Arc::new(Barrier::new(total_threads));
+    let mut handles = Vec::new();
+    let urls = [
+        "https://github.com/Acme/Race/pull/42",
+        "HTTPS://WWW.GitHub.com:443/acme/race/pull/0042/files",
+        "http://github.com:80/ACME/RACE/pull/42#top",
+        "https://github.com/acme/race/pull/42?w=1",
+    ];
+
+    for i in 0..total_threads {
+        let db = db.clone();
+        let barrier = Arc::clone(&barrier);
+        let (call_id, url) = if i < 4 {
+            // Exact duplicate delivery of the same tool call.
+            ("toolu_shared_race".to_owned(), urls[0].to_owned())
+        } else {
+            // Distinct tool calls emitting different URL spellings of the same PR.
+            (
+                format!("toolu_distinct_{i}"),
+                urls[i % urls.len()].to_owned(),
+            )
+        };
+        handles.push(std::thread::spawn(move || {
+            let store = SqliteStore::open(&db).unwrap();
+            let types = bitrot_sanitation_core::types::builtin_registry();
+            let fs = FakeFs::new();
+            let git = FakeGit::new();
+            let clock = FixedClock::default_start();
+            let host = HostFacts {
+                hostname: "h".to_owned(),
+                os_user: "u".to_owned(),
+                brot_version: "0.10.0".to_owned(),
+            };
+            let procs = FakeProcesses::new();
+            let liveness = FakeLiveness::new();
+            let records = FakeHarnessRecords::new();
+            let refresh = FakeRefresh::default();
+            let rec_loader = |_: Option<&Path>| Ok(RecognizeConfig::default());
+            let guard_loader =
+                |_: Option<&Path>| Ok(bitrot_sanitation_core::config::Config::default());
+            let clean_loader = || None;
+            let trig_loader = |_: Option<&Path>| false;
+            let handler = HookHandler {
+                svc: Services {
+                    store: &store,
+                    types: &types,
+                    ports: Ports { fs: &fs, git: &git },
+                    clock: &clock,
+                    host: &host,
+                },
+                ports: HookPorts {
+                    processes: &procs,
+                    liveness: &liveness,
+                    records: &records,
+                },
+                event_name: "post-tool-use",
+                home: Some(Path::new(HOME)),
+                git_env: false,
+                recognize: &rec_loader,
+                guard_config: &guard_loader,
+                clean_env: &clean_loader,
+                session_start_trigger: &trig_loader,
+                refresh: &refresh,
+            };
+            let payload = serde_json::json!({
+                "session_id": "race-ses-1",
+                "tool_use_id": call_id,
+                "cwd": DEMO,
+                "tool_name": "Bash",
+                "tool_input": { "command": "gh pr create --fill" },
+                "tool_response": { "stdout": format!("{url}\n") }
+            })
+            .to_string();
+            let env = HookEnv::default();
+            barrier.wait();
+            handle(
+                Some(&store),
+                &handler,
+                &HookRequest {
+                    harness: Harness::ClaudeCode,
+                    event: "post-tool-use",
+                    payload: payload.as_bytes(),
+                    env: &env,
+                    plugin_version: None,
+                    received_at: format!("2026-11-14T09:00:0{i}.000Z"),
+                },
+            )
+        }));
+    }
+
+    let reports: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let ok_count = reports
+        .iter()
+        .filter(|r| r.outcome == HookOutcome::Ok)
+        .count();
+    let dup_count = reports
+        .iter()
+        .filter(|r| {
+            r.outcome == HookOutcome::Ignored
+                && r.ignored == Some(bitrot_sanitation_core::hook::IgnoreReason::DuplicateDelivery)
+        })
+        .count();
+    assert_eq!(
+        ok_count, 5,
+        "1 from shared group + 4 distinct: {reports:#?}"
+    );
+    assert_eq!(dup_count, 3, "3 duplicates from shared group: {reports:#?}");
+
+    let store = SqliteStore::open(&db).unwrap();
+    let objs = read(&store, |r| r.objects(None)).unwrap();
+    assert_eq!(objs.len(), 1);
+    assert_eq!(
+        objs[0].locator_key,
+        "pr:https://github.com/acme/race/pull/42"
+    );
+    let regs = read(&store, |r| r.registrations(objs[0].id)).unwrap();
+    assert_eq!(regs.len(), 1);
+    assert_eq!(regs[0].seen_count, 5);
+    assert_eq!(
+        regs[0]
+            .last_seen_at
+            .as_deref()
+            .map(|s| s >= "2026-11-14T09:00:00.000Z"),
+        Some(true)
+    );
+}
+
+/// Regression tests for `-R "$VAR"` (no wrong fallback to `origin`), URL-form
+/// `-R`, attached `-R<val>`, and non-default port / IPv6 remote URL parsing.
+#[test]
+fn v13_guard_and_close_pr_resolution_hardening() {
+    use bitrot_sanitation_core::config::Config;
+    use bitrot_sanitation_core::recognize::{
+        DeleteCall, DeleteTarget, recognize_deletes_with_config,
+    };
+
+    let mut cfg = Config::default();
+    cfg.guard.mode = bitrot_sanitation_core::config::GuardMode::Block;
+    // Unresolvable dynamic `-R "$VAR"` must NOT emit a repo-less PR target
+    // that falls back to `origin`.
+    let dynamic_repo = recognize_deletes_with_config(
+        &DeleteCall {
+            command: r#"gh pr close 42 -R "$TARGET_REPO""#,
+            cwd: Some(Path::new(DEMO)),
+            home: Some(Path::new(HOME)),
+            git_env: false,
+        },
+        &cfg,
+    );
+    assert!(
+        dynamic_repo.is_empty(),
+        "unresolvable -R must not fall back to origin: {dynamic_repo:?}"
+    );
+
+    // Attached short flag `-ROrg/Repo` and URL-form `-R https://...` both work.
+    for cmd in [
+        "gh pr close 42 -RAcme/Demo",
+        "gh pr close 42 -R https://GitHub.com/Acme/Demo.git",
+        "gh pr close 42 --repo https://ghe.corp:8443/Acme/Demo",
+    ] {
+        let targets = recognize_deletes_with_config(
+            &DeleteCall {
+                command: cmd,
+                cwd: Some(Path::new(DEMO)),
+                home: Some(Path::new(HOME)),
+                git_env: false,
+            },
+            &cfg,
+        );
+        assert!(
+            matches!(
+                targets.as_slice(),
+                [DeleteTarget::Pr {
+                    number: Some(42),
+                    repo: Some(_),
+                    ..
+                }]
+            ),
+            "cmd={cmd} targets={targets:?}"
+        );
+    }
+
+    // Key agreement: guard resolves `gh pr close 42 -R https://ghe.corp:8443/Acme/Demo`
+    // and `gh pr close 42` with an IPv6+port remote to the exact canonical key
+    // stored by `register`.
+    let w = World::new();
+    w.fs.dir(DEMO).dir(format!("{DEMO}/.git"));
+    w.git.repo(FakeRepo {
+        common_dir: format!("{DEMO}/.git").into(),
+        worktrees: vec![DEMO.into()],
+        remotes: [(
+            "origin".to_owned(),
+            "https://[::1]:8443/Acme/Demo.git".to_owned(),
+        )]
+        .into(),
+        refs: ["refs/heads/main".to_owned()].into(),
+    });
+    let types = bitrot_sanitation_core::types::builtin_registry();
+    let ports = Ports {
+        fs: &w.fs,
+        git: &w.git,
+    };
+    let targets = recognize_deletes_with_config(
+        &DeleteCall {
+            command: "gh pr close 42",
+            cwd: Some(Path::new(DEMO)),
+            home: Some(Path::new(HOME)),
+            git_env: false,
+        },
+        &cfg,
+    );
+    let prepared =
+        bitrot_sanitation_core::service::guard::prepare(&targets, &cfg, None, &types, &ports);
+    assert_eq!(prepared.prs.len(), 1);
+    assert_eq!(
+        prepared.prs[0].key,
+        "pr:https://[::1]:8443/acme/demo/pull/42"
+    );
+
+    let url_flag_targets = recognize_deletes_with_config(
+        &DeleteCall {
+            command: "gh pr close 42 -R https://ghe.corp:8443/Acme/Demo.git",
+            cwd: Some(Path::new(DEMO)),
+            home: Some(Path::new(HOME)),
+            git_env: false,
+        },
+        &cfg,
+    );
+    let prepared_flag = bitrot_sanitation_core::service::guard::prepare(
+        &url_flag_targets,
+        &cfg,
+        None,
+        &types,
+        &ports,
+    );
+    assert_eq!(prepared_flag.prs.len(), 1);
+    assert_eq!(
+        prepared_flag.prs[0].key,
+        "pr:https://ghe.corp:8443/acme/demo/pull/42"
+    );
+}
+
+/// F08 + M2 + Codex multi-candidate dedup audit:
+/// 1. Stage 1 raw dedup preserves distinct Git remotes (`git push origin feat && git push upstream feat`).
+/// 2. Stage 1 raw dedup collapses genuine exact duplicate raw candidates (`touch /w/x && touch /w/x`).
+/// 3. Stage 2 canonical dedup collapses distinct raw candidates resolving to one canonical path
+///    (`touch /w/a && touch /w/sub/../a`), yielding 1 object, 1 registration, `seen_count == 1`.
+#[test]
+fn v13_stage1_and_stage2_dedup_preserve_remotes_and_collapse_true_duplicates() {
+    use bitrot_sanitation_core::rules::CaptureRuleAction;
+
+    let mut w = World::new();
+    w.config
+        .recognize
+        .rules
+        .insert("git-push-remote-branch".to_owned(), CaptureRuleAction::On);
+    w.config
+        .recognize
+        .rules
+        .insert("shell-file-create".to_owned(), CaptureRuleAction::On);
+    let scratch = format!("{HOME}/scratch");
+    w.fs.dir(DEMO)
+        .dir(format!("{DEMO}/.git"))
+        .dir(&scratch)
+        .dir(format!("{scratch}/sub"))
+        .file(format!("{scratch}/x"))
+        .file(format!("{scratch}/a"));
+    w.git.repo(FakeRepo {
+        common_dir: format!("{DEMO}/.git").into(),
+        worktrees: vec![DEMO.into()],
+        remotes: [
+            (
+                "origin".to_owned(),
+                "https://github.com/acme/demo.git".to_owned(),
+            ),
+            (
+                "upstream".to_owned(),
+                "https://github.com/upstream/demo.git".to_owned(),
+            ),
+        ]
+        .into(),
+        refs: [
+            "refs/heads/main".to_owned(),
+            "refs/heads/feat".to_owned(),
+            "refs/remotes/origin/feat".to_owned(),
+            "refs/remotes/upstream/feat".to_owned(),
+        ]
+        .into(),
+    });
+
+    // 1. Distinct remotes in one compound shell command MUST produce 2 distinct remote branches!
+    let push_payload = serde_json::json!({
+        "session_id": "s-stage",
+        "tool_use_id": "toolu_remotes",
+        "cwd": DEMO,
+        "tool_name": "Bash",
+        "tool_input": { "command": "git push origin feat && git push upstream feat" },
+        "tool_response": { "stdout": "" }
+    })
+    .to_string();
+    let env = HookEnv::default();
+    let r = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        push_payload.as_bytes(),
+        &env,
+    );
+    assert_eq!(r.outcome, HookOutcome::Ok);
+    let branches: Vec<_> = read(&w.store, |r| r.objects(None))
+        .unwrap()
+        .into_iter()
+        .filter(|o| o.type_key == "branch")
+        .collect();
+    assert_eq!(
+        branches.len(),
+        2,
+        "Stage 1 must preserve distinct remotes (origin vs upstream): {branches:#?}"
+    );
+
+    // 2. Genuine raw duplicate (`touch x && touch x`): 2 candidates -> 1 accepted -> seen_count == 1.
+    let raw_dup = serde_json::json!({
+        "session_id": "s-stage",
+        "tool_use_id": "toolu_raw_dup",
+        "cwd": scratch,
+        "tool_name": "Bash",
+        "tool_input": { "command": format!("touch {scratch}/x && touch {scratch}/x") },
+        "tool_response": { "stdout": "" }
+    })
+    .to_string();
+    let r2 = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        raw_dup.as_bytes(),
+        &env,
+    );
+    assert_eq!(r2.outcome, HookOutcome::Ok);
+    let x_obj = read(&w.store, |r| {
+        r.object_by_locator("file", &format!("file:{scratch}/x"))
+    })
+    .unwrap()
+    .expect("x registered");
+    let x_regs = read(&w.store, |r| r.registrations(x_obj.id)).unwrap();
+    assert_eq!(x_regs.len(), 1);
+    assert_eq!(
+        x_regs[0].seen_count, 1,
+        "in-event duplicate must not inflate seen_count"
+    );
+
+    // 3. Genuine canonical duplicate (`touch a && touch sub/../a`): 2 distinct raw paths ->
+    // 1 canonical path -> 1 object, 1 registration, seen_count == 1.
+    let canon_dup = serde_json::json!({
+        "session_id": "s-stage",
+        "tool_use_id": "toolu_canon_dup",
+        "cwd": scratch,
+        "tool_name": "Bash",
+        "tool_input": { "command": format!("touch {scratch}/a && touch {scratch}/sub/../a") },
+        "tool_response": { "stdout": "" }
+    })
+    .to_string();
+    let r3 = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        canon_dup.as_bytes(),
+        &env,
+    );
+    assert_eq!(r3.outcome, HookOutcome::Ok);
+    let a_obj = read(&w.store, |r| {
+        r.object_by_locator("file", &format!("file:{scratch}/a"))
+    })
+    .unwrap()
+    .expect("a registered");
+    let a_regs = read(&w.store, |r| r.registrations(a_obj.id)).unwrap();
+    assert_eq!(a_regs.len(), 1);
+    assert_eq!(a_regs[0].seen_count, 1);
+
+    // 4. Distinct rule origins for the SAME canonical object within one event
+    // (built-in `shell.file-create` + custom capture rule on `touch`) MUST BOTH
+    // survive Stage 1 and Stage 2 in-event dedup, yielding 2 distinct
+    // registration rows (Codex §7).
+    let custom_file = format!("{scratch}/multi-origin.txt");
+    w.fs.file(&custom_file);
+    let custom_cfg =
+        bitrot_sanitation_core::config::resolve(&[bitrot_sanitation_core::config::LayerTable {
+            layer: bitrot_sanitation_core::config::Layer::User,
+            origin: "/u/brot_config.toml".to_owned(),
+            table: serde_json::json!({
+                "recognize": {
+                    "rules": { "shell-file-create": "on" },
+                    "custom-rules": [{
+                        "name": "my-create",
+                        "code": "UC101",
+                        "argv-prefix": ["my-create-tool"],
+                        "object-type": "file",
+                        "action": "on",
+                        "locator-from": "last-arg"
+                    }]
+                }
+            }),
+        }])
+        .unwrap();
+    w.config.recognize = custom_cfg.recognize;
+    let multi_origin = serde_json::json!({
+        "session_id": "s-stage",
+        "tool_use_id": "toolu_multi_origin",
+        "cwd": scratch,
+        "tool_name": "Bash",
+        "tool_input": { "command": format!("touch {custom_file} && my-create-tool {custom_file}") },
+        "tool_response": { "stdout": "" }
+    })
+    .to_string();
+    let r4 = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        multi_origin.as_bytes(),
+        &env,
+    );
+    assert_eq!(r4.outcome, HookOutcome::Ok);
+    let mo_obj = read(&w.store, |r| {
+        r.object_by_locator("file", &format!("file:{custom_file}"))
+    })
+    .unwrap()
+    .expect("multi-origin file registered");
+    let mo_regs = read(&w.store, |r| r.registrations(mo_obj.id)).unwrap();
+    assert_eq!(
+        mo_regs.len(),
+        2,
+        "distinct rule origins in one event must both be recorded: {mo_regs:?}"
+    );
+    assert_ne!(mo_regs[0].origin, mo_regs[1].origin);
+}
+
+/// F11 + M5 + Opp #4:
+/// 1. Muse delivery dedup is stable across `MUSE_SESSION_ID` env toggles (keyed on acting session).
+/// 2. Muse `background_running` (`pending: true`) does NOT claim a delivery key so completion applies.
+/// 3. Provider reusing sequential `call_id` (`call_1`) for a DIFFERENT tool invocation is NOT suppressed.
+#[test]
+fn v13_delivery_key_muse_stability_pending_exclusion_and_call_id_reuse() {
+    use bitrot_sanitation_core::rules::CaptureRuleAction;
+
+    let mut w = World::new();
+    w.config
+        .recognize
+        .rules
+        .insert("shell-file-create".to_owned(), CaptureRuleAction::On);
+    let scratch = format!("{HOME}/scratch");
+    w.fs.dir(DEMO)
+        .dir(&scratch)
+        .file(format!("{scratch}/p1.txt"))
+        .file(format!("{scratch}/p2.txt"));
+
+    // 1. Muse `background_running` (`pending: true`) does not claim `delivery_key`,
+    // so the subsequent `completed` event with the same `tool_use_id` applies!
+    let muse_pending = serde_json::json!({
+        "session_id": "muse-child-1",
+        "tool_use_id": "muse_call_bg",
+        "tool_name": "bash",
+        "tool_input": { "command": "gh pr create --fill", "workdir": DEMO },
+        "tool_response": {
+            "execution_state": "background_running",
+            "output": ""
+        }
+    })
+    .to_string();
+    let env_with_parent = HookEnv {
+        muse_session_id: Some("muse-parent-1".to_owned()),
+    };
+    let r_pend = w.hook(
+        Harness::Muse,
+        "post-tool-use",
+        muse_pending.as_bytes(),
+        &env_with_parent,
+    );
+    assert_eq!(r_pend.outcome, HookOutcome::Ok);
+    assert!(
+        read(&w.store, |r| r.objects(None)).unwrap().is_empty(),
+        "pending background command registers nothing"
+    );
+
+    let muse_done = serde_json::json!({
+        "session_id": "muse-child-1",
+        "tool_use_id": "muse_call_bg",
+        "tool_name": "bash",
+        "tool_input": { "command": "gh pr create --fill", "workdir": DEMO },
+        "tool_response": {
+            "exit_code": 0,
+            "output": "https://github.com/acme/muse/pull/77\n"
+        }
+    })
+    .to_string();
+    let r_done = w.hook(
+        Harness::Muse,
+        "post-tool-use",
+        muse_done.as_bytes(),
+        &env_with_parent,
+    );
+    assert_eq!(r_done.outcome, HookOutcome::Ok);
+    assert_eq!(
+        read(&w.store, |r| r.objects(None)).unwrap().len(),
+        1,
+        "completion event MUST NOT be suppressed by earlier pending event"
+    );
+
+    // 2. Retrying the completed Muse event WITHOUT `MUSE_SESSION_ID` in env
+    // still deduplicates because `delivery_key` uses acting session (`muse-child-1`)!
+    let r_retry = w.hook(
+        Harness::Muse,
+        "post-tool-use",
+        muse_done.as_bytes(),
+        &HookEnv::default(),
+    );
+    assert_eq!(r_retry.outcome, HookOutcome::Ignored);
+    assert_eq!(
+        r_retry.ignored,
+        Some(bitrot_sanitation_core::hook::IgnoreReason::DuplicateDelivery)
+    );
+
+    // 3. M5: provider reusing `call_1` on a DIFFERENT tool invocation (Pi `toolCallId`).
+    let pi_1 = serde_json::json!({
+        "type": "tool_result",
+        "sessionId": "pi-ses-1",
+        "toolCallId": "call_1",
+        "cwd": scratch,
+        "toolName": "bash",
+        "input": { "command": format!("touch {scratch}/p1.txt") },
+        "isError": false,
+        "content": []
+    })
+    .to_string();
+    let pi_2 = serde_json::json!({
+        "type": "tool_result",
+        "sessionId": "pi-ses-1",
+        "toolCallId": "call_1",
+        "cwd": scratch,
+        "toolName": "bash",
+        "input": { "command": format!("touch {scratch}/p2.txt") },
+        "isError": false,
+        "content": []
+    })
+    .to_string();
+    let env = HookEnv::default();
+    assert_eq!(
+        w.hook(Harness::Pi, "post-tool-use", pi_1.as_bytes(), &env)
+            .outcome,
+        HookOutcome::Ok
+    );
+    assert_eq!(
+        w.hook(Harness::Pi, "post-tool-use", pi_2.as_bytes(), &env)
+            .outcome,
+        HookOutcome::Ok,
+        "reused call_id with a different command must NOT be falsely deduplicated"
+    );
+    assert!(
+        read(&w.store, |r| r
+            .object_by_locator("file", &format!("file:{scratch}/p1.txt")))
+        .unwrap()
+        .is_some()
+    );
+    assert!(
+        read(&w.store, |r| r
+            .object_by_locator("file", &format!("file:{scratch}/p2.txt")))
+        .unwrap()
+        .is_some()
+    );
+
+    // 4. MA07: Two Claude `Write` calls to the SAME path with a reused
+    // `tool_use_id` (`toolu_reused`) and DIFFERENT `content` (e.g. cleaned and
+    // recreated) normalize to identical `ToolUse::FileWrite`, yet MUST NOT be
+    // falsely deduplicated because the pre-normalization invocation fingerprint
+    // hashes canonicalized `tool_input`! Meanwhile an exact retry with
+    // reordered JSON keys / extra whitespace MUST still deduplicate!
+    let write_path = format!("{scratch}/reused-write.txt");
+    w.fs.file(&write_path);
+    let write_v1 = format!(
+        r#"{{"session_id":"s-ma07","tool_use_id":"toolu_reused","cwd":"{scratch}","tool_name":"Write","tool_input":{{"file_path":"{write_path}","content":"alpha"}},"tool_response":{{"type":"create","filePath":"{write_path}"}}}}"#
+    );
+    let write_v1_reordered = format!(
+        r#"{{  "tool_response": {{ "filePath": "{write_path}", "type": "create" }}, "tool_input": {{ "content": "alpha", "file_path": "{write_path}" }}, "tool_name": "Write", "cwd": "{scratch}", "tool_use_id": "toolu_reused", "session_id": "s-ma07", "retry_attempt": 2 }}"#
+    );
+    let write_v2 = format!(
+        r#"{{"session_id":"s-ma07","tool_use_id":"toolu_reused","cwd":"{scratch}","tool_name":"Write","tool_input":{{"file_path":"{write_path}","content":"beta"}},"tool_response":{{"type":"create","filePath":"{write_path}"}}}}"#
+    );
+    let rw1 = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        write_v1.as_bytes(),
+        &env,
+    );
+    assert_eq!(rw1.outcome, HookOutcome::Ok);
+    // Exact retry with reordered keys, whitespace, and outer retry metadata deduplicates!
+    let rw1_dup = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        write_v1_reordered.as_bytes(),
+        &env,
+    );
+    assert_eq!(
+        rw1_dup.ignored,
+        Some(bitrot_sanitation_core::hook::IgnoreReason::DuplicateDelivery),
+        "reordered JSON keys / outer retry metadata must still deduplicate"
+    );
+    // Clean the object so lifetime advances, then fire write_v2 with same path & reused tool_use_id.
+    let w_obj = read(&w.store, |r| {
+        r.object_by_locator("file", &format!("file:{write_path}"))
+    })
+    .unwrap()
+    .expect("write file registered");
+    write(&w.store, |tx| {
+        tx.set_status(
+            w_obj.id,
+            &bitrot_sanitation_core::model::StatusUpdate {
+                status: Status::Cleaned,
+                reason: "cleaned".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-11-14T10:00:00.000Z".to_owned(),
+                now: "2026-11-14T10:00:00.000Z".to_owned(),
+            },
+        )
+    })
+    .unwrap();
+    let rw2 = w.hook(
+        Harness::ClaudeCode,
+        "post-tool-use",
+        write_v2.as_bytes(),
+        &env,
+    );
+    assert_eq!(
+        rw2.outcome,
+        HookOutcome::Ok,
+        "distinct Write content with reused call_id must NOT be falsely deduplicated (MA07)"
+    );
+    let w_after = read(&w.store, |r| r.object(w_obj.id)).unwrap().unwrap();
+    assert_eq!(
+        w_after.status,
+        Status::Active,
+        "recreated file with distinct content revives cleanly"
+    );
+    assert_eq!(
+        read(&w.store, |r| r.registrations(w_obj.id)).unwrap().len(),
+        2
+    );
+}
+
+/// F16: `dispatcher.after_commit` runs once for a committed delivery and ZERO
+/// times on BOTH fast-path and in-tx race `DuplicateDelivery` paths.
+#[test]
+fn v13_duplicate_delivery_suppresses_after_commit_on_both_fast_and_in_tx_paths() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bitrot_sanitation_core::hook::dispatch::{Applied, HookDispatcher};
+    use bitrot_sanitation_core::model::HookEventRow;
+    use bitrot_sanitation_core::store::{StoreResult, StoreTx};
+
+    struct CountingDispatcher<'a> {
+        store: &'a InMemoryStore,
+        after_commits: AtomicUsize,
+        inject_race_during_gather: std::sync::atomic::AtomicBool,
+    }
+    impl HookDispatcher for CountingDispatcher<'_> {
+        type Facts = ();
+        fn gather(&self, _event: &bitrot_sanitation_core::hook::HookEvent) {
+            if self.inject_race_during_gather.swap(false, Ordering::SeqCst) {
+                // Simulate a concurrent worker committing the exact delivery_key
+                // between fast read-only pre-check and `BEGIN IMMEDIATE`.
+                let existing = read(self.store, |r| r.hook_events()).unwrap();
+                let key = existing[0].delivery_key.clone().expect("first key");
+                write(self.store, |tx| {
+                    tx.insert_hook_event(&HookEventRow {
+                        id: None,
+                        session_id: None,
+                        harness: Harness::ClaudeCode,
+                        event: "post-tool-use".to_owned(),
+                        outcome: HookOutcome::Ok,
+                        plugin_version: None,
+                        received_at: "2026-11-14T09:00:00.000Z".to_owned(),
+                        delivery_key: Some(key.replace("toolu_a", "toolu_b")),
+                    })
+                })
+                .unwrap();
+            }
+        }
+        fn apply(
+            &self,
+            _tx: &mut dyn StoreTx,
+            _event: &bitrot_sanitation_core::hook::HookEvent,
+            _facts: &(),
+            _now: &str,
+        ) -> StoreResult<Applied> {
+            Ok(Applied::default())
+        }
+        fn after_commit(
+            &self,
+            _event: &bitrot_sanitation_core::hook::HookEvent,
+            _applied: &Applied,
+        ) {
+            self.after_commits.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let store = InMemoryStore::new();
+    let dispatcher = CountingDispatcher {
+        store: &store,
+        after_commits: AtomicUsize::new(0),
+        inject_race_during_gather: std::sync::atomic::AtomicBool::new(false),
+    };
+    let env = HookEnv::default();
+    let payload_a = br#"{"session_id":"s1","tool_use_id":"toolu_a","tool_name":"Bash","tool_input":{"command":"echo hi"},"tool_response":{"stdout":""}}"#;
+    let payload_b = br#"{"session_id":"s1","tool_use_id":"toolu_b","tool_name":"Bash","tool_input":{"command":"echo hi"},"tool_response":{"stdout":""}}"#;
+
+    // 1. First delivery commits -> after_commit runs once.
+    let r1 = handle(
+        Some(&store),
+        &dispatcher,
+        &HookRequest {
+            harness: Harness::ClaudeCode,
+            event: "post-tool-use",
+            payload: payload_a,
+            env: &env,
+            plugin_version: None,
+            received_at: "2026-11-14T09:00:00.000Z".to_owned(),
+        },
+    );
+    assert_eq!(r1.outcome, HookOutcome::Ok);
+    assert_eq!(dispatcher.after_commits.load(Ordering::SeqCst), 1);
+
+    // 2. Fast-path duplicate -> after_commit NOT called (still 1).
+    let r2 = handle(
+        Some(&store),
+        &dispatcher,
+        &HookRequest {
+            harness: Harness::ClaudeCode,
+            event: "post-tool-use",
+            payload: payload_a,
+            env: &env,
+            plugin_version: None,
+            received_at: "2026-11-14T09:00:01.000Z".to_owned(),
+        },
+    );
+    assert_eq!(
+        r2.ignored,
+        Some(bitrot_sanitation_core::hook::IgnoreReason::DuplicateDelivery)
+    );
+    assert_eq!(dispatcher.after_commits.load(Ordering::SeqCst), 1);
+
+    // 3. In-tx race duplicate (`toolu_b` inserted during `gather`) -> after_commit NOT called (still 1).
+    dispatcher
+        .inject_race_during_gather
+        .store(true, Ordering::SeqCst);
+    let r3 = handle(
+        Some(&store),
+        &dispatcher,
+        &HookRequest {
+            harness: Harness::ClaudeCode,
+            event: "post-tool-use",
+            payload: payload_b,
+            env: &env,
+            plugin_version: None,
+            received_at: "2026-11-14T09:00:02.000Z".to_owned(),
+        },
+    );
+    assert_eq!(r3.outcome, HookOutcome::Ignored);
+    assert_eq!(
+        r3.ignored,
+        Some(bitrot_sanitation_core::hook::IgnoreReason::DuplicateDelivery)
+    );
+    assert_eq!(
+        dispatcher.after_commits.load(Ordering::SeqCst),
+        1,
+        "in-tx DuplicateDelivery must also suppress after_commit"
+    );
+}
+
+/// P1: real end-to-end register -> guard -> close three-way canonical key
+/// agreement across web URL variants, SSH transport ports (`:2222`,
+/// `ssh.github.com:443`), `-R host:port/owner/repo`, `GH_REPO`, and `GH_HOST`.
+#[test]
+fn v13_register_guard_close_three_way_key_agreement() {
+    let cases = [
+        (
+            "ssh://git@ghe.corp:2222/Acme/Demo.git",
+            "https://GHE.CORP/Acme/Demo/pull/0042/files",
+            "gh pr close 42",
+            "pr:https://ghe.corp/acme/demo/pull/42",
+        ),
+        (
+            "ssh://git@ssh.github.com:443/Acme/Demo.git",
+            "http://www.github.com:80/ACME/DEMO/pull/42?w=1",
+            "gh pr close 42",
+            "pr:https://github.com/acme/demo/pull/42",
+        ),
+        (
+            "https://github.com/unrelated/repo.git",
+            "https://ghe.corp:8443/Acme/Demo/pull/99",
+            "gh pr close 99 -R ghe.corp:8443/Acme/Demo",
+            "pr:https://ghe.corp:8443/acme/demo/pull/99",
+        ),
+        (
+            "https://github.com/unrelated/repo.git",
+            "https://ghe.corp/Acme/Demo/pull/55",
+            "GH_HOST=ghe.corp GH_REPO=Acme/Demo gh pr close 55",
+            "pr:https://ghe.corp/acme/demo/pull/55",
+        ),
+        (
+            "https://github.com/unrelated/repo.git",
+            "https://ghe.corp/Acme/Demo/pull/66",
+            "GH_HOST=ghe.corp gh api -X PATCH repos/Acme/Demo/pulls/66 -f state=closed",
+            "pr:https://ghe.corp/acme/demo/pull/66",
+        ),
+    ];
+
+    for (idx, (origin_url, reg_url, close_cmd, expected_key)) in cases.iter().enumerate() {
+        let mut w = World::new();
+        w.config.guard.mode = GuardMode::Block;
+        w.fs.dir(DEMO).dir(format!("{DEMO}/.git"));
+        w.git.repo(FakeRepo {
+            common_dir: format!("{DEMO}/.git").into(),
+            worktrees: vec![DEMO.into()],
+            remotes: [("origin".to_owned(), (*origin_url).to_owned())].into(),
+            refs: ["refs/heads/main".to_owned()].into(),
+        });
+
+        let env = HookEnv::default();
+        // 1. Register via PostToolUse (`gh pr create` stdout).
+        let create_payload = serde_json::json!({
+            "session_id": format!("s-3way-{idx}"),
+            "tool_use_id": format!("toolu_create_{idx}"),
+            "cwd": DEMO,
+            "tool_name": "Bash",
+            "tool_input": { "command": "gh pr create --fill" },
+            "tool_response": { "stdout": format!("{reg_url}\n") }
+        })
+        .to_string();
+        assert_eq!(
+            w.hook(
+                Harness::ClaudeCode,
+                "post-tool-use",
+                create_payload.as_bytes(),
+                &env,
+            )
+            .outcome,
+            HookOutcome::Ok
+        );
+        let objs = read(&w.store, |r| r.objects(None)).unwrap();
+        assert_eq!(objs.len(), 1, "case {idx}");
+        assert_eq!(
+            objs[0].locator_key, *expected_key,
+            "register key mismatch case {idx}"
+        );
+
+        // 2. Guard via PreToolUse MUST match and warn/block on the registered PR.
+        let pre_payload = serde_json::json!({
+            "session_id": format!("s-3way-{idx}"),
+            "tool_use_id": format!("toolu_close_{idx}"),
+            "cwd": DEMO,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": close_cmd }
+        })
+        .to_string();
+        let pre_report = w.hook(
+            Harness::ClaudeCode,
+            "pre-tool",
+            pre_payload.as_bytes(),
+            &env,
+        );
+        assert_eq!(pre_report.outcome, HookOutcome::Ok, "case {idx}");
+        assert!(
+            !matches!(pre_report.output, HookOutput::Nothing),
+            "guard MUST match registered PR for case {idx} (`{close_cmd}`)"
+        );
+
+        // 3. Auto-close via PostToolUse MUST close the exact registered PR object.
+        let post_payload = serde_json::json!({
+            "session_id": format!("s-3way-{idx}"),
+            "tool_use_id": format!("toolu_close_{idx}"),
+            "cwd": DEMO,
+            "tool_name": "Bash",
+            "tool_input": { "command": close_cmd },
+            "tool_response": { "stdout": "Closed pull request\n", "stderr": "", "interrupted": false }
+        })
+        .to_string();
+        assert_eq!(
+            w.hook(
+                Harness::ClaudeCode,
+                "post-tool-use",
+                post_payload.as_bytes(),
+                &env,
+            )
+            .outcome,
+            HookOutcome::Ok
+        );
+        let after = read(&w.store, |r| r.object(objs[0].id)).unwrap().unwrap();
+        assert_eq!(
+            after.status,
+            Status::Cleaned,
+            "auto-close MUST close the registered PR for case {idx} (`{close_cmd}`)"
+        );
+    }
+
+    // MA04 + MJ2 + m1 end-to-end guard & close verification:
+    // Unsafe/ambiguous shell env overrides MUST NOT falsely guard or auto-close
+    // `origin`'s PR #42, whereas `true || export GH_REPO=other/repo; gh pr close 42`
+    // MUST ignore the unreachable export and both guard & close `origin`'s PR #42!
+    let mut w = World::new();
+    w.config.guard.mode = GuardMode::Block;
+    w.fs.dir(DEMO).dir(format!("{DEMO}/.git"));
+    w.git.repo(FakeRepo {
+        common_dir: format!("{DEMO}/.git").into(),
+        worktrees: vec![DEMO.into()],
+        remotes: [(
+            "origin".to_owned(),
+            "https://github.com/acme/origin-repo.git".to_owned(),
+        )]
+        .into(),
+        refs: ["refs/heads/main".to_owned()].into(),
+    });
+    let env = HookEnv::default();
+    let reg_payload = serde_json::json!({
+        "session_id": "s-ma04",
+        "tool_use_id": "toolu_ma04_reg",
+        "cwd": DEMO,
+        "tool_name": "Bash",
+        "tool_input": { "command": "gh pr create --fill" },
+        "tool_response": { "stdout": "https://github.com/acme/origin-repo/pull/42\n" }
+    })
+    .to_string();
+    assert_eq!(
+        w.hook(
+            Harness::ClaudeCode,
+            "post-tool-use",
+            reg_payload.as_bytes(),
+            &env
+        )
+        .outcome,
+        HookOutcome::Ok
+    );
+    let pr_id = read(&w.store, |r| r.objects(None)).unwrap()[0].id;
+
+    for (idx, unsafe_cmd) in [
+        r#"GH_HOST="$H" gh pr close 42"#,
+        r#"GH_HOST=ghe.corp gh pr close 42"#,
+        r#"GH_REPO=other/repo; gh pr close 42"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let pre = serde_json::json!({
+            "session_id": "s-ma04",
+            "tool_use_id": format!("toolu_ma04_pre_{idx}"),
+            "cwd": DEMO,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": unsafe_cmd }
+        })
+        .to_string();
+        let pre_r = w.hook(Harness::ClaudeCode, "pre-tool", pre.as_bytes(), &env);
+        assert!(
+            matches!(pre_r.output, HookOutput::Nothing),
+            "guard must not guess origin for `{unsafe_cmd}`: {:?}",
+            pre_r.output
+        );
+        let post = serde_json::json!({
+            "session_id": "s-ma04",
+            "tool_use_id": format!("toolu_ma04_post_{idx}"),
+            "cwd": DEMO,
+            "tool_name": "Bash",
+            "tool_input": { "command": unsafe_cmd },
+            "tool_response": { "stdout": "Closed\n", "stderr": "", "interrupted": false }
+        })
+        .to_string();
+        assert_eq!(
+            w.hook(Harness::ClaudeCode, "post-tool-use", post.as_bytes(), &env)
+                .outcome,
+            HookOutcome::Ok
+        );
+        assert_eq!(
+            read(&w.store, |r| r.object(pr_id)).unwrap().unwrap().status,
+            Status::Active,
+            "auto-close must not close origin PR for `{unsafe_cmd}`"
+        );
+    }
+
+    // Statically unreachable `true || export GH_REPO=other/repo; gh pr close 42`
+    // does NOT leak `other/repo`, so both guard and auto-close target `origin`'s PR #42!
+    let unreachable_cmd = "true || export GH_REPO=other/repo; gh pr close 42";
+    let pre_ok = serde_json::json!({
+        "session_id": "s-ma04",
+        "tool_use_id": "toolu_ma04_unreach",
+        "cwd": DEMO,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": unreachable_cmd }
+    })
+    .to_string();
+    let pre_ok_r = w.hook(Harness::ClaudeCode, "pre-tool", pre_ok.as_bytes(), &env);
+    assert!(
+        !matches!(pre_ok_r.output, HookOutput::Nothing),
+        "guard must still protect origin PR after unreachable export"
+    );
+    let post_ok = serde_json::json!({
+        "session_id": "s-ma04",
+        "tool_use_id": "toolu_ma04_unreach",
+        "cwd": DEMO,
+        "tool_name": "Bash",
+        "tool_input": { "command": unreachable_cmd },
+        "tool_response": { "stdout": "Closed\n", "stderr": "", "interrupted": false }
+    })
+    .to_string();
+    assert_eq!(
+        w.hook(
+            Harness::ClaudeCode,
+            "post-tool-use",
+            post_ok.as_bytes(),
+            &env
+        )
+        .outcome,
+        HookOutcome::Ok
+    );
+    assert_eq!(
+        read(&w.store, |r| r.object(pr_id)).unwrap().unwrap().status,
+        Status::Cleaned,
+        "auto-close must close origin PR after unreachable export"
     );
 }

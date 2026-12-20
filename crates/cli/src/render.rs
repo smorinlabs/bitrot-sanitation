@@ -338,9 +338,17 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             row!(out, "  registrations:")?;
             for g in &d.registration_list {
                 let ses = g.session.map(|s| format!(" {s}")).unwrap_or_default();
+                let seen = if g.seen_count > 1 {
+                    match &g.last_seen_at {
+                        Some(ts) => format!("  (×{}, last seen {ts})", g.seen_count),
+                        None => format!("  (×{})", g.seen_count),
+                    }
+                } else {
+                    String::new()
+                };
                 row!(
                     out,
-                    "    {}  {}{ses}  {}  {}",
+                    "    {}  {}{ses}  {}  {}{seen}",
                     g.id,
                     g.source,
                     g.created_at,
@@ -625,5 +633,88 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             }
             other => json_line(out, &json_document(other)),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitrot_sanitation_core::model::{
+        CloseMetadata, ObjectId, RegistrationId, SessionId, Source, Status,
+    };
+    use bitrot_sanitation_core::service::{ObjectDetail, ObjectSummary, RegistrationView};
+
+    fn sample_detail(seen_count: i64, last_seen_at: Option<&str>) -> ObjectDetail {
+        ObjectDetail {
+            summary: ObjectSummary {
+                id: ObjectId(1),
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator: "https://github.com/acme/demo/pull/42".to_owned(),
+                status: Status::Active,
+                status_reason: "registered".to_owned(),
+                status_checked_at: "2026-11-12T09:00:00.000Z".to_owned(),
+                orphaned: false,
+                needs_validation: true,
+                trust: Some(Source::Hook),
+                imported_by: None,
+                registrations: 1,
+                open_blockers: 0,
+                created_at: "2026-11-12T09:00:00.000Z".to_owned(),
+                updated_at: "2026-11-12T09:00:00.000Z".to_owned(),
+                via_inferred_link: None,
+                overridden: false,
+                close: CloseMetadata::NONE,
+            },
+            locator_fields: serde_json::json!({ "url": "https://github.com/acme/demo/pull/42" }),
+            registration_list: vec![RegistrationView {
+                id: RegistrationId(1),
+                session: Some(SessionId(1)),
+                source: Source::Hook,
+                origin: "post-tool-use:gh-pr-create".to_owned(),
+                created_at: "2026-11-12T09:00:00.000Z".to_owned(),
+                seen_count,
+                last_seen_at: last_seen_at.map(str::to_owned),
+            }],
+            blockers: Vec::new(),
+            depends_on: Vec::new(),
+            depended_on_by: Vec::new(),
+            notes: Vec::new(),
+            history: Vec::new(),
+            delete_command: None,
+            check_command: None,
+            check_timeout_ms: None,
+        }
+    }
+
+    #[test]
+    fn object_view_renders_repeat_counter_only_when_seen_more_than_once() {
+        let single = Rendered::ObjectDetail(Box::new(sample_detail(1, None)));
+        let mut table_buf = Vec::new();
+        render(&single, OutputFormat::Table, &mut table_buf).unwrap();
+        let table_str = String::from_utf8(table_buf).unwrap();
+        assert!(!table_str.contains("×"), "{table_str}");
+        let mut json_buf = Vec::new();
+        render(&single, OutputFormat::Json, &mut json_buf).unwrap();
+        let json_val: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        let reg = &json_val["object"]["registration_list"][0];
+        assert!(reg.get("seen_count").is_none(), "{reg}");
+        assert!(reg.get("last_seen_at").is_none(), "{reg}");
+
+        let repeated =
+            Rendered::ObjectDetail(Box::new(sample_detail(3, Some("2026-11-12T09:15:00.000Z"))));
+        let mut table_buf = Vec::new();
+        render(&repeated, OutputFormat::Table, &mut table_buf).unwrap();
+        let table_str = String::from_utf8(table_buf).unwrap();
+        assert!(
+            table_str.contains("(×3, last seen 2026-11-12T09:15:00.000Z)"),
+            "{table_str}"
+        );
+        let mut json_buf = Vec::new();
+        render(&repeated, OutputFormat::Json, &mut json_buf).unwrap();
+        let json_val: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        let reg = &json_val["object"]["registration_list"][0];
+        assert_eq!(reg["seen_count"], 3);
+        assert_eq!(reg["last_seen_at"], "2026-11-12T09:15:00.000Z");
     }
 }

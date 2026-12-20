@@ -243,6 +243,10 @@ pub struct ObjectSummary {
     pub close: CloseMetadata,
 }
 
+fn is_one(v: &i64) -> bool {
+    *v == 1
+}
+
 /// One registration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RegistrationView {
@@ -254,8 +258,14 @@ pub struct RegistrationView {
     pub source: Source,
     /// Hook rule or argv.
     pub origin: String,
-    /// Time.
+    /// Time of first registration.
     pub created_at: String,
+    /// Total times observed (`1` initially; omitted from JSON when `1`).
+    #[serde(skip_serializing_if = "is_one")]
+    pub seen_count: i64,
+    /// Most recent coalesced observation time, when seen more than once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
 }
 
 /// One note.
@@ -414,6 +424,11 @@ pub struct Registered {
     /// when `false`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub missing_on_disk: bool,
+    /// True when a repeated hook observation coalesced into an existing
+    /// registration rather than inserting a new row. Absent from JSON when
+    /// `false`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deduplicated: bool,
 }
 
 /// How `mark-cleaned` verified the object (FR-OBJ-12).
@@ -904,7 +919,47 @@ impl Services<'_> {
     ) -> Result<Registered, BrotError> {
         let (loc, now) = (&req.loc, now.to_owned());
         let explicit = actor.source.is_explicit();
-        let existing = tx.object_by_locator(loc.type_key, &loc.key)?;
+        let existing = if loc.type_key == "pr" && guard::has_skipped_v14_pr_collisions(tx)? {
+            let aliases = guard::matching_pr_objects(tx, &loc.key)?;
+            if let Some(cleaning) = aliases.iter().find(|o| o.status == Status::Cleaning) {
+                refuse_cleaning(cleaning.status, "register", cleaning.id)?;
+            }
+            // Count only non-terminal aliases so marking a duplicate alias
+            // `cleaned` unblocks registration immediately (MJ1, MA03).
+            let live: Vec<&ObjectRow> = aliases
+                .iter()
+                .filter(|o| !matches!(o.status, Status::Cleaned | Status::Gone))
+                .collect();
+            match live.as_slice() {
+                [] => aliases
+                    .iter()
+                    .find(|o| o.locator_key == loc.key)
+                    .or_else(|| aliases.first())
+                    .cloned(),
+                [one] => Some((*one).clone()),
+                _ => {
+                    let ids = live
+                        .iter()
+                        .map(|o| o.id.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(BrotError::new(
+                        ErrorCode::CleanClaimRefused,
+                        format!(
+                            "{} has colliding live legacy entries ({ids}) from a skipped \
+                             migration v14 merge; resolve them before registering it again",
+                            loc.display()
+                        ),
+                    )
+                    .with_hint(
+                        "finish or recover cleaning/quarantine with 'brot doctor --fix', then \
+                         mark the duplicate alias cleaned with 'brot object mark-cleaned <id>'",
+                    ));
+                }
+            }
+        } else {
+            tx.object_by_locator(loc.type_key, &loc.key)?
+        };
         if let Some(o) = &existing {
             refuse_cleaning(o.status, "register", o.id)?;
         }
@@ -927,6 +982,99 @@ impl Services<'_> {
                 ));
             }
         }
+        // Hook-only coalescing (narrow FR-OBJ-10 / FR-OBJ-11 amendment, schema v14):
+        // coalesce repeated unenriched hook observations for the same session,
+        // origin, and lifetime generation (or any local hook observation on a
+        // terminal PR) without creating duplicate registration rows or reviving.
+        if actor.source == Source::Hook
+            && req.note.is_none()
+            && req.blockers.is_empty()
+            && let Some(o) = &existing
+        {
+            let is_live_coalesceable = matches!(
+                o.status,
+                Status::Active | Status::Ready | Status::Blocked | Status::Keep
+            ) && tx.live_quarantine_item(o.id)?.is_none();
+            let is_terminal_pr =
+                o.type_key == "pr" && matches!(o.status, Status::Cleaned | Status::Gone);
+
+            if is_live_coalesceable || is_terminal_pr {
+                let regs = tx.registrations(o.id)?;
+                let import = tx.newest_action(Action::Import)?;
+                let (local_ids, _) =
+                    cloud::local_registration_ids(tx, o.id, &regs, import.as_ref())?;
+                let matched = regs
+                    .iter()
+                    .rev()
+                    .find(|r| {
+                        local_ids.contains(&r.id)
+                            && r.session_id == actor.session_id()
+                            && r.source == Source::Hook
+                            && r.origin == req.origin
+                            && (!is_live_coalesceable || r.lifetime == o.lifetime)
+                    })
+                    .map(|r| r.id);
+
+                if let Some(reg_id) = matched {
+                    tx.bump_registration(o.id, reg_id, &now)?;
+                    let object = summary(tx, &require_object(tx, o.id)?)?;
+                    return Ok(Registered {
+                        object,
+                        created: false,
+                        registration: reg_id,
+                        missing_on_disk: req.missing_on_disk,
+                        deduplicated: true,
+                    });
+                }
+            }
+        }
+
+        // Terminal PR non-revival for any `Source::Hook` call (independent of
+        // notes/blockers, F14): a PR number is immutable, so repeated or new
+        // hook observations preserve provenance & D-21 scope without reviving
+        // the PR or clearing its `close` metadata.
+        if actor.source == Source::Hook
+            && let Some(o) = &existing
+            && o.type_key == "pr"
+            && matches!(o.status, Status::Cleaned | Status::Gone)
+        {
+            let reg =
+                tx.insert_registration(o.id, actor.session_id(), actor.source, req.origin, &now)?;
+            self.log(
+                tx,
+                actor,
+                Action::Register,
+                Some(o.id),
+                &json!({
+                    "registration": reg,
+                    "source": actor.source,
+                    "created": false,
+                    "revived": false,
+                }),
+                &now,
+            )?;
+            if let Some(body) = req.note {
+                tx.insert_note(&NoteRow {
+                    object_id: o.id,
+                    session_id: actor.session_id(),
+                    body: body.to_owned(),
+                    created_at: now.clone(),
+                })?;
+                self.log(tx, actor, Action::Note, Some(o.id), &json!({}), &now)?;
+            }
+            for b in &req.blockers {
+                self.insert_blocker(tx, actor, o.id, b, &now)?;
+            }
+            let object = summary(tx, &require_object(tx, o.id)?)?;
+            return Ok(Registered {
+                object,
+                created: false,
+                registration: reg,
+                missing_on_disk: req.missing_on_disk,
+                deduplicated: false,
+            });
+        }
+
         let (id, created, nv, revive) = match existing {
             Some(o) => {
                 let revive = matches!(o.status, Status::Cleaned | Status::Gone);
@@ -982,6 +1130,7 @@ impl Services<'_> {
             created,
             registration: reg,
             missing_on_disk: req.missing_on_disk,
+            deduplicated: false,
         })
     }
 
@@ -1101,6 +1250,8 @@ impl Services<'_> {
                         source: g.source,
                         origin: g.origin,
                         created_at: g.created_at,
+                        seen_count: g.seen_count,
+                        last_seen_at: g.last_seen_at,
                     })
                     .collect(),
                 blockers: r.blockers(Some(id))?.into_iter().map(Into::into).collect(),

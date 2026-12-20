@@ -23,6 +23,11 @@ CREATE INDEX backup_refs_state_created ON backup_refs (state, created_at);
 -- index blockers_object_state
 CREATE INDEX blockers_object_state ON blockers(object_id, state);
 
+-- index hook_events_delivery_key
+CREATE UNIQUE INDEX hook_events_delivery_key
+  ON hook_events(delivery_key)
+  WHERE delivery_key IS NOT NULL;
+
 -- index notes_object_id
 CREATE INDEX notes_object_id ON notes(object_id);
 
@@ -126,7 +131,7 @@ CREATE TABLE hook_events (
   id INTEGER PRIMARY KEY, session_id INTEGER REFERENCES sessions(id),
   harness TEXT NOT NULL, event TEXT NOT NULL, outcome TEXT NOT NULL CHECK (outcome IN ('ok','ignored','error')),
   plugin_version TEXT, received_at TEXT NOT NULL
-) STRICT;
+, delivery_key TEXT) STRICT;
 
 -- table meta
 CREATE TABLE meta (
@@ -166,7 +171,9 @@ CREATE TABLE objects (
   updated_at         TEXT NOT NULL, close_verified TEXT
   CHECK (close_verified IN ('verified','unverified')), close_rule TEXT, close_prior_status TEXT
   CHECK (close_prior_status IN ('active','blocked','ready','cleaning','quarantined','cleaned','gone','keep')), close_bypass INTEGER NOT NULL DEFAULT 0
-  CHECK (close_bypass IN (0,1)),
+  CHECK (close_bypass IN (0,1)), revision INTEGER NOT NULL DEFAULT 0
+  CHECK (typeof(revision) = 'integer' AND revision >= 0), lifetime INTEGER NOT NULL DEFAULT 0
+  CHECK (typeof(lifetime) = 'integer' AND lifetime >= 0),
   UNIQUE (type, locator_key)
 ) STRICT;
 
@@ -188,7 +195,9 @@ CREATE TABLE registrations (
   source      TEXT NOT NULL CHECK (source IN ('human','agent-requested','agent','hook','unattributed')),
   origin      TEXT NOT NULL,
   created_at  TEXT NOT NULL
-) STRICT;
+, seen_count INTEGER NOT NULL DEFAULT 1
+  CHECK (typeof(seen_count) = 'integer' AND seen_count >= 1), last_seen_at TEXT, lifetime INTEGER NOT NULL DEFAULT 0
+  CHECK (typeof(lifetime) = 'integer' AND lifetime >= 0)) STRICT;
 
 -- table session_links
 CREATE TABLE session_links (

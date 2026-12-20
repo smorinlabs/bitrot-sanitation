@@ -134,12 +134,16 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
             }
         }
     };
+    let call_id = matches!(kind, EventKind::ToolUsed { .. })
+        .then(|| json::opt_call_id(&v, "/callId").or_else(|| json::opt_call_id(&v, "/call_id")))
+        .flatten();
     Ok(Parsed::Event(HookEvent {
         harness: Harness::DeepSeekHarness,
         session,
         subagent: None,
         cwd,
         transcript,
+        call_id,
         kind,
     }))
 }
@@ -362,6 +366,7 @@ mod tests {
                 transcript: Some(PathBuf::from(
                     "/h/.dsh/sessions/--w-proj--/s-1/session.v4.jsonl.zstd"
                 )),
+                call_id: None,
                 kind: EventKind::SessionStart {
                     source: StartSource::Startup,
                     forked_from: None,
@@ -401,6 +406,7 @@ mod tests {
                 subagent: None,
                 cwd: Some(PathBuf::from("/w")),
                 transcript: None,
+                call_id: None,
                 kind: EventKind::SubagentStart {
                     child: "child-1".to_owned(),
                     agent_type: Some("subagent".to_owned()),
@@ -413,7 +419,7 @@ mod tests {
     fn tool_after_handles_bash_pwsh_persistent_and_remote_host() {
         let ok = parse(
             "tool-after",
-            br#"{"sessionId":"s-1","cwd":"/w","tool":"bash","input":{"command":"gh pr create","workdir":"/w/sub"},"result":{"isError":false,"value":{"kind":"foreground","cwd":"/w/sub","exitCode":0,"signal":null,"timedOut":false,"aborted":false,"stdout":{"text":"https://github.com/o/r/pull/42\n","truncated":false}}}}"#,
+            br#"{"sessionId":"s-1","callId":"call_003","cwd":"/w","tool":"bash","input":{"command":"gh pr create","workdir":"/w/sub"},"result":{"isError":false,"value":{"kind":"foreground","cwd":"/w/sub","exitCode":0,"signal":null,"timedOut":false,"aborted":false,"stdout":{"text":"https://github.com/o/r/pull/42\n","truncated":false}}}}"#,
         )
         .expect("bash ok");
         assert_eq!(
@@ -424,6 +430,7 @@ mod tests {
                 subagent: None,
                 cwd: Some(PathBuf::from("/w")),
                 transcript: None,
+                call_id: Some("call_003".to_owned()),
                 kind: EventKind::ToolUsed {
                     tool: ToolUse::Shell {
                         command: "gh pr create".to_owned(),
@@ -525,6 +532,7 @@ mod tests {
                 subagent: None,
                 cwd: Some(PathBuf::from("/w")),
                 transcript: None,
+                call_id: None,
                 kind: EventKind::ToolUsed {
                     tool: ToolUse::FileWrite {
                         path: WritePath::Absolute(PathBuf::from("/w/out.txt")),
@@ -572,6 +580,7 @@ mod tests {
                 subagent: None,
                 cwd: Some(PathBuf::from("/w")),
                 transcript: None,
+                call_id: None,
                 kind: EventKind::ToolUsed {
                     tool: ToolUse::FileWrite {
                         path: WritePath::Absolute(PathBuf::from("/w/notes.md")),
@@ -607,6 +616,7 @@ mod tests {
                 subagent: None,
                 cwd: Some(PathBuf::from("/w")),
                 transcript: None,
+                call_id: None,
                 kind: EventKind::SubagentStart {
                     child: "c-1".to_owned(),
                     agent_type: Some("spawn".to_owned()),
@@ -627,6 +637,7 @@ mod tests {
                 subagent: None,
                 cwd: None,
                 transcript: None,
+                call_id: None,
                 kind: EventKind::SubagentStop {
                     child: "c-1".to_owned(),
                 },
@@ -643,6 +654,7 @@ mod tests {
                 subagent: None,
                 cwd: Some(PathBuf::from("/w")),
                 transcript: None,
+                call_id: None,
                 kind: EventKind::Compacted,
             })
         );
@@ -657,6 +669,7 @@ mod tests {
                 subagent: None,
                 cwd: None,
                 transcript: None,
+                call_id: None,
                 kind: EventKind::SessionEnd {
                     reason: "disposed".to_owned(),
                 },

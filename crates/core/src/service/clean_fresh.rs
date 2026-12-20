@@ -428,7 +428,25 @@ impl Services<'_> {
         };
         let err = match t.canonicalize(&reraw(stored), &self.ports) {
             Ok(now) if now.key == stored.key => return Ok(()),
-            Ok(now) => return Err(changed(&now.key)),
+            Ok(now) => {
+                // When migration v14 skipped a protected PR collision, a
+                // surviving legacy alias may still hold its pre-v14
+                // non-canonical key after the duplicate alias is marked
+                // cleaned. Permit direct cleanup when it canonicalizes to
+                // `now.key` and the v14 fallback flag is active (live sibling
+                // collisions are refused in `pipeline.rs`, MA03).
+                if t.key() == "pr"
+                    && crate::store::read(self.store, |r| {
+                        super::guard::has_skipped_v14_pr_collisions(r)
+                    })
+                    .unwrap_or(false)
+                    && crate::dbio::pr_url_from_row_v14(&stored.key, &stored.json())
+                        .is_some_and(|u| crate::types::pr_locator_key(&u) == now.key)
+                {
+                    return Ok(());
+                }
+                return Err(changed(&now.key));
+            }
             Err(e) => e,
         };
         let cannot = |why: &str| {

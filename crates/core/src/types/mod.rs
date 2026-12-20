@@ -32,12 +32,13 @@ pub use custom::CustomType;
 pub(crate) use git::strip_credentials;
 pub use git::{
     BranchMergedRef, BranchType, WorktreeType, branch_merged_reference, is_legacy_branch_merged,
+    local_branch_locator_key, remote_branch_locator_key,
 };
 pub use path::{PathType, containing_directory_missing, is_location_missing};
-pub use pr::{PrType, canonical_pr_url};
+pub use pr::{PrType, canonical_pr_url, canonical_pr_url_or_api, pr_locator_key};
 
 /// Raw user or hook input for one locator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RawLocator {
     /// The positional locator as given.
     pub input: String,

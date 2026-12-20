@@ -594,6 +594,7 @@ mod tests {
             outcome,
             plugin_version: Some("0.4.0".to_owned()),
             received_at: at.to_owned(),
+            delivery_key: None,
         }
     }
 

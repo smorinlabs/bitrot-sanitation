@@ -160,6 +160,7 @@ expression: snapshot(&c)
   "ToolAfter.bash-background.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "call_005",
       "cwd": "/Users/USER/src/demo",
       "harness": "deepseek-harness",
       "kind": {
@@ -183,6 +184,7 @@ expression: snapshot(&c)
   "ToolAfter.bash-failed.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "call_004",
       "cwd": "/Users/USER/src/demo",
       "harness": "deepseek-harness",
       "kind": {
@@ -204,6 +206,7 @@ expression: snapshot(&c)
   "ToolAfter.bash-pr-create.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "call_003",
       "cwd": "/Users/USER/src/demo",
       "harness": "deepseek-harness",
       "kind": {
@@ -225,6 +228,7 @@ expression: snapshot(&c)
   "ToolAfter.bash-pty-failed.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "call_006",
       "cwd": "/Users/USER/src/demo",
       "harness": "deepseek-harness",
       "kind": {
@@ -255,6 +259,7 @@ expression: snapshot(&c)
   "ToolAfter.bash-worktree.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "call_001",
       "cwd": "/Users/USER/src/demo",
       "harness": "deepseek-harness",
       "kind": {
@@ -276,6 +281,7 @@ expression: snapshot(&c)
   "ToolAfter.pwsh-branch.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "call_008",
       "cwd": "/Users/USER/src/demo",
       "harness": "deepseek-harness",
       "kind": {
@@ -307,6 +313,7 @@ expression: snapshot(&c)
   "ToolAfter.str-replace-create.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "call_012",
       "cwd": "/Users/USER/src/demo",
       "harness": "deepseek-harness",
       "kind": {
@@ -329,6 +336,7 @@ expression: snapshot(&c)
   "ToolAfter.write-create.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "call_009",
       "cwd": "/Users/USER/src/demo",
       "harness": "deepseek-harness",
       "kind": {
@@ -360,6 +368,7 @@ expression: snapshot(&c)
   "ToolAfter.write-update.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "call_010",
       "cwd": "/Users/USER/src/demo",
       "harness": "deepseek-harness",
       "kind": {

@@ -1,5 +1,6 @@
 ---
 source: tests/integration/hook_adapters.rs
+assertion_line: 389
 expression: snapshot(&c)
 ---
 {
@@ -56,6 +57,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-env.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "call_01a1d954c6ed741c95a753b634d092aa",
       "cwd": "/Users/USER/src/demo",
       "harness": "muse",
       "kind": {
@@ -77,6 +79,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-ls.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "call_01a1d954e0f37182828e31f95d6d516c",
       "cwd": "/Users/USER/src/demo",
       "harness": "muse",
       "kind": {
@@ -98,6 +101,7 @@ expression: snapshot(&c)
   "PostToolUse.bash-worktree.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "call_01a1d9549be772208fe78181895408e4",
       "cwd": "/Users/USER/src/demo",
       "harness": "muse",
       "kind": {
@@ -149,6 +153,7 @@ expression: snapshot(&c)
   "PostToolUse.write-create.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "call_01a1d954af3c726e8e5ec8b80bfa7113",
       "cwd": "/Users/USER/src/demo",
       "harness": "muse",
       "kind": {
@@ -171,6 +176,7 @@ expression: snapshot(&c)
   "PostToolUse.write-update.json": {
     "event": "post-tool-use",
     "parsed": {
+      "call_id": "call_01a1d954c12476a38130dd4498daaeba",
       "cwd": "/Users/USER/src/demo",
       "harness": "muse",
       "kind": {
@@ -193,6 +199,7 @@ expression: snapshot(&c)
   "PostToolUseFailure.bash-false.json": {
     "event": "post-tool-use-failure",
     "parsed": {
+      "call_id": "call_01a1d954a25073c48fedba4695985f8a",
       "cwd": "/Users/USER/src/demo",
       "harness": "muse",
       "kind": {

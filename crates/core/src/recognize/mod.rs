@@ -429,17 +429,24 @@ fn single_pr_url(stdout: &str, allow_trailing_hint: bool) -> Option<String> {
 }
 
 /// Extract a canonical PR URL from `gh api repos/<o>/<r>/pulls` stdout:
-/// accepts either JSON containing `"html_url"` or plain-text PR URL output
-/// (e.g. from `--jq .html_url` or `| jq -r .html_url`).
+/// accepts either JSON containing `"html_url"` (or an API `"url"` fallback
+/// mapped through [`crate::types::canonical_pr_url_or_api`]) or plain-text
+/// web PR URL output (e.g. from `--jq .html_url` or `| jq -r .html_url`).
 fn extract_gh_api_pr_url(stdout: &str, allow_trailing_hint: bool) -> Option<String> {
     if stdout.to_ascii_lowercase().contains("already exists") {
         return None;
     }
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim())
-        && let Some(url) = v.get("html_url").and_then(serde_json::Value::as_str)
-        && crate::types::canonical_pr_url(url).is_ok()
-    {
-        return Some(url.to_owned());
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+        if let Some(url) = v.get("html_url").and_then(serde_json::Value::as_str)
+            && let Ok(canon) = crate::types::canonical_pr_url(url)
+        {
+            return Some(canon);
+        }
+        if let Some(url) = v.get("url").and_then(serde_json::Value::as_str)
+            && let Ok(canon) = crate::types::canonical_pr_url_or_api(url)
+        {
+            return Some(canon);
+        }
     }
     single_pr_url(stdout, allow_trailing_hint)
 }

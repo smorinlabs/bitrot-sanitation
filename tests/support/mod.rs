@@ -23,6 +23,30 @@ pub fn temp_dir(label: &str) -> PathBuf {
     std::fs::canonicalize(&dir).expect("canonicalize temp dir")
 }
 
+/// Make any read-only directories under `dir` writable (without following
+/// symlinks) so recursive removal succeeds even on read-only fixtures.
+#[cfg(unix)]
+fn make_tree_writable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o700));
+        }
+        if let Ok(it) = std::fs::read_dir(path) {
+            for entry in it.flatten() {
+                make_tree_writable(&entry.path());
+            }
+        }
+    }
+}
+
 /// Remove a temporary test directory created by [`temp_dir`], making any
 /// read-only subdirectories writable first (without following symlinks).
 /// Best-effort: never panics in `Drop`, and preserves the directory when the
@@ -32,29 +56,7 @@ pub fn cleanup_temp_dir(dir: &std::path::Path) {
         return;
     }
     #[cfg(unix)]
-    fn make_writable(path: &std::path::Path) {
-        use std::os::unix::fs::PermissionsExt;
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return;
-        };
-        if meta.file_type().is_symlink() {
-            return;
-        }
-        if meta.is_dir() {
-            let mode = meta.permissions().mode();
-            if mode & 0o700 != 0o700 {
-                let _ =
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o700));
-            }
-            if let Ok(it) = std::fs::read_dir(path) {
-                for entry in it.flatten() {
-                    make_writable(&entry.path());
-                }
-            }
-        }
-    }
-    #[cfg(unix)]
-    make_writable(dir);
+    make_tree_writable(dir);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -109,17 +111,109 @@ pub fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
     }
 }
 
-/// Return an immutable on-disk template directory under
-/// `CARGO_TARGET_TMPDIR/templates/<name>`, building it once atomically across
-/// parallel test processes. Callers must treat the returned directory as
-/// read-only and copy from it into their own temp dir.
-pub fn ensure_template_dir(name: &str, build: impl FnOnce(&std::path::Path)) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("templates");
-    let final_dir = root.join(name);
-    if final_dir.is_dir() {
-        return final_dir;
+const TEMPLATE_MANIFEST_HEADER: &str = "brot-template-manifest-v1";
+const TEMPLATE_MANIFEST_FOOTER: &str = "brot-template-manifest-end";
+
+fn templates_root() -> PathBuf {
+    // On GitHub Actions, keep test templates in RUNNER_TEMP (outside `target/`)
+    // so `Swatinem/rust-cache` never archives or strips nested `.git/` dirs from
+    // cached fixtures. Locally, stay under `CARGO_TARGET_TMPDIR` so `cargo clean`
+    // removes them and executable stub binaries stay on the build filesystem.
+    if let Ok(runner_temp) = std::env::var("RUNNER_TEMP")
+        && !runner_temp.is_empty()
+    {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        fnv1a_64_update(&mut h, env!("CARGO_TARGET_TMPDIR").as_bytes());
+        fnv1a_64_update(&mut h, &[0]);
+        if let Ok(run_id) = std::env::var("GITHUB_RUN_ID") {
+            fnv1a_64_update(&mut h, run_id.as_bytes());
+        }
+        fnv1a_64_update(&mut h, &[0]);
+        if let Ok(attempt) = std::env::var("GITHUB_RUN_ATTEMPT") {
+            fnv1a_64_update(&mut h, attempt.as_bytes());
+        }
+        return PathBuf::from(runner_temp).join(format!("brot-templates-{h:016x}"));
     }
-    std::fs::create_dir_all(&root).expect("create templates root");
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("templates-v2")
+}
+
+fn collect_relative_paths(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != root => return,
+        Err(e) => panic!("read template staging dir {}: {e}", dir.display()),
+    };
+    for entry in entries {
+        let entry = entry.expect("template staging dir entry");
+        let path = entry.path();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            // Skip transient entries (e.g. background lock/metadata files) that
+            // vanished between `read_dir` and `lstat`.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => panic!("stat template staging entry {}: {e}", path.display()),
+        };
+        let rel = path
+            .strip_prefix(root)
+            .expect("template path under staging root")
+            .to_str()
+            .expect("utf-8 template relative path");
+        assert!(!rel.contains('\0'), "template path contains NUL: {rel}");
+        out.push(rel.to_owned());
+        if meta.is_dir() {
+            collect_relative_paths(root, &path, out);
+        }
+    }
+}
+
+fn template_is_intact(entry_dir: &std::path::Path) -> bool {
+    let payload = entry_dir.join("payload");
+    if !payload.is_dir() {
+        return false;
+    }
+    let Ok(manifest) = std::fs::read_to_string(entry_dir.join("manifest.txt")) else {
+        return false;
+    };
+    let mut parts = manifest.split('\0');
+    if parts.next() != Some(TEMPLATE_MANIFEST_HEADER) {
+        return false;
+    }
+    if parts.next_back() != Some(TEMPLATE_MANIFEST_FOOTER) {
+        return false;
+    }
+    parts.all(|rel| !rel.is_empty() && std::fs::symlink_metadata(payload.join(rel)).is_ok())
+}
+
+/// Build or reuse a manifest-verified immutable template under `root/<name>`.
+/// If any recorded file, directory, or dotfile (such as `.git/config`) is
+/// missing, the template is rebuilt cleanly under an exclusive lock.
+pub fn ensure_template_dir_in(
+    root: &std::path::Path,
+    name: &str,
+    build: impl FnOnce(&std::path::Path),
+) -> PathBuf {
+    let entry_dir = root.join(name);
+    if template_is_intact(&entry_dir) {
+        return entry_dir.join("payload");
+    }
+    std::fs::create_dir_all(root).expect("create templates root");
+    let lock_path = root.join(format!(".lock-{name}"));
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open template lock file");
+    lock_file.lock().expect("lock template build");
+    if template_is_intact(&entry_dir) {
+        return entry_dir.join("payload");
+    }
+    if entry_dir.exists() {
+        #[cfg(unix)]
+        make_tree_writable(&entry_dir);
+        std::fs::remove_dir_all(&entry_dir).expect("remove corrupted template dir");
+    }
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let tmp = root.join(format!(
@@ -127,20 +221,37 @@ pub fn ensure_template_dir(name: &str, build: impl FnOnce(&std::path::Path)) -> 
         std::process::id(),
         jiff::Timestamp::now().as_nanosecond()
     ));
-    std::fs::create_dir_all(&tmp).expect("create template staging dir");
-    build(&tmp);
-    match std::fs::rename(&tmp, &final_dir) {
-        Ok(()) => final_dir,
-        Err(_) if final_dir.is_dir() => {
-            let _ = std::fs::remove_dir_all(&tmp);
-            final_dir
-        }
-        Err(e) => panic!(
+    let staging_payload = tmp.join("payload");
+    std::fs::create_dir_all(&staging_payload).expect("create template staging dir");
+    build(&staging_payload);
+    let mut paths = Vec::new();
+    collect_relative_paths(&staging_payload, &staging_payload, &mut paths);
+    paths.sort();
+    let mut manifest = String::from(TEMPLATE_MANIFEST_HEADER);
+    manifest.push('\0');
+    for rel in &paths {
+        manifest.push_str(rel);
+        manifest.push('\0');
+    }
+    manifest.push_str(TEMPLATE_MANIFEST_FOOTER);
+    std::fs::write(tmp.join("manifest.txt"), manifest).expect("write template manifest");
+    std::fs::rename(&tmp, &entry_dir).unwrap_or_else(|e| {
+        panic!(
             "publish template dir {} -> {}: {e}",
             tmp.display(),
-            final_dir.display()
-        ),
-    }
+            entry_dir.display()
+        )
+    });
+    drop(lock_file);
+    entry_dir.join("payload")
+}
+
+/// Return an immutable, manifest-verified on-disk template directory, building
+/// it once atomically across parallel test processes. Callers must treat the
+/// returned directory as read-only and copy from it into their own temp dir.
+pub fn ensure_template_dir(name: &str, build: impl FnOnce(&std::path::Path)) -> PathBuf {
+    let root = templates_root();
+    ensure_template_dir_in(&root, name, build)
 }
 
 /// Deterministic 64-bit FNV-1a update for fingerprinting on-disk test templates.

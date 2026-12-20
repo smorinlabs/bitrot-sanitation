@@ -78,6 +78,13 @@ pub(super) fn opt_id(v: &Value, path: &str) -> Result<Option<String>, BrotError>
     str_at(v, path).map(|id| checked(id, path)).transpose()
 }
 
+/// An optional tool-call identifier for exact-once hook delivery deduplication.
+/// Unlike session IDs, an unusable or overlong value is dropped (`None`) rather
+/// than failing the event, so unexpected harness call-ID formats degrade safely.
+pub(super) fn opt_call_id(v: &Value, path: &str) -> Option<String> {
+    str_at(v, path).filter(|id| valid_id(id)).map(str::to_owned)
+}
+
 /// A JSON pointer from this crate's code (`/tool_input/command`) as a
 /// field name for a message (`tool_input.command`): fixed text, no slash.
 fn field(path: &str) -> String {

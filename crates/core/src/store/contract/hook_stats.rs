@@ -27,6 +27,7 @@ fn event(
         outcome,
         plugin_version: version.map(str::to_owned),
         received_at: at.to_owned(),
+        delivery_key: None,
     }
 }
 

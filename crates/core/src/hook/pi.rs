@@ -80,12 +80,16 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
             Err(reason) => return Ok(Ignored::parsed(reason)),
         },
     };
+    let call_id = matches!(kind, EventKind::ToolUsed { .. })
+        .then(|| json::opt_call_id(&v, "/toolCallId").or_else(|| json::opt_call_id(&v, "/call_id")))
+        .flatten();
     Ok(Parsed::Event(HookEvent {
         harness: Harness::Pi,
         session,
         subagent: None,
         cwd,
         transcript,
+        call_id,
         kind,
     }))
 }
@@ -229,6 +233,7 @@ mod tests {
                 transcript: Some(PathBuf::from(
                     "/Users/USER/.pi/agent/sessions/--work-repo--/2026-12-17_11111111.jsonl"
                 )),
+                call_id: None,
                 kind: EventKind::SessionStart {
                     source: StartSource::Startup,
                     forked_from: None,
@@ -251,6 +256,7 @@ mod tests {
                 subagent: None,
                 cwd: None,
                 transcript: None,
+                call_id: None,
                 kind: EventKind::SessionStart {
                     source: StartSource::Fork,
                     forked_from: Some("11111111-1111-4111-8111-111111111111".to_owned()),
@@ -273,6 +279,7 @@ mod tests {
                 subagent: None,
                 cwd: None,
                 transcript: None,
+                call_id: None,
                 kind: EventKind::SessionStart {
                     source: StartSource::Clear,
                     forked_from: None,

@@ -116,6 +116,18 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     session_objects_ignore_evaluation_actions(&make());
     commands_round_trip(&make());
     cloud::run(&make);
+    hook_coalescing_and_idempotency(&make());
+    reconcile_cas_aborts_on_coalesced_hook_repeat(&make());
+    delivery_key_uniqueness_and_rollback(&make());
+    v13_bump_registration_clamps_reverse_order_timestamps(&make());
+    v13_counters_fail_cleanly_on_i64_max_overflow(&make());
+    v13_lifetime_boundaries_and_false_boundaries(&make());
+    v13_hook_with_note_or_blocker_never_revives_terminal_pr(&make());
+    v13_reconcile_superseded_counts_and_cadence_guard(&make());
+    v14_reconcile_superseded_failed_probe_withholds_cadence_and_blocks_reopen_during_cleaning(
+        &make(),
+    );
+    v13_failed_dispatcher_retry_with_same_delivery_key(&make());
 }
 
 /// P06: `set_commands` writes the three command columns as given, every
@@ -1385,5 +1397,1314 @@ fn blocker_evaluations_round_trip(store: &dyn Store) {
         read(store, |r| r.blockers(None)).expect("snapshot"),
         before,
         "refused writes change nothing"
+    );
+}
+
+/// Schema v13: `bump_registration`, narrow hook-only coalescing, lifetime
+/// boundaries, quarantine exclusion, import provenance boundary, and
+/// non-revival of `cleaned`/`gone` PRs.
+#[expect(clippy::too_many_lines, reason = "end-to-end store contract matrix")]
+fn hook_coalescing_and_idempotency(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let hook_s1 = caller(Source::Hook, Some("s1"));
+    let hook_s2 = caller(Source::Hook, Some("s2"));
+    let human = caller(Source::Human, None);
+
+    let hook_req = |input: &str, origin: &str| RegisterRequest {
+        type_key: "file".to_owned(),
+        raw: RawLocator::new(input, PathBuf::from("/w")),
+        origin: origin.to_owned(),
+        note: None,
+        blockers: Vec::new(),
+    };
+
+    // 1. Live object: repeated hook registration with same (session, origin)
+    // coalesces into one registration row, keeps original timestamps, bumps
+    // `seen_count`/`last_seen_at`/`objects.revision`, and appends no new action.
+    w.fs.file("/w/f.txt");
+    let r1 = svc
+        .register(&hook_s1, &hook_req("f.txt", "post-tool-use:file-write"))
+        .expect("first hook");
+    assert!(r1.created && !r1.deduplicated);
+    let obj_before = read(store, |r| r.object(r1.object.id))
+        .expect("read")
+        .expect("obj");
+    let actions_before = read(store, |r| r.actions(Some(r1.object.id)))
+        .expect("actions")
+        .len();
+
+    w.clock.advance(jiff::SignedDuration::from_secs(30));
+    let r2 = svc
+        .register(
+            &hook_s1,
+            &hook_req("/w/./f.txt", "post-tool-use:file-write"),
+        )
+        .expect("coalesced hook");
+    assert!(!r2.created && r2.deduplicated);
+    assert_eq!(r2.registration, r1.registration);
+    assert_eq!(r2.object.registrations, 1);
+
+    let obj_after = read(store, |r| r.object(r1.object.id))
+        .expect("read")
+        .expect("obj");
+    assert_eq!(obj_after.created_at, obj_before.created_at);
+    assert_eq!(obj_after.updated_at, obj_before.updated_at);
+    assert_eq!(obj_after.status_checked_at, obj_before.status_checked_at);
+    assert!(
+        obj_after.revision > obj_before.revision,
+        "coalesced bump increments objects.revision"
+    );
+    assert_eq!(
+        read(store, |r| r.actions(Some(r1.object.id)))
+            .expect("actions")
+            .len(),
+        actions_before,
+        "coalescing adds no action_log row"
+    );
+    let regs = read(store, |r| r.registrations(r1.object.id)).expect("regs");
+    assert_eq!(regs.len(), 1);
+    assert_eq!(regs[0].seen_count, 2);
+    assert_eq!(regs[0].created_at, obj_before.created_at);
+    let seen_t2 = regs[0].last_seen_at.clone().expect("last_seen_at set");
+    assert!(seen_t2 > regs[0].created_at);
+
+    // 2. Monotonic `last_seen_at`: bumping with an earlier timestamp never
+    // moves `last_seen_at` backwards.
+    write(store, |tx| {
+        tx.bump_registration(r1.object.id, r1.registration, "2020-01-01T00:00:00.000Z")
+    })
+    .expect("monotonic bump");
+    let regs = read(store, |r| r.registrations(r1.object.id)).expect("regs");
+    assert_eq!(regs[0].seen_count, 3);
+    assert_eq!(regs[0].last_seen_at.as_deref(), Some(seen_t2.as_str()));
+
+    // Missing or mismatched (object, registration) fails cleanly.
+    assert!(
+        write(store, |tx| tx.bump_registration(
+            ObjectId(999),
+            r1.registration,
+            "2026-11-12T10:00:00.000Z"
+        ))
+        .is_err()
+    );
+
+    // 3. Different session OR different origin creates a separate registration.
+    let diff_session = svc
+        .register(&hook_s2, &hook_req("f.txt", "post-tool-use:file-write"))
+        .expect("diff session");
+    assert!(!diff_session.deduplicated);
+    assert_ne!(diff_session.registration, r1.registration);
+    let diff_origin = svc
+        .register(&hook_s1, &hook_req("f.txt", "post-tool-use:shell-file"))
+        .expect("diff origin");
+    assert!(!diff_origin.deduplicated);
+    assert_eq!(diff_origin.object.registrations, 3);
+
+    // 4. Live quarantine item (pre-hold `Pending`) prevents hook coalescing.
+    write(store, |tx| {
+        tx.insert_quarantine_item(&crate::model::NewQuarantineItem {
+            object_id: r1.object.id,
+            original_path: "/w/f.txt".to_owned(),
+            quarantine_path: "/q/f.txt".to_owned(),
+            attempt_token: "tok-q".to_owned(),
+            now: "2026-11-12T10:00:00.000Z".to_owned(),
+        })
+    })
+    .expect("pending quarantine");
+    let under_q = svc
+        .register(&hook_s1, &hook_req("f.txt", "post-tool-use:file-write"))
+        .expect("under quarantine");
+    assert!(
+        !under_q.deduplicated,
+        "live quarantine item disables hook coalescing"
+    );
+    assert_eq!(under_q.object.registrations, 4);
+
+    // 5. Resource lifetime boundary: clean -> revive -> hook repeat must NOT
+    // coalesce into pre-clean registration, but a subsequent repeat in the new
+    // lifetime DOES coalesce into the new-lifetime registration.
+    w.fs.file("/w/life.txt");
+    let l1 = svc
+        .register(&hook_s1, &hook_req("life.txt", "post-tool-use:file-write"))
+        .expect("life 1");
+    w.fs.remove("/w/life.txt");
+    svc.object_mark_cleaned(&human, l1.object.id, None, crate::service::NO_CHECKS)
+        .expect("mark cleaned");
+    w.fs.file("/w/life.txt");
+    svc.register(&human, &file("life.txt")).expect("revive");
+    let l2 = svc
+        .register(&hook_s1, &hook_req("life.txt", "post-tool-use:file-write"))
+        .expect("post-revive hook");
+    assert!(
+        !l2.deduplicated,
+        "must not coalesce across prior cleaned lifetime"
+    );
+    assert_ne!(l2.registration, l1.registration);
+    let l3 = svc
+        .register(&hook_s1, &hook_req("life.txt", "post-tool-use:file-write"))
+        .expect("second post-revive hook");
+    assert!(l3.deduplicated, "coalesces within current revived lifetime");
+    assert_eq!(l3.registration, l2.registration);
+
+    // 6. Cleaned/Gone PR: hook never revives, preserves `close` metadata;
+    // same session+origin coalesces, different session adds provenance without
+    // reviving.
+    let pr_req = |url: &str| RegisterRequest {
+        type_key: "pr".to_owned(),
+        raw: RawLocator::new(url, PathBuf::from("/w")),
+        origin: "post-tool-use:gh-pr-create".to_owned(),
+        note: None,
+        blockers: Vec::new(),
+    };
+    let pr1 = svc
+        .register(
+            &hook_s1,
+            &pr_req("HTTPS://WWW.GitHub.com:443/Acme/Demo/pull/0042/files"),
+        )
+        .expect("pr1");
+    assert_eq!(pr1.object.locator, "https://github.com/acme/demo/pull/42");
+    write(store, |tx| {
+        tx.set_status(
+            pr1.object.id,
+            &StatusUpdate {
+                status: Status::Cleaned,
+                reason: "auto-closed".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-11-12T09:05:00.000Z".to_owned(),
+                now: "2026-11-12T09:05:00.000Z".to_owned(),
+            },
+        )?;
+        tx.set_close_metadata(
+            pr1.object.id,
+            &crate::model::CloseMetadata {
+                verified: Some(crate::model::CloseVerification::Unverified),
+                rule: Some("X202".to_owned()),
+                prior_status: Some(Status::Active),
+                bypass: false,
+            },
+        )
+    })
+    .expect("close pr");
+
+    let pr_replay_same = svc
+        .register(&hook_s1, &pr_req("https://github.com/acme/demo/pull/42"))
+        .expect("pr replay same");
+    assert!(pr_replay_same.deduplicated);
+    assert_eq!(pr_replay_same.registration, pr1.registration);
+    assert_eq!(pr_replay_same.object.status, Status::Cleaned);
+    assert_eq!(
+        pr_replay_same.object.close.verified,
+        Some(crate::model::CloseVerification::Unverified)
+    );
+
+    let pr_replay_other = svc
+        .register(&hook_s2, &pr_req("http://github.com/ACME/DEMO/pull/42"))
+        .expect("pr replay other session");
+    assert!(!pr_replay_other.deduplicated);
+    assert_ne!(pr_replay_other.registration, pr1.registration);
+    assert_eq!(pr_replay_other.object.status, Status::Cleaned);
+    assert_eq!(
+        pr_replay_other.object.close.verified,
+        Some(crate::model::CloseVerification::Unverified)
+    );
+    assert_eq!(pr_replay_other.object.registrations, 2);
+
+    // Explicit CLI registration still revives a closed PR if asked.
+    let pr_cli_revive = svc
+        .register(&human, &pr_req("https://github.com/acme/demo/pull/42"))
+        .expect("cli revive");
+    assert!(!pr_cli_revive.deduplicated);
+    assert_eq!(pr_cli_revive.object.status, Status::Active);
+    assert!(pr_cli_revive.object.close.is_empty());
+}
+
+/// Schema v13: a coalesced hook repeat leaves `updated_at` untouched while
+/// bumping `objects.revision`, so `reconcile`'s CAS guard still detects the
+/// concurrent repeat and aborts a stale `Gone` write.
+fn reconcile_cas_aborts_on_coalesced_hook_repeat(store: &dyn Store) {
+    use crate::fakes::FakeForge;
+    use crate::service::{ReconcileRequest, Scope};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let w = World::new();
+    let svc = w.services(store);
+    let hook_s1 = caller(Source::Hook, Some("s1"));
+    let pr_req = RegisterRequest {
+        type_key: "pr".to_owned(),
+        raw: RawLocator::new("https://github.com/acme/cas/pull/9", PathBuf::from("/w")),
+        origin: "post-tool-use:gh-pr-create".to_owned(),
+        note: None,
+        blockers: Vec::new(),
+    };
+    let created = svc.register(&hook_s1, &pr_req).expect("register pr");
+    let before = read(store, |r| r.object(created.object.id))
+        .expect("read")
+        .expect("obj");
+
+    // Forge that reports the PR merged AND triggers a coalesced hook repeat
+    // mid-probe (simulating a concurrent hook arriving while reconcile probes).
+    struct RacingForge<'a> {
+        inner: FakeForge,
+        svc: &'a Services<'a>,
+        caller: Caller,
+        req: RegisterRequest,
+        fired: AtomicBool,
+    }
+    impl crate::ports::ForgePort for RacingForge<'_> {
+        fn pr_state(&self, url: &str) -> std::io::Result<crate::ports::PrState> {
+            if !self.fired.swap(true, Ordering::SeqCst) {
+                let r = self
+                    .svc
+                    .register(&self.caller, &self.req)
+                    .expect("coalesced repeat");
+                assert!(r.deduplicated);
+            }
+            self.inner.pr_state(url)
+        }
+    }
+
+    let inner = FakeForge::new();
+    inner.pr(
+        "https://github.com/acme/cas/pull/9",
+        crate::ports::PrState::Merged,
+    );
+    let racing = RacingForge {
+        inner,
+        svc: &svc,
+        caller: hook_s1,
+        req: pr_req,
+        fired: AtomicBool::new(false),
+    };
+    let report = svc
+        .reconcile(
+            &caller(Source::Human, None),
+            &ReconcileRequest {
+                scope: Scope::All,
+                dry_run: false,
+                network_override: Some(true),
+                verify_only: false,
+                open_only: false,
+                older_than: None,
+                past_sla_only: false,
+                background: false,
+                config: &crate::config::ReconcileConfig::default(),
+                forge: &racing,
+                git_run: None,
+                locks: None,
+            },
+        )
+        .expect("reconcile");
+    assert!(
+        racing.fired.load(Ordering::SeqCst),
+        "concurrent repeat fired during probe"
+    );
+    assert!(
+        report.reconciled_open.is_empty(),
+        "CAS guard aborted stale close on bumped revision"
+    );
+    let after = read(store, |r| r.object(created.object.id))
+        .expect("read")
+        .expect("obj");
+    assert_eq!(after.status, Status::Active);
+    assert_eq!(after.updated_at, before.updated_at);
+    assert!(after.revision > before.revision);
+}
+
+/// Schema v13: `hook_events.delivery_key` partial unique index allows multiple
+/// `NULL` rows, rejects duplicate non-null keys, and rolls back cleanly.
+fn delivery_key_uniqueness_and_rollback(store: &dyn Store) {
+    use crate::model::{HookEventRow, HookOutcome};
+
+    let row = |key: Option<&str>| HookEventRow {
+        id: None,
+        session_id: None,
+        harness: Harness::ClaudeCode,
+        event: "post-tool-use".to_owned(),
+        outcome: HookOutcome::Ok,
+        plugin_version: None,
+        received_at: "2026-11-14T09:00:00.000Z".to_owned(),
+        delivery_key: key.map(str::to_owned),
+    };
+
+    assert!(!read(store, |r| r.has_delivery_key("k1")).expect("read"));
+    // Multiple NULL delivery keys succeed.
+    write(store, |tx| {
+        tx.insert_hook_event(&row(None))?;
+        tx.insert_hook_event(&row(None))?;
+        Ok(())
+    })
+    .expect("multiple nulls");
+
+    // Failed transaction rolls back delivery key.
+    let rolled = write(store, |tx| {
+        tx.insert_hook_event(&row(Some("k1")))?;
+        Err::<(), _>(crate::BrotError::new(ErrorCode::Io, "abort"))
+    });
+    assert!(rolled.is_err());
+    assert!(!read(store, |r| r.has_delivery_key("k1")).expect("rolled back"));
+
+    // Committed key is visible and rejects duplicates.
+    write(store, |tx| tx.insert_hook_event(&row(Some("k1")))).expect("commit k1");
+    assert!(read(store, |r| r.has_delivery_key("k1")).expect("found k1"));
+    assert!(write(store, |tx| tx.insert_hook_event(&row(Some("k1")))).is_err());
+}
+
+/// F13: `bump_registration` clamps `last_seen_at` monotonically to
+/// `max(created_at, last_seen_at, now)`, even under clock skew backwards.
+fn v13_bump_registration_clamps_reverse_order_timestamps(store: &dyn Store) {
+    let mut w = World::new();
+    w.clock = FixedClock::new("2026-11-14T10:00:00.000Z".parse().expect("ts"));
+    w.fs.file("/w/skew.txt");
+    let svc = w.services(store);
+    let hook_caller = caller(Source::Hook, Some("ses-skew"));
+    let req = RegisterRequest {
+        type_key: "file".to_owned(),
+        raw: RawLocator::new("/w/skew.txt", PathBuf::from("/w")),
+        origin: "post-tool-use:file.write".to_owned(),
+        note: None,
+        blockers: Vec::new(),
+    };
+    // Initial registration at T = 10:00:00.
+    let created = svc.register(&hook_caller, &req).expect("first");
+
+    // Reverse-order write at T = 09:00:00 (earlier than created_at): must clamp to created_at.
+    write(store, |tx| {
+        tx.bump_registration(
+            created.object.id,
+            created.registration,
+            "2026-11-14T09:00:00.000Z",
+        )
+    })
+    .expect("bump earlier than created_at");
+    let regs = read(store, |r| r.registrations(created.object.id)).expect("regs");
+    assert_eq!(regs[0].seen_count, 2);
+    assert_eq!(
+        regs[0].last_seen_at.as_deref(),
+        Some("2026-11-14T10:00:00.000Z"),
+        "last_seen_at must never precede created_at"
+    );
+
+    // Advance to 10:05:00, then write 10:02:00: must remain 10:05:00.
+    write(store, |tx| {
+        tx.bump_registration(
+            created.object.id,
+            created.registration,
+            "2026-11-14T10:05:00.000Z",
+        )?;
+        tx.bump_registration(
+            created.object.id,
+            created.registration,
+            "2026-11-14T10:02:00.000Z",
+        )
+    })
+    .expect("forward then backward bump");
+    let regs = read(store, |r| r.registrations(created.object.id)).expect("regs");
+    assert_eq!(regs[0].seen_count, 4);
+    assert_eq!(
+        regs[0].last_seen_at.as_deref(),
+        Some("2026-11-14T10:05:00.000Z"),
+        "last_seen_at must stay monotonic at max"
+    );
+}
+
+/// F15: both stores fail cleanly with `ErrorCode::Io` when incrementing
+/// `revision`, `seen_count`, or `lifetime` at `i64::MAX` (no panic or float promotion).
+fn v13_counters_fail_cleanly_on_i64_max_overflow(store: &dyn Store) {
+    let mut tables = crate::dbio::Tables::new();
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".to_owned(), serde_json::json!(1));
+    obj.insert("type".to_owned(), serde_json::json!("file"));
+    obj.insert("subtype".to_owned(), serde_json::Value::Null);
+    obj.insert("locator_key".to_owned(), serde_json::json!("file:/w/ovf"));
+    obj.insert(
+        "locator_json".to_owned(),
+        serde_json::json!(r#"{"path":"/w/ovf"}"#),
+    );
+    obj.insert("status".to_owned(), serde_json::json!("active"));
+    obj.insert("orphaned".to_owned(), serde_json::json!(0));
+    obj.insert("needs_validation".to_owned(), serde_json::json!(0));
+    obj.insert(
+        "status_checked_at".to_owned(),
+        serde_json::json!("2026-11-14T00:00:00.000Z"),
+    );
+    obj.insert("status_reason".to_owned(), serde_json::json!("registered"));
+    obj.insert(
+        "created_at".to_owned(),
+        serde_json::json!("2026-11-14T00:00:00.000Z"),
+    );
+    obj.insert(
+        "updated_at".to_owned(),
+        serde_json::json!("2026-11-14T00:00:00.000Z"),
+    );
+    obj.insert("revision".to_owned(), serde_json::json!(i64::MAX));
+    obj.insert("lifetime".to_owned(), serde_json::json!(0));
+
+    let mut obj2 = obj.clone();
+    obj2.insert("id".to_owned(), serde_json::json!(2));
+    obj2.insert("locator_key".to_owned(), serde_json::json!("file:/w/ovf2"));
+    obj2.insert("revision".to_owned(), serde_json::json!(0));
+    obj2.insert("lifetime".to_owned(), serde_json::json!(i64::MAX));
+
+    let mut obj3 = obj.clone();
+    obj3.insert("id".to_owned(), serde_json::json!(3));
+    obj3.insert("locator_key".to_owned(), serde_json::json!("file:/w/ovf3"));
+    obj3.insert("revision".to_owned(), serde_json::json!(0));
+    obj3.insert("lifetime".to_owned(), serde_json::json!(0));
+
+    let mut reg = serde_json::Map::new();
+    reg.insert("id".to_owned(), serde_json::json!(1));
+    reg.insert("object_id".to_owned(), serde_json::json!(3));
+    reg.insert("session_id".to_owned(), serde_json::Value::Null);
+    reg.insert("source".to_owned(), serde_json::json!("hook"));
+    reg.insert("origin".to_owned(), serde_json::json!("post-tool-use:f"));
+    reg.insert(
+        "created_at".to_owned(),
+        serde_json::json!("2026-11-14T00:00:00.000Z"),
+    );
+    reg.insert("seen_count".to_owned(), serde_json::json!(i64::MAX));
+    reg.insert("last_seen_at".to_owned(), serde_json::Value::Null);
+    reg.insert("lifetime".to_owned(), serde_json::json!(0));
+
+    tables.insert("objects".to_owned(), vec![obj, obj2, obj3]);
+    tables.insert("registrations".to_owned(), vec![reg]);
+    write(store, |tx| tx.import_tables(&tables)).expect("import max counters");
+
+    // 1. revision overflow on set_orphaned
+    let e1 = write(store, |tx| {
+        tx.set_orphaned(ObjectId(1), true, "2026-11-14T00:01:00.000Z")
+    })
+    .expect_err("revision overflow must fail");
+    assert_eq!(e1.code, ErrorCode::Io);
+
+    // 2. lifetime overflow on Active -> Cleaned
+    let e2 = write(store, |tx| {
+        tx.set_status(
+            ObjectId(2),
+            &StatusUpdate {
+                status: Status::Cleaned,
+                reason: "done".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-11-14T00:01:00.000Z".to_owned(),
+                now: "2026-11-14T00:01:00.000Z".to_owned(),
+            },
+        )
+    })
+    .expect_err("lifetime overflow must fail");
+    assert_eq!(e2.code, ErrorCode::Io);
+
+    // 3. seen_count overflow on bump_registration
+    let e3 = write(store, |tx| {
+        tx.bump_registration(
+            ObjectId(3),
+            crate::model::RegistrationId(1),
+            "2026-11-14T00:01:00.000Z",
+        )
+    })
+    .expect_err("seen_count overflow must fail");
+    assert_eq!(e3.code, ErrorCode::Io);
+}
+
+/// F09 + M3: `objects.lifetime` / `registrations.lifetime` captures every real
+/// lifetime boundary (`Cleaning -> Gone`, `Active -> Quarantined -> Active`)
+/// while NEVER inventing false boundaries (`Active -> Cleaning -> Active`
+/// failed clean release, or `mark-cleaned` when `Exists`). Also isolates the
+/// `QuarantineState::Held` coalescing guard within the SAME lifetime generation (n1).
+fn v13_lifetime_boundaries_and_false_boundaries(store: &dyn Store) {
+    let w = World::new();
+    w.fs.file("/w/life.txt");
+    let svc = w.services(store);
+    let hook_c = caller(Source::Hook, Some("ses-life"));
+    let human = caller(Source::Human, None);
+    let req = RegisterRequest {
+        type_key: "file".to_owned(),
+        raw: RawLocator::new("/w/life.txt", PathBuf::from("/w")),
+        origin: "post-tool-use:file.write".to_owned(),
+        note: None,
+        blockers: Vec::new(),
+    };
+
+    let r1 = svc.register(&hook_c, &req).expect("first");
+    assert_eq!(
+        read(store, |r| r.object(r1.object.id))
+            .expect("read")
+            .expect("obj")
+            .lifetime,
+        0
+    );
+
+    // False boundary #1: `mark-cleaned` when file still exists on disk records
+    // `Action::CleanManual` and returns `NotCleanable`, leaving status Active
+    // and lifetime == 0 -> subsequent hook STILL coalesces.
+    let err = svc
+        .object_mark_cleaned(&human, r1.object.id, None, crate::service::NO_CHECKS)
+        .expect_err("mark-cleaned while present returns NotCleanable");
+    assert_eq!(err.code, ErrorCode::NotCleanable);
+    assert!(
+        read(store, |r| r.actions(Some(r1.object.id)))
+            .expect("actions")
+            .iter()
+            .any(|a| a.action == Action::CleanManual),
+        "CleanManual check action was recorded"
+    );
+    assert_eq!(
+        read(store, |r| r.object(r1.object.id))
+            .expect("read")
+            .expect("obj")
+            .lifetime,
+        0
+    );
+    w.clock.advance(jiff::SignedDuration::from_secs(5));
+    let r2 = svc.register(&hook_c, &req).expect("repeat after Exists");
+    assert!(r2.deduplicated, "mark-cleaned(Exists) is NOT a boundary");
+    assert_eq!(r2.registration, r1.registration);
+
+    // False boundary #2: failed clean claim (`Active -> Cleaning -> Active`)
+    // never enters Cleaned|Gone|Quarantined -> lifetime stays 0 -> STILL coalesces.
+    write(store, |tx| {
+        tx.set_status(
+            r1.object.id,
+            &StatusUpdate {
+                status: Status::Cleaning,
+                reason: "claimed".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-11-14T00:00:10.000Z".to_owned(),
+                now: "2026-11-14T00:00:10.000Z".to_owned(),
+            },
+        )?;
+        tx.set_status(
+            r1.object.id,
+            &StatusUpdate {
+                status: Status::Active,
+                reason: "released".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-11-14T00:00:11.000Z".to_owned(),
+                now: "2026-11-14T00:00:11.000Z".to_owned(),
+            },
+        )
+    })
+    .expect("released claim");
+    assert_eq!(
+        read(store, |r| r.object(r1.object.id))
+            .expect("read")
+            .expect("obj")
+            .lifetime,
+        0
+    );
+    w.clock.advance(jiff::SignedDuration::from_secs(5));
+    let r3 = svc.register(&hook_c, &req).expect("repeat after release");
+    assert!(r3.deduplicated, "released clean claim is NOT a boundary");
+    assert_eq!(r3.registration, r1.registration);
+
+    // Real boundary #1: `Cleaning -> Gone` (clean-stage-2 / assume-lost) bumps
+    // lifetime to 1, so revival starts a brand-new registration in lifetime 1.
+    write(store, |tx| {
+        tx.set_status(
+            r1.object.id,
+            &StatusUpdate {
+                status: Status::Cleaning,
+                reason: "claimed".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-11-14T00:00:20.000Z".to_owned(),
+                now: "2026-11-14T00:00:20.000Z".to_owned(),
+            },
+        )?;
+        tx.set_status(
+            r1.object.id,
+            &StatusUpdate {
+                status: Status::Gone,
+                reason: "assumed lost".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-11-14T00:00:21.000Z".to_owned(),
+                now: "2026-11-14T00:00:21.000Z".to_owned(),
+            },
+        )
+    })
+    .expect("Cleaning -> Gone");
+    assert_eq!(
+        read(store, |r| r.object(r1.object.id))
+            .expect("read")
+            .expect("obj")
+            .lifetime,
+        1
+    );
+    w.clock.advance(jiff::SignedDuration::from_secs(5));
+    let r4 = svc.register(&hook_c, &req).expect("revive after Gone");
+    assert!(
+        !r4.deduplicated,
+        "revival must NOT coalesce into lifetime 0"
+    );
+    assert_ne!(r4.registration, r1.registration);
+    // Repeat within lifetime 1 DOES coalesce into r4.
+    w.clock.advance(jiff::SignedDuration::from_secs(5));
+    let r5 = svc.register(&hook_c, &req).expect("repeat in lifetime 1");
+    assert!(r5.deduplicated);
+    assert_eq!(r5.registration, r4.registration);
+
+    // Real boundary #2: `Active -> Quarantined` bumps lifetime to 2, and a
+    // live `Held` quarantine item blocks coalescing even if status were Active.
+    write(store, |tx| {
+        tx.set_status(
+            r1.object.id,
+            &StatusUpdate {
+                status: Status::Quarantined,
+                reason: "quarantined".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-11-14T00:00:30.000Z".to_owned(),
+                now: "2026-11-14T00:00:30.000Z".to_owned(),
+            },
+        )?;
+        let qid = tx.insert_quarantine_item(&crate::model::NewQuarantineItem {
+            object_id: r1.object.id,
+            original_path: "/w/life.txt".to_owned(),
+            quarantine_path: "/q/life.txt".to_owned(),
+            attempt_token: "tok-h".to_owned(),
+            now: "2026-11-14T00:00:30.000Z".to_owned(),
+        })?;
+        tx.set_quarantine_marker(
+            qid,
+            crate::model::QuarantineMarker::Verified,
+            Some("2026-11-14T00:00:31.000Z"),
+        )?;
+        tx.set_quarantine_state(
+            qid,
+            crate::model::QuarantineState::Held,
+            "2026-11-14T00:00:31.000Z",
+        )?;
+        // Even if status flips back while Held exists, coalescing is disallowed.
+        tx.set_status(
+            r1.object.id,
+            &StatusUpdate {
+                status: Status::Active,
+                reason: "restored".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-11-14T00:00:32.000Z".to_owned(),
+                now: "2026-11-14T00:00:32.000Z".to_owned(),
+            },
+        )
+    })
+    .expect("quarantine held");
+    assert_eq!(
+        read(store, |r| r.object(r1.object.id))
+            .expect("read")
+            .expect("obj")
+            .lifetime,
+        2
+    );
+    let r6 = svc.register(&hook_c, &req).expect("reg while held");
+    assert!(!r6.deduplicated, "Quarantined boundary starts lifetime 2");
+    assert_ne!(r6.registration, r4.registration);
+    // n1: repeat in the SAME lifetime generation (2 == 2) while `Held` is
+    // still present isolates the `live_quarantine_item` coalescing guard.
+    w.clock.advance(jiff::SignedDuration::from_secs(5));
+    let r7 = svc
+        .register(&hook_c, &req)
+        .expect("same-lifetime repeat while held");
+    assert!(
+        !r7.deduplicated,
+        "Held quarantine must disable coalescing even within the same lifetime"
+    );
+    assert_ne!(r7.registration, r6.registration);
+}
+
+/// F14: `Source::Hook` on a `Cleaned` or `Gone` PR NEVER revives it or clears
+/// `close` metadata, even when `note` or `blockers` are supplied.
+fn v13_hook_with_note_or_blocker_never_revives_terminal_pr(store: &dyn Store) {
+    let w = World::new();
+    let svc = w.services(store);
+    let hook_c = caller(Source::Hook, Some("ses-pr-term"));
+
+    for (num, terminal_status) in [(101, Status::Cleaned), (102, Status::Gone)] {
+        let url = format!("https://github.com/acme/term/pull/{num}");
+        let created = svc
+            .register(
+                &hook_c,
+                &RegisterRequest {
+                    type_key: "pr".to_owned(),
+                    raw: RawLocator::new(&url, PathBuf::from("/w")),
+                    origin: "post-tool-use:shell.gh-pr-create".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .expect("create pr");
+        let close_meta = crate::model::CloseMetadata {
+            verified: Some(crate::model::CloseVerification::Verified),
+            rule: Some("X201".to_owned()),
+            prior_status: Some(Status::Active),
+            bypass: false,
+        };
+        write(store, |tx| {
+            tx.set_status(
+                created.object.id,
+                &StatusUpdate {
+                    status: terminal_status,
+                    reason: "closed".to_owned(),
+                    needs_validation: false,
+                    checked_at: "2026-11-14T00:01:00.000Z".to_owned(),
+                    now: "2026-11-14T00:01:00.000Z".to_owned(),
+                },
+            )?;
+            tx.set_close_metadata(created.object.id, &close_meta)
+        })
+        .expect("mark terminal");
+
+        // Enriched hook call with note + blocker on terminal PR must NOT revive.
+        w.clock.advance(jiff::SignedDuration::from_secs(10));
+        let enriched = svc
+            .register(
+                &hook_c,
+                &RegisterRequest {
+                    type_key: "pr".to_owned(),
+                    raw: RawLocator::new(&url, PathBuf::from("/w")),
+                    origin: "post-tool-use:shell.gh-pr-create".to_owned(),
+                    note: Some("hook observation note".to_owned()),
+                    blockers: vec![BlockerSpec::Agent {
+                        text: "check later".to_owned(),
+                        reference: None,
+                    }],
+                },
+            )
+            .expect("enriched hook on terminal PR");
+        assert!(!enriched.deduplicated);
+        let row = read(store, |r| r.object(created.object.id))
+            .expect("read")
+            .expect("obj");
+        assert_eq!(
+            row.status, terminal_status,
+            "enriched hook must NOT revive {terminal_status} PR"
+        );
+        assert_eq!(
+            row.close, close_meta,
+            "close metadata must stay intact on {terminal_status} PR"
+        );
+        assert_eq!(
+            read(store, |r| r.notes(created.object.id))
+                .expect("notes")
+                .len(),
+            1
+        );
+        assert_eq!(
+            read(store, |r| r.blockers(Some(created.object.id)))
+                .expect("blockers")
+                .len(),
+            1
+        );
+
+        // Plain hook repeat from same session & origin coalesces without reviving.
+        let plain = svc
+            .register(
+                &hook_c,
+                &RegisterRequest {
+                    type_key: "pr".to_owned(),
+                    raw: RawLocator::new(&url, PathBuf::from("/w")),
+                    origin: "post-tool-use:shell.gh-pr-create".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .expect("plain repeat on terminal PR");
+        assert!(plain.deduplicated);
+        assert_eq!(plain.object.status, terminal_status);
+    }
+}
+
+/// Opp #5 + MI05 + P1: reconcile tracks `superseded` across Pass 1
+/// (verify + reopen), Pass 2 (alive + deferred-local re-check), discards stale
+/// `BackoffOp::Fail` entries on superseded revisions, and does NOT advance
+/// background cadence stamps when every eligible decision in a pass was superseded.
+fn v13_reconcile_superseded_counts_and_cadence_guard(store: &dyn Store) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::ports::{ForgePort, LockGuard, LockMode, LockName, LockPort, PrState};
+    use crate::service::{META_LAST_LOCAL_AT, META_LAST_NETWORK_AT, ReconcileRequest};
+
+    let w = World::new();
+    let svc = w.services(store);
+    let hook_c = caller(Source::Hook, Some("ses-sup"));
+
+    // 1. Open PR for Pass 2 `Alive` CAS race in background mode.
+    let pr_open = svc
+        .register(
+            &hook_c,
+            &RegisterRequest {
+                type_key: "pr".to_owned(),
+                raw: RawLocator::new("https://github.com/acme/sup/pull/1", PathBuf::from("/w")),
+                origin: "post-tool-use:shell.gh-pr-create".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .expect("create open pr");
+    // 2. Unverified closed PR for Pass 1 `Confirm` CAS race.
+    let pr_verify = svc
+        .register(
+            &hook_c,
+            &RegisterRequest {
+                type_key: "pr".to_owned(),
+                raw: RawLocator::new("https://github.com/acme/sup/pull/2", PathBuf::from("/w")),
+                origin: "post-tool-use:shell.gh-pr-create".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .expect("create verify pr");
+    // 3. Unverified closed PR for Pass 1 `Reopen` CAS race.
+    let pr_reopen = svc
+        .register(
+            &hook_c,
+            &RegisterRequest {
+                type_key: "pr".to_owned(),
+                raw: RawLocator::new("https://github.com/acme/sup/pull/3", PathBuf::from("/w")),
+                origin: "post-tool-use:shell.gh-pr-create".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .expect("create reopen pr");
+    // 4. Open PR for stale `BackoffOp::Fail` discard on superseded revision (MI05).
+    let pr_backoff = svc
+        .register(
+            &hook_c,
+            &RegisterRequest {
+                type_key: "pr".to_owned(),
+                raw: RawLocator::new("https://github.com/acme/sup/pull/4", PathBuf::from("/w")),
+                origin: "post-tool-use:shell.gh-pr-create".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .expect("create backoff pr");
+    // 5. Missing local file for deferred-local `Alive` re-probe race (MI05).
+    let local_file = svc
+        .register(
+            &hook_c,
+            &RegisterRequest {
+                type_key: "file".to_owned(),
+                raw: RawLocator::new("/w/deferred-race.txt", PathBuf::from("/w")),
+                origin: "post-tool-use:file.write".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .expect("create local file");
+
+    for oid in [pr_verify.object.id, pr_reopen.object.id] {
+        write(store, |tx| {
+            tx.set_status(
+                oid,
+                &StatusUpdate {
+                    status: Status::Cleaned,
+                    reason: "auto-closed".to_owned(),
+                    needs_validation: false,
+                    checked_at: "2026-11-12T09:00:00.000Z".to_owned(),
+                    now: "2026-11-12T09:00:00.000Z".to_owned(),
+                },
+            )?;
+            tx.set_close_metadata(
+                oid,
+                &crate::model::CloseMetadata {
+                    verified: Some(crate::model::CloseVerification::Unverified),
+                    rule: Some("X201".to_owned()),
+                    prior_status: Some(Status::Active),
+                    bypass: false,
+                },
+            )
+        })
+        .expect("seed unverified close");
+    }
+
+    // Advance past network interval & verify_after.
+    w.clock.advance(jiff::SignedDuration::from_hours(4));
+
+    struct RacingAll<'a> {
+        store: &'a dyn Store,
+        open_id: ObjectId,
+        open_reg: crate::model::RegistrationId,
+        verify_id: ObjectId,
+        verify_reg: crate::model::RegistrationId,
+        reopen_id: ObjectId,
+        reopen_reg: crate::model::RegistrationId,
+        backoff_id: ObjectId,
+        backoff_reg: crate::model::RegistrationId,
+        fired_open: AtomicBool,
+        fired_verify: AtomicBool,
+        fired_reopen: AtomicBool,
+        fired_backoff: AtomicBool,
+    }
+    impl ForgePort for RacingAll<'_> {
+        fn pr_state(&self, url: &str) -> std::io::Result<PrState> {
+            if url.ends_with("/pull/1") && !self.fired_open.swap(true, Ordering::SeqCst) {
+                write(self.store, |tx| {
+                    tx.bump_registration(self.open_id, self.open_reg, "2026-11-12T13:00:00.000Z")
+                })
+                .expect("concurrent bump open");
+                return Ok(PrState::Open);
+            }
+            if url.ends_with("/pull/2") && !self.fired_verify.swap(true, Ordering::SeqCst) {
+                write(self.store, |tx| {
+                    tx.bump_registration(
+                        self.verify_id,
+                        self.verify_reg,
+                        "2026-11-12T13:00:00.000Z",
+                    )
+                })
+                .expect("concurrent bump verify");
+                return Ok(PrState::Closed);
+            }
+            if url.ends_with("/pull/3") && !self.fired_reopen.swap(true, Ordering::SeqCst) {
+                write(self.store, |tx| {
+                    tx.bump_registration(
+                        self.reopen_id,
+                        self.reopen_reg,
+                        "2026-11-12T13:00:00.000Z",
+                    )
+                })
+                .expect("concurrent bump reopen");
+                return Ok(PrState::Open);
+            }
+            if url.ends_with("/pull/4") && !self.fired_backoff.swap(true, Ordering::SeqCst) {
+                write(self.store, |tx| {
+                    tx.bump_registration(
+                        self.backoff_id,
+                        self.backoff_reg,
+                        "2026-11-12T13:00:00.000Z",
+                    )
+                })
+                .expect("concurrent bump backoff");
+                return Err(std::io::Error::other("transient network failure"));
+            }
+            Ok(PrState::Open)
+        }
+    }
+
+    // Lock fake that recreates `/w/deferred-race.txt` right as the deferred
+    // local re-probe acquires the object lock (MI05).
+    struct RecreatingLocks<'a> {
+        fs: &'a FakeFs,
+    }
+    struct DummyGuard;
+    impl LockGuard for DummyGuard {}
+    impl LockPort for RecreatingLocks<'_> {
+        fn held_elsewhere(&self, _name: LockName) -> std::io::Result<bool> {
+            Ok(false)
+        }
+        fn try_lock(
+            &self,
+            name: LockName,
+            _mode: LockMode,
+        ) -> std::io::Result<Option<Box<dyn LockGuard>>> {
+            if matches!(name, LockName::Object(_)) {
+                self.fs.file("/w/deferred-race.txt");
+            }
+            Ok(Some(Box::new(DummyGuard)))
+        }
+    }
+
+    let forge = RacingAll {
+        store,
+        open_id: pr_open.object.id,
+        open_reg: pr_open.registration,
+        verify_id: pr_verify.object.id,
+        verify_reg: pr_verify.registration,
+        reopen_id: pr_reopen.object.id,
+        reopen_reg: pr_reopen.registration,
+        backoff_id: pr_backoff.object.id,
+        backoff_reg: pr_backoff.registration,
+        fired_open: AtomicBool::new(false),
+        fired_verify: AtomicBool::new(false),
+        fired_reopen: AtomicBool::new(false),
+        fired_backoff: AtomicBool::new(false),
+    };
+    let locks = RecreatingLocks { fs: &w.fs };
+    let cfg = crate::config::ReconcileConfig {
+        network: true,
+        network_interval: crate::config::DurationValue::from_flag("1h").expect("1h"),
+        local_interval: crate::config::DurationValue::from_flag("1h").expect("1h"),
+        ..crate::config::ReconcileConfig::default()
+    };
+
+    let report = svc
+        .reconcile(
+            &caller(Source::Human, None),
+            &ReconcileRequest {
+                scope: Scope::All,
+                dry_run: false,
+                network_override: Some(true),
+                verify_only: false,
+                open_only: false,
+                older_than: None,
+                past_sla_only: false,
+                background: true,
+                config: &cfg,
+                forge: &forge,
+                git_run: None,
+                locks: Some(&locks),
+            },
+        )
+        .expect("reconcile");
+    // 5 superseded: Pass 1 Confirm + Pass 1 Reopen + Pass 2 Alive + Pass 2
+    // Failed-Probe Backoff + Deferred Local Alive.
+    assert_eq!(report.superseded, 5, "{report:?}");
+    assert!(report.verified_closes.is_empty());
+    assert!(report.reopened_closes.is_empty());
+    assert!(report.reconciled_open.is_empty());
+    assert_eq!(report.open_confirmed_alive, 0);
+    assert_eq!(
+        read(store, |r| r.object(local_file.object.id))
+            .expect("read")
+            .expect("obj")
+            .status,
+        Status::Active,
+        "recreated local file must stay Active"
+    );
+    assert_eq!(
+        read(store, |r| r.meta_get(META_LAST_NETWORK_AT)).expect("meta"),
+        None,
+        "background network cadence must NOT advance when every network decision was superseded"
+    );
+    assert_eq!(
+        read(store, |r| r.meta_get(META_LAST_LOCAL_AT)).expect("meta"),
+        None,
+        "background local cadence must NOT advance when deferred local re-check was superseded"
+    );
+    // MI05: stale BackoffOp::Fail on superseded `pr_backoff` must be discarded!
+    let backoff_meta = read(store, |r| r.meta_get("reconcile.probe_backoff")).expect("meta");
+    assert!(
+        backoff_meta
+            .as_deref()
+            .is_none_or(|raw| !raw.contains(&format!("\"{}\"", pr_backoff.object.id.0))),
+        "stale failed probe on superseded object must not poison backoff: {backoff_meta:?}"
+    );
+}
+
+/// T14 + T10:
+/// - When the only open PR suffers a failed probe (`Unknown`) while receiving
+///   a concurrent coalesced registration, `META_LAST_NETWORK_AT` is withheld.
+/// - When a legacy PR alias holds an active `Cleaning` claim under skipped v14
+///   collisions, `reconcile` refuses to reopen a `Cleaned` canonical sibling.
+fn v14_reconcile_superseded_failed_probe_withholds_cadence_and_blocks_reopen_during_cleaning(
+    store: &dyn Store,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::model::{CloseMetadata, CloseVerification, NewObject};
+    use crate::ports::{ForgePort, PrState};
+    use crate::service::{META_LAST_NETWORK_AT, ReconcileRequest, Scope};
+
+    let w = World::new();
+    let svc = w.services(store);
+    let hook_c = caller(Source::Hook, Some("ses-t14"));
+
+    // 1. T14: single open PR whose only failed network probe is superseded.
+    let only_pr = svc
+        .register(
+            &hook_c,
+            &RegisterRequest {
+                type_key: "pr".to_owned(),
+                raw: RawLocator::new("https://github.com/acme/solo/pull/99", PathBuf::from("/w")),
+                origin: "post-tool-use:shell.gh-pr-create".to_owned(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .expect("solo pr");
+    w.clock.advance(jiff::SignedDuration::from_hours(2));
+
+    struct FailAndCoalesce<'a> {
+        store: &'a dyn Store,
+        obj_id: ObjectId,
+        reg_id: crate::model::RegistrationId,
+        fired: AtomicBool,
+    }
+    impl ForgePort for FailAndCoalesce<'_> {
+        fn pr_state(&self, _url: &str) -> std::io::Result<PrState> {
+            if !self.fired.swap(true, Ordering::SeqCst) {
+                write(self.store, |tx| {
+                    tx.bump_registration(self.obj_id, self.reg_id, "2026-11-14T00:05:00.000Z")
+                })
+                .expect("coalesce during probe");
+            }
+            Err(std::io::Error::other("transient 503"))
+        }
+    }
+
+    let forge = FailAndCoalesce {
+        store,
+        obj_id: only_pr.object.id,
+        reg_id: only_pr.registration,
+        fired: AtomicBool::new(false),
+    };
+    let cfg = crate::config::ReconcileConfig {
+        network: true,
+        network_interval: crate::config::DurationValue::from_flag("1h").expect("1h"),
+        local_interval: crate::config::DurationValue::from_flag("1h").expect("1h"),
+        ..crate::config::ReconcileConfig::default()
+    };
+    let report = svc
+        .reconcile(
+            &caller(Source::Human, None),
+            &ReconcileRequest {
+                scope: Scope::All,
+                dry_run: false,
+                network_override: Some(true),
+                verify_only: false,
+                open_only: false,
+                older_than: None,
+                past_sla_only: false,
+                background: true,
+                config: &cfg,
+                forge: &forge,
+                git_run: None,
+                locks: None,
+            },
+        )
+        .expect("reconcile t14");
+    assert_eq!(report.superseded, 1, "{report:?}");
+    assert_eq!(
+        read(store, |r| r.meta_get(META_LAST_NETWORK_AT)).expect("meta"),
+        None,
+        "T14: superseded sole failed network probe must withhold META_LAST_NETWORK_AT"
+    );
+
+    // 2. T10: skipped v14 collision with sibling A in `Cleaning` and sibling B
+    // unverified `Cleaned` — reconcile must NOT reopen B while A is `Cleaning`.
+    let (alias_a, alias_b) = write(store, |tx| {
+        tx.meta_set(
+            crate::dbio::REKEY_V14_META_KEY,
+            r#"{"rekeyed":0,"merged":0,"skipped_collisions":1,"blockers_updated":0}"#,
+        )?;
+        let a = tx.insert_object(&NewObject {
+            type_key: "pr".to_owned(),
+            subtype: None,
+            locator_key: "pr:https://github.com/Acme/Race/pull/5".to_owned(),
+            locator_json: r#"{"url":"https://github.com/Acme/Race/pull/5"}"#.to_owned(),
+            status: Status::Cleaning,
+            needs_validation: false,
+            status_reason: "claiming".to_owned(),
+            now: "2026-11-14T00:01:00.000Z".to_owned(),
+        })?;
+        let b = tx.insert_object(&NewObject {
+            type_key: "pr".to_owned(),
+            subtype: None,
+            locator_key: "pr:https://github.com/acme/race/pull/5".to_owned(),
+            locator_json: r#"{"url":"https://github.com/acme/race/pull/5"}"#.to_owned(),
+            status: Status::Cleaned,
+            needs_validation: false,
+            status_reason: "closed by hook".to_owned(),
+            now: "2026-11-14T00:01:00.000Z".to_owned(),
+        })?;
+        tx.set_close_metadata(
+            b,
+            &CloseMetadata {
+                verified: Some(CloseVerification::Unverified),
+                rule: Some("X201".to_owned()),
+                prior_status: Some(Status::Active),
+                bypass: false,
+            },
+        )?;
+        Ok((a, b))
+    })
+    .expect("seed t10 collision");
+    let _ = alias_a;
+
+    struct OpenForge;
+    impl ForgePort for OpenForge {
+        fn pr_state(&self, _url: &str) -> std::io::Result<PrState> {
+            Ok(PrState::Open)
+        }
+    }
+
+    let r2 = svc
+        .reconcile(
+            &caller(Source::Human, None),
+            &ReconcileRequest {
+                scope: Scope::All,
+                dry_run: false,
+                network_override: Some(true),
+                verify_only: true,
+                open_only: false,
+                older_than: None,
+                past_sla_only: false,
+                background: false,
+                config: &cfg,
+                forge: &OpenForge,
+                git_run: None,
+                locks: None,
+            },
+        )
+        .expect("reconcile t10");
+    assert_eq!(r2.superseded, 1, "{r2:?}");
+    assert!(r2.reopened_closes.is_empty(), "{r2:?}");
+    assert_eq!(
+        read(store, |r| r.object(alias_b))
+            .expect("read")
+            .expect("b")
+            .status,
+        Status::Cleaned,
+        "T10: cleaned PR alias must stay Cleaned while canonical sibling holds Cleaning claim"
+    );
+}
+
+/// P1: a failing dispatcher transaction rolls back without claiming
+/// `delivery_key`, so a subsequent retry with the same `call_id` succeeds.
+fn v13_failed_dispatcher_retry_with_same_delivery_key(store: &dyn Store) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::hook::dispatch::{Applied, HookDispatcher, HookRequest, handle};
+    use crate::hook::{HookEnv, HookEvent};
+    use crate::model::HookOutcome;
+    use crate::store::{StoreResult, StoreTx};
+
+    struct FailOnce {
+        failed_once: AtomicBool,
+    }
+    impl HookDispatcher for FailOnce {
+        type Facts = ();
+        fn gather(&self, _event: &HookEvent) {}
+        fn apply(
+            &self,
+            _tx: &mut dyn StoreTx,
+            _event: &HookEvent,
+            _facts: &(),
+            _now: &str,
+        ) -> StoreResult<Applied> {
+            if !self.failed_once.swap(true, Ordering::SeqCst) {
+                return Err(crate::BrotError::new(ErrorCode::Io, "transient boom"));
+            }
+            Ok(Applied::default())
+        }
+    }
+
+    let dispatcher = FailOnce {
+        failed_once: AtomicBool::new(false),
+    };
+    let payload = br#"{"session_id":"s-retry","tool_use_id":"toolu_retry_1","tool_name":"Bash","tool_input":{"command":"touch /w/a"},"tool_response":{"stdout":""}}"#;
+    let env = HookEnv::default();
+    let req = HookRequest {
+        harness: Harness::ClaudeCode,
+        event: "post-tool-use",
+        payload,
+        env: &env,
+        plugin_version: None,
+        received_at: "2026-11-14T09:00:00.000Z".to_owned(),
+    };
+
+    let first = handle(Some(store), &dispatcher, &req);
+    assert_eq!(first.outcome, HookOutcome::Error);
+    assert!(first.recorded);
+
+    // Retry with the exact same `tool_use_id` must succeed because the failed
+    // transaction rolled back without claiming `delivery_key`.
+    let second = handle(Some(store), &dispatcher, &req);
+    assert_eq!(second.outcome, HookOutcome::Ok);
+    assert!(second.recorded);
+
+    // Third delivery is now properly deduplicated.
+    let third = handle(Some(store), &dispatcher, &req);
+    assert_eq!(third.outcome, HookOutcome::Ignored);
+    assert_eq!(
+        third.ignored,
+        Some(crate::hook::IgnoreReason::DuplicateDelivery)
     );
 }

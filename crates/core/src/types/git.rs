@@ -166,6 +166,36 @@ impl ObjectType for WorktreeType {
 #[derive(Debug, Clone, Copy)]
 pub struct BranchType;
 
+fn local_branch_key_body(common_dir: &str, full_ref: &str) -> String {
+    format!("{common_dir}#{full_ref}")
+}
+
+fn remote_branch_key_body(common_dir: &str, full_ref: &str, remote: &str, url: &str) -> String {
+    format!("{common_dir}#{full_ref}@{remote}={url}")
+}
+
+/// Canonical `objects.locator_key` for a local branch (`branch:<common>#<ref>`).
+#[must_use]
+pub fn local_branch_locator_key(common_dir: &str, full_ref: &str) -> String {
+    format!("branch:{}", local_branch_key_body(common_dir, full_ref))
+}
+
+/// Canonical `objects.locator_key` for a remote branch
+/// (`branch:<common>#<ref>@<remote>=<credential-stripped-url>`).
+#[must_use]
+pub fn remote_branch_locator_key(
+    common_dir: &str,
+    full_ref: &str,
+    remote: &str,
+    raw_url: &str,
+) -> String {
+    let url = strip_credentials(raw_url);
+    format!(
+        "branch:{}",
+        remote_branch_key_body(common_dir, full_ref, remote, &url)
+    )
+}
+
 /// A remote URL with any credentials removed, so a token never reaches the
 /// key, the stored locator, or any output, and rotating it keeps the key.
 ///
@@ -248,12 +278,15 @@ impl ObjectType for BranchType {
         let repo_real = existing_realpath(&repo_in, ports)?;
         let repo = utf8(&common_dir(&repo_real, ports)?)?;
         match raw.remote.as_deref().map(str::trim) {
-            None => Ok(locator(
-                "branch",
-                None,
-                &format!("{repo}#{reference}"),
-                [("repo", repo), ("ref", reference)],
-            )),
+            None => {
+                let body = local_branch_key_body(&repo, &reference);
+                Ok(locator(
+                    "branch",
+                    None,
+                    &body,
+                    [("repo", repo), ("ref", reference)],
+                ))
+            }
             Some("") => Err(usage("the remote name is empty")),
             Some(remote) => {
                 if !reference.starts_with("refs/heads/") {
@@ -261,16 +294,16 @@ impl ObjectType for BranchType {
                         "a remote branch is named by its branch, not '{reference}'"
                     )));
                 }
-                let url = strip_credentials(
-                    &ports
-                        .git
-                        .remote_url(Path::new(&repo), remote)
-                        .map_err(|e| git_error("reading the remote URL", &e))?,
-                );
+                let raw_url = ports
+                    .git
+                    .remote_url(Path::new(&repo), remote)
+                    .map_err(|e| git_error("reading the remote URL", &e))?;
+                let url = strip_credentials(&raw_url);
+                let body = remote_branch_key_body(&repo, &reference, remote, &url);
                 Ok(locator(
                     "branch",
                     None,
-                    &format!("{repo}#{reference}@{remote}={url}"),
+                    &body,
                     [
                         ("repo", repo),
                         ("ref", reference),
@@ -363,10 +396,11 @@ impl ObjectType for BranchType {
                 out.push(
                     full_ref(&listed)
                         .map(|reference| {
+                            let body = local_branch_key_body(&repo, &reference);
                             locator(
                                 "branch",
                                 None,
-                                &format!("{repo}#{reference}"),
+                                &body,
                                 [("repo", repo.clone()), ("ref", reference)],
                             )
                         })

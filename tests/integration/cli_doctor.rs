@@ -140,7 +140,7 @@ fn doctor_fix_words_creation() {
         .clone();
     let out = String::from_utf8(out).unwrap();
     assert!(
-        out.starts_with("created the database (schema v13)\n"),
+        out.starts_with("created the database (schema v14)\n"),
         "{out}"
     );
     assert!(!out.contains("schema migrated"), "{out}");
@@ -160,7 +160,14 @@ fn doctor_fix_words_creation() {
     Connection::open(&e.db)
         .unwrap()
         .execute_batch(
-            "DROP INDEX objects_close_unverified; \
+            "DROP INDEX hook_events_delivery_key; \
+             ALTER TABLE hook_events DROP COLUMN delivery_key; \
+             ALTER TABLE registrations DROP COLUMN lifetime; \
+             ALTER TABLE registrations DROP COLUMN last_seen_at; \
+             ALTER TABLE registrations DROP COLUMN seen_count; \
+             ALTER TABLE objects DROP COLUMN lifetime; \
+             ALTER TABLE objects DROP COLUMN revision; \
+             DROP INDEX objects_close_unverified; \
              DROP INDEX objects_close_bypass; \
              ALTER TABLE objects DROP COLUMN close_verified; \
              ALTER TABLE objects DROP COLUMN close_rule; \
@@ -178,7 +185,7 @@ fn doctor_fix_words_creation() {
         .stdout
         .clone();
     let out = String::from_utf8(out).unwrap();
-    assert!(out.starts_with("schema migrated (v8 → v13)\n"), "{out}");
+    assert!(out.starts_with("schema migrated (v8 → v14)\n"), "{out}");
     assert!(!out.contains("created the database"), "{out}");
 
     // An existing empty schema-v0 file: still a migration.
@@ -192,7 +199,7 @@ fn doctor_fix_words_creation() {
         .stdout
         .clone();
     let out = String::from_utf8(out).unwrap();
-    assert!(out.starts_with("schema migrated (v0 → v13)\n"), "{out}");
+    assert!(out.starts_with("schema migrated (v0 → v14)\n"), "{out}");
     assert!(!out.contains("created the database"), "{out}");
 }
 
@@ -236,6 +243,13 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
              DROP TABLE sessions; \
              ALTER TABLE sessions_v5 RENAME TO sessions; \
              PRAGMA foreign_keys = ON; \
+             DROP INDEX hook_events_delivery_key; \
+             ALTER TABLE hook_events DROP COLUMN delivery_key; \
+             ALTER TABLE registrations DROP COLUMN lifetime; \
+             ALTER TABLE registrations DROP COLUMN last_seen_at; \
+             ALTER TABLE registrations DROP COLUMN seen_count; \
+             ALTER TABLE objects DROP COLUMN lifetime; \
+             ALTER TABLE objects DROP COLUMN revision; \
              DROP INDEX objects_close_unverified; \
              DROP INDEX objects_close_bypass; \
              ALTER TABLE objects DROP COLUMN close_verified; \
@@ -263,7 +277,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     let (schema, bytes) = (schema_sql(&e.db), std::fs::read(&e.db).unwrap());
 
     e.run(&["doctor"]).success().stdout(
-        "schema behind (v1 → v13); objects were not checked; run 'brot doctor --fix' to migrate\n",
+        "schema behind (v1 → v14); objects were not checked; run 'brot doctor --fix' to migrate\n",
     );
     let out = e
         .run(&["doctor", "-o", "json"])
@@ -289,8 +303,8 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
 
     e.run(&["doctor", "--fix"])
         .success()
-        .stdout(contains("schema migrated (v1 → v13)\n").and(contains("no objects in scope")));
-    assert_eq!(user_version(&e.db), 13);
+        .stdout(contains("schema migrated (v1 → v14)\n").and(contains("no objects in scope")));
+    assert_eq!(user_version(&e.db), 14);
     let backups = support::files_in(&data.join("backups"));
     assert_eq!(backups.len(), 1, "{backups:?}");
     assert!(

@@ -474,12 +474,57 @@ impl Run<'_, '_> {
     pub(super) fn plan(&self, id: ObjectId) -> Result<Planned, BrotError> {
         let svc = self.svc;
         // Stage 1.
-        let row = store::read(svc.store, |r| r.object(id))?.ok_or_else(|| {
+        let (row, colliding_pr_siblings) = store::read(svc.store, |r| {
+            let row = r.object(id)?;
+            let siblings = match &row {
+                Some(o)
+                    if o.type_key == "pr"
+                        && !matches!(o.status, Status::Cleaned | Status::Gone)
+                        && super::super::guard::has_skipped_v14_pr_collisions(r)? =>
+                {
+                    let canon_key =
+                        crate::dbio::pr_url_from_row_v14(&o.locator_key, &o.locator_json)
+                            .map_or_else(
+                                || o.locator_key.clone(),
+                                |u| crate::types::pr_locator_key(&u),
+                            );
+                    super::super::guard::matching_pr_objects(r, &canon_key)?
+                        .into_iter()
+                        .filter(|other| {
+                            other.id != o.id
+                                && !matches!(other.status, Status::Cleaned | Status::Gone)
+                        })
+                        .map(|other| other.id)
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            Ok((row, siblings))
+        })?;
+        let row = row.ok_or_else(|| {
             BrotError::new(
                 ErrorCode::NotFound,
                 format!("object {id} is not registered"),
             )
         })?;
+        if !colliding_pr_siblings.is_empty() {
+            let ids = colliding_pr_siblings
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(BrotError::new(
+                ErrorCode::CleanClaimRefused,
+                format!(
+                    "{id} shares a canonical PR identity with another live legacy entry ({ids}) \
+                     from a skipped migration v14 merge; nothing was cleaned"
+                ),
+            )
+            .with_hint(
+                "finish or recover cleaning/quarantine with 'brot doctor --fix', then mark the \
+                 duplicate alias cleaned with 'brot object mark-cleaned <id>'",
+            ));
+        }
         let t = svc.types.get(&row.type_key)?;
         let stored = Locator::from_stored(
             t.key(),
@@ -886,6 +931,34 @@ impl Run<'_, '_> {
                      nothing was claimed",
                     cur.status
                 )));
+            }
+            if cur.type_key == "pr" && super::super::guard::has_skipped_v14_pr_collisions(tx)? {
+                let canon_key =
+                    crate::dbio::pr_url_from_row_v14(&cur.locator_key, &cur.locator_json)
+                        .map_or_else(
+                            || cur.locator_key.clone(),
+                            |u| crate::types::pr_locator_key(&u),
+                        );
+                let live_siblings: Vec<ObjectId> =
+                    super::super::guard::matching_pr_objects(tx, &canon_key)?
+                        .into_iter()
+                        .filter(|other| {
+                            other.id != id
+                                && !matches!(other.status, Status::Cleaned | Status::Gone)
+                        })
+                        .map(|other| other.id)
+                        .collect();
+                if !live_siblings.is_empty() {
+                    let ids = live_siblings
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(claim_refused(format!(
+                        "{id} shares a canonical PR identity with live legacy entry ({ids}); \
+                         nothing was claimed"
+                    )));
+                }
             }
             if has_roots {
                 contained::recheck(tx, id, plan, &p.contained)?;

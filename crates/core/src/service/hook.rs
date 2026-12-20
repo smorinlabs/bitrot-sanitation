@@ -441,24 +441,28 @@ impl HookHandler<'_> {
 
     /// Gather post-tool auto-close targets for shell commands and structured
     /// close/delete tools (orthogonal to `[guard]`; zero network calls).
-    fn prepare_post_tool_closes(&self, event: &HookEvent, tool: &ToolUse) -> PreparedClose {
+    fn prepare_post_tool_closes(
+        &self,
+        event: &HookEvent,
+        tool: &ToolUse,
+    ) -> Result<PreparedClose, BrotError> {
         if !matches!(
             tool,
             ToolUse::Shell { failed: false, .. }
                 | ToolUse::Patch { .. }
                 | ToolUse::CloseTargets { .. }
         ) {
-            return PreparedClose::default();
+            return Ok(PreparedClose::default());
         }
         let config_dir = match tool {
             ToolUse::Shell { cwd, .. } => event.cwd.as_deref().or(cwd.as_deref()),
             _ => event.cwd.as_deref(),
         };
         let Ok(config) = (self.guard_config)(config_dir) else {
-            return PreparedClose::default();
+            return Ok(PreparedClose::default());
         };
         if !config.close.is_active() {
-            return PreparedClose::default();
+            return Ok(PreparedClose::default());
         }
         let (targets, exit_known, pending, output): (Vec<DeleteTarget>, bool, bool, Option<&str>) =
             match tool {
@@ -471,7 +475,7 @@ impl HookHandler<'_> {
                     output,
                 } => {
                     if *failed {
-                        return PreparedClose::default();
+                        return Ok(PreparedClose::default());
                     }
                     let t = recognize_closes_with_config(
                         &DeleteCall {
@@ -495,12 +499,12 @@ impl HookHandler<'_> {
                     false,
                     output.as_deref(),
                 ),
-                _ => return PreparedClose::default(),
+                _ => return Ok(PreparedClose::default()),
             };
         if targets.is_empty() {
-            return PreparedClose::default();
+            return Ok(PreparedClose::default());
         }
-        super::close::prepare(
+        super::close::prepare_with_store(
             &targets,
             &config,
             exit_known,
@@ -508,6 +512,7 @@ impl HookHandler<'_> {
             output,
             self.svc.types,
             &self.svc.ports,
+            Some(self.svc.store),
         )
     }
 
@@ -521,7 +526,10 @@ impl HookHandler<'_> {
                 closes: PreparedClose::default(),
             };
         }
-        let closes = self.prepare_post_tool_closes(event, tool);
+        let closes = match self.prepare_post_tool_closes(event, tool) {
+            Ok(c) => c,
+            Err(e) => return HookFacts::Failed(e),
+        };
         let rec_cfg = match (self.recognize)(event.cwd.as_deref()) {
             Ok(c) => c,
             Err(e) => {
@@ -643,14 +651,38 @@ impl HookHandler<'_> {
                 closes,
             };
         }
+        // Stage 1 in-event dedup: drop exact raw duplicates before git/FS
+        // canonicalization while preserving all RawLocator fields (including
+        // `remote` and `subtype`) and distinct origins (F08, M2).
+        let mut seen_raw = std::collections::HashSet::new();
+        let candidates: Vec<Candidate> = candidates
+            .into_iter()
+            .filter(|c| seen_raw.insert((c.type_key, c.raw.clone(), c.origin(self.event_name))))
+            .collect();
         let exclusions = Exclusions::new(self.home, &rec_cfg.file_exclude_prefixes);
         let filtered = filter_candidates(candidates, self.svc.types, &self.svc.ports, &exclusions);
         match type_checked(filtered.accepted, &self.svc.ports) {
-            Ok((accepted, contradicted)) => HookFacts::Tool {
-                accepted,
-                contradicted,
-                closes,
-            },
+            Ok((accepted, contradicted)) => {
+                // Stage 2 in-event dedup: drop canonical duplicates produced
+                // by the same rule origin within one tool call (for example
+                // two URL forms of the same PR in one command's stdout).
+                let mut seen_canon = std::collections::HashSet::new();
+                let accepted: Vec<Accepted> = accepted
+                    .into_iter()
+                    .filter(|a| {
+                        seen_canon.insert((
+                            a.locator.type_key,
+                            a.locator.key.clone(),
+                            a.candidate.origin(self.event_name),
+                        ))
+                    })
+                    .collect();
+                HookFacts::Tool {
+                    accepted,
+                    contradicted,
+                    closes,
+                }
+            }
             Err(e) => HookFacts::Failed(e),
         }
     }
@@ -1535,7 +1567,9 @@ mod tests {
                 matches!(tool, crate::hook::ToolUse::Shell { cwd: None, .. }),
                 "{harness:?} must leave relative workdir as None"
             );
-            let prepared = handler.prepare_post_tool_closes(&ev, tool);
+            let prepared = handler
+                .prepare_post_tool_closes(&ev, tool)
+                .expect("prepare_post_tool_closes");
             assert!(
                 prepared.is_empty(),
                 "{harness:?} must not resolve outer-repo PR when tool workdir was relative: {prepared:?}"

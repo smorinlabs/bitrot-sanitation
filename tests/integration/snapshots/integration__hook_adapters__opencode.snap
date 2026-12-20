@@ -1,5 +1,6 @@
 ---
 source: tests/integration/hook_adapters.rs
+assertion_line: 532
 expression: snapshot(&c)
 ---
 {
@@ -315,6 +316,7 @@ expression: snapshot(&c)
   "tool.execute.after.shell-env-v251.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "ccfa4d32-9d19-4a57-9082-5d391eb8d747",
       "cwd": null,
       "harness": "opencode",
       "kind": {
@@ -336,6 +338,7 @@ expression: snapshot(&c)
   "tool.execute.after.shell-env.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "cc210eab1",
       "cwd": null,
       "harness": "opencode",
       "kind": {
@@ -357,6 +360,7 @@ expression: snapshot(&c)
   "tool.execute.after.shell-false.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "239c05a97",
       "cwd": null,
       "harness": "opencode",
       "kind": {
@@ -378,6 +382,7 @@ expression: snapshot(&c)
   "tool.execute.after.shell-ls-subagent.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "d7ef5dc73",
       "cwd": null,
       "harness": "opencode",
       "kind": {
@@ -399,6 +404,7 @@ expression: snapshot(&c)
   "tool.execute.after.shell-worktree.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "bcd5d8017",
       "cwd": null,
       "harness": "opencode",
       "kind": {
@@ -430,6 +436,7 @@ expression: snapshot(&c)
   "tool.execute.after.write-create.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "ac19cbb27",
       "cwd": null,
       "harness": "opencode",
       "kind": {
@@ -452,6 +459,7 @@ expression: snapshot(&c)
   "tool.execute.after.write-update.json": {
     "event": "tool-after",
     "parsed": {
+      "call_id": "30419e591",
       "cwd": null,
       "harness": "opencode",
       "kind": {
