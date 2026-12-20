@@ -1931,7 +1931,7 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
   - Is matching the path shape `.venv/lib/python*/site-packages/certifi/cacert.pem` sufficient, or should an exemption also verify file contents contain only public `BEGIN CERTIFICATE` blocks (refusing any `PRIVATE KEY` header)?
   - Should other Python venv layouts (such as Windows `Lib/site-packages`, `venv/`, or `conda` environments) and other vendored CA bundles (`pip/_vendor/certifi/cacert.pem`) be covered or intentionally excluded?
   - How frequently do real local Python worktrees hit `certifi/cacert.pem` in `brot status` / `brot sweep`?
-- **Evidence (2026-12-20, the run that opened P40):** `K301` blocked all four Python Muse-migration worktrees that had a `.venv/` (`lost-sessions`, `py-launch-blueprint`, `repo-ffwd`, `hailwire`) on `cacert.pem` and nothing else, with two copies in each `.venv/` (for example `.venv/lib/python3.13/site-packages/certifi/cacert.pem`). Since P40, an explicit `brot object clean` of such a worktree refuses too (`BROT506:stateful-file`) until this project decides; `--override BROT506:stateful-file` clears it.
+- **Evidence (2026-12-20, the run that opened P40):** in the four Python Muse-migration worktrees that had a `.venv/` (`lost-sessions`, `py-launch-blueprint`, `repo-ffwd`, `hailwire`), `K301` blocked on `cacert.pem` (for example `.venv/lib/python3.13/site-packages/certifi/cacert.pem` in the `hailwire` worktree; that worktree also had `.hypothesis/`, which the pre-upgrade allow-list lacked). A `.venv/` on this machine holds two copies, `site-packages/certifi/cacert.pem` and `site-packages/pip/_vendor/certifi/cacert.pem` (checked in the `py-launch-blueprint` and `lost-sessions` main checkouts). Since P40, an explicit `brot object clean` of such a worktree refuses too (`BROT506:stateful-file`) until this project decides; `--override BROT506:stateful-file` clears it.
 
 ---
 
@@ -1941,8 +1941,9 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
 - **E1 (`P40-T01`):** step 6 scans the step-6a walk of a live worktree plan for gitignored entries, and paths under gitignored directories, with a hard-forbidden stateful component (`is_forbidden_stateful_name`, the same rule and `.build/` compiler `build.db` exemption as `K301`). Any hit raises soft-risk `BROT506:stateful-file`, `selects_force = false`. Its evidence lists each path, cut at the first stateful component (a `.env/` folder is one entry). Symlinks are skipped, because brot unlinks only the link. A stateful file written after the plan is approved changes the walk, so step 10b already stops the clean with `BROT509` (`P40-TS05`).
 - **E2 (`P40-T01`):** `K301` maps `BROT506:stateful-file`, so `brot check view K301` names a key that `--override` accepts. The `brot sweep` / auto-qualification hard `BROT506` (no override, first finding only) is unchanged.
 - **E3 (`P40-T01`, `P40-T05`):** `brot status` and an explicit clean now agree on stateful files. They still differ on ignored entries that are only missing from `[sweep] ignored-allowlist`: status says `Data at risk`, while an explicit clean deletes them per D-B. That stays as designed until the owner decides `P40-T05`.
+- **Blast radius (measured 2026-12-20, read-only `find`):** a Python `.venv/` holds two `cacert.pem` copies; the `node_modules/` folders sampled held almost none (one `.env.sample`); this repository's own `target/tmp/sandbox` held about 2,900 test `brot.db` files, so an explicit clean of a brot development worktree with a build in it now refuses. Whether the scan should skip allow-listed caches is `P40-T06`.
 - **E5 (partly done on `main` already):** `DEFAULT_IGNORED_ALLOWLIST` already includes `.pytest_cache/`, `.hypothesis/`, `.mypy_cache/`, `.ruff_cache/`, and `.import_linter_cache/`. What remains is `P40-T03` and `P40-T04`.
-- **Proposed owner decision D-I** (`docs/design.md` §15): a D-B departure. Gitignored stateful files in a live worktree become overridable `BROT506:stateful-file`; ordinary ignored files remain an accepted loss.
+- **Proposed owner decision D-I** (`docs/design.md` §9.0): a D-B departure. Gitignored stateful files in a live worktree become overridable `BROT506:stateful-file`; ordinary ignored files remain an accepted loss.
 
 **Out of Scope**
 - Refusing explicit cleans on ignored entries that are merely missing from the allow-list (owner decision, `P40-T05`).
@@ -1951,15 +1952,21 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
 - The other checks that advertise a bare overridable code with no `--override` key: `K302` (`BROT505`), `K306` (`BROT509`), `K403` (`BROT503`).
 
 ### Tests & Tasks
-- [x] [P40-TS01] Failing tests first: `tests/p05/p40_stateful_ignored.rs` covers an ignored `.env` refusing with the file kept (TS01), a stateful file inside an unlisted ignored folder with every path listed (TS02), the `--force-agent --override BROT506:stateful-file --reason` success (TS03), ordinary ignored files still deleted under D-B (TS04), and a late `.env` stopped at step 10b with `BROT509` (TS05). `crates/core/src/checks.rs` checks that `K301` maps a parseable, overridable key (TS06). TS04 and TS05 already passed on `main`; they pin behavior the fix must keep.
+- [x] [P40-TS01] An ignored `.env` in a validated worktree refuses with `BROT506:stateful-file` and stays on disk (`tests/p05/p40_stateful_ignored.rs`; failed on `main`)
+- [x] [P40-TS02] A stateful file inside an ignored folder that is not on the allow-list is found, and the evidence lists every stateful path (failed on `main`)
+- [x] [P40-TS03] `--force-agent --override BROT506:stateful-file --reason` clears the refusal and removes the worktree (failed on `main`)
+- [x] [P40-TS04] Ordinary ignored files (`dist/`, `node_modules/`) still go with the worktree under D-B (passed on `main`; pins kept behavior)
+- [x] [P40-TS05] A `.env` written after the claim stops the clean at step 10b with `BROT509` (passed on `main`; pins kept behavior)
+- [x] [P40-TS06] `K301` maps a parseable, overridable key (`crates/core/src/checks.rs`; failed on `main`)
 - [x] [P40-T01] Implement the step-6 scan (`crates/core/src/clean/sanity.rs`, `crates/core/src/clean/ignored.rs::stateful_prefix`), `RefusalKey::StatefulFile`, and the `K301` mapping
-- [x] [P40-T02] Amend `FR-DEL-4`, `docs/design.md` (§9.1 step 6, §9.2, §15 D-I, traceability), and the P05 Deliverable slow test, which cleaned a worktree's ignored `.env` as the example of an accepted loss
-- [ ] [P40-TS03] Tests for an additive allow-list key: a user `[sweep] ignored-allowlist` currently replaces the defaults, so a user who adds one cache silently drops the others
+- [x] [P40-T02] Amend `FR-DEL-4`, `docs/design.md` (§6.2, §9.0 D-I, §9.2, the `BROT506` error row, traceability), the skill `cleanup` topic, and the P05 Deliverable slow test, which cleaned a worktree's ignored `.env` as the example of an accepted loss
+- [ ] [P40-TS07] Tests for an additive allow-list key: a user `[sweep] ignored-allowlist` currently replaces the defaults, so a user who adds one cache silently drops the others
 - [ ] [P40-T03] Add `[sweep] ignored-allowlist-extra` (extends the effective list; project layer stays tighten-only)
 - [ ] [P40-T04] Decide and implement the `.hypothesis/` split: `.hypothesis/examples/` is Hypothesis's saved database of failing examples, not a pure cache. Also consider treating folders that carry a valid `CACHEDIR.TAG` as caches
 - [ ] [P40-T05] Owner decision: should explicit cleans also refuse on ignored entries missing from the allow-list (full `status`/`clean` parity, reversing D-B for ordinary ignored files)?
+- [ ] [P40-T06] Owner decision: should the step-6 scan skip allow-listed caches (`target/`, `node_modules/`, `.venv/`, …)? Skipping removes the `target/` test-database and `cacert.pem` refusals, but misses a real secret dropped inside a cache, which `K301` in `brot status` still flags
 - [~] Regression Test Status
-      2026-12-20, macOS arm64 (branched from `origin/main` `1e48a21`): `make check` and `just all` pass (1599 tests); `just test-slow-p05` passes 142 of 144. The two failures, `clean_pipeline::slow::r2n4_sigint_at_the_prompt_exits_130_at_once` and `r3_an_answer_that_is_not_yes_is_declined_and_writes_nothing` (Python pseudo-terminal prompt tests), also fail with the P40 source changes stashed. Open until `P40-T03`–`T05` land.
+      2026-12-20, macOS arm64 (branched from `origin/main` `1e48a21`): `make check`, `just all` (1599 tests), `just check-no-sqlite`, and `just msrv` (Rust 1.96) pass; `just test-slow-p05` passes 142 of 144. The two failures, `clean_pipeline::slow::r2n4_sigint_at_the_prompt_exits_130_at_once` and `r3_an_answer_that_is_not_yes_is_declined_and_writes_nothing` (Python pseudo-terminal prompt tests), also fail with the P40 source changes stashed. Open until `P40-T03`–`T06` land.
 
 ### Deliverable
 ```sh
