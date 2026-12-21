@@ -36,6 +36,12 @@ pub struct Contained {
     /// Every live-locator (`is_live_locator()`) object found inside the set,
     /// with its status text.
     pub inside: Vec<(ObjectId, String)>,
+    /// Snapshot of EVERY object matching `inside_by_fields` at step 6e
+    /// (including historical rows) so [`recheck`] detects a child that was
+    /// registered AND finished cleaning/quarantining between step 6e and
+    /// step 10a (`BROT508`) while pre-existing historical rows never block
+    /// step 6e.
+    observed_all: Vec<(ObjectId, String)>,
     /// The same-path objects of another type that exception 2 lets join
     /// the claim group.
     pub joining: Vec<ObjectId>,
@@ -245,7 +251,14 @@ pub fn find(
     let mut refused = Vec::new();
     let mut cleaning = Vec::new();
     for o in read.objects(None).map_err(storage)? {
-        if o.id == object || !o.is_live_locator() {
+        if o.id == object {
+            continue;
+        }
+        let by_fields = inside_by_fields(&o, &roots);
+        if by_fields {
+            out.observed_all.push((o.id, o.status.to_string()));
+        }
+        if !o.is_live_locator() {
             continue;
         }
         let path = field(&o, "path").filter(|_| has_path(&o));
@@ -253,8 +266,7 @@ pub fn find(
             Some(p) => ports.fs.file_id(p).ok().flatten(),
             None => None,
         };
-        let inside =
-            inside_by_fields(&o, &roots) || identity.is_some_and(|i| ids.contains(&(i.dev, i.ino)));
+        let inside = by_fields || identity.is_some_and(|i| ids.contains(&(i.dev, i.ino)));
         if !inside {
             continue;
         }
@@ -331,22 +343,34 @@ pub fn recheck(
 ) -> Result<(), BrotError> {
     let roots = root_keys(plan);
     let known: BTreeSet<ObjectId> = before.inside.iter().map(|(id, _)| *id).collect();
-    let mut now: Vec<(ObjectId, String)> = read
-        .objects(None)
-        .map_err(storage)?
-        .into_iter()
+    let all_objects = read.objects(None).map_err(storage)?;
+    let mut now_live: Vec<(ObjectId, String)> = all_objects
+        .iter()
         .filter(|o| {
             o.id != object
                 && (known.contains(&o.id) || (o.is_live_locator() && inside_by_fields(o, &roots)))
         })
         .map(|o| (o.id, o.status.to_string()))
         .collect();
-    now.sort();
-    let mut was = before.inside.clone();
-    was.sort();
-    if now != was {
+    now_live.sort();
+    let mut was_live = before.inside.clone();
+    was_live.sort();
+    if now_live != was_live {
         return Err(changed(
             "an object was registered, removed or changed status",
+        ));
+    }
+    let mut now_all: Vec<(ObjectId, String)> = all_objects
+        .iter()
+        .filter(|o| o.id != object && inside_by_fields(o, &roots))
+        .map(|o| (o.id, o.status.to_string()))
+        .collect();
+    now_all.sort();
+    let mut was_all = before.observed_all.clone();
+    was_all.sort();
+    if now_all != was_all {
+        return Err(changed(
+            "an object inside the set was registered, removed or changed status",
         ));
     }
     for q in read
@@ -735,7 +759,22 @@ mod tests {
         let l = leader(&w);
         let c = w.add("file", &[("path", "/w/job/out.csv")], Status::Quarantined);
         w.held(c, "/w/job/out.csv", "/q/item");
-        assert!(w.find(l).unwrap().inside.is_empty());
+        let ok_pre = w.find(l).unwrap();
+        assert!(ok_pre.inside.is_empty());
+        assert!(w.recheck(l, &ok_pre).is_ok());
+
+        // Concurrent child registered AND quarantined between step 6e (`find`)
+        // and step 10a (`recheck`) MUST refuse `BROT508` (prevents racing
+        // parent clean from claiming after child mutated the directory tree).
+        let w = World::new();
+        let l = leader(&w);
+        let ok_before = w.find(l).unwrap();
+        let c_raced = w.add("file", &[("path", "/w/job/raced.csv")], Status::Quarantined);
+        w.held(c_raced, "/w/job/raced.csv", "/q/m/1/2/item/raced.csv");
+        assert_eq!(
+            w.recheck(l, &ok_before).unwrap_err().code,
+            ErrorCode::CleanClaimRefused
+        );
     }
 
     fn held_row(w: &World, id: ObjectId) -> QuarantineRow {
