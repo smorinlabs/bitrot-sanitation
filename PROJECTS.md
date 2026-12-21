@@ -1949,10 +1949,11 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
 
 ---
 
-## [~] Project P40: A/B-tested skill stub description, `clean` validate hint, and release v0.12.0 (v0.12.0)
+## [x] Project P40: A/B-tested skill stub description, `clean` validate hint, and release v0.12.0 (v0.12.0)
 **Goal/Requirement**: Ship the A/B-tested "Candidate v2" `description:` in both embedded skill stubs so organic cleanup requests route to brot instead of competing sibling skills, make the `object clean` local-merge refusal name its remedy, and cut `v0.12.0` (also releasing P34 schema v14 and P36 schema v15).
-- **Evidence:** `bitrot-sanitation-skill` `evals/level2/live-scorecard.md` §4 (claude-code with competing `pr-merge-flow` / `session-loose-ends` distractors, 3 rounds × 8 scenarios × 2 arms). On this branch's build: v2 organic hits 12/12 vs 6/12 for the v0.11.0 description; 0/12 Mode D false triggers; 0 raw deletes (current description: 3 raw `git worktree remove` takeovers on `l2-a04`).
-- **Stub description:** line 3 of `crates/core/src/skill/templates/skill_stub_cli.md` and `skill_stub_plugin.md`. Keeps every action verb, adds explicit cleanup triggers (worktree, branch, PR, cloud resource, session-created scratch file, post-merge cleanup) and excludes ordinary in-repo build/cache outputs (`dist/`, `target/`, `node_modules/`), which the rejected Candidate v1 over-triggered on.
+- **Evidence:** `bitrot-sanitation-skill` `evals/level2/live-scorecard.md` §6, "Candidate v2 Release Gate" (claude-code with competing `pr-merge-flow` / `session-loose-ends` distractors, 3 rounds × 8 scenarios × 2 arms). On this branch's build: v2 organic hits 12/12 vs 6/12 for the v0.11.0 description; 0/12 Mode D false triggers; 0 raw deletes (current description: 3 raw `git worktree remove` takeovers on `l2-a04`).
+- **Stub description:** line 3 of `crates/core/src/skill/templates/skill_stub_cli.md` and `skill_stub_plugin.md`. Adds explicit cleanup triggers (worktree, branch, PR, cloud resource, session-created scratch file, post-merge cleanup) and excludes ordinary in-repo build/cache outputs (`dist/`, `target/`, `node_modules/`), which the rejected Candidate v1 over-triggered on.
+- **Known gap (found in review after release):** v2 does not keep every action verb that `bitrot-sanitation-skill` `docs/requirements.md` CV-03 requires. It keeps record a blocker, clean up safely, and report outstanding objects; register survives only implicitly ("Track … in the brot registry"), check status only as "checking cleanup policy", and link sessions is absent. Restoring them in a re-gated v2.1 (brot `0.12.1`, plugin `0.5.1`) is tracked in `bitrot-sanitation-skill#37`.
 - **Upgrade path:** the `v0.11.0` CLI stub's SHA-256 joins `HISTORICAL_CLI_STUB_SHA256` (`crates/core/src/skill/install.rs`), so existing `brot skill install` users upgrade without `--force` instead of getting `BROT503` "foreign or hand-edited". Plugin stubs stay recognized through `brot-managed-by: "plugin"`.
 - **Validate hint:** both `creation_sha` refusals in `verify_local_merge_q2` (`crates/core/src/service/clean/pipeline.rs`) end with `run 'brot object validate <id>'`, matching `crates/core/src/clean/eligibility.rs`. Without it, agents that skipped `validate` read the refusal as an overridable risk and stopped to ask for `--force-agent`; live `l2-a01` passed 8/15 vs 5/15 per arm before the hint and 3/3 in both arms after it.
 
@@ -1966,8 +1967,9 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
 - [x] [P40-T01] Add the `validate` hint to both `verify_local_merge_q2` `creation_sha` refusals
 - [x] [P40-T02] Set the v2 `description:` in both stub templates and add the `v0.11.0` CLI stub digest
 - [x] [P40-T03] Bump the workspace version to `0.12.0`
-- [ ] [P40-T04] `make check` and `just all` pass; merge via `pr-merge-flow`; tag `v0.12.0`; reinstall `~/.cargo/bin/brot`
-- [ ] Regression Test Status
+- [x] [P40-T04] `make check` and `just all` pass; merge via `pr-merge-flow`; tag `v0.12.0`; reinstall `~/.cargo/bin/brot`
+      Merged as PR #94 (merge commit `c184805`); annotated tag `v0.12.0` on the merge commit, whose release builds passed on ubuntu and macOS; `~/.cargo/bin/brot --version` reports `0.12.0` (commit `c184805`). The companion plugin `v0.5.0` merged as `bitrot-sanitation-skill#36` (`ae422db`).
+- [x] Regression Test Status (CI green on ubuntu, macOS, and msrv-floor 1.96 for PR #94 and on `main` at `c184805`)
 
 ### Automated Verification
 - `make check` and `just all` pass
@@ -1975,6 +1977,7 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
 
 ### Manual Verification
 - `brot --version` reports `0.12.0` after reinstall; `brot skill install --harness claude-code --skill-only` upgrades a `v0.11.0` CLI stub without `--force`
+  Verified 2026-12-20 with the installed `0.12.0` binary against a throwaway `HOME` holding the byte-exact `v0.11.0` stub: exit 0, reported `updated`, and the result is byte-identical to `skill_stub_cli.md`.
 
 ---
 
