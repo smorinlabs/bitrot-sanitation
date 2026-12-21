@@ -9,7 +9,8 @@ use std::sync::Mutex;
 mod dump;
 
 use super::{
-    HookEventStats, NON_SCOPING_ACTIONS, RegistrationStats, Store, StoreRead, StoreResult, StoreTx,
+    HookEventStats, NON_SCOPING_ACTIONS, PostHoldSplit, RegistrationStats, Store, StoreRead,
+    StoreResult, StoreTx,
 };
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
@@ -18,8 +19,8 @@ use crate::model::{
     HookEventRow, LedgerState, Liveness, NewBackupRef, NewBlocker, NewObject, NewQuarantineItem,
     NoteRow, ObjectCommands, ObjectId, ObjectLinkRow, ObjectProvenance, ObjectRow,
     QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState, QuarantineSummary,
-    RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow, SessionProcess,
-    SessionRow, Source, StartSource, Status, StatusUpdate,
+    RegistrationId, RegistrationRow, ScopeProvenance, SessionEnd, SessionId, SessionLinkRow,
+    SessionProcess, SessionRow, Source, StartSource, Status, StatusUpdate,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -291,18 +292,49 @@ impl StoreRead for State {
     }
 
     fn related_sessions(&self, session: SessionId) -> StoreResult<Vec<SessionId>> {
-        // The visited set plays the part of the CTE's UNION: a session is
-        // expanded once, so cycles terminate.
-        let mut seen = BTreeSet::from([session]);
-        let mut todo = vec![session];
-        while let Some(s) = todo.pop() {
+        Ok(self
+            .related_session_provenance(session)?
+            .into_iter()
+            .map(|(sid, _)| sid)
+            .collect())
+    }
+
+    fn related_session_provenance(
+        &self,
+        session: SessionId,
+    ) -> StoreResult<Vec<(SessionId, ScopeProvenance)>> {
+        // Mirrors SQLite `SCOPE_CTE(sid, inferred)`: a `(sid, inferred)` pair is
+        // visited at most once, and `Authoritative` (false) wins over `Inferred` (true)
+        // when both paths reach the same session.
+        let mut seen: BTreeSet<(SessionId, bool)> = BTreeSet::from([(session, false)]);
+        let mut todo: Vec<(SessionId, bool)> = vec![(session, false)];
+        while let Some((s, inf)) = todo.pop() {
             for l in &self.session_links {
-                if l.src == s && FOLLOWED_KINDS.contains(&l.kind.as_str()) && seen.insert(l.dst) {
-                    todo.push(l.dst);
+                if l.src == s && FOLLOWED_KINDS.contains(&l.kind.as_str()) {
+                    let next_inf = inf || l.link_source == "inferred";
+                    if seen.insert((l.dst, next_inf)) {
+                        todo.push((l.dst, next_inf));
+                    }
                 }
             }
         }
-        Ok(seen.into_iter().collect())
+        let mut best: std::collections::BTreeMap<SessionId, ScopeProvenance> =
+            std::collections::BTreeMap::new();
+        for (sid, inf) in seen {
+            let prov = if inf {
+                ScopeProvenance::Inferred
+            } else {
+                ScopeProvenance::Authoritative
+            };
+            best.entry(sid)
+                .and_modify(|cur| {
+                    if prov == ScopeProvenance::Authoritative {
+                        *cur = ScopeProvenance::Authoritative;
+                    }
+                })
+                .or_insert(prov);
+        }
+        Ok(best.into_iter().collect())
     }
 
     fn related_objects(&self, session: SessionId) -> StoreResult<Vec<ObjectRow>> {
@@ -1322,6 +1354,87 @@ impl StoreTx for State {
         at: Option<&str>,
     ) -> StoreResult<()> {
         self.backup_ref_mut(id)?.restore_started_at = at.map(str::to_owned);
+        Ok(())
+    }
+
+    fn increment_lifetime(&mut self, id: ObjectId) -> StoreResult<()> {
+        let o = self
+            .objects
+            .iter_mut()
+            .find(|o| o.id == id)
+            .ok_or_else(|| constraint(format!("no object {id}")))?;
+        let next_lifetime = o
+            .lifetime
+            .checked_add(1)
+            .ok_or_else(|| constraint("lifetime overflow"))?;
+        let next_revision = o
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| constraint("revision overflow"))?;
+        o.lifetime = next_lifetime;
+        o.revision = next_revision;
+        Ok(())
+    }
+
+    fn detach_backup_ref(&mut self, id: BackupRefId, new_object: ObjectId) -> StoreResult<()> {
+        self.require_object(new_object)?;
+        let b = self.backup_ref_mut(id)?;
+        b.object_id = new_object;
+        b.quarantine_item_id = None;
+        b.restore_started_at = None;
+        Ok(())
+    }
+
+    fn reassign_post_hold_rows(&mut self, spec: &PostHoldSplit) -> StoreResult<()> {
+        self.require_object(spec.old_object)?;
+        self.require_object(spec.new_object)?;
+        for reg in &mut self.registrations {
+            if reg.object_id == spec.old_object && spec.registrations.contains(&reg.id) {
+                reg.object_id = spec.new_object;
+                reg.lifetime = spec.new_lifetime;
+            }
+        }
+        let note_set: BTreeSet<usize> = spec.note_indices.iter().copied().collect();
+        let mut old_idx = 0usize;
+        for note in &mut self.notes {
+            if note.object_id == spec.old_object {
+                if note_set.contains(&old_idx) {
+                    note.object_id = spec.new_object;
+                }
+                old_idx += 1;
+            }
+        }
+        let new_ref = spec.new_object.to_string();
+        for b in &mut self.blockers {
+            if b.object_id == spec.old_object && spec.blockers.contains(&b.id) {
+                b.object_id = spec.new_object;
+            }
+            if spec.inbound_blockers.contains(&b.id) {
+                b.reference = Some(new_ref.clone());
+            }
+        }
+        let existing_new_links: BTreeSet<ObjectId> = self
+            .object_links
+            .iter()
+            .filter(|l| l.dst == spec.new_object)
+            .map(|l| l.src)
+            .collect();
+        let mut to_remove_indices = Vec::new();
+        for (idx, l) in self.object_links.iter_mut().enumerate() {
+            if l.dst == spec.old_object
+                && l.src != spec.new_object
+                && spec.inbound_link_srcs.contains(&l.src)
+            {
+                if existing_new_links.contains(&l.src) {
+                    to_remove_indices.push(idx);
+                } else {
+                    l.dst = spec.new_object;
+                }
+            }
+        }
+        for idx in to_remove_indices.into_iter().rev() {
+            self.object_links.remove(idx);
+        }
         Ok(())
     }
 }

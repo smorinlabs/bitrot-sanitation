@@ -4332,18 +4332,21 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
         .expect("register succeeds once duplicate is marked cleaned");
     assert_eq!(reg_after.object.id, ObjectId(2));
 
-    // MJ1: Auto-close via real `HookHandler` now closes surviving `obj_2` cleanly!
+    // MJ1: Auto-close via real `HookHandler` now records a pending unverified
+    // close on surviving `obj_2` cleanly (ADR-0001 §2.2 item 1 / CF-2)!
     hook_dispatch(
         "toolu_rec_g1_close",
         "gh pr close https://github.com/acme/rec/pull/1",
     );
+    let obj2_after = read(&store, |r| r.object(ObjectId(2))).unwrap().unwrap();
     assert_eq!(
-        read(&store, |r| r.object(ObjectId(2)))
-            .unwrap()
-            .unwrap()
-            .status,
-        Status::Cleaned,
-        "auto-close must succeed once only one live alias remains"
+        obj2_after.status,
+        Status::Active,
+        "unverified PR auto-close keeps surviving alias live until verified"
+    );
+    assert!(
+        obj2_after.is_pending_unverified_close(),
+        "auto-close must record pending unverified close once only one live alias remains"
     );
 
     // 3. MA03: In Group 2, mark canonical `obj_4` cleaned -> direct `object_clean`

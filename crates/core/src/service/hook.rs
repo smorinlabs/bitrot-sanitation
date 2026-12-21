@@ -133,6 +133,16 @@ pub struct HarnessProcess {
     pub started: String,
 }
 
+/// One accepted hook creation candidate enriched with pre-transaction probes.
+#[derive(Debug)]
+pub struct EnrichedAccepted {
+    accepted: Accepted,
+    on_disk: crate::clean::deny::OnDisk,
+    creation_sha: Option<String>,
+    repo_common_dir: Option<String>,
+    creation_proving: bool,
+}
+
 /// What [`HookHandler::gather`] found.
 #[derive(Debug)]
 pub enum HookFacts {
@@ -150,9 +160,9 @@ pub enum HookFacts {
     },
     /// A tool use: the creation candidates to register and/or close targets to record.
     Tool {
-        /// The accepted creation candidates, in command order, paired with
-        /// gathered `(creation_sha, repo_common_dir, creation_proving)` metadata.
-        accepted: Vec<(Accepted, Option<String>, Option<String>, bool)>,
+        /// The accepted creation candidates, in command order, enriched with
+        /// gathered disk/provenance metadata.
+        accepted: Vec<EnrichedAccepted>,
         /// How many candidates the registration type check dropped (a
         /// directory written as a file, design §9.4): only those are lost;
         /// the others are recorded.
@@ -285,12 +295,12 @@ const SAME_PROCESS_CLEAR: &str = "same-process-clear";
 fn type_checked(
     candidates: Vec<Accepted>,
     ports: &crate::ports::Ports<'_>,
-) -> Result<(Vec<Accepted>, usize), BrotError> {
+) -> Result<(Vec<(Accepted, crate::clean::deny::OnDisk)>, usize), BrotError> {
     let mut accepted = Vec::new();
     let mut contradicted = 0;
     for a in candidates {
         match crate::clean::deny::check_registration_type(&a.locator, ports) {
-            Ok(_) => accepted.push(a),
+            Ok(on_disk) => accepted.push((a, on_disk)),
             Err(e) if e.code == ErrorCode::Usage => contradicted += 1,
             Err(e) => return Err(e),
         }
@@ -689,8 +699,9 @@ impl HookHandler<'_> {
                 // creations and paired worktrees retain proof (P36-T06).
                 let mut seen_canon: std::collections::HashMap<_, usize> =
                     std::collections::HashMap::new();
-                let mut deduped_canon: Vec<Accepted> = Vec::with_capacity(accepted.len());
-                for a in accepted {
+                let mut deduped_canon: Vec<(Accepted, crate::clean::deny::OnDisk)> =
+                    Vec::with_capacity(accepted.len());
+                for (a, on_disk) in accepted {
                     let key = (
                         a.locator.type_key,
                         a.locator.key.clone(),
@@ -699,12 +710,12 @@ impl HookHandler<'_> {
                     match seen_canon.entry(key) {
                         std::collections::hash_map::Entry::Vacant(e) => {
                             e.insert(deduped_canon.len());
-                            deduped_canon.push(a);
+                            deduped_canon.push((a, on_disk));
                         }
                         std::collections::hash_map::Entry::Occupied(e) => {
                             let slot = &mut deduped_canon[*e.get()];
-                            if !slot.candidate.exit_proved && a.candidate.exit_proved {
-                                *slot = a;
+                            if !slot.0.candidate.exit_proved && a.candidate.exit_proved {
+                                *slot = (a, on_disk);
                             }
                         }
                     }
@@ -745,12 +756,12 @@ impl HookHandler<'_> {
                 let c102_by_repo_wt: std::collections::BTreeSet<(String, std::path::PathBuf)> =
                     accepted
                         .iter()
-                        .filter(|a| {
+                        .filter(|(a, _)| {
                             a.candidate.rule == Rule::GitWorktreeAddBranch
                                 && shell_exit_proved
                                 && a.candidate.exit_proved
                         })
-                        .filter_map(|a| {
+                        .filter_map(|(a, _)| {
                             let repo = a.locator.fields.get("repo")?.clone();
                             let raw_wt = a.candidate.raw.repo.as_deref()?;
                             Some((repo, canon_path(raw_wt)))
@@ -765,7 +776,7 @@ impl HookHandler<'_> {
                 // ONLY their exact paired C102 branch SHA without an extra spawn.
                 let mut hints_by_idx: Vec<(Option<String>, Option<String>)> =
                     Vec::with_capacity(accepted.len());
-                for a in &accepted {
+                for (a, _) in &accepted {
                     let h = super::gather_provenance_hints(
                         &a.locator,
                         a.candidate.raw.cwd.as_deref().or(event.cwd.as_deref()),
@@ -786,7 +797,7 @@ impl HookHandler<'_> {
                     hints_by_idx.push(h);
                 }
                 let mut enriched = Vec::with_capacity(accepted.len());
-                for (a, (mut creation_sha, repo_common_dir)) in
+                for ((a, on_disk), (mut creation_sha, repo_common_dir)) in
                     accepted.into_iter().zip(hints_by_idx)
                 {
                     let wt_key = (a.locator.type_key == "worktree")
@@ -813,7 +824,13 @@ impl HookHandler<'_> {
                     {
                         creation_sha = Some(sha.clone());
                     }
-                    enriched.push((a, creation_sha, repo_common_dir, creation_proving));
+                    enriched.push(EnrichedAccepted {
+                        accepted: a,
+                        on_disk,
+                        creation_sha,
+                        repo_common_dir,
+                        creation_proving,
+                    });
                 }
                 HookFacts::Tool {
                     accepted: enriched,
@@ -1125,9 +1142,14 @@ impl HookHandler<'_> {
                 harness_pid_started: process.map(|p| p.started.clone()),
             },
         )?;
-        // When the payload explicitly names the cleared session (`clearedFrom`
-        // on OpenCode, `cleared_from` on Borg One), record the authoritative
-        // `hook` link; otherwise fall back to the same-process `/clear` rule.
+        // When the payload names the cleared session (`cleared_from` on Borg One,
+        // `clearedFrom` on Pi / DeepSeek / OpenCode), record `continues`.
+        // OpenCode itself does not name the replaced session on `/clear`; its
+        // plugin infers `clearedFrom` heuristically from live server roots, so
+        // OpenCode's `clearedFrom` MUST be downgraded to `link_source = "inferred"`
+        // to preserve authoritative vs inferred disposal-authority separation
+        // (`SCOPE_CTE` / `inferred_only`). Harnesses whose runtime or session
+        // header explicitly names the cleared session keep `link_source = "hook"`.
         let payload_cleared = match &event.kind {
             EventKind::SessionStart {
                 cleared_from: Some(old),
@@ -1141,12 +1163,16 @@ impl HookHandler<'_> {
                 Some(s) => s.id,
                 None => tx.insert_session(&slug, old, StartSource::Unknown, now)?,
             };
+            let link_source = match h {
+                Harness::OpenCode => "inferred",
+                _ => "hook",
+            };
             tx.insert_session_link(
                 &SessionLinkRow {
                     src: row.id,
                     dst,
                     kind: "continues".to_owned(),
-                    link_source: "hook".to_owned(),
+                    link_source: link_source.to_owned(),
                     rule: clear_payload_rule(h).to_owned(),
                 },
                 now,
@@ -1214,17 +1240,18 @@ impl HookHandler<'_> {
             source: Source::Hook,
         };
         let mut busy = 0;
-        for (a, creation_sha, repo_common_dir, creation_proving) in accepted {
+        for item in accepted {
+            let a = &item.accepted;
             let origin = a.candidate.origin(self.event_name);
             let prepared = Prepared {
                 loc: a.locator.clone(),
                 origin: &origin,
                 note: None,
                 blockers: Vec::new(),
-                missing_on_disk: false,
-                creation_sha: creation_sha.clone(),
-                repo_common_dir: repo_common_dir.clone(),
-                creation_proving: *creation_proving,
+                on_disk: item.on_disk,
+                creation_sha: item.creation_sha.clone(),
+                repo_common_dir: item.repo_common_dir.clone(),
+                creation_proving: item.creation_proving,
             };
             match self.svc.record_registration(tx, &who, &prepared, now) {
                 Ok(_) => {}
@@ -1565,10 +1592,10 @@ mod tests {
         }
     }
 
-    fn paths(accepted: &[Accepted]) -> Vec<&str> {
+    fn paths(accepted: &[(Accepted, crate::clean::deny::OnDisk)]) -> Vec<&str> {
         accepted
             .iter()
-            .map(|a| a.locator.fields["path"].as_str())
+            .map(|(a, _)| a.locator.fields["path"].as_str())
             .collect()
     }
 

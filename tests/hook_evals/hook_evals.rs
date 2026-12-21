@@ -1897,16 +1897,25 @@ impl EvalWorld {
             .ok()
     }
 
-    fn object_close_info(
-        &self,
-        oid: i64,
-    ) -> (String, Option<String>, Option<String>, Option<String>, i64) {
+    fn object_close_info(&self, oid: i64) -> ObjectCloseInfo {
         self.conn()
             .query_row(
-                "SELECT status, close_verified, close_rule, close_prior_status, close_bypass \
+                "SELECT status, close_verified, close_rule, close_prior_status, close_bypass, \
+                 observed_state, observed_confidence, ledger_state \
                  FROM objects WHERE id = ?1",
                 [oid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok(ObjectCloseInfo {
+                        status: r.get(0)?,
+                        close_verified: r.get(1)?,
+                        close_rule: r.get(2)?,
+                        close_prior: r.get(3)?,
+                        close_bypass: r.get(4)?,
+                        observed_state: r.get(5)?,
+                        observed_confidence: r.get(6)?,
+                        ledger_state: r.get(7)?,
+                    })
+                },
             )
             .expect("query object close info")
     }
@@ -3635,6 +3644,17 @@ fn verify_added_objects(
     }
 }
 
+struct ObjectCloseInfo {
+    status: String,
+    close_verified: Option<String>,
+    close_rule: Option<String>,
+    close_prior: Option<String>,
+    close_bypass: i64,
+    observed_state: String,
+    observed_confidence: Option<String>,
+    ledger_state: String,
+}
+
 fn verify_closed_objects(
     w: &EvalWorld,
     ctx: &str,
@@ -3653,12 +3673,61 @@ fn verify_closed_objects(
                 .expect("obj_")
                 .parse()
                 .expect("id");
-            let (status, close_verified, close_rule, close_prior, close_bypass) =
-                w.object_close_info(oid);
-            assert_eq!(
-                status, "cleaned",
-                "{ctx}: expected {spec} (obj_{oid}) to be auto-closed to 'cleaned', got '{status}'"
-            );
+            let ObjectCloseInfo {
+                status,
+                close_verified,
+                close_rule,
+                close_prior,
+                close_bypass,
+                observed_state,
+                observed_confidence,
+                ledger_state,
+            } = w.object_close_info(oid);
+            if want_ver == "unverified" {
+                // ADR-0001 §2.2 item 1 (CF-2): unverified hook closes record
+                // `absent(unverified)` in Plane 2 with `ledger_state = 'none'`
+                // and keep the object live at its projected prior status until
+                // verified by `reconcile --verify-only` or `mark-cleaned`.
+                let want_status = item
+                    .get("prior_status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("active");
+                assert_eq!(
+                    status, want_status,
+                    "{ctx}: unverified hook close for {spec} (obj_{oid}) must keep live status '{want_status}', got '{status}'"
+                );
+                assert_eq!(
+                    ledger_state, "none",
+                    "{ctx}: unverified hook close for {spec} (obj_{oid}) must keep ledger_state='none'"
+                );
+                assert_eq!(
+                    observed_state, "absent",
+                    "{ctx}: unverified hook close for {spec} (obj_{oid}) must set observed_state='absent'"
+                );
+                assert_eq!(
+                    observed_confidence.as_deref(),
+                    Some("unverified"),
+                    "{ctx}: unverified hook close for {spec} (obj_{oid}) must set observed_confidence='unverified'"
+                );
+            } else {
+                assert_eq!(
+                    status, "cleaned",
+                    "{ctx}: expected {spec} (obj_{oid}) to be auto-closed to 'cleaned', got '{status}'"
+                );
+                assert_eq!(
+                    ledger_state, "disposed",
+                    "{ctx}: verified hook close for {spec} (obj_{oid}) must set ledger_state='disposed'"
+                );
+                assert_eq!(
+                    observed_state, "absent",
+                    "{ctx}: verified hook close for {spec} (obj_{oid}) must set observed_state='absent'"
+                );
+                assert_eq!(
+                    observed_confidence.as_deref(),
+                    Some("verified"),
+                    "{ctx}: verified hook close for {spec} (obj_{oid}) must set observed_confidence='verified'"
+                );
+            }
             assert_eq!(
                 close_verified.as_deref(),
                 Some(want_ver),
@@ -3709,7 +3778,9 @@ fn verify_closed_objects(
                 .expect("obj_")
                 .parse()
                 .expect("id");
-            let (status, _ver, close_rule, _prior, _bypass) = w.object_close_info(oid);
+            let ObjectCloseInfo {
+                status, close_rule, ..
+            } = w.object_close_info(oid);
             assert_eq!(
                 status,
                 want_status.as_str().expect("status"),

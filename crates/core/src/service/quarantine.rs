@@ -13,6 +13,7 @@ use crate::clean::effects::worktree_archive;
 use crate::clean::git::branch as git_branch;
 use crate::clean::git::call;
 use crate::clean::git::refs::{self, RefUpdate, TxOutcome};
+use crate::clean::git::{Listing, worktree_listing};
 use crate::clean::quarantine::capture::{self, rename_back};
 use crate::clean::quarantine::delete::{self, Hooks, delete_attempt};
 use crate::clean::quarantine::identity::{self, Evidence};
@@ -22,8 +23,9 @@ use crate::clean::{AreaKind, Checkpoint, contained};
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, BackupRefId, BackupRefRow, BackupRefState, ObjectId, QuarantineItemId,
-    QuarantineMarker, QuarantineRow, QuarantineState, Source, Status,
+    Action, BackupRefId, BackupRefRow, BackupRefState, Intent, LedgerState, NewBackupRef, ObjectId,
+    ObjectPlanes, ObservedConfidence, ObservedState, QuarantineItemId, QuarantineMarker,
+    QuarantineRow, QuarantineState, Status,
 };
 use crate::ports::{CleanPorts, FsAtPort, GitClass, LockGuard, LockMode, LockName, OpenDir};
 use crate::store::{self, StoreTx};
@@ -272,55 +274,94 @@ pub struct PurgeReport {
     pub left: Vec<PathBuf>,
 }
 
-/// Extract `(backup_ref, sha)` from the `detail` JSON of a completed local-branch
-/// `Action::Clean`. Returns `None` if the clean had no backup ref (for example
-/// `--mode hard`).
-fn extract_branch_backup_ref(detail: &str) -> Option<(String, String)> {
-    let v: serde_json::Value = serde_json::from_str(detail).ok()?;
-    if let Some(first) = v
-        .get("backup_refs")
-        .and_then(|b| b.as_array())
-        .and_then(|a| a.first())
-    {
-        let name = first
-            .get("name")
-            .or_else(|| first.get("ref"))
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.is_empty());
-        let sha = first
-            .get("sha")
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.is_empty());
-        if let (Some(name), Some(sha)) = (name, sha) {
-            return Some((name.to_owned(), sha.to_owned()));
-        }
+/// Shared `ObjectPlanes` for Phase R1 atomic `restoring` reservation
+/// (ADR-0001 §2.3.3).
+fn restoring_planes(existing: &ObjectPlanes, reason: &str, now: &str) -> ObjectPlanes {
+    ObjectPlanes {
+        intent: Intent::Ephemeral,
+        observed_state: ObservedState::Unknown,
+        observed_confidence: None,
+        observed_fingerprint: existing.observed_fingerprint.clone(),
+        observed_reason: Some(reason.to_owned()),
+        observed_at: Some(now.to_owned()),
+        ledger_state: LedgerState::Restoring,
     }
-    if let Some(effects) = v.get("effects").and_then(|e| e.as_array()) {
-        for e in effects {
-            if e.get("effect").and_then(|s| s.as_str()) == Some("GitBranchDeleteLocal")
-                && let Some(d) = e.get("detail")
-            {
-                let name = d
-                    .get("backup_ref")
-                    .and_then(|s| s.as_str())
-                    .filter(|s| !s.is_empty());
-                let sha = d
-                    .get("sha")
-                    .and_then(|s| s.as_str())
-                    .filter(|s| !s.is_empty());
-                if let (Some(name), Some(sha)) = (name, sha) {
-                    return Some((name.to_owned(), sha.to_owned()));
-                }
-            }
-        }
-    }
-    None
 }
 
-fn is_released_clean(detail: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(detail)
-        .ok()
-        .is_some_and(|v| v.get("outcome").and_then(|o| o.as_str()) == Some("released"))
+/// Shared `ObjectPlanes` for Phase R3 finalized restore (`Exists / Verified / None`).
+fn restored_live_planes(existing: &ObjectPlanes, reason: &str, now: &str) -> ObjectPlanes {
+    ObjectPlanes {
+        intent: Intent::Ephemeral,
+        observed_state: ObservedState::Exists,
+        observed_confidence: Some(ObservedConfidence::Verified),
+        observed_fingerprint: existing.observed_fingerprint.clone(),
+        observed_reason: Some(reason.to_owned()),
+        observed_at: Some(now.to_owned()),
+        ledger_state: LedgerState::None,
+    }
+}
+
+/// Shared `ObjectPlanes` when rolling a `quarantine_items` restore back to `quarantined`.
+fn rollback_quarantined_planes(existing: &ObjectPlanes, now: &str) -> ObjectPlanes {
+    ObjectPlanes {
+        intent: Intent::Ephemeral,
+        observed_state: ObservedState::Absent,
+        observed_confidence: Some(ObservedConfidence::Verified),
+        observed_fingerprint: existing.observed_fingerprint.clone(),
+        observed_reason: Some("quarantined by brot".to_owned()),
+        observed_at: Some(now.to_owned()),
+        ledger_state: LedgerState::Quarantined,
+    }
+}
+
+/// Shared `ObjectPlanes` when rolling a standalone `backup_refs` restore back to `disposed`.
+fn rollback_disposed_planes(existing: &ObjectPlanes) -> ObjectPlanes {
+    ObjectPlanes {
+        intent: Intent::Ephemeral,
+        observed_state: existing.observed_state,
+        observed_confidence: existing.observed_confidence,
+        observed_fingerprint: existing.observed_fingerprint.clone(),
+        observed_reason: existing.observed_reason.clone(),
+        observed_at: existing.observed_at.clone(),
+        ledger_state: LedgerState::Disposed,
+    }
+}
+
+/// 4-part `backup_refs` purge ownership, identity, held-state, and
+/// restore-in-progress guard (ADR-0001 §2.3.4).
+fn verify_backup_ref_purgeable(
+    current: &BackupRefRow,
+    candidate: &BackupRefRow,
+    owner: ObjectId,
+) -> Result<(), BrotError> {
+    if current.object_id != owner {
+        return Err(changed(format!(
+            "backup ref {} was detached from {owner} onto {}",
+            candidate.id, current.object_id
+        )));
+    }
+    if current.repo_common_dir != candidate.repo_common_dir
+        || current.ref_name != candidate.ref_name
+        || current.sha != candidate.sha
+    {
+        return Err(changed(format!(
+            "backup ref {} changed identity since selection; left untouched",
+            candidate.id
+        )));
+    }
+    if current.state != BackupRefState::Held {
+        return Err(changed(format!(
+            "backup ref {} is no longer held",
+            candidate.id
+        )));
+    }
+    if current.restore_started_at.is_some() {
+        return Err(changed(format!(
+            "backup ref {} has an unfinished restore; run 'brot doctor --fix --object {owner}' first",
+            candidate.id
+        )));
+    }
+    Ok(())
 }
 
 fn held_item(row: &QuarantineRow, env: &crate::clean::CleanEnv) -> HeldItem {
@@ -533,6 +574,33 @@ impl Services<'_> {
             .unwrap_or_default()
     }
 
+    /// Pre-flight check that no other live object already owns `(type, locator_key)`,
+    /// returning `BROT507` naming the occupying live `ObjectId` before disk/Git/remote
+    /// occupancy probes can hide it with a generic "already exists" error.
+    /// Phase R1 still re-checks atomically inside the write transaction.
+    fn ensure_live_slot_free(&self, object: &crate::model::ObjectRow) -> Result<(), BrotError> {
+        store::read(self.store, |r| {
+            if let Some(other) = r.object_by_locator(&object.type_key, &object.locator_key)?
+                && other.id != object.id
+            {
+                return Err(BrotError::new(
+                    ErrorCode::TargetMoved,
+                    format!(
+                        "{} cannot be restored: {} is already owned by live object {}",
+                        object.id,
+                        crate::types::display_locator(&object.locator_key),
+                        other.id
+                    ),
+                )
+                .with_hint(format!(
+                    "inspect or clean {} first ('brot object view {}')",
+                    other.id, other.id
+                )));
+            }
+            Ok(())
+        })
+    }
+
     /// Restore the object's `held` row, or end a crashed clean (design
     /// §9.5, §9.4's `object restore` row).
     ///
@@ -555,6 +623,14 @@ impl Services<'_> {
         let (object, row) = store::read(self.store, |r| {
             Ok((require_object(r, id)?, r.live_quarantine_item(id)?))
         })?;
+        // ADR-0001 §2.3.3: an interrupted restore (`ledger_state == Restoring`,
+        // projecting `Status::Cleaning`) refuses with `BROT509` naming `doctor --fix`
+        // across all 5 restore variants before falling into crashed-clean handling.
+        if object.planes.ledger_state == LedgerState::Restoring {
+            return Err(changed(format!(
+                "{id} has an unfinished restore; run 'brot doctor --fix --object {id}' first"
+            )));
+        }
         if object.status == Status::Cleaning {
             if object.type_key == "worktree" {
                 return Err(cleaning_refused(
@@ -579,6 +655,12 @@ impl Services<'_> {
         if row.is_none() && object.type_key == "worktree" {
             return self.restore_worktree_backup_ref(caller, &object, ports);
         }
+        if object.planes.ledger_state != LedgerState::Quarantined {
+            return Err(BrotError::new(
+                ErrorCode::NotFound,
+                format!("{id} has nothing held in quarantine"),
+            ));
+        }
         let row = row
             .filter(|r| r.state == QuarantineState::Held)
             .ok_or_else(|| {
@@ -600,8 +682,9 @@ impl Services<'_> {
             )));
         }
         if object.type_key == "worktree" {
-            return self.restore_worktree_archive(caller, id, row, ports);
+            return self.restore_worktree_archive(caller, &object, row, ports);
         }
+        self.ensure_live_slot_free(&object)?;
         let at: &dyn FsAtPort = ports.fs;
         let proved = identity::prove(&row, at, ports.env)?;
         let attempt = match (proved.evidence, proved.attempt) {
@@ -666,10 +749,29 @@ impl Services<'_> {
         if let Some(code) = ports.signals.pending() {
             return Err(BrotError::new(code, "interrupted; nothing was restored"));
         }
-        // Signals are deferred from the first marker to the final commit.
+        // Signals are deferred from Phase R1 reservation to Phase R3 commit.
         let _defer = ports.signals.defer();
         let now = self.now();
+        // Phase R1: atomically reserve `objects_live_locator` (`ledger_state = restoring`)
+        // and stamp `quarantine_items.restore_started_at` BEFORE the filesystem rename.
         store::write(self.store, |tx| {
+            let cur = require_object(tx, id)?;
+            let q = tx
+                .quarantine_item(row.id)?
+                .filter(|q| {
+                    q.state == QuarantineState::Held
+                        && q.destroy_started_at.is_none()
+                        && q.restore_started_at.is_none()
+                })
+                .ok_or_else(|| {
+                    changed(format!("quarantine row {} is no longer restorable", row.id))
+                })?;
+            if cur.planes.ledger_state != LedgerState::Quarantined {
+                return Err(changed(format!(
+                    "{id} changed state to {} before restore started",
+                    cur.status
+                )));
+            }
             if let Some(other) = contained::lies_under(&original, &contained::cleaning_roots(tx)?) {
                 return Err(BrotError::new(
                     ErrorCode::CleanClaimRefused,
@@ -679,15 +781,28 @@ impl Services<'_> {
                     ),
                 ));
             }
-            tx.set_quarantine_marker(row.id, QuarantineMarker::RestoreStarted, Some(&now))
+            tx.set_quarantine_marker(q.id, QuarantineMarker::RestoreStarted, Some(&now))?;
+            let planes = restoring_planes(&cur.planes, "restoring from quarantine", &now);
+            Self::transition_to_live_checked(
+                tx,
+                id,
+                planes,
+                Some("restoring from quarantine"),
+                None,
+                false,
+                &now,
+            )?;
+            Ok(())
         })?;
         ports.checkpoints.reach(Checkpoint::AfterRestoreStarted);
+        // Phase R2: external rename back to original path.
         if let Err(e) = rename_back(ports.fs, &item_dir, &place.basename, &parent, name) {
             let item_gone = at
                 .stat_at(item_dir.id(), &place.basename)
                 .ok()
                 .flatten()
                 .is_none();
+            let target_absent = at.stat_at(parent.id(), name).ok().flatten().is_none();
             let err = match e.kind() {
                 io::ErrorKind::NotFound if item_gone => changed(format!(
                     "{} is no longer in its attempt directory; nothing was restored",
@@ -707,21 +822,43 @@ impl Services<'_> {
                 )),
                 _ => io_err(&original, &e),
             };
-            store::write(self.store, |tx| {
-                tx.set_quarantine_marker(row.id, QuarantineMarker::RestoreStarted, None)
-            })?;
+            // Roll back Phase R1 when the item is still safely in quarantine, OR
+            // when the rename failed with `NotFound` because the item vanished
+            // before moving and the target path is still absent (nothing restored).
+            if !item_gone || (e.kind() == io::ErrorKind::NotFound && target_absent) {
+                store::write(self.store, |tx| {
+                    tx.set_quarantine_marker(row.id, QuarantineMarker::RestoreStarted, None)?;
+                    let cur = require_object(tx, id)?;
+                    let rb = rollback_quarantined_planes(&cur.planes, &now);
+                    Self::refresh_planes(
+                        tx,
+                        id,
+                        rb,
+                        Some("quarantined by brot"),
+                        None,
+                        false,
+                        &now,
+                    )?;
+                    self.split_legacy_post_hold_on_rollback_tx(tx, id, &now)?;
+                    Ok(())
+                })?;
+            }
             return Err(err);
         }
         ports.checkpoints.reach(Checkpoint::AfterRestoreRename);
         let _ = ports.fs.sync_dir(parent.id());
         let _ = ports.fs.sync_dir(item_dir.id());
+        // Phase R3: finalize restore (`Restored`, `ledger_state = None`, `Exists(Verified)`).
         store::write(self.store, |tx| {
             let actor = self.actor(tx, caller, &now)?;
+            let cur = require_object(tx, id)?;
             tx.set_quarantine_state(row.id, QuarantineState::Restored, &now)?;
-            Self::refresh(
+            let planes = restored_live_planes(&cur.planes, "restored from quarantine", &now);
+            Self::refresh_planes(
                 tx,
                 id,
-                Some((Status::Active, "restored from quarantine")),
+                planes,
+                Some("restored from quarantine"),
                 None,
                 true,
                 &now,
@@ -752,10 +889,12 @@ impl Services<'_> {
     fn restore_worktree_archive(
         &self,
         caller: &Caller,
-        id: ObjectId,
+        object: &crate::model::ObjectRow,
         row: QuarantineRow,
         ports: &CleanPorts<'_>,
     ) -> Result<super::Restored, BrotError> {
+        let id = object.id;
+        self.ensure_live_slot_free(object)?;
         let at: &dyn FsAtPort = ports.fs;
         let proved = identity::prove(&row, at, ports.env)?;
         let attempt = match (proved.evidence, proved.attempt) {
@@ -783,7 +922,26 @@ impl Services<'_> {
         }
         let _defer = ports.signals.defer();
         let now = self.now();
+        // Phase R1: atomically reserve `objects_live_locator` (`ledger_state = restoring`)
+        // and stamp `quarantine_items.restore_started_at` BEFORE external worktree creation.
         store::write(self.store, |tx| {
+            let cur = require_object(tx, id)?;
+            let q = tx
+                .quarantine_item(row.id)?
+                .filter(|q| {
+                    q.state == QuarantineState::Held
+                        && q.destroy_started_at.is_none()
+                        && q.restore_started_at.is_none()
+                })
+                .ok_or_else(|| {
+                    changed(format!("quarantine row {} is no longer restorable", row.id))
+                })?;
+            if cur.planes.ledger_state != LedgerState::Quarantined {
+                return Err(changed(format!(
+                    "{id} changed state to {} before restore started",
+                    cur.status
+                )));
+            }
             if let Some(other) =
                 contained::lies_under(&prep.worktree_path, &contained::cleaning_roots(tx)?)
             {
@@ -795,7 +953,18 @@ impl Services<'_> {
                     ),
                 ));
             }
-            tx.set_quarantine_marker(row.id, QuarantineMarker::RestoreStarted, Some(&now))
+            tx.set_quarantine_marker(q.id, QuarantineMarker::RestoreStarted, Some(&now))?;
+            let planes = restoring_planes(&cur.planes, "restoring from worktree archive", &now);
+            Self::transition_to_live_checked(
+                tx,
+                id,
+                planes,
+                Some("restoring from worktree archive"),
+                None,
+                false,
+                &now,
+            )?;
+            Ok(())
         })?;
         ports.checkpoints.reach(Checkpoint::AfterRestoreStarted);
         if let Err((created, err)) =
@@ -803,7 +972,20 @@ impl Services<'_> {
         {
             if !created {
                 store::write(self.store, |tx| {
-                    tx.set_quarantine_marker(row.id, QuarantineMarker::RestoreStarted, None)
+                    tx.set_quarantine_marker(row.id, QuarantineMarker::RestoreStarted, None)?;
+                    let cur = require_object(tx, id)?;
+                    let rb = rollback_quarantined_planes(&cur.planes, &now);
+                    Self::refresh_planes(
+                        tx,
+                        id,
+                        rb,
+                        Some("quarantined by brot"),
+                        None,
+                        false,
+                        &now,
+                    )?;
+                    self.split_legacy_post_hold_on_rollback_tx(tx, id, &now)?;
+                    Ok(())
                 })?;
             }
             return Err(err);
@@ -811,6 +993,7 @@ impl Services<'_> {
         ports.checkpoints.reach(Checkpoint::AfterRestoreRename);
         let linked_refs = store::write(self.store, |tx| {
             let actor = self.actor(tx, caller, &now)?;
+            let cur = require_object(tx, id)?;
             tx.set_quarantine_state(row.id, QuarantineState::Restored, &now)?;
             let linked: Vec<BackupRefRow> = tx
                 .backup_refs_for_quarantine_item(row.id)?
@@ -820,10 +1003,12 @@ impl Services<'_> {
             for b in &linked {
                 tx.set_backup_ref_state(b.id, BackupRefState::Restored, &now)?;
             }
-            Self::refresh(
+            let planes = restored_live_planes(&cur.planes, "restored from worktree archive", &now);
+            Self::refresh_planes(
                 tx,
                 id,
-                Some((Status::Active, "restored from worktree archive")),
+                planes,
+                Some("restored from worktree archive"),
                 None,
                 true,
                 &now,
@@ -873,7 +1058,7 @@ impl Services<'_> {
                 format!("{id} has nothing held in quarantine"),
             )
         };
-        if object.status != Status::Cleaned {
+        if object.planes.ledger_state != LedgerState::Disposed {
             return Err(nothing_held());
         }
         let held_refs = store::read(self.store, |r| {
@@ -912,6 +1097,14 @@ impl Services<'_> {
             .filter(|b| b.ref_name.starts_with(&private_prefix))
             .cloned()
             .collect();
+        let mut restored_refs = vec![primary.clone()];
+        restored_refs.extend(private_refs.iter().cloned());
+        if restored_refs.iter().any(|b| b.restore_started_at.is_some()) {
+            return Err(changed(format!(
+                "{id} has an unfinished restore; run 'brot doctor --fix --object {id}' first"
+            )));
+        }
+        self.ensure_live_slot_free(object)?;
 
         let at: &dyn FsAtPort = ports.fs;
         OpenDir::open(at, &common_dir).map_err(|e| {
@@ -921,7 +1114,7 @@ impl Services<'_> {
             ))
         })?;
         // Verify primary and private backup refs still exist at their recorded SHAs.
-        for b in std::iter::once(&primary).chain(private_refs.iter()) {
+        for b in &restored_refs {
             match refs::read_ref(&common_dir, &b.ref_name, ports.git)? {
                 Some(found) if found == b.sha => {}
                 Some(found) => {
@@ -975,9 +1168,20 @@ impl Services<'_> {
         if let Some(code) = ports.signals.pending() {
             return Err(BrotError::new(code, "interrupted; nothing was restored"));
         }
-        store::read(self.store, |r| {
+        let _defer = ports.signals.defer();
+        let now = self.now();
+        // Phase R1: atomically reserve `objects_live_locator` (`ledger_state = restoring`)
+        // and stamp `backup_refs.restore_started_at` BEFORE external git worktree creation.
+        let prior_planes = store::write(self.store, |tx| {
+            let cur = require_object(tx, id)?;
+            if cur.planes.ledger_state != LedgerState::Disposed {
+                return Err(changed(format!(
+                    "{id} changed state to {} before restore started",
+                    cur.status
+                )));
+            }
             if let Some(other) =
-                contained::lies_under(&worktree_path, &contained::cleaning_roots(r)?)
+                contained::lies_under(&worktree_path, &contained::cleaning_roots(tx)?)
             {
                 return Err(BrotError::new(
                     ErrorCode::CleanClaimRefused,
@@ -987,48 +1191,101 @@ impl Services<'_> {
                     ),
                 ));
             }
-            Ok(())
+            for b in &restored_refs {
+                let current = tx
+                    .backup_ref(b.id)?
+                    .ok_or_else(|| changed(format!("backup ref {} vanished", b.id)))?;
+                verify_backup_ref_purgeable(&current, b, id)?;
+                tx.set_backup_ref_restore_started(b.id, Some(&now))?;
+            }
+            let planes = restoring_planes(&cur.planes, "restoring from backup ref", &now);
+            Self::transition_to_live_checked(
+                tx,
+                id,
+                planes,
+                Some("restoring from backup ref"),
+                None,
+                false,
+                &now,
+            )?;
+            Ok(cur.planes)
         })?;
-        let _defer = ports.signals.defer();
+        ports.checkpoints.reach(Checkpoint::AfterRestoreStarted);
+
+        // Phase R2: external `git worktree add` + private refs creation.
         let wt_str = worktree_path.to_str().ok_or_else(|| {
             changed(format!(
                 "worktree path {} is not valid UTF-8",
                 worktree_path.display()
             ))
-        })?;
-        let args = ["worktree", "add", "--detach", wt_str, &primary.ref_name];
-        let c = call::plain(&common_dir, GitClass::Write, &args);
-        let out = call::finished(ports.git, &c)?;
-        if !out.success() {
-            return Err(call::failure(&c, &out));
-        }
-        // Restore any worktree-private refs.
-        if !private_refs.is_empty() {
-            let mut updates = Vec::with_capacity(private_refs.len());
-            for p in &private_refs {
-                if let Some(rest) = p.ref_name.strip_prefix(&private_prefix) {
-                    updates.push(RefUpdate::Create {
-                        name: format!("refs/{rest}"),
-                        new: p.sha.clone(),
-                    });
+        });
+        let r2_res: Result<(), BrotError> = (|| {
+            let wt_str = wt_str?;
+            let args = ["worktree", "add", "--detach", wt_str, &primary.ref_name];
+            let c = call::plain(&common_dir, GitClass::Write, &args);
+            let out = call::finished(ports.git, &c)?;
+            if !out.success() {
+                return Err(call::failure(&c, &out));
+            }
+            if !private_refs.is_empty() {
+                let mut updates = Vec::with_capacity(private_refs.len());
+                for p in &private_refs {
+                    if let Some(rest) = p.ref_name.strip_prefix(&private_prefix) {
+                        updates.push(RefUpdate::Create {
+                            name: format!("refs/{rest}"),
+                            new: p.sha.clone(),
+                        });
+                    }
+                }
+                if !updates.is_empty() {
+                    refs::transaction(&worktree_path, &updates, ports.git)?;
                 }
             }
-            if !updates.is_empty() {
-                refs::transaction(&worktree_path, &updates, ports.git)?;
+            Ok(())
+        })();
+        if let Err(err) = r2_res {
+            let on_disk = matches!(
+                crate::ports::FsPort::lstat(self.ports.fs, &worktree_path),
+                Ok(Some(_))
+            );
+            let listed = matches!(
+                worktree_listing(&common_dir, &worktree_path, ports.git, ports.at),
+                Listing::Listed | Listing::CannotTell(_)
+            );
+            if !on_disk && !listed {
+                store::write(self.store, |tx| {
+                    for b in &restored_refs {
+                        tx.set_backup_ref_restore_started(b.id, None)?;
+                    }
+                    let rb = rollback_disposed_planes(&prior_planes);
+                    Self::refresh_planes(
+                        tx,
+                        id,
+                        rb,
+                        Some(&object.status_reason),
+                        None,
+                        false,
+                        &now,
+                    )?;
+                    Ok(())
+                })?;
             }
+            return Err(err);
         }
-        let mut restored_refs = vec![primary.clone()];
-        restored_refs.extend(private_refs);
-        let now = self.now();
+        ports.checkpoints.reach(Checkpoint::AfterRestoreRename);
+        // Phase R3: finalize restore.
         store::write(self.store, |tx| {
             let actor = self.actor(tx, caller, &now)?;
+            let cur = require_object(tx, id)?;
             for b in &restored_refs {
                 tx.set_backup_ref_state(b.id, BackupRefState::Restored, &now)?;
             }
-            Self::refresh(
+            let planes = restored_live_planes(&cur.planes, "restored from backup ref", &now);
+            Self::refresh_planes(
                 tx,
                 id,
-                Some((Status::Active, "restored from backup ref")),
+                planes,
+                Some("restored from backup ref"),
                 None,
                 true,
                 &now,
@@ -1080,48 +1337,48 @@ impl Services<'_> {
             &object.locator_key,
             &object.locator_json,
         )?;
-        if locator.fields.contains_key("remote") || object.status != Status::Cleaned {
+        if locator.fields.contains_key("remote")
+            || object.planes.ledger_state != LedgerState::Disposed
+        {
             return Err(nothing_held());
         }
-        let (Some(repo), Some(branch_ref)) =
-            (locator.fields.get("repo"), locator.fields.get("ref"))
-        else {
+        let Some(branch_ref) = locator.fields.get("ref") else {
             return Err(nothing_held());
         };
-        let (all_brefs, actions) = store::read(self.store, |r| {
-            Ok((r.backup_refs_for_object(id, &[])?, r.actions(Some(id))?))
-        })?;
-        // Prefer tracked `backup_refs` rows (v8+). When the object already has
-        // tracked rows and none are `held` (all `restored` or `purged`), refuse
-        // `BROT301` rather than falling back to historical `action_log` rows.
-        // Fall back to `action_log` only for pre-v8 cleans with zero tracked rows.
-        let (tracked_bref, backup_ref, sha, common_dir) = if let Some(bref) = all_brefs
-            .iter()
-            .rev()
-            .find(|b| b.state == BackupRefState::Held)
-            .cloned()
-        {
-            let dir = PathBuf::from(&bref.repo_common_dir);
-            let name = bref.ref_name.clone();
-            let sha = bref.sha.clone();
-            (Some(bref), name, sha, dir)
-        } else if !all_brefs.is_empty() {
-            return Err(nothing_held());
-        } else {
-            // Inspect ONLY the most recent completed clean (ignoring released
-            // attempts), so a later `--mode hard` clean never falls back to an
-            // older clean's backup ref.
-            let newest_clean = actions
+        // Prefer tracked `backup_refs` rows (v8+). Fall back to pre-v8
+        // `action_log` ONLY when the shared two-part fallback guard passes
+        // (ADR-0001 §2.3.3 Phase R1).
+        let (tracked_bref, backup_ref, sha, common_dir) = store::read(self.store, |r| {
+            let all_brefs = r.backup_refs_for_object(id, &[])?;
+            if let Some(bref) = all_brefs
                 .iter()
                 .rev()
-                .find(|a| a.action == Action::Clean && !is_released_clean(&a.detail));
-            let Some((backup_ref, sha)) =
-                newest_clean.and_then(|a| extract_branch_backup_ref(&a.detail))
-            else {
-                return Err(nothing_held());
-            };
-            (None, backup_ref, sha, PathBuf::from(repo))
-        };
+                .find(|b| b.state == BackupRefState::Held)
+                .cloned()
+            {
+                let dir = PathBuf::from(&bref.repo_common_dir);
+                let name = bref.ref_name.clone();
+                let sha = bref.sha.clone();
+                Ok(Some((Some(bref), name, sha, dir)))
+            } else if !all_brefs.is_empty() {
+                Ok(None)
+            } else if let Some((repo_dir, ref_name, sha)) =
+                crate::dbio::eligible_pre_v8_branch_backup(r, object)?
+            {
+                Ok(Some((None, ref_name, sha, PathBuf::from(repo_dir))))
+            } else {
+                Ok(None)
+            }
+        })?
+        .ok_or_else(nothing_held)?;
+        if let Some(b) = &tracked_bref
+            && b.restore_started_at.is_some()
+        {
+            return Err(changed(format!(
+                "{id} has an unfinished restore; run 'brot doctor --fix --object {id}' first"
+            )));
+        }
+        self.ensure_live_slot_free(object)?;
         let at: &dyn FsAtPort = ports.fs;
         OpenDir::open(at, &common_dir).map_err(|e| {
             changed(format!(
@@ -1155,6 +1412,69 @@ impl Services<'_> {
             return Err(BrotError::new(code, "interrupted; nothing was restored"));
         }
         let _defer = ports.signals.defer();
+        let now = self.now();
+        // Phase R1: atomically reserve `objects_live_locator` (`ledger_state = restoring`),
+        // materializing a `held` `backup_refs` row for eligible pre-v8 restores so
+        // crash recovery is durable across all variants (ADR-0001 §2.3.3).
+        let (active_bref, prior_planes, was_pre_v8) = store::write(self.store, |tx| {
+            let cur = require_object(tx, id)?;
+            if cur.planes.ledger_state != LedgerState::Disposed {
+                return Err(changed(format!(
+                    "{id} changed state to {} before restore started",
+                    cur.status
+                )));
+            }
+            let (bref_row, pre_v8) = if let Some(b) = &tracked_bref {
+                let current = tx
+                    .backup_ref(b.id)?
+                    .ok_or_else(|| changed(format!("backup ref {} vanished", b.id)))?;
+                verify_backup_ref_purgeable(&current, b, id)?;
+                tx.set_backup_ref_restore_started(b.id, Some(&now))?;
+                (current, false)
+            } else {
+                let Some((repo_dir, ref_name, ref_sha)) =
+                    crate::dbio::eligible_pre_v8_branch_backup(tx, &cur)?
+                else {
+                    return Err(nothing_held());
+                };
+                let bid = tx.insert_backup_ref(&NewBackupRef {
+                    object_id: id,
+                    quarantine_item_id: None,
+                    repo_common_dir: repo_dir,
+                    ref_name,
+                    sha: ref_sha,
+                    now: now.clone(),
+                })?;
+                tx.set_backup_ref_restore_started(bid, Some(&now))?;
+                let row = tx
+                    .backup_ref(bid)?
+                    .ok_or_else(|| changed(format!("materialized backup ref {bid} vanished")))?;
+                (row, true)
+            };
+            let planes = restoring_planes(&cur.planes, "restoring from backup ref", &now);
+            Self::transition_to_live_checked(
+                tx,
+                id,
+                planes,
+                Some("restoring from backup ref"),
+                None,
+                false,
+                &now,
+            )?;
+            Ok((bref_row, cur.planes, pre_v8))
+        })?;
+        ports.checkpoints.reach(Checkpoint::AfterRestoreStarted);
+
+        let rollback_local = || -> Result<(), BrotError> {
+            store::write(self.store, |tx| {
+                tx.set_backup_ref_restore_started(active_bref.id, None)?;
+                let rb = rollback_disposed_planes(&prior_planes);
+                Self::refresh_planes(tx, id, rb, Some(&object.status_reason), None, false, &now)?;
+                Ok(())
+            })
+        };
+
+        // Phase R2: atomic Git branch ref creation.
         let outcome = refs::transaction_outcome(
             &common_dir,
             &[RefUpdate::Create {
@@ -1166,6 +1486,7 @@ impl Services<'_> {
         match outcome {
             TxOutcome::Committed => {}
             TxOutcome::Aborted(e) => {
+                rollback_local()?;
                 if refs::read_ref(&common_dir, branch_ref, ports.git)?.is_some() {
                     return Err(BrotError::new(
                         ErrorCode::TargetMoved,
@@ -1176,19 +1497,25 @@ impl Services<'_> {
             }
             TxOutcome::Uncertain(e) => match refs::read_ref(&common_dir, branch_ref, ports.git)? {
                 Some(v) if v == sha => {}
-                _ => return Err(e),
+                None => {
+                    rollback_local()?;
+                    return Err(e);
+                }
+                Some(_) => return Err(e),
             },
         }
-        let now = self.now();
+        ports.checkpoints.reach(Checkpoint::AfterRestoreRename);
+        // Phase R3: finalize restore.
         store::write(self.store, |tx| {
             let actor = self.actor(tx, caller, &now)?;
-            if let Some(bref) = &tracked_bref {
-                tx.set_backup_ref_state(bref.id, BackupRefState::Restored, &now)?;
-            }
-            Self::refresh(
+            let cur = require_object(tx, id)?;
+            tx.set_backup_ref_state(active_bref.id, BackupRefState::Restored, &now)?;
+            let planes = restored_live_planes(&cur.planes, "restored from backup ref", &now);
+            Self::refresh_planes(
                 tx,
                 id,
-                Some((Status::Active, "restored from backup ref")),
+                planes,
+                Some("restored from backup ref"),
                 None,
                 true,
                 &now,
@@ -1209,8 +1536,8 @@ impl Services<'_> {
             Ok(())
         })?;
         drop(_defer);
-        if let Some(bref) = &tracked_bref {
-            best_effort_delete_backup_refs(std::slice::from_ref(bref), ports);
+        if !was_pre_v8 {
+            best_effort_delete_backup_refs(std::slice::from_ref(&active_bref), ports);
         }
         Ok(super::Restored {
             id,
@@ -1238,7 +1565,7 @@ impl Services<'_> {
                 format!("{id} has nothing held in quarantine"),
             )
         };
-        if object.status != Status::Cleaned {
+        if object.planes.ledger_state != LedgerState::Disposed {
             return Err(nothing_held());
         }
         let (Some(remote), Some(branch_ref)) =
@@ -1252,6 +1579,12 @@ impl Services<'_> {
         let Some(bref) = held_brefs.into_iter().next_back() else {
             return Err(nothing_held());
         };
+        if bref.restore_started_at.is_some() {
+            return Err(changed(format!(
+                "{id} has an unfinished restore; run 'brot doctor --fix --object {id}' first"
+            )));
+        }
+        self.ensure_live_slot_free(object)?;
         let common_dir = PathBuf::from(&bref.repo_common_dir);
         let at: &dyn FsAtPort = ports.fs;
         OpenDir::open(at, &common_dir).map_err(|e| {
@@ -1293,46 +1626,95 @@ impl Services<'_> {
             return Err(BrotError::new(code, "interrupted; nothing was restored"));
         }
         let _defer = ports.signals.defer();
-        // Empty lease (`--force-with-lease=<ref>:`) protects against a branch
-        // created concurrently on the remote between `ls-remote` and `push`.
+        let now = self.now();
+        // Phase R1: atomically reserve `objects_live_locator` (`ledger_state = restoring`)
+        // and stamp `backup_refs.restore_started_at` BEFORE pushing to remote.
+        let prior_planes = store::write(self.store, |tx| {
+            let cur = require_object(tx, id)?;
+            if cur.planes.ledger_state != LedgerState::Disposed {
+                return Err(changed(format!(
+                    "{id} changed state to {} before restore started",
+                    cur.status
+                )));
+            }
+            let current = tx
+                .backup_ref(bref.id)?
+                .ok_or_else(|| changed(format!("backup ref {} vanished", bref.id)))?;
+            verify_backup_ref_purgeable(&current, &bref, id)?;
+            tx.set_backup_ref_restore_started(bref.id, Some(&now))?;
+            let planes = restoring_planes(&cur.planes, "restoring from backup ref", &now);
+            Self::transition_to_live_checked(
+                tx,
+                id,
+                planes,
+                Some("restoring from backup ref"),
+                None,
+                false,
+                &now,
+            )?;
+            Ok(cur.planes)
+        })?;
+        ports.checkpoints.reach(Checkpoint::AfterRestoreStarted);
+
+        let rollback_remote = || -> Result<(), BrotError> {
+            store::write(self.store, |tx| {
+                tx.set_backup_ref_restore_started(bref.id, None)?;
+                let rb = rollback_disposed_planes(&prior_planes);
+                Self::refresh_planes(tx, id, rb, Some(&object.status_reason), None, false, &now)?;
+                Ok(())
+            })
+        };
+
+        // Phase R2: leased push (`--force-with-lease=<ref>:`).
         let lease = format!("--force-with-lease={branch_ref}:");
         let refspec = format!("{}:{branch_ref}", bref.ref_name);
         let args = ["push", &lease, "--", remote.as_str(), &refspec];
         let c = call::plain(&common_dir, GitClass::Write, &args);
-        let out = ports.git.run(&c).map_err(|e| call::start_error(&c, &e))?;
+        let out = match ports.git.run(&c) {
+            Ok(out) => out,
+            Err(e) => {
+                rollback_remote()?;
+                return Err(call::start_error(&c, &e));
+            }
+        };
         if !out.success() {
             let lower = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
             let looks_occupied = lower.contains("stale info")
                 || lower.contains("already exists")
                 || (lower.contains("[rejected]") && !lower.contains("[remote rejected]"));
-            if looks_occupied
-                && matches!(
-                    crate::clean::git::remote::probe_remote_ref(
-                        &common_dir,
-                        remote,
-                        branch_ref,
-                        ports.git,
-                    ),
-                    Ok(Some(_))
-                )
-            {
+            let probe = crate::clean::git::remote::probe_remote_ref(
+                &common_dir,
+                remote,
+                branch_ref,
+                ports.git,
+            );
+            if looks_occupied && matches!(probe, Ok(Some(_))) {
+                rollback_remote()?;
                 return Err(BrotError::new(
                     ErrorCode::TargetMoved,
                     format!("{branch_ref} already exists on remote {remote}; nothing was restored"),
                 ));
             }
+            if matches!(probe, Ok(None)) || matches!(&probe, Ok(Some(found)) if found != &bref.sha)
+            {
+                rollback_remote()?;
+            }
             return Err(crate::clean::git::remote::classify_remote_git_error(
                 &c, &out,
             ));
         }
-        let now = self.now();
+        ports.checkpoints.reach(Checkpoint::AfterRestoreRename);
+        // Phase R3: finalize restore.
         store::write(self.store, |tx| {
             let actor = self.actor(tx, caller, &now)?;
+            let cur = require_object(tx, id)?;
             tx.set_backup_ref_state(bref.id, BackupRefState::Restored, &now)?;
-            Self::refresh(
+            let planes = restored_live_planes(&cur.planes, "restored from backup ref", &now);
+            Self::refresh_planes(
                 tx,
                 id,
-                Some((Status::Active, "restored from backup ref")),
+                planes,
+                Some("restored from backup ref"),
                 None,
                 true,
                 &now,
@@ -1749,7 +2131,9 @@ impl Services<'_> {
         };
         let (cleaning, current) = store::read(self.store, |r| {
             Ok((
-                r.object(id)?.is_some_and(|o| o.status == Status::Cleaning),
+                r.object(id)?.is_some_and(|o| {
+                    o.status == Status::Cleaning || o.planes.ledger_state == LedgerState::Restoring
+                }),
                 r.backup_ref(bref.id)?,
             ))
         })?;
@@ -1761,9 +2145,11 @@ impl Services<'_> {
                 ),
             ));
         }
-        let current = current
-            .filter(|b| b.state == BackupRefState::Held)
-            .ok_or_else(|| changed(format!("backup ref {} is no longer held", bref.id)))?;
+        let current =
+            current.ok_or_else(|| changed(format!("backup ref {} is no longer held", bref.id)))?;
+        // 4-part purge guard under `LockName::Object(id)` (ADR-0001 §2.3.4):
+        // (a) object ownership, (b) immutable identity, (c) held state, (d) not restoring.
+        verify_backup_ref_purgeable(&current, bref, id)?;
         let _defer = ports.signals.defer();
         let note = match delete_backup_ref_in_git(&current, ports)? {
             RefDeleteOutcome::Deleted => None,
@@ -1771,6 +2157,10 @@ impl Services<'_> {
         };
         let now = self.now();
         store::write(self.store, |tx| {
+            let latest = tx
+                .backup_ref(bref.id)?
+                .ok_or_else(|| changed(format!("backup ref {} vanished before commit", bref.id)))?;
+            verify_backup_ref_purgeable(&latest, bref, id)?;
             let actor = self.actor(tx, caller, &now)?;
             tx.set_backup_ref_state(current.id, BackupRefState::Purged, &now)?;
             self.log(
@@ -1861,19 +2251,23 @@ impl Services<'_> {
         let linked: Vec<BackupRefRow> =
             store::read(self.store, |r| r.backup_refs_for_quarantine_item(row.id))?
                 .into_iter()
-                .filter(|b| b.state == BackupRefState::Held)
+                .filter(|b| {
+                    b.object_id == id
+                        && b.state == BackupRefState::Held
+                        && b.restore_started_at.is_none()
+                })
                 .collect();
         let mut purged_refs: Vec<PurgedBackupRef> = Vec::new();
-        let mut purged_ids: Vec<BackupRefId> = Vec::new();
+        let mut purged_rows: Vec<BackupRefRow> = Vec::new();
         let mut ref_skips: Vec<(ObjectId, &'static str, String)> = Vec::new();
         for b in &linked {
             match delete_backup_ref_in_git(b, ports) {
                 Ok(RefDeleteOutcome::Deleted) => {
-                    purged_ids.push(b.id);
+                    purged_rows.push(b.clone());
                     purged_refs.push(purged_backup_ref(b, None));
                 }
                 Ok(RefDeleteOutcome::AlreadyGone(note)) => {
-                    purged_ids.push(b.id);
+                    purged_rows.push(b.clone());
                     purged_refs.push(purged_backup_ref(b, Some(note)));
                 }
                 Err(e) => ref_skips.push((b.object_id, e.code.as_str(), e.message)),
@@ -1881,8 +2275,12 @@ impl Services<'_> {
         }
         store::write(self.store, |tx| {
             self.purged_tx(tx, caller, &row, &now)?;
-            for bid in &purged_ids {
-                tx.set_backup_ref_state(*bid, BackupRefState::Purged, &now)?;
+            for b in &purged_rows {
+                if let Some(cur) = tx.backup_ref(b.id)?
+                    && verify_backup_ref_purgeable(&cur, b, id).is_ok()
+                {
+                    tx.set_backup_ref_state(b.id, BackupRefState::Purged, &now)?;
+                }
             }
             Ok(())
         })?;
@@ -1892,20 +2290,17 @@ impl Services<'_> {
         Ok((left, purged_refs, ref_skips))
     }
 
-    /// Step 5 of a purge (design §9.5, §3.4), inside the caller's write
-    /// transaction: the row `purged` with `closed_at`; the object `cleaned`,
-    /// unless a registration was recorded after the hold, by the action
-    /// log's order (`contained::recorded_after_hold`), never by a clock;
-    /// then `active`, with `needs_validation` when every such registration
-    /// came from a hook or was unattributed; and one `purge` action.
+    /// Step 5 of a purge (design §9.5, ADR-0001 §2.3.4), inside the caller's
+    /// write transaction: mark the quarantine row `purged` with `closed_at`,
+    /// ALWAYS transition the purged `ObjectId` to `ledger_state = 'disposed'`
+    /// (`Status::Cleaned`, NEVER reactivating it onto `(type, locator_key)`),
+    /// and append one `purge` action.
     ///
-    /// The caller holds the object's lock, has deleted the payload, and
-    /// passes the row as it read it; the row must still be `held` in `tx`
-    /// (it is read again there before it is set `purged`).
+    /// The caller holds the object's lock, has deleted the payload, and passes
+    /// the row as it read it; the row must still be `held` in `tx`.
     ///
     /// # Errors
-    /// `BROT000` when the row is not `held` or no `clean` action marks its
-    /// hold; storage failure.
+    /// `BROT509` when the row vanished or is not `held`; storage failure.
     pub(super) fn purged_tx(
         &self,
         tx: &mut dyn StoreTx,
@@ -1914,56 +2309,30 @@ impl Services<'_> {
         now: &str,
     ) -> Result<(), BrotError> {
         let actor: Actor = self.actor(tx, caller, now)?;
-        // Ordered by the action log, never by a clock: read while the row is
-        // still `held`.
         let held = tx
             .quarantine_item(row.id)?
-            .ok_or_else(|| changed(format!("quarantine row {} vanished", row.id)))?;
-        let newer: Vec<Source> = contained::recorded_after_hold(tx, &held)?
-            .registrations
-            .into_iter()
-            .map(|(_, source)| source)
-            .collect();
-        // ADR-0001 §2.3.4: never reactivate a purged object onto a locator
-        // already owned by another live row (`objects_live_locator`).
-        let locator_occupied = tx
-            .object(row.object_id)?
-            .map(|o| tx.object_by_locator(&o.type_key, &o.locator_key))
-            .transpose()?
-            .flatten()
-            .is_some_and(|live| live.id != row.object_id);
+            .filter(|q| q.state == QuarantineState::Held)
+            .ok_or_else(|| changed(format!("quarantine row {} is no longer held", row.id)))?;
+        let cur = require_object(tx, held.object_id)?;
         tx.set_quarantine_state(row.id, QuarantineState::Purged, now)?;
-        if newer.is_empty() || locator_occupied {
-            Self::refresh(
-                tx,
-                row.object_id,
-                Some((Status::Cleaned, "purged from quarantine")),
-                None,
-                true,
-                now,
-            )?;
-        } else {
-            let nv = newer
-                .iter()
-                .all(|s| matches!(s, Source::Hook | Source::Unattributed));
-            if nv && let Some(cur) = tx.object(row.object_id)? {
-                tx.set_provenance(
-                    row.object_id,
-                    &crate::model::ObjectProvenance {
-                        validation_reason: Some(crate::model::ValidationReason::Revived),
-                        ..cur.provenance
-                    },
-                )?;
-            }
-            Self::refresh(
-                tx,
-                row.object_id,
-                Some((Status::Active, "registered again while quarantined")),
-                nv.then_some(true),
-                true,
-                now,
-            )?;
-        }
+        let planes = ObjectPlanes {
+            intent: Intent::Ephemeral,
+            observed_state: ObservedState::Absent,
+            observed_confidence: Some(ObservedConfidence::Verified),
+            observed_fingerprint: cur.planes.observed_fingerprint,
+            observed_reason: Some("purged from quarantine".to_owned()),
+            observed_at: Some(now.to_owned()),
+            ledger_state: LedgerState::Disposed,
+        };
+        Self::refresh_planes(
+            tx,
+            row.object_id,
+            planes,
+            Some("purged from quarantine"),
+            None,
+            true,
+            now,
+        )?;
         self.log(
             tx,
             &actor,

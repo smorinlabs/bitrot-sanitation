@@ -11,12 +11,13 @@ use bitrot_sanitation_core::model::{
     BlockerState, ClaimRow, CloseMetadata, HarnessSlug, HookEventRow, Liveness, NewBackupRef,
     NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow,
     ObjectPlanes, ObjectProvenance, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow,
-    QuarantineState, QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd, SessionId,
-    SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
+    QuarantineState, QuarantineSummary, RegistrationId, RegistrationRow, ScopeProvenance,
+    SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource,
+    StatusUpdate,
 };
 use bitrot_sanitation_core::store::{
-    HookEventStats, RegistrationStats, Store, StoreRead, StoreResult, StoreTx, claim_taken,
-    live_row_taken, origin_names_session_flag, unverified_hold,
+    HookEventStats, PostHoldSplit, RegistrationStats, Store, StoreRead, StoreResult, StoreTx,
+    claim_taken, live_row_taken, origin_names_session_flag, unverified_hold,
 };
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 use rusqlite::config::DbConfig;
@@ -717,11 +718,15 @@ fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
 const NON_SCOPING: &str = "'blocker-evaluate', 'doctor', 'doctor-fix', 'reconcile', \
      'reconcile-verify', 'reconcile-reopen', 'check-run', 'import', 'prune'";
 
-/// The D-21 walk (design §7). `UNION`, not `UNION ALL`, so cycles end.
-const SCOPE_CTE: &str = "WITH RECURSIVE scope(sid) AS (\
-     SELECT ?1 \
+/// The D-21 walk (design §7) with authoritative vs inferred link provenance
+/// (`inferred = 0` for paths using only `hook`/`human` links; `inferred = 1`
+/// once any `inferred` link is crossed). `UNION`, not `UNION ALL`, so cycles end
+/// because the `(sid, inferred)` domain is finite (`<= 2 * |sessions|`).
+const SCOPE_CTE: &str = "WITH RECURSIVE scope(sid, inferred) AS (\
+     SELECT ?1, 0 \
      UNION \
-     SELECT l.dst FROM session_links AS l JOIN scope AS s ON l.src = s.sid \
+     SELECT l.dst, CASE WHEN s.inferred = 1 OR l.link_source = 'inferred' THEN 1 ELSE 0 END \
+     FROM session_links AS l JOIN scope AS s ON l.src = s.sid \
      WHERE l.kind IN ('continues', 'spawned'))";
 
 const BLOCKER_COLS: &str = "id, object_id, kind, condition, reference, text, state, last_result, \
@@ -1042,9 +1047,29 @@ impl StoreRead for Db<'_> {
 
     fn related_sessions(&self, session: SessionId) -> StoreResult<Vec<SessionId>> {
         self.all(
-            &format!("{SCOPE_CTE} SELECT sid FROM scope ORDER BY sid"),
+            &format!("{SCOPE_CTE} SELECT DISTINCT sid FROM scope ORDER BY sid"),
             [session.0],
             |r| Ok(SessionId(r.get(0)?)),
+        )
+    }
+
+    fn related_session_provenance(
+        &self,
+        session: SessionId,
+    ) -> StoreResult<Vec<(SessionId, ScopeProvenance)>> {
+        self.all(
+            &format!("{SCOPE_CTE} SELECT sid, MIN(inferred) FROM scope GROUP BY sid ORDER BY sid"),
+            [session.0],
+            |r| {
+                let sid = SessionId(r.get(0)?);
+                let inf: i64 = r.get(1)?;
+                let prov = if inf == 0 {
+                    ScopeProvenance::Authoritative
+                } else {
+                    ScopeProvenance::Inferred
+                };
+                Ok((sid, prov))
+            },
         )
     }
 
@@ -1053,7 +1078,7 @@ impl StoreRead for Db<'_> {
             &format!(
                 "{SCOPE_CTE} SELECT {OBJECT_COLS} FROM objects WHERE id IN \
                  (SELECT a.object_id FROM action_log AS a \
-                  WHERE a.session_id IN (SELECT sid FROM scope) AND a.object_id IS NOT NULL \
+                  WHERE a.session_id IN (SELECT DISTINCT sid FROM scope) AND a.object_id IS NOT NULL \
                   AND a.action NOT IN ({NON_SCOPING})) \
                  ORDER BY id"
             ),
@@ -2060,6 +2085,88 @@ impl StoreTx for Db<'_> {
             params![id.0, at],
         )?;
         one_row(n, || format!("no backup ref {id}"))
+    }
+
+    fn increment_lifetime(&mut self, id: ObjectId) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE objects SET lifetime = lifetime + 1, revision = revision + 1 WHERE id = ?1",
+            params![id.0],
+        )?;
+        one_row(n, || format!("no object {id}"))
+    }
+
+    fn detach_backup_ref(&mut self, id: BackupRefId, new_object: ObjectId) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE backup_refs SET object_id = ?2, quarantine_item_id = NULL, \
+             restore_started_at = NULL WHERE id = ?1",
+            params![id.0, new_object.0],
+        )?;
+        one_row(n, || format!("no backup ref {id}"))
+    }
+
+    fn reassign_post_hold_rows(&mut self, spec: &PostHoldSplit) -> StoreResult<()> {
+        for rid in &spec.registrations {
+            self.exec(
+                "UPDATE registrations SET object_id = ?2, lifetime = ?3 \
+                 WHERE id = ?1 AND object_id = ?4",
+                params![
+                    rid.0,
+                    spec.new_object.0,
+                    spec.new_lifetime,
+                    spec.old_object.0
+                ],
+            )?;
+        }
+        if !spec.note_indices.is_empty() {
+            let note_ids: Vec<i64> = self.all(
+                "SELECT id FROM notes WHERE object_id = ?1 ORDER BY id",
+                [spec.old_object.0],
+                |r| r.get(0),
+            )?;
+            for &idx in &spec.note_indices {
+                if let Some(&nid) = note_ids.get(idx) {
+                    self.exec(
+                        "UPDATE notes SET object_id = ?2 WHERE id = ?1",
+                        params![nid, spec.new_object.0],
+                    )?;
+                }
+            }
+        }
+        for bid in &spec.blockers {
+            self.exec(
+                "UPDATE blockers SET object_id = ?2 WHERE id = ?1 AND object_id = ?3",
+                params![bid.0, spec.new_object.0, spec.old_object.0],
+            )?;
+        }
+        let new_ref = spec.new_object.to_string();
+        for bid in &spec.inbound_blockers {
+            self.exec(
+                "UPDATE blockers SET reference = ?2 WHERE id = ?1",
+                params![bid.0, new_ref],
+            )?;
+        }
+        for src in &spec.inbound_link_srcs {
+            if *src == spec.new_object {
+                continue;
+            }
+            let exists: Option<i64> = self.one(
+                "SELECT 1 FROM object_links WHERE src = ?1 AND dst = ?2 AND kind = 'depends_on' LIMIT 1",
+                params![src.0, spec.new_object.0],
+                |r| r.get(0),
+            )?;
+            if exists.is_some() {
+                self.exec(
+                    "DELETE FROM object_links WHERE src = ?1 AND dst = ?2 AND kind = 'depends_on'",
+                    params![src.0, spec.old_object.0],
+                )?;
+            } else {
+                self.exec(
+                    "UPDATE object_links SET dst = ?3 WHERE src = ?1 AND dst = ?2 AND kind = 'depends_on'",
+                    params![src.0, spec.old_object.0, spec.new_object.0],
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 

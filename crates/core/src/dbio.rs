@@ -22,8 +22,11 @@ pub use v16::{
     plan_v16_backfill, reconstruct_rekey_v14_collisions, validate_v16_semantic_integrity,
 };
 
+pub(crate) use v16::backup_generation_base;
+
 use crate::error::{BrotError, ErrorCode};
-use crate::model::{HarnessSlug, ObjectId, ObjectPlanes, Status};
+use crate::model::{Action, HarnessSlug, ObjectId, ObjectPlanes, ObjectRow, Status};
+use crate::store::{StoreRead, StoreResult};
 
 /// Current SQLite & `InMemoryStore` schema version (`Migration 16`).
 pub const CURRENT_SCHEMA_VERSION: i64 = 16;
@@ -351,6 +354,142 @@ struct Index<'t> {
     names: HashMap<i64, Vec<i64>>,
 }
 
+/// Extract `(backup_ref, sha)` from the `detail` JSON of a completed local-branch
+/// `Action::Clean`. Returns `None` if the clean had no backup ref (for example
+/// `--mode hard`). Shared across `quarantine.rs`, `service.rs`, and `db prune`.
+#[must_use]
+pub(crate) fn extract_branch_backup_ref(detail: &str) -> Option<(String, String)> {
+    let v: Value = serde_json::from_str(detail).ok()?;
+    if let Some(first) = v
+        .get("backup_refs")
+        .and_then(|b| b.as_array())
+        .and_then(|a| a.first())
+    {
+        let name = first
+            .get("name")
+            .or_else(|| first.get("ref"))
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty());
+        let sha = first
+            .get("sha")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty());
+        if let (Some(name), Some(sha)) = (name, sha) {
+            return Some((name.to_owned(), sha.to_owned()));
+        }
+    }
+    if let Some(effects) = v.get("effects").and_then(|e| e.as_array()) {
+        for e in effects {
+            if e.get("effect").and_then(|s| s.as_str()) == Some("GitBranchDeleteLocal")
+                && let Some(d) = e.get("detail")
+            {
+                let name = d
+                    .get("backup_ref")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty());
+                let sha = d
+                    .get("sha")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty());
+                if let (Some(name), Some(sha)) = (name, sha) {
+                    return Some((name.to_owned(), sha.to_owned()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether an `Action::Clean` detail JSON represents a released claim attempt.
+#[must_use]
+pub(crate) fn is_released_clean(detail: &str) -> bool {
+    serde_json::from_str::<Value>(detail)
+        .ok()
+        .is_some_and(|v| v.get("outcome").and_then(|o| o.as_str()) == Some("released"))
+}
+
+/// Whether an `action_log` detail JSON records Step 3b detachment of
+/// `(repo_common_dir, ref_name)` (`detail.backup_ref_detached == true`).
+#[must_use]
+pub(crate) fn is_backup_ref_detached_for(
+    detail: &str,
+    repo_common_dir: &str,
+    ref_name: &str,
+) -> bool {
+    serde_json::from_str::<Value>(detail).ok().is_some_and(|v| {
+        v.get("backup_ref_detached").and_then(Value::as_bool) == Some(true)
+            && v.get("repo_common_dir").and_then(Value::as_str) == Some(repo_common_dir)
+            && v.get("ref_name").and_then(Value::as_str) == Some(ref_name)
+    })
+}
+
+/// Two-part pre-v8 local-branch backup-ref eligibility guard shared across
+/// `record_registration` Case B, `restore_local_branch` Phase R1, and `db prune`
+/// (ADR-0001 §2.3.2, §2.3.3, §2.3.4).
+///
+/// Returns `Ok(Some((repo_common_dir, ref_name, sha)))` ONLY when:
+/// 1. `obj` is a local `branch` (has `repo`, no `remote`) with ZERO tracked
+///    `backup_refs` rows of its own in any state,
+/// 2. Its newest completed (non-released) `Action::Clean` carries a backup ref,
+/// 3. Guard (a): NO `backup_refs` row on **any** object in **any** state
+///    already tracks the same `(repo_common_dir, ref_name)`, AND
+/// 4. Guard (b): NO `action_log` entry on `obj.id` with `id > clean_action.id`
+///    carries `detail.backup_ref_detached == true` for that `(repo_common_dir, ref_name)`.
+///
+/// # Errors
+/// Storage read failure.
+pub(crate) fn eligible_pre_v8_branch_backup(
+    r: &dyn StoreRead,
+    obj: &ObjectRow,
+) -> StoreResult<Option<(String, String, String)>> {
+    if obj.type_key != "branch" {
+        return Ok(None);
+    }
+    let Ok(loc) = serde_json::from_str::<Value>(&obj.locator_json) else {
+        return Ok(None);
+    };
+    if loc.get("remote").and_then(Value::as_str).is_some() {
+        return Ok(None);
+    }
+    let Some(repo) = loc
+        .get("repo")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    if !r.backup_refs_for_object(obj.id, &[])?.is_empty() {
+        return Ok(None);
+    }
+    let actions = r.actions(Some(obj.id))?;
+    let Some(newest_clean) = actions
+        .iter()
+        .rev()
+        .find(|a| a.action == Action::Clean && !is_released_clean(&a.detail))
+    else {
+        return Ok(None);
+    };
+    let Some((ref_name, sha)) = extract_branch_backup_ref(&newest_clean.detail) else {
+        return Ok(None);
+    };
+    let clean_id = newest_clean.id.map_or(i64::MIN, |i| i.0);
+    // Guard (a): no `backup_refs` row on any object in any state tracks `(repo, ref_name)`.
+    if r.backup_refs(&[])?
+        .iter()
+        .any(|b| b.repo_common_dir == repo && b.ref_name == ref_name)
+    {
+        return Ok(None);
+    }
+    // Guard (b): no later action on `obj.id` records detachment of `(repo, ref_name)`.
+    if actions.iter().any(|a| {
+        a.id.map_or(i64::MIN, |i| i.0) > clean_id
+            && is_backup_ref_detached_for(&a.detail, repo, &ref_name)
+    }) {
+        return Ok(None);
+    }
+    Ok(Some((repo.to_owned(), ref_name, sha)))
+}
+
 fn rows_of<'t>(tables: &'t Tables, name: &str) -> &'t [Row] {
     tables.get(name).map_or(&[][..], Vec::as_slice)
 }
@@ -395,12 +534,89 @@ impl<'t> Index<'t> {
                 ix.quarantined.insert(o);
             }
         }
+        let mut tracked_bref_objs: HashSet<i64> = HashSet::new();
+        let mut tracked_bref_keys: HashSet<(String, String)> = HashSet::new();
         for b in rows_of(tables, "backup_refs") {
             *visits += 1;
-            if text(b, "state") == Some("held")
-                && let Some(o) = int(b, "object_id")
+            if let Some(o) = int(b, "object_id") {
+                tracked_bref_objs.insert(o);
+                if text(b, "state") == Some("held") {
+                    ix.held_backup_refs.insert(o);
+                }
+            }
+            if let (Some(repo), Some(rname)) = (text(b, "repo_common_dir"), text(b, "ref_name")) {
+                tracked_bref_keys.insert((repo.to_owned(), rname.to_owned()));
+            }
+        }
+        // ADR-0001 §2.3.4: protect unpurged pre-v8 local-branch backup refs
+        // using the exact same two-part eligibility guard alongside tracked
+        // `held` `backup_refs`, so `db prune` never orphans a genuine pre-v8 backup.
+        let mut candidate_pre_v8: HashMap<i64, String> = HashMap::new();
+        for o in rows_of(tables, "objects") {
+            let (Some(id), Some("branch"), Some("cleaned")) =
+                (int(o, "id"), text(o, "type"), text(o, "status"))
+            else {
+                continue;
+            };
+            if tracked_bref_objs.contains(&id) {
+                continue;
+            }
+            let Some(loc_raw) = text(o, "locator_json") else {
+                continue;
+            };
+            let Ok(loc) = serde_json::from_str::<Value>(loc_raw) else {
+                continue;
+            };
+            if loc.get("remote").and_then(Value::as_str).is_some() {
+                continue;
+            }
+            if let Some(repo) = loc
+                .get("repo")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
             {
-                ix.held_backup_refs.insert(o);
+                candidate_pre_v8.insert(id, repo.to_owned());
+            }
+        }
+        if !candidate_pre_v8.is_empty() {
+            let mut acts_by_obj: HashMap<i64, Vec<(i64, &str, &str)>> = HashMap::new();
+            for a in rows_of(tables, "action_log") {
+                if let (Some(oid), Some(aid), Some(kind), Some(detail)) = (
+                    int(a, "object_id"),
+                    int(a, "id"),
+                    text(a, "action"),
+                    text(a, "detail"),
+                ) && candidate_pre_v8.contains_key(&oid)
+                {
+                    acts_by_obj
+                        .entry(oid)
+                        .or_default()
+                        .push((aid, kind, detail));
+                }
+            }
+            for (oid, repo) in candidate_pre_v8 {
+                let Some(mut acts) = acts_by_obj.remove(&oid) else {
+                    continue;
+                };
+                acts.sort_by_key(|(aid, _, _)| *aid);
+                let Some((clean_id, _, clean_detail)) = acts
+                    .iter()
+                    .rev()
+                    .find(|(_, kind, detail)| *kind == "clean" && !is_released_clean(detail))
+                else {
+                    continue;
+                };
+                let Some((ref_name, _sha)) = extract_branch_backup_ref(clean_detail) else {
+                    continue;
+                };
+                let tracked_anywhere =
+                    tracked_bref_keys.contains(&(repo.clone(), ref_name.clone()));
+                let detached_later = acts.iter().any(|(aid, _, detail)| {
+                    *aid > *clean_id && is_backup_ref_detached_for(detail, &repo, &ref_name)
+                });
+                if !tracked_anywhere && !detached_later {
+                    ix.held_backup_refs.insert(oid);
+                }
             }
         }
         for c in rows_of(tables, "clean_claims") {
@@ -585,9 +801,11 @@ pub fn delete_plan(
         *visits += 1;
         let same = before.get(&id.0) == after.get(&id.0);
         // Unchanged rows mean unchanged status, actions, and quarantine;
-        // the cutoff check is repeated only as a guard.
+        // the cutoff and backup-ref checks are repeated as a guard (a concurrent
+        // change on another object could affect pre-v8 backup-ref tracking).
         let qualifies = ix.last.get(&id.0).is_some_and(|ts| *ts < cutoff)
-            && !ix.unverified_closes.contains(&id.0);
+            && !ix.unverified_closes.contains(&id.0)
+            && !ix.held_backup_refs.contains(&id.0);
         if same && qualifies && after.contains_key(&id.0) {
             set.insert(id.0);
         } else {

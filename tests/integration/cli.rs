@@ -633,10 +633,13 @@ fn register_of_a_missing_pinned_path_says_it_stays_pinned() {
     ));
 }
 
-/// Final review W2: a quarantined object's path is missing because brot
-/// moved it into its quarantine, so registering it again does not warn.
+/// ADR-0001 §2.2 item 2: registering a path whose prior row is `quarantined`
+/// allocates a fresh live `ObjectId` (`obj_2`), leaving `obj_1` quarantined.
+/// If the file has not been recreated on disk, `register` warns that the new
+/// path does not exist; if recreated on disk, it registers cleanly with no
+/// warning.
 #[test]
-fn register_of_a_quarantined_path_does_not_warn() {
+fn register_of_a_quarantined_path_allocates_fresh_live_id() {
     let dir = support::temp_dir("e2e-missing-quarantined");
     let db = dir.join("db").join("brot.db");
     let file = dir.join("data.csv");
@@ -654,13 +657,35 @@ fn register_of_a_quarantined_path_does_not_warn() {
         .success();
     agent(&["object", "clean", "obj_1"]).assert().success();
     assert!(!file.exists(), "moved into quarantine");
+
+    // Re-registering while missing on disk allocates a fresh live `obj_2` and
+    // warns that the path does not exist, while `obj_1` remains `quarantined`.
     let out = agent(&["object", "register", "--type", "file", path])
         .assert()
         .success();
     let o = out.get_output();
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
     assert!(
-        String::from_utf8_lossy(&o.stdout).contains("quarantined"),
-        "{o:?}"
+        stdout.contains("obj_2") && stdout.contains("active"),
+        "expected fresh live obj_2: {o:?}"
     );
-    assert_eq!(String::from_utf8_lossy(&o.stderr), "", "{o:?}");
+    assert!(
+        stderr.contains("does not exist"),
+        "expected missing-path warning for fresh obj_2: {o:?}"
+    );
+    let show1 = agent(&["object", "view", "obj_1"]).assert().success();
+    assert!(
+        String::from_utf8_lossy(&show1.get_output().stdout).contains("quarantined"),
+        "historical obj_1 must stay quarantined"
+    );
+
+    // Recreating the file and re-registering coalesces onto live `obj_2` cleanly.
+    std::fs::write(&file, "recreated").unwrap();
+    let out2 = agent(&["object", "register", "--type", "file", path])
+        .assert()
+        .success();
+    let o2 = out2.get_output();
+    assert!(String::from_utf8_lossy(&o2.stdout).contains("obj_2"));
+    assert_eq!(String::from_utf8_lossy(&o2.stderr), "", "{o2:?}");
 }

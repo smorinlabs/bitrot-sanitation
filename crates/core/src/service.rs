@@ -68,8 +68,8 @@ pub use quarantine::{
 };
 pub use reconcile::{
     AutoReconcileAction, AutoReconcileEvalOptions, META_LAST_LOCAL_AT, META_LAST_NETWORK_AT,
-    ReconcileReport, ReconcileRequest, ReconcileSummary, ReconciledOpen, ReopenedClose, SlaItem,
-    VerifiedClose, evaluate_auto_reconcile, format_reconcile_notify_line,
+    ReconcileReport, ReconcileRequest, ReconcileSummary, ReconciledOpen, ReopenedClose,
+    SkippedReopen, SlaItem, VerifiedClose, evaluate_auto_reconcile, format_reconcile_notify_line,
 };
 pub use recover::Recovered;
 pub use scope::{
@@ -672,14 +672,43 @@ struct Prepared<'r> {
     origin: &'r str,
     note: Option<&'r str>,
     blockers: Vec<NewBlocker>,
-    /// The path did not exist when it was registered.
-    missing_on_disk: bool,
+    /// 3-state disk probe result (`Present` | `Missing` | `NotAPath`; ADR-0001 §2.3.2).
+    on_disk: crate::clean::deny::OnDisk,
     /// Branch tip or worktree HEAD SHA recorded at capture/registration (P36).
     creation_sha: Option<String>,
     /// Canonical absolute common git dir containing this object, if any (P36).
     repo_common_dir: Option<String>,
     /// Whether this registration came from a creation-proving hook rule (P36).
     creation_proving: bool,
+}
+
+/// Derive Plane 2 observation fields from the 3-state [`OnDisk`] check and
+/// optional local Git SHA proof (ADR-0001 §2.3.2 Case B).
+fn registration_observed_planes(
+    loc: &Locator,
+    on_disk: crate::clean::deny::OnDisk,
+    creation_sha: Option<&str>,
+    intent: Intent,
+    now: &str,
+) -> ObjectPlanes {
+    let git_proved = creation_sha.is_some()
+        && ((loc.type_key == "branch" && !loc.fields.contains_key("remote"))
+            || loc.type_key == "worktree");
+    let (observed_state, observed_confidence) =
+        if on_disk == crate::clean::deny::OnDisk::Present || git_proved {
+            (ObservedState::Exists, Some(ObservedConfidence::Verified))
+        } else {
+            (ObservedState::Unknown, None)
+        };
+    ObjectPlanes {
+        intent,
+        observed_state,
+        observed_confidence,
+        observed_fingerprint: creation_sha.map(str::to_owned),
+        observed_reason: None,
+        observed_at: Some(now.to_owned()),
+        ledger_state: LedgerState::None,
+    }
 }
 
 /// Extract `<owner>/<repo>` from a canonical GitHub pull request URL.
@@ -918,8 +947,8 @@ impl Services<'_> {
         summary(tx, &require_object(tx, id)?)
     }
 
-    /// Confirm a pending unverified close (`Absent / Unverified / None`) once
-    /// absence has been directly verified: upgrade `close.verified` to
+    /// Confirm a pending or disposed unverified close (`needs_close_verification()`)
+    /// once absence has been directly verified: upgrade `close.verified` to
     /// `Verified`, record verified absence + `LedgerState::Disposed`, clear
     /// `needs_validation`, and derive `Status::Cleaned` (ADR-0001 §2.2 item 2).
     pub(super) fn confirm_pending_close_tx(
@@ -940,7 +969,537 @@ impl Services<'_> {
             observed_at: Some(now.to_owned()),
             ledger_state: LedgerState::Disposed,
         };
-        Self::refresh_planes(tx, current.id, planes, Some(reason), Some(false), true, now)
+        let requested_reason = if current.status == Status::Cleaned {
+            None
+        } else {
+            Some(reason)
+        };
+        Self::refresh_planes(
+            tx,
+            current.id,
+            planes,
+            requested_reason,
+            Some(false),
+            true,
+            now,
+        )
+    }
+
+    /// Guarded non-live -> live object transition (ADR-0001 §2.2 item 5):
+    /// refuses with `BROT507` naming the occupying live `ObjectId` whenever
+    /// `!cur.is_live_locator()` and another live row owns `(type, locator_key)`.
+    pub(super) fn transition_to_live_checked(
+        tx: &mut dyn StoreTx,
+        id: ObjectId,
+        planes: ObjectPlanes,
+        requested_reason: Option<&str>,
+        needs_validation: Option<bool>,
+        checked: bool,
+        now: &str,
+    ) -> Result<ObjectSummary, BrotError> {
+        let cur = require_object(tx, id)?;
+        if !cur.is_live_locator()
+            && let Some(other) = tx.object_by_locator(&cur.type_key, &cur.locator_key)?
+            && other.id != id
+        {
+            return Err(BrotError::new(
+                ErrorCode::TargetMoved,
+                format!(
+                    "{id} cannot become live: {} is already owned by live object {}",
+                    crate::types::display_locator(&cur.locator_key),
+                    other.id
+                ),
+            )
+            .with_hint(format!(
+                "inspect or clean {} first ('brot object view {}')",
+                other.id, other.id
+            )));
+        }
+        Self::refresh_planes(
+            tx,
+            id,
+            planes,
+            requested_reason,
+            needs_validation,
+            checked,
+            now,
+        )
+    }
+
+    /// Runtime Step 3b backup-ref detachment helper (ADR-0001 §2.2 items 2 & 5,
+    /// §2.4 Step 3b): moves every `held` `backup_refs` generation on `src_obj`
+    /// onto its own dedicated historical `disposed` `ObjectId`, clearing
+    /// `quarantine_item_id = NULL` and `restore_started_at = NULL`, and logging
+    /// one `Action::DoctorFix` entry (`backup_ref_detached = true`) on `src_obj`
+    /// per moved ref so pre-v8 fallback exclusion survives even after `hist_id`
+    /// is pruned. Caller MUST hold `LockName::Object(src_obj.id)` when locks
+    /// are available so detachment serializes cleanly with `quarantine purge`.
+    fn detach_held_backup_refs_tx(
+        &self,
+        tx: &mut dyn StoreTx,
+        actor: &Actor,
+        src_obj: &ObjectRow,
+        now: &str,
+    ) -> Result<Vec<ObjectId>, BrotError> {
+        use std::collections::BTreeMap;
+
+        let held = tx.backup_refs_for_object(src_obj.id, &[crate::model::BackupRefState::Held])?;
+        if held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut groups: BTreeMap<(String, String), Vec<crate::model::BackupRefRow>> =
+            BTreeMap::new();
+        for b in held {
+            let base = crate::dbio::backup_generation_base(&b.ref_name).to_owned();
+            groups
+                .entry((b.repo_common_dir.clone(), base))
+                .or_default()
+                .push(b);
+        }
+        let mut gens: Vec<Vec<crate::model::BackupRefRow>> = groups.into_values().collect();
+        gens.sort_by(|a, b| {
+            let ka = (
+                a.iter().map(|r| r.created_at.as_str()).max().unwrap_or(""),
+                a.iter().map(|r| r.id.0).max().unwrap_or(0),
+            );
+            let kb = (
+                b.iter().map(|r| r.created_at.as_str()).max().unwrap_or(""),
+                b.iter().map(|r| r.id.0).max().unwrap_or(0),
+            );
+            ka.cmp(&kb)
+        });
+
+        let mut detached_ids = Vec::with_capacity(gens.len());
+        for gen_rows in gens {
+            let hist_planes = ObjectPlanes {
+                intent: Intent::Ephemeral,
+                observed_state: ObservedState::Unknown,
+                observed_confidence: None,
+                observed_fingerprint: None,
+                observed_reason: None,
+                observed_at: None,
+                ledger_state: LedgerState::Disposed,
+            };
+            let hist_id = tx.insert_object(&NewObject {
+                type_key: src_obj.type_key.clone(),
+                subtype: src_obj.subtype.clone(),
+                locator_key: src_obj.locator_key.clone(),
+                locator_json: src_obj.locator_json.clone(),
+                status: Status::Cleaned,
+                needs_validation: false,
+                status_reason: "detached backup ref".to_owned(),
+                now: now.to_owned(),
+                planes: hist_planes,
+            })?;
+            if src_obj.provenance.repo_common_dir.is_some() {
+                tx.set_provenance(
+                    hist_id,
+                    &ObjectProvenance {
+                        repo_common_dir: src_obj.provenance.repo_common_dir.clone(),
+                        ..ObjectProvenance::NONE
+                    },
+                )?;
+            }
+            for b in gen_rows {
+                tx.detach_backup_ref(b.id, hist_id)?;
+                self.log(
+                    tx,
+                    actor,
+                    Action::DoctorFix,
+                    Some(src_obj.id),
+                    &json!({
+                        "backup_ref_detached": true,
+                        "repo_common_dir": b.repo_common_dir,
+                        "ref_name": b.ref_name,
+                        "to": hist_id,
+                    }),
+                    now,
+                )?;
+            }
+            detached_ids.push(hist_id);
+        }
+        Ok(detached_ids)
+    }
+
+    /// Reopen a verified false close (`needs_close_verification()` whose target
+    /// is confirmed alive; ADR-0001 §2.2 item 2).
+    ///
+    /// - When `current.planes.ledger_state == LedgerState::None` (pending
+    ///   unverified close), updates Plane 2 to `Exists(Verified)` and clears
+    ///   `close_*` metadata while preserving pinned intent.
+    /// - When `current.planes.ledger_state == LedgerState::Disposed` (the row
+    ///   already freed its live locator slot), verifies no other live row owns
+    ///   `(type, locator_key)` (`BROT507`), restores `Intent::Pinned` when
+    ///   `close_prior_status == Some(Status::Keep)` BEFORE clearing `close_*`
+    ///   metadata, detaches any held `backup_refs` generations onto dedicated
+    ///   historical `disposed` `ObjectId`s, and reopens via
+    ///   [`Self::transition_to_live_checked`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared false-close reopen commits planes, pin restoration, backup detachment, and validation provenance in one tx"
+    )]
+    fn reopen_false_close_tx(
+        &self,
+        tx: &mut dyn StoreTx,
+        actor: &Actor,
+        current: &ObjectRow,
+        reopen_reason: &str,
+        observed_reason: &str,
+        needs_validation: bool,
+        validation_reason: Option<ValidationReason>,
+        now: &str,
+    ) -> Result<(ObjectSummary, Vec<ObjectId>), BrotError> {
+        let intent = if current.planes.intent == Intent::Pinned
+            || current.close.prior_status == Some(Status::Keep)
+        {
+            Intent::Pinned
+        } else {
+            Intent::Ephemeral
+        };
+        let planes = ObjectPlanes {
+            intent,
+            observed_state: ObservedState::Exists,
+            observed_confidence: Some(ObservedConfidence::Verified),
+            observed_fingerprint: current.planes.observed_fingerprint.clone(),
+            observed_reason: Some(observed_reason.to_owned()),
+            observed_at: Some(now.to_owned()),
+            ledger_state: LedgerState::None,
+        };
+        let detached = if current.planes.ledger_state == LedgerState::Disposed {
+            // Check live locator occupancy BEFORE detaching backup refs so a
+            // collision (`BROT507`) leaves zero detached side-effects.
+            if let Some(other) = tx.object_by_locator(&current.type_key, &current.locator_key)?
+                && other.id != current.id
+            {
+                return Err(BrotError::new(
+                    ErrorCode::TargetMoved,
+                    format!(
+                        "{} cannot be reopened: {} is already owned by live object {}",
+                        current.id,
+                        crate::types::display_locator(&current.locator_key),
+                        other.id
+                    ),
+                )
+                .with_hint(format!(
+                    "inspect or clean {} first ('brot object view {}')",
+                    other.id, other.id
+                )));
+            }
+            self.detach_held_backup_refs_tx(tx, actor, current, now)?
+        } else {
+            Vec::new()
+        };
+        tx.set_close_metadata(current.id, &CloseMetadata::NONE)?;
+        if needs_validation {
+            let mut prov = current.provenance.clone();
+            prov.validation_reason = validation_reason.or(Some(ValidationReason::Revived));
+            tx.set_provenance(current.id, &prov)?;
+        }
+        let summary = Self::transition_to_live_checked(
+            tx,
+            current.id,
+            planes,
+            Some(reopen_reason),
+            Some(needs_validation),
+            true,
+            now,
+        )?;
+        Ok((summary, detached))
+    }
+
+    /// Runtime Step 3a post-hold split for a legacy `quarantined` row whose
+    /// interrupted restore just rolled back to `ledger_state = 'quarantined'`,
+    /// freeing its live locator slot (ADR-0001 §2.3.3 / §2.4 Step 3a).
+    ///
+    /// If the row still carries un-migrated pre-v16 post-hold registrations
+    /// and no other live row occupies `(type, locator_key)`, allocates a fresh
+    /// live `ObjectId`, reassigns the post-hold registrations, notes, own
+    /// blockers, and post-hold inbound `object-cleaned` blockers / `depends_on`
+    /// links, appends synthetic `Action::Register` entries preserving
+    /// local-vs-imported provenance, and derives the new row's status.
+    pub(super) fn split_legacy_post_hold_on_rollback_tx(
+        &self,
+        tx: &mut dyn StoreTx,
+        old_id: ObjectId,
+        now: &str,
+    ) -> Result<Option<ObjectId>, BrotError> {
+        let Some(old_obj) = tx.object(old_id)? else {
+            return Ok(None);
+        };
+        if old_obj.planes.ledger_state != LedgerState::Quarantined {
+            return Ok(None);
+        }
+        let Some(held_q) = tx
+            .live_quarantine_item(old_id)?
+            .filter(|q| q.state == crate::model::QuarantineState::Held)
+        else {
+            return Ok(None);
+        };
+        let Ok(after) = crate::clean::contained::recorded_after_hold(tx, &held_q) else {
+            return Ok(None);
+        };
+        if after.registrations.is_empty() {
+            return Ok(None);
+        }
+        if tx
+            .object_by_locator(&old_obj.type_key, &old_obj.locator_key)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+
+        let actions = tx.actions(Some(old_id))?;
+        let act_id = |a: &crate::model::ActionRow| a.id.map_or(i64::MIN, |i| i.0);
+        let Some(hold_clean) = actions
+            .iter()
+            .filter(|a| a.action == Action::Clean)
+            .max_by_key(|a| act_id(a))
+        else {
+            return Ok(None);
+        };
+        let hold_clean_id = act_id(hold_clean);
+
+        let post_hold_reg_actions: Vec<&crate::model::ActionRow> = actions
+            .iter()
+            .filter(|a| act_id(a) > hold_clean_id && a.action == Action::Register)
+            .collect();
+        if post_hold_reg_actions.is_empty() {
+            return Ok(None);
+        }
+
+        // Classify registrations on `old_id` BEFORE moving any registration.
+        let all_regs = tx.registrations(old_id)?;
+        let import = tx.newest_action(Action::Import)?;
+        let (local_ids, _) = cloud::local_registration_ids(tx, old_id, &all_regs, import.as_ref())?;
+
+        let mut action_by_reg: std::collections::BTreeMap<
+            RegistrationId,
+            &crate::model::ActionRow,
+        > = std::collections::BTreeMap::new();
+        let mut unnamed_reg_actions: Vec<&crate::model::ActionRow> = Vec::new();
+        for a in &post_hold_reg_actions {
+            let parsed_rid = serde_json::from_str::<Value>(&a.detail).ok().and_then(|v| {
+                v.get("registration")?
+                    .as_str()?
+                    .parse::<RegistrationId>()
+                    .ok()
+            });
+            if let Some(rid) = parsed_rid {
+                action_by_reg.insert(rid, *a);
+            } else {
+                unnamed_reg_actions.push(*a);
+            }
+        }
+        let moved_regs: Vec<&crate::model::RegistrationRow> = all_regs
+            .iter()
+            .filter(|r| action_by_reg.contains_key(&r.id))
+            .collect();
+        let new_lifetime = moved_regs
+            .iter()
+            .map(|r| r.lifetime)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let has_explicit = moved_regs.iter().any(|r| r.source.is_explicit())
+            || unnamed_reg_actions.iter().any(|a| a.trust.is_explicit());
+        let (new_nv, new_vr) = if has_explicit {
+            (false, None)
+        } else {
+            (true, Some(ValidationReason::Revived))
+        };
+
+        // Determine post-hold note indices using action-log order (matching Step 3a).
+        let old_notes = tx.notes(old_id)?;
+        let first_post_hold_reg_id = post_hold_reg_actions
+            .iter()
+            .map(|a| act_id(a))
+            .min()
+            .unwrap_or(hold_clean_id);
+        let total_note_actions = actions.iter().filter(|a| a.action == Action::Note).count();
+        let post_hold_note_actions = actions
+            .iter()
+            .filter(|a| act_id(a) >= first_post_hold_reg_id && a.action == Action::Note)
+            .count();
+        let tail_start = old_notes.len().saturating_sub(post_hold_note_actions);
+        let mut note_indices = Vec::new();
+        for (idx, n) in old_notes.iter().enumerate() {
+            let move_note = if total_note_actions >= old_notes.len() || idx >= tail_start {
+                idx >= tail_start
+            } else {
+                n.created_at.as_str() > hold_clean.ts.as_str()
+            };
+            if move_note {
+                note_indices.push(idx);
+            }
+        }
+
+        // Gather post-hold own blockers, inbound `object-cleaned` blockers, and inbound links.
+        let mut all_blocker_add_ids: std::collections::BTreeMap<BlockerId, i64> =
+            std::collections::BTreeMap::new();
+        let mut inbound_link_add_ids: std::collections::BTreeMap<ObjectId, i64> =
+            std::collections::BTreeMap::new();
+        for a in tx.actions(None)? {
+            let aid = act_id(&a);
+            if aid <= hold_clean_id {
+                continue;
+            }
+            if a.action == Action::BlockerAdd
+                && let Ok(v) = serde_json::from_str::<Value>(&a.detail)
+                && let Some(bid) = v
+                    .get("blocker")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<BlockerId>().ok())
+            {
+                all_blocker_add_ids.insert(bid, aid);
+            } else if a.action == Action::Link
+                && let Some(src_oid) = a.object_id
+                && let Ok(v) = serde_json::from_str::<Value>(&a.detail)
+                && v.get("added").and_then(Value::as_bool) == Some(true)
+                && v.get("depends_on")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<ObjectId>().ok())
+                    == Some(old_id)
+            {
+                inbound_link_add_ids.insert(src_oid, aid);
+            }
+        }
+        let mut own_blockers = Vec::new();
+        let mut inbound_blockers = Vec::new();
+        for b in tx.blockers(None)? {
+            if !all_blocker_add_ids.contains_key(&b.id) {
+                continue;
+            }
+            if b.object_id == old_id {
+                own_blockers.push(b.id);
+            } else if b.condition == Some(ConditionKind::ObjectCleaned)
+                && b.reference
+                    .as_deref()
+                    .and_then(|r| r.parse::<ObjectId>().ok())
+                    == Some(old_id)
+            {
+                inbound_blockers.push(b.id);
+            }
+        }
+        let inbound_link_srcs: Vec<ObjectId> = tx
+            .object_links(old_id)?
+            .into_iter()
+            .filter(|l| l.dst == old_id && inbound_link_add_ids.contains_key(&l.src))
+            .map(|l| l.src)
+            .collect();
+
+        let new_id = tx.insert_object(&NewObject {
+            type_key: old_obj.type_key.clone(),
+            subtype: old_obj.subtype.clone(),
+            locator_key: old_obj.locator_key.clone(),
+            locator_json: old_obj.locator_json.clone(),
+            status: Status::Active,
+            needs_validation: new_nv,
+            status_reason: "registered again while quarantined".to_owned(),
+            now: now.to_owned(),
+            planes: ObjectPlanes::ephemeral_unknown(),
+        })?;
+        tx.set_provenance(
+            new_id,
+            &ObjectProvenance {
+                validation_reason: new_vr,
+                repo_common_dir: old_obj.provenance.repo_common_dir.clone(),
+                ..ObjectProvenance::NONE
+            },
+        )?;
+        tx.reassign_post_hold_rows(&crate::store::PostHoldSplit {
+            old_object: old_id,
+            new_object: new_id,
+            registrations: moved_regs.iter().map(|r| r.id).collect(),
+            new_lifetime,
+            note_indices,
+            blockers: own_blockers,
+            inbound_blockers,
+            inbound_link_srcs,
+        })?;
+
+        let machine_id = tx.machine_id()?;
+        for r in &moved_regs {
+            let src_act = action_by_reg.get(&r.id).copied();
+            let harness = match r.session_id {
+                Some(sid) => tx.session(sid)?.map(|s| s.harness),
+                None => src_act.and_then(|a| a.harness.clone()),
+            };
+            let act_machine_id = if local_ids.contains(&r.id) {
+                machine_id.clone()
+            } else {
+                crate::dbio::IMPORTED_MIGRATION_16_MACHINE_ID.to_owned()
+            };
+            tx.append_action(&crate::model::ActionRow {
+                id: None,
+                ts: r.created_at.clone(),
+                action: Action::Register,
+                object_id: Some(new_id),
+                session_id: r.session_id,
+                harness,
+                trust: r.source,
+                hostname: src_act
+                    .map(|a| a.hostname.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.host.hostname.clone()),
+                machine_id: act_machine_id,
+                os_user: src_act
+                    .map(|a| a.os_user.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.host.os_user.clone()),
+                brot_version: self.host.brot_version.clone(),
+                detail: json!({
+                    "registration": r.id,
+                    "migrated_from_quarantined": old_id,
+                    "migration": 16,
+                })
+                .to_string(),
+            })?;
+        }
+        for a in unnamed_reg_actions {
+            let is_local = import
+                .as_ref()
+                .is_none_or(|imp| act_id(a) > act_id(imp) && a.machine_id == machine_id);
+            tx.append_action(&crate::model::ActionRow {
+                id: None,
+                ts: a.ts.clone(),
+                action: Action::Register,
+                object_id: Some(new_id),
+                session_id: a.session_id,
+                harness: a.harness.clone(),
+                trust: a.trust,
+                hostname: if a.hostname.is_empty() {
+                    self.host.hostname.clone()
+                } else {
+                    a.hostname.clone()
+                },
+                machine_id: if is_local {
+                    machine_id.clone()
+                } else {
+                    crate::dbio::IMPORTED_MIGRATION_16_MACHINE_ID.to_owned()
+                },
+                os_user: if a.os_user.is_empty() {
+                    self.host.os_user.clone()
+                } else {
+                    a.os_user.clone()
+                },
+                brot_version: self.host.brot_version.clone(),
+                detail: json!({
+                    "migrated_from_quarantined": old_id,
+                    "migration": 16,
+                })
+                .to_string(),
+            })?;
+        }
+        Self::refresh_planes(
+            tx,
+            new_id,
+            ObjectPlanes::ephemeral_unknown(),
+            Some("registered again while quarantined"),
+            Some(new_nv),
+            false,
+            now,
+        )?;
+        Ok(Some(new_id))
     }
 
     /// Recompute and write an object's status (design §3.5) by applying an
@@ -1090,7 +1649,7 @@ impl Services<'_> {
         let (creation_sha, repo_common_dir) =
             gather_provenance_hints(&loc, req.raw.cwd.as_deref(), &self.ports, true);
         Ok(Prepared {
-            missing_on_disk: on_disk == crate::clean::deny::OnDisk::Missing,
+            on_disk,
             loc,
             origin: &req.origin,
             note: req.note.as_deref(),
@@ -1108,6 +1667,10 @@ impl Services<'_> {
     /// The in-transaction half of [`Services::register`], shared with the
     /// hook dispatcher (design §10.3), which canonicalizes in its own
     /// gather phase: every rule above, for an already canonical locator.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "registration transaction enforces PR alias ambiguity, claimed-root guard, CF-3 pending-close revival, P34 hook coalescing, and Case B fresh-ID allocation atomically"
+    )]
     fn record_registration(
         &self,
         tx: &mut dyn StoreTx,
@@ -1116,6 +1679,7 @@ impl Services<'_> {
         now: &str,
     ) -> Result<Registered, BrotError> {
         let (loc, now) = (&req.loc, now.to_owned());
+        let missing_on_disk = req.on_disk == crate::clean::deny::OnDisk::Missing;
         let explicit = actor.source.is_explicit();
         let existing = if loc.type_key == "pr" && pr_alias::has_skipped_v14_pr_collisions(tx)? {
             let mut aliases = pr_alias::all_pr_aliases(tx, &loc.key)?;
@@ -1166,10 +1730,7 @@ impl Services<'_> {
         if let Some(o) = &existing {
             refuse_cleaning(o.status, "register", o.id)?;
         }
-        if existing
-            .as_ref()
-            .is_none_or(|o| matches!(o.status, Status::Cleaned | Status::Gone))
-        {
+        if existing.as_ref().is_none_or(|o| !o.is_live_locator()) {
             let path = loc.fields.get("path").map(std::path::PathBuf::from);
             let roots = crate::clean::contained::claimed_roots(tx)?;
             if let Some(owner) = path
@@ -1185,23 +1746,35 @@ impl Services<'_> {
                 ));
             }
         }
+
+        // ADR-0001 §2.3.2 Case A (CF-3): classify live pending unverified closes
+        // as in-place revivals BEFORE hook registration coalescing (except PRs
+        // on `Source::Hook`, which retain P34 non-revival).
+        let pending_close_revival = existing.as_ref().is_some_and(|o| {
+            o.is_pending_unverified_close() && !(o.type_key == "pr" && actor.source == Source::Hook)
+        });
+        let pr_hook_non_revival = actor.source == Source::Hook
+            && existing.as_ref().is_some_and(|o| {
+                o.type_key == "pr"
+                    && (o.is_pending_unverified_close()
+                        || matches!(o.status, Status::Cleaned | Status::Gone))
+            });
+
         // Hook-only coalescing (narrow FR-OBJ-10 / FR-OBJ-11 amendment, schema v14):
         // coalesce repeated unenriched hook observations for the same session,
         // origin, and lifetime generation (or any local hook observation on a
-        // terminal PR) without creating duplicate registration rows or reviving.
+        // terminal / pending-unverified-close PR) without creating duplicate
+        // registration rows or reviving.
         if actor.source == Source::Hook
             && req.note.is_none()
             && req.blockers.is_empty()
             && let Some(o) = &existing
         {
-            let is_live_coalesceable = matches!(
-                o.status,
-                Status::Active | Status::Ready | Status::Blocked | Status::Keep
-            ) && tx.live_quarantine_item(o.id)?.is_none();
-            let is_terminal_pr =
-                o.type_key == "pr" && matches!(o.status, Status::Cleaned | Status::Gone);
+            let is_live_coalesceable = o.is_live_locator()
+                && !pending_close_revival
+                && tx.live_quarantine_item(o.id)?.is_none();
 
-            if is_live_coalesceable || is_terminal_pr {
+            if is_live_coalesceable || pr_hook_non_revival {
                 let regs = tx.registrations(o.id)?;
                 let import = tx.newest_action(Action::Import)?;
                 let (local_ids, _) =
@@ -1225,21 +1798,23 @@ impl Services<'_> {
                         object,
                         created: false,
                         registration: reg_id,
-                        missing_on_disk: req.missing_on_disk,
+                        missing_on_disk,
                         deduplicated: true,
                     });
                 }
             }
         }
 
-        // Terminal PR non-revival for any `Source::Hook` call (independent of
-        // notes/blockers, F14): a PR number is immutable, so repeated or new
-        // hook observations preserve provenance & D-21 scope without reviving
-        // the PR or clearing its `close` metadata.
-        if actor.source == Source::Hook
+        // Terminal or pending-unverified-close PR non-revival for any `Source::Hook`
+        // call (independent of notes/blockers, F14): a PR number is immutable, so
+        // repeated or new hook observations preserve provenance & D-21 scope without
+        // reviving the PR, incrementing `lifetime`, or clearing its `close` metadata.
+        if pr_hook_non_revival
             && let Some(o) = &existing
-            && o.type_key == "pr"
-            && matches!(o.status, Status::Cleaned | Status::Gone)
+            && tx.live_quarantine_item(o.id)?.is_none()
+            && tx
+                .backup_refs_for_object(o.id, &[crate::model::BackupRefState::Held])?
+                .is_empty()
         {
             let reg =
                 tx.insert_registration(o.id, actor.session_id(), actor.source, req.origin, &now)?;
@@ -1273,18 +1848,38 @@ impl Services<'_> {
                 object,
                 created: false,
                 registration: reg,
-                missing_on_disk: req.missing_on_disk,
+                missing_on_disk,
                 deduplicated: false,
             });
         }
+
+        // ADR-0001 §2.3.2 Case B: when no live row exists, inspect the newest
+        // historical row. Revive it ONLY when it is `cleaned`/`gone` AND holds
+        // zero held `quarantine_items`, zero held `backup_refs`, and (for local
+        // branches) zero eligible unpurged pre-v8 action-log backup refs.
+        // Otherwise (no prior row, or newest row is `quarantined` or holds
+        // recovery), ALWAYS allocate a brand-new live `ObjectId`.
+        let reusable_existing = match existing {
+            Some(o) if o.is_live_locator() => Some(o),
+            Some(o) if matches!(o.status, Status::Cleaned | Status::Gone) => {
+                let holds_recovery = tx.live_quarantine_item(o.id)?.is_some()
+                    || !tx
+                        .backup_refs_for_object(o.id, &[crate::model::BackupRefState::Held])?
+                        .is_empty()
+                    || crate::dbio::eligible_pre_v8_branch_backup(tx, &o)?.is_some();
+                (!holds_recovery).then_some(o)
+            }
+            _ => None,
+        };
 
         let low_trust_reason = match actor.source {
             Source::Hook => ValidationReason::HookCapture,
             _ => ValidationReason::Unattributed,
         };
-        let (id, created, nv, revive, provenance) = match existing {
+        let (id, created, nv, revive, next_planes_opt, provenance) = match reusable_existing {
             Some(o) => {
-                let revive = matches!(o.status, Status::Cleaned | Status::Gone);
+                let terminal_revive = matches!(o.status, Status::Cleaned | Status::Gone);
+                let revive = terminal_revive || pending_close_revival;
                 let nv = if explicit {
                     false
                 } else {
@@ -1320,11 +1915,34 @@ impl Services<'_> {
                 } else {
                     o.provenance.creation_proving || req.creation_proving
                 };
+                // CF-3: pending unverified close never entered `Cleaned`, so
+                // increment `objects.lifetime` ONCE BEFORE inserting the new
+                // registration so a prior session's next hook cannot coalesce
+                // across the pending close. Preserve `intent` (pinned stays
+                // pinned); terminal Case B revivals reset `intent = Ephemeral`.
+                if pending_close_revival {
+                    tx.increment_lifetime(o.id)?;
+                }
+                let planes_opt = revive.then(|| {
+                    let intent = if pending_close_revival {
+                        o.planes.intent
+                    } else {
+                        Intent::Ephemeral
+                    };
+                    registration_observed_planes(
+                        loc,
+                        req.on_disk,
+                        req.creation_sha.as_deref(),
+                        intent,
+                        &now,
+                    )
+                });
                 (
                     o.id,
                     false,
                     nv,
                     revive,
+                    planes_opt,
                     ObjectProvenance {
                         validation_reason,
                         creation_sha,
@@ -1334,6 +1952,13 @@ impl Services<'_> {
                 )
             }
             None => {
+                let initial_planes = registration_observed_planes(
+                    loc,
+                    req.on_disk,
+                    req.creation_sha.as_deref(),
+                    Intent::Ephemeral,
+                    &now,
+                );
                 let id = tx.insert_object(&NewObject {
                     type_key: loc.type_key.to_owned(),
                     subtype: loc.subtype.clone(),
@@ -1343,13 +1968,14 @@ impl Services<'_> {
                     needs_validation: !explicit,
                     status_reason: "registered".to_owned(),
                     now: now.clone(),
-                    planes: ObjectPlanes::ephemeral_unknown(),
+                    planes: initial_planes,
                 })?;
                 (
                     id,
                     true,
                     !explicit,
                     false,
+                    None,
                     ObjectProvenance {
                         validation_reason: (!explicit).then_some(low_trust_reason),
                         creation_sha: req.creation_sha.clone(),
@@ -1384,13 +2010,24 @@ impl Services<'_> {
         if revive {
             tx.set_close_metadata(id, &CloseMetadata::NONE)?;
         }
-        let requested = revive.then_some((Status::Active, "registered again"));
-        let object = Self::refresh(tx, id, requested, Some(nv), false, &now)?;
+        let object = if let Some(next_planes) = next_planes_opt {
+            Self::transition_to_live_checked(
+                tx,
+                id,
+                next_planes,
+                Some("registered again"),
+                Some(nv),
+                false,
+                &now,
+            )?
+        } else {
+            Self::refresh(tx, id, None, Some(nv), false, &now)?
+        };
         Ok(Registered {
             object,
             created,
             registration: reg,
-            missing_on_disk: req.missing_on_disk,
+            missing_on_disk,
             deduplicated: false,
         })
     }
@@ -1839,7 +2476,29 @@ impl Services<'_> {
             let revived = verified == Verified::Exists && current == Status::Gone && ran_check;
             was_revived.set(revived);
             let cur = require_object(tx, id)?;
+            // ADR-0001 §2.2 item 4:
+            // - Confirmed `Gone` on a row needing close verification routes
+            //   through `confirm_pending_close_tx` (`Absent(Verified)`,
+            //   `close_verified = verified`, `Disposed`, `needs_validation = 0`).
+            // - Confirmed `Exists` on a pending unverified close updates
+            //   `Exists(Verified)` and clears `close_*` metadata before refusing
+            //   `BROT503`.
+            // - `Gone` cloud revival routes through `transition_to_live_checked`
+            //   (refusing `BROT507` if another live row owns the locator).
+            // - `Unverifiable` on a row needing close verification sets
+            //   `Disposed` while preserving `close_verified = unverified` and
+            //   honest `Unknown` observation.
+            if verified == Verified::Gone && cur.needs_close_verification() {
+                let object = Self::confirm_pending_close_tx(tx, &cur, &why, &now)?;
+                return Ok(MarkCleaned {
+                    object,
+                    verified,
+                    check_refused: check_refused.clone(),
+                });
+            }
             let mut next_planes = cur.planes.clone();
+            let clearing_false_pending_close =
+                verified == Verified::Exists && cur.is_pending_unverified_close();
             let requested_reason = if revived {
                 next_planes.intent = Intent::Ephemeral;
                 next_planes.ledger_state = LedgerState::None;
@@ -1870,6 +2529,14 @@ impl Services<'_> {
                         }
                         Some(why.as_str())
                     }
+                    Verified::Exists if clearing_false_pending_close => {
+                        next_planes.observed_state = ObservedState::Exists;
+                        next_planes.observed_confidence = Some(ObservedConfidence::Verified);
+                        next_planes.observed_reason =
+                            Some("mark-cleaned: verified exists".to_owned());
+                        next_planes.observed_at = Some(now.clone());
+                        None
+                    }
                     Verified::Exists => None,
                 }
             };
@@ -1887,7 +2554,10 @@ impl Services<'_> {
             let preserve_unverified = (current == Status::Cleaned
                 || cur.needs_close_verification())
                 && verified == Verified::Unverifiable;
-            if revived || (verified != Verified::Exists && !preserve_unverified) {
+            if revived
+                || clearing_false_pending_close
+                || (verified != Verified::Exists && !preserve_unverified)
+            {
                 tx.set_close_metadata(id, &CloseMetadata::NONE)?;
             }
             // A revival by an unattributed caller needs validation, as any
@@ -1902,8 +2572,8 @@ impl Services<'_> {
                     },
                 )?;
             }
-            Ok(MarkCleaned {
-                object: Self::refresh_planes(
+            let object = if revived {
+                Self::transition_to_live_checked(
                     tx,
                     id,
                     next_planes,
@@ -1911,7 +2581,12 @@ impl Services<'_> {
                     flag,
                     confirms,
                     &now,
-                )?,
+                )?
+            } else {
+                Self::refresh_planes(tx, id, next_planes, requested_reason, flag, confirms, &now)?
+            };
+            Ok(MarkCleaned {
+                object,
                 verified,
                 check_refused: check_refused.clone(),
             })
@@ -2839,17 +3514,32 @@ mod tests {
         assert!(register_at(&w, "file", "/Users/s/tmp/b.txt", Vec::new()).is_ok());
     }
 
-    /// P05-T10 (design §9.4): a registration of a `quarantined` object is
-    /// recorded and its status stays `quarantined`.
+    /// ADR-0001 §2.2 item 2 / Q2.A: registering a path whose prior object is
+    /// `quarantined` allocates a fresh live `ObjectId` instead of attaching to
+    /// the historical `quarantined` row, which keeps its `quarantined` status
+    /// and its original registration untouched.
     #[test]
-    fn t10_registering_a_quarantined_object_keeps_its_status() {
+    fn t10_registering_a_quarantined_object_allocates_fresh_live_id() {
         let w = World::new();
         let id = w.register(Source::Human).id;
         seed_status(&w, id, Status::Quarantined);
         let r = register_at(&w, "file", PATH, vec![agent_blocker()]).unwrap();
-        assert_eq!(r.object.status, Status::Quarantined);
-        let regs = store::read(&w.store, |r| r.registrations(id)).unwrap();
-        assert_eq!(regs.len(), 2);
+        assert_ne!(r.object.id, id, "must allocate fresh live ObjectId");
+        assert_eq!(r.object.status, Status::Blocked);
+        assert_eq!(w.object(id).status, Status::Quarantined);
+        assert_eq!(
+            store::read(&w.store, |r| r.registrations(id))
+                .unwrap()
+                .len(),
+            1,
+            "historical quarantined row stays untouched"
+        );
+        assert_eq!(
+            store::read(&w.store, |rd| rd.registrations(r.object.id))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     /// P05-T10 (design §9.4): `mark-cleaned` on a `quarantined` object is
@@ -2898,5 +3588,291 @@ mod tests {
         assert!(register_at(&w, "directory", "/Users/s/tmp/d", Vec::new()).is_ok());
         let objects = store::read(&w.store, |r| r.objects(None)).unwrap();
         assert_eq!(objects.len(), 3);
+    }
+
+    /// ADR-0001 §2.3.2 Case A (CF-3) & Case B:
+    /// 1. Non-PR live pending unverified close re-registered by the SAME session
+    ///    via hook MUST increment `lifetime` once BEFORE inserting the new
+    ///    registration (preventing pre-close coalescing), preserve `intent = Pinned`,
+    ///    clear `close_*`, reset creation provenance, and set `ValidationReason::Revived`.
+    /// 2. PR hook re-registration on a pending unverified close preserves P34 non-revival.
+    /// 3. Case B newest-row revival resets `intent = Ephemeral`, uses 3-state `OnDisk`
+    ///    (`Present -> Exists(Verified)`, `Missing -> Unknown`), revives newest terminal
+    ///    row even when an OLDER row is `Quarantined`, and allocates a fresh `ObjectId`
+    ///    when the newest row holds a `backup_refs` row.
+    #[test]
+    fn l1b_cf3_pending_close_revival_and_case_b_newest_row_rules() {
+        use crate::model::{
+            CloseMetadata, CloseVerification, Harness, NewBackupRef, StartSource, ValidationReason,
+        };
+
+        let w = World::new();
+        let now = w.svc().now();
+        let sid = store::write(&w.store, |tx| {
+            tx.insert_session(
+                &Harness::ClaudeCode.slug(),
+                "s-cf3",
+                StartSource::Startup,
+                &now,
+            )
+        })
+        .unwrap();
+        let hook_caller = Caller {
+            session: Some(SessionRef::Id(sid)),
+            source: Source::Hook,
+        };
+
+        // 1. Register pinned non-PR file under Session A, then stamp pending unverified close.
+        let r1 = w
+            .svc()
+            .register(
+                &hook_caller,
+                &RegisterRequest {
+                    type_key: "file".into(),
+                    raw: RawLocator::new(PATH, "/"),
+                    origin: "hook".into(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap();
+        let id = r1.object.id;
+        store::write(&w.store, |tx| {
+            tx.set_provenance(
+                id,
+                &ObjectProvenance {
+                    creation_sha: Some("1111111111111111111111111111111111111111".to_owned()),
+                    creation_proving: true,
+                    validation_reason: None,
+                    repo_common_dir: None,
+                },
+            )?;
+            tx.set_status(
+                id,
+                &StatusUpdate {
+                    status: Status::Keep,
+                    reason: "pending unverified close".to_owned(),
+                    needs_validation: false,
+                    checked_at: now.clone(),
+                    now: now.clone(),
+                    planes: ObjectPlanes {
+                        intent: Intent::Pinned,
+                        observed_state: ObservedState::Absent,
+                        observed_confidence: Some(ObservedConfidence::Unverified),
+                        observed_fingerprint: None,
+                        observed_reason: Some("hook close".to_owned()),
+                        observed_at: Some(now.clone()),
+                        ledger_state: LedgerState::None,
+                    },
+                },
+            )?;
+            tx.set_close_metadata(
+                id,
+                &CloseMetadata {
+                    verified: Some(CloseVerification::Unverified),
+                    rule: Some("UX101".to_owned()),
+                    prior_status: Some(Status::Keep),
+                    bypass: true,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(w.object(id).lifetime, 0);
+
+        // Same session re-registers via hook -> MUST NOT coalesce; lifetime increments to 2 first!
+        let r2 = w
+            .svc()
+            .register(
+                &hook_caller,
+                &RegisterRequest {
+                    type_key: "file".into(),
+                    raw: RawLocator::new(PATH, "/"),
+                    origin: "hook".into(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(r2.object.id, id);
+        let obj = w.object(id);
+        assert_eq!(
+            obj.lifetime, 1,
+            "lifetime must increment once before insert"
+        );
+        assert_eq!(obj.status, Status::Keep, "pinned intent must be preserved");
+        assert_eq!(obj.planes.intent, Intent::Pinned);
+        assert_eq!(obj.planes.observed_state, ObservedState::Exists);
+        assert_eq!(
+            obj.planes.observed_confidence,
+            Some(ObservedConfidence::Verified)
+        );
+        assert!(obj.close.is_empty(), "pending close metadata cleared");
+        assert!(
+            obj.needs_validation,
+            "low-trust revival requires validation"
+        );
+        assert_eq!(
+            obj.provenance.validation_reason,
+            Some(ValidationReason::Revived)
+        );
+        assert_eq!(obj.provenance.creation_sha, None, "creation_sha reset");
+        assert!(!obj.provenance.creation_proving, "creation_proving reset");
+        let regs = store::read(&w.store, |r| r.registrations(id)).unwrap();
+        assert_eq!(
+            regs.len(),
+            2,
+            "prior session registration must NOT coalesce across pending close"
+        );
+        assert_eq!(regs[1].lifetime, 1);
+
+        // 2. PR hook re-registration on pending unverified close preserves P34 non-revival.
+        let pr_url = "https://github.com/acme/app/pull/808";
+        let pr_id = w
+            .svc()
+            .register(
+                &hook_caller,
+                &RegisterRequest {
+                    type_key: "pr".into(),
+                    raw: RawLocator::new(pr_url, "/"),
+                    origin: "hook".into(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id;
+        store::write(&w.store, |tx| {
+            tx.set_status(
+                pr_id,
+                &StatusUpdate {
+                    status: Status::Active,
+                    reason: "pending close".to_owned(),
+                    needs_validation: false,
+                    checked_at: now.clone(),
+                    now: now.clone(),
+                    planes: ObjectPlanes {
+                        intent: Intent::Ephemeral,
+                        observed_state: ObservedState::Absent,
+                        observed_confidence: Some(ObservedConfidence::Unverified),
+                        observed_fingerprint: None,
+                        observed_reason: Some("gh pr close".to_owned()),
+                        observed_at: Some(now.clone()),
+                        ledger_state: LedgerState::None,
+                    },
+                },
+            )?;
+            tx.set_close_metadata(
+                pr_id,
+                &CloseMetadata {
+                    verified: Some(CloseVerification::Unverified),
+                    rule: Some("X201".to_owned()),
+                    prior_status: Some(Status::Active),
+                    bypass: false,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        w.svc()
+            .register(
+                &hook_caller,
+                &RegisterRequest {
+                    type_key: "pr".into(),
+                    raw: RawLocator::new(pr_url, "/"),
+                    origin: "hook".into(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap();
+        let pr_after = w.object(pr_id);
+        assert!(
+            pr_after.is_pending_unverified_close(),
+            "P34: repeated PR hook must not clear pending unverified close"
+        );
+        assert_eq!(pr_after.lifetime, 0);
+
+        // 3. Case B: newest terminal row revives with `intent = Ephemeral` + 3-state OnDisk
+        //    EVEN WHEN an older row at the same locator is still `Quarantined`;
+        //    a newest terminal row with held `backup_refs` allocates a fresh ObjectId!
+        let p_multi = "/Users/s/tmp/multi.txt";
+        w.fs.file(p_multi);
+        let q_old = register_at(&w, "file", p_multi, Vec::new())
+            .unwrap()
+            .object
+            .id;
+        seed_status(&w, q_old, Status::Quarantined);
+        let newest = register_at(&w, "file", p_multi, Vec::new())
+            .unwrap()
+            .object
+            .id;
+        assert_ne!(newest, q_old);
+        // Simulate verified hook close bypassing `keep` -> Disposed, then remove from disk.
+        store::write(&w.store, |tx| {
+            tx.set_status(
+                newest,
+                &StatusUpdate {
+                    status: Status::Cleaned,
+                    reason: "closed".to_owned(),
+                    needs_validation: false,
+                    checked_at: now.clone(),
+                    now: now.clone(),
+                    planes: ObjectPlanes {
+                        intent: Intent::Pinned,
+                        observed_state: ObservedState::Absent,
+                        observed_confidence: Some(ObservedConfidence::Verified),
+                        observed_fingerprint: None,
+                        observed_reason: None,
+                        observed_at: Some(now.clone()),
+                        ledger_state: LedgerState::Disposed,
+                    },
+                },
+            )
+        })
+        .unwrap();
+        w.fs.remove(p_multi);
+        let revived = register_at(&w, "file", p_multi, Vec::new()).unwrap();
+        assert_eq!(
+            revived.object.id, newest,
+            "newest terminal row with zero held backups revives even while older row is quarantined"
+        );
+        let rev_row = w.object(newest);
+        assert_eq!(rev_row.planes.intent, Intent::Ephemeral);
+        assert_eq!(rev_row.status, Status::Active);
+        assert_eq!(
+            rev_row.planes.observed_state,
+            ObservedState::Unknown,
+            "OnDisk::Missing revival must record Unknown, not Exists(Verified)"
+        );
+        assert_eq!(w.object(q_old).status, Status::Quarantined);
+
+        // Now attach a held backup_ref on a Disposed row -> re-register allocates fresh ObjectId!
+        seed_status(&w, newest, Status::Cleaned);
+        store::write(&w.store, |tx| {
+            tx.insert_backup_ref(&NewBackupRef {
+                object_id: newest,
+                quarantine_item_id: None,
+                repo_common_dir: "/r/.git".to_owned(),
+                ref_name: "refs/brot/backup/9/1".to_owned(),
+                sha: "2222222222222222222222222222222222222222".to_owned(),
+                now: now.clone(),
+            })
+            .map(drop)
+        })
+        .unwrap();
+        w.fs.file(p_multi);
+        let fresh = register_at(&w, "file", p_multi, Vec::new()).unwrap();
+        assert_ne!(
+            fresh.object.id, newest,
+            "held backup_ref on newest terminal row must allocate fresh ObjectId"
+        );
+        let fresh_row = w.object(fresh.object.id);
+        assert_eq!(fresh_row.planes.observed_state, ObservedState::Exists);
+        assert_eq!(
+            fresh_row.planes.observed_confidence,
+            Some(ObservedConfidence::Verified)
+        );
     }
 }

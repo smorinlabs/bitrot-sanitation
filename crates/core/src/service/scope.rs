@@ -14,8 +14,8 @@ use super::{Scope, Services};
 use crate::context::Caller;
 use crate::error::BrotError;
 use crate::model::{
-    Action, ActionRow, ObjectId, ObjectRow, RegistrationId, SessionId, SessionLinkRow, Source,
-    Status, ValidationReason,
+    Action, ActionRow, ObjectId, ObjectRow, RegistrationId, ScopeProvenance, SessionId,
+    SessionLinkRow, Source, Status, ValidationReason,
 };
 use crate::store::{self, NON_SCOPING_ACTIONS, StoreRead};
 
@@ -159,30 +159,37 @@ pub(super) fn inferred_only(
     r: &dyn StoreRead,
     session: SessionId,
 ) -> Result<BTreeMap<ObjectId, String>, BrotError> {
-    // `None`: reached without an inferred link. Seeded with the strict
-    // walk, so a later visit through an inferred edge cannot mark it.
+    // Enforce authoritative vs inferred session reachability from `SCOPE_CTE`
+    // (`StoreRead::related_session_provenance`): short-circuit in O(1) when
+    // every reachable session has an authoritative (`hook`/`human`) path.
+    let provenance = r.related_session_provenance(session)?;
+    if !provenance
+        .iter()
+        .any(|(_, p)| *p == ScopeProvenance::Inferred)
+    {
+        return Ok(BTreeMap::new());
+    }
+
+    // Seed authoritative sessions from `SCOPE_CTE` (`None`), then resolve the
+    // first inferred edge's `rule` for every session classified `Inferred`.
     let mut via: BTreeMap<SessionId, Option<String>> = BTreeMap::new();
-    let mut strict = VecDeque::from([session]);
-    via.insert(session, None);
-    let mut inferred = Vec::new();
-    while let Some(s) = strict.pop_front() {
-        for l in outgoing(r, s)? {
-            if !FOLLOWED.contains(&l.kind.as_str()) {
-                continue;
-            }
-            if l.link_source == "inferred" {
-                inferred.push((l.dst, l.rule));
-            } else if let Entry::Vacant(e) = via.entry(l.dst) {
-                e.insert(None);
-                strict.push_back(l.dst);
-            }
+    let mut authoritative: Vec<SessionId> = Vec::new();
+    for (sid, prov) in &provenance {
+        if *prov == ScopeProvenance::Authoritative {
+            via.insert(*sid, None);
+            authoritative.push(*sid);
         }
     }
     let mut queue: VecDeque<(SessionId, String)> = VecDeque::new();
-    for (dst, rule) in inferred {
-        if let Entry::Vacant(e) = via.entry(dst) {
-            e.insert(Some(rule.clone()));
-            queue.push_back((dst, rule));
+    for s in authoritative {
+        for l in outgoing(r, s)? {
+            if !FOLLOWED.contains(&l.kind.as_str()) || l.link_source != "inferred" {
+                continue;
+            }
+            if let Entry::Vacant(e) = via.entry(l.dst) {
+                e.insert(Some(l.rule.clone()));
+                queue.push_back((l.dst, l.rule));
+            }
         }
     }
     while let Some((s, rule)) = queue.pop_front() {
@@ -195,8 +202,11 @@ pub(super) fn inferred_only(
             }
         }
     }
-    if via.values().all(Option::is_none) {
-        return Ok(BTreeMap::new());
+    for (sid, prov) in &provenance {
+        if *prov == ScopeProvenance::Inferred {
+            via.entry(*sid)
+                .or_insert_with(|| Some("inferred".to_owned()));
+        }
     }
     let mut out = BTreeMap::new();
     for o in r.related_objects(session)? {

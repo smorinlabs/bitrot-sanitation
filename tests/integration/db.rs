@@ -1118,7 +1118,8 @@ fn v16_runtime_backup_ref_revival_and_interrupted_restore_round_trip() {
     .db_import(&human, &Dump::from_json(&bref_export).unwrap())
     .unwrap();
 
-    // Case B: quarantined file with restore_started_at stamped (interrupted restore).
+    // Case B: v16 interrupted restore (`ledger_state = 'restoring'`,
+    // `status = 'cleaning'`, held `quarantine_items` with `restore_started_at`).
     let f = s.root.join("interrupted.txt");
     std::fs::write(&f, "hello").unwrap();
     let freg = s.json(
@@ -1137,9 +1138,10 @@ fn v16_runtime_backup_ref_revival_and_interrupted_restore_round_trip() {
     s.ok("rest-src", &["object", "clean", &fid]);
     rusqlite::Connection::open(s.db("rest-src"))
         .unwrap()
-        .execute(
-            "UPDATE quarantine_items SET restore_started_at = '2026-12-20T00:00:00.000Z' WHERE state = 'held'",
-            [],
+        .execute_batch(
+            "UPDATE quarantine_items SET restore_started_at = '2026-12-20T00:00:00.000Z' WHERE state = 'held';
+             UPDATE objects SET ledger_state = 'restoring', status = 'cleaning',
+               observed_state = 'unknown', observed_confidence = NULL WHERE id = 1;",
         )
         .unwrap();
     let rest_export = s.ok("rest-src", &["db", "export"]);
@@ -1158,6 +1160,66 @@ fn v16_runtime_backup_ref_revival_and_interrupted_restore_round_trip() {
     }
     .db_import(&human, &Dump::from_json(&rest_export).unwrap())
     .unwrap();
+
+    // CF-1 tightened invariants: tampered exports violating either tightened
+    // L1B invariant MUST be rejected by BOTH SqliteStore and InMemoryStore:
+    // (1) held `quarantine_items` with `restore_started_at` on `ledger_state = 'quarantined'`
+    let mut bad_restore: Value = serde_json::from_slice(&rest_export).unwrap();
+    bad_restore["tables"]["objects"][0]["ledger_state"] = Value::String("quarantined".to_owned());
+    bad_restore["tables"]["objects"][0]["status"] = Value::String("quarantined".to_owned());
+    let bad_restore_json = serde_json::to_string(&bad_restore).unwrap();
+    s.brot("cf1-bad-restore")
+        .args(["db", "import", "--file", "-"])
+        .write_stdin(bad_restore_json.clone())
+        .assert()
+        .code(2);
+    let mem_bad1 = InMemoryStore::new();
+    let err1 = Services {
+        store: &mem_bad1,
+        types: &types,
+        ports: Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    }
+    .db_import(
+        &human,
+        &Dump::from_json(bad_restore_json.as_bytes()).unwrap(),
+    )
+    .expect_err("quarantined + restore_started_at must be rejected after CF-1");
+    assert_eq!(err1.code, bitrot_sanitation_core::ErrorCode::Usage);
+
+    // (2) unlinked held `backup_refs` on `ledger_state = 'none'` (must be 'disposed' or 'restoring')
+    let mut bad_bref: Value = serde_json::from_slice(&bref_export).unwrap();
+    let bref_obj_id = bad_bref["tables"]["backup_refs"][0]["object_id"]
+        .as_i64()
+        .unwrap();
+    for obj in bad_bref["tables"]["objects"].as_array_mut().unwrap() {
+        if obj["id"].as_i64() == Some(bref_obj_id) {
+            obj["ledger_state"] = Value::String("none".to_owned());
+            obj["status"] = Value::String("active".to_owned());
+        } else {
+            // Remove live sibling so failure comes specifically from CF-1 backup_refs rule.
+            obj["ledger_state"] = Value::String("disposed".to_owned());
+            obj["status"] = Value::String("cleaned".to_owned());
+        }
+    }
+    let bad_bref_json = serde_json::to_string(&bad_bref).unwrap();
+    s.brot("cf1-bad-bref")
+        .args(["db", "import", "--file", "-"])
+        .write_stdin(bad_bref_json.clone())
+        .assert()
+        .code(2);
+    let mem_bad2 = InMemoryStore::new();
+    let err2 = Services {
+        store: &mem_bad2,
+        types: &types,
+        ports: Ports { fs: &fs, git: &git },
+        clock: &clock,
+        host: &host,
+    }
+    .db_import(&human, &Dump::from_json(bad_bref_json.as_bytes()).unwrap())
+    .expect_err("unlinked held backup_ref on ledger_state=none must be rejected after CF-1");
+    assert_eq!(err2.code, bitrot_sanitation_core::ErrorCode::Usage);
 }
 
 /// Set `dir`'s mode, returning a guard that restores 0o755 when dropped so

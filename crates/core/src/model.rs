@@ -1136,6 +1136,16 @@ pub struct ActionRow {
     pub detail: String,
 }
 
+/// Provenance of a session's reachability in the D-21 scope walk (`SCOPE_CTE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ScopeProvenance {
+    /// Reachable via at least one path made exclusively of authoritative
+    /// (`hook` or `human`) `continues` / `spawned` links, or the root session itself.
+    Authoritative,
+    /// Reachable only through paths that traverse at least one `inferred` link.
+    Inferred,
+}
+
 text_enum!(
     /// What `brot hook` did with one event (design §10.1; `hook_events.outcome`).
     HookOutcome {

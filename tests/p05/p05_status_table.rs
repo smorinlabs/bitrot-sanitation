@@ -863,10 +863,13 @@ fn ts16_register_same_locator() {
         };
         assert_eq!(lab.status(s.id(st)), want, "{st}");
     }
+    // ADR-0001 §2.2 item 2: live rows coalesce, clean/gone rows with zero held
+    // backups revive in place, and a `quarantined` row stays `quarantined` while
+    // allocating a fresh live `active` ObjectId (7 seeded + 1 fresh = 8).
     assert_eq!(
         lab.count("SELECT count(*) FROM objects"),
-        7,
-        "merged, never new"
+        8,
+        "live/disposed merge or revive; quarantined allocates one fresh live ObjectId"
     );
 }
 

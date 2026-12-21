@@ -2603,7 +2603,7 @@ fn p18_opencode_cleared_from_links_continues() {
             "ses_NEW",
             "continues",
             "ses_OLD",
-            "hook",
+            "inferred",
             "payload.clearedFrom"
         )]
     );
@@ -4491,8 +4491,13 @@ fn v13_register_guard_close_three_way_key_agreement() {
         let after = read(&w.store, |r| r.object(objs[0].id)).unwrap().unwrap();
         assert_eq!(
             after.status,
-            Status::Cleaned,
-            "auto-close MUST close the registered PR for case {idx} (`{close_cmd}`)"
+            Status::Active,
+            "unverified PR auto-close MUST stay live until verified for case {idx} (`{close_cmd}`)"
+        );
+        assert!(
+            after.is_pending_unverified_close(),
+            "unverified PR auto-close MUST record pending unverified close for case {idx} (`{close_cmd}`): {:?}",
+            after.planes
         );
     }
 
@@ -4615,10 +4620,16 @@ fn v13_register_guard_close_three_way_key_agreement() {
         .outcome,
         HookOutcome::Ok
     );
+    let after = read(&w.store, |r| r.object(pr_id)).unwrap().unwrap();
     assert_eq!(
-        read(&w.store, |r| r.object(pr_id)).unwrap().unwrap().status,
-        Status::Cleaned,
-        "auto-close must close origin PR after unreachable export"
+        after.status,
+        Status::Active,
+        "unverified PR auto-close must keep PR live until verified after unreachable export"
+    );
+    assert!(
+        after.is_pending_unverified_close(),
+        "auto-close must record pending unverified close on origin PR after unreachable export: {:?}",
+        after.planes
     );
 }
 
@@ -5307,4 +5318,275 @@ fn p36_t06_compound_shell_creation_proving_hardening() {
             .creation_proving,
         "DeepSeek exitCode=0 must set creation_proving=true"
     );
+}
+
+/// L1B-LIFECYCLE: OpenCode `clearedFrom` is downgraded to `link_source = "inferred"`
+/// and classified as `ScopeProvenance::Inferred` by `SCOPE_CTE`, setting
+/// `via_inferred_link = Some("payload.clearedFrom")` in `object list` and denying
+/// agent disposal authority (`K401` / `OtherSessions`), whereas Borg1 `cleared_from`
+/// and Pi `clearedFrom` remain `link_source = "hook"` (`ScopeProvenance::Authoritative`)
+/// with full disposal authority.
+#[test]
+fn l1b_opencode_cleared_from_inferred_provenance_vs_borg1_and_pi_authoritative() {
+    use bitrot_sanitation_core::context::{Caller, SessionRef};
+    use bitrot_sanitation_core::fakes::{
+        FakeCheckpoints, FakeForge, FakeForgeEffects, FakeGitRun, FakeLocks, FakeSignals,
+        FakeTrash, FixedTokens,
+    };
+    use bitrot_sanitation_core::model::{ScopeProvenance, Source};
+    use bitrot_sanitation_core::ports::CleanPorts;
+    use bitrot_sanitation_core::service::{
+        CleanRequest, ListQuery, RegisterRequest, Scope, Services,
+    };
+    use bitrot_sanitation_core::types::RawLocator;
+
+    fn make_svc(w: &World) -> Services<'_> {
+        Services {
+            store: &w.store,
+            types: &w.types,
+            ports: Ports {
+                fs: &w.fs,
+                git: &w.git,
+            },
+            clock: &w.clock,
+            host: &w.host,
+        }
+    }
+
+    // 1. OpenCode: inferred `clearedFrom` -> `ScopeProvenance::Inferred`,
+    //    `via_inferred_link = Some("payload.clearedFrom")`, disposal authority denied (K401).
+    let w = World::new();
+    w.fs.dir("/w").file("/w/oc.txt");
+    w.hook(
+        Harness::OpenCode,
+        "session-created",
+        br#"{"data":{"sessionID":"oc_OLD"}}"#,
+        &HookEnv::default(),
+    );
+    let oc_old = w.session(Harness::OpenCode, "oc_OLD").id;
+    let obj_id = make_svc(&w)
+        .register(
+            &Caller {
+                session: Some(SessionRef::Id(oc_old)),
+                source: Source::Agent,
+            },
+            &RegisterRequest {
+                type_key: "file".into(),
+                raw: RawLocator::new("/w/oc.txt", "/w"),
+                origin: "test".into(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .unwrap()
+        .object
+        .id;
+    w.hook(
+        Harness::OpenCode,
+        "session-created",
+        br#"{"data":{"sessionID":"oc_NEW"},"clearedFrom":"oc_OLD"}"#,
+        &HookEnv::default(),
+    );
+    let oc_new = w.session(Harness::OpenCode, "oc_NEW").id;
+
+    let prov = read(&w.store, |r| r.related_session_provenance(oc_new)).unwrap();
+    assert!(
+        prov.contains(&(oc_new, ScopeProvenance::Authoritative)),
+        "self must be authoritative: {prov:?}"
+    );
+    assert!(
+        prov.contains(&(oc_old, ScopeProvenance::Inferred)),
+        "OpenCode clearedFrom target must be Inferred: {prov:?}"
+    );
+    let oc_caller = Caller {
+        session: Some(SessionRef::Id(oc_new)),
+        source: Source::Agent,
+    };
+    let listed = make_svc(&w)
+        .object_list(
+            &oc_caller,
+            &ListQuery {
+                scope: Scope::Caller,
+                ..ListQuery::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, obj_id);
+    assert_eq!(
+        listed[0].via_inferred_link.as_deref(),
+        Some("payload.clearedFrom")
+    );
+
+    // Agent disposal attempt via `object_clean` from `oc_new` MUST refuse (K401 / OtherSessions).
+    let git_run = FakeGitRun::new();
+    let forge = FakeForge::new();
+    let forge_fx = FakeForgeEffects::new();
+    let trash = FakeTrash::new();
+    let locks = FakeLocks::new();
+    let signals = FakeSignals::new();
+    let tokens = FixedTokens::new();
+    let checkpoints = FakeCheckpoints::new();
+    let clean_env = w.clean_env.clone().unwrap();
+    let clean_ports = CleanPorts {
+        at: &w.fs,
+        fs: &w.fs,
+        mounts: &w.fs,
+        git: &git_run,
+        forge: &forge_fx,
+        trash: &trash,
+        locks: &locks,
+        signals: &signals,
+        tokens: &tokens,
+        checkpoints: &checkpoints,
+        env: &clean_env,
+    };
+    let confirm = |_: &str| Ok(true);
+    let clean_err = make_svc(&w)
+        .object_clean(
+            &oc_caller,
+            &CleanRequest {
+                ids: &[obj_id],
+                mode: None,
+                dry_run: true,
+                force: false,
+                force_agent: false,
+                overrides: &[],
+                reason: None,
+                yes: true,
+                fail_fast: false,
+                no_input: true,
+                stdin_tty: false,
+                config: &w.config,
+                confirm: &confirm,
+                forge: &forge,
+                liveness: &w.live,
+                caller_cwd: None,
+                from_sweep: true,
+                human_tty_session_target: false,
+            },
+            &clean_ports,
+        )
+        .expect_err("OpenCode clearedFrom inferred link must deny agent disposal authority");
+    assert_eq!(
+        clean_err.code,
+        bitrot_sanitation_core::ErrorCode::TargetChanged,
+        "{clean_err:?}"
+    );
+    assert!(
+        clean_err
+            .message
+            .contains("outside caller disposal authority"),
+        "expected disposal-authority refusal, got: {clean_err:?}"
+    );
+
+    // 2. Contrast with Borg1 `cleared_from` and Pi `clearedFrom` -> Authoritative!
+    for (harness, event, p_old, p_new, old_sid_str, new_sid_str) in [
+        (
+            Harness::Borg1,
+            "session-start",
+            br#"{"session_id":"b1_OLD","source":"startup"}"#.as_slice(),
+            br#"{"session_id":"b1_NEW","source":"clear","cleared_from":"b1_OLD"}"#.as_slice(),
+            "b1_OLD",
+            "b1_NEW",
+        ),
+        (
+            Harness::Pi,
+            "session-start",
+            br#"{"type":"session_start","reason":"startup","sessionId":"pi_OLD"}"#.as_slice(),
+            br#"{"type":"session_start","reason":"new","sessionId":"pi_NEW","clearedFrom":"pi_OLD"}"#
+                .as_slice(),
+            "pi_OLD",
+            "pi_NEW",
+        ),
+    ] {
+        let w2 = World::new();
+        w2.fs.dir("/w").file("/w/auth.txt");
+        w2.hook(harness, event, p_old, &HookEnv::default());
+        let old_id = w2.session(harness, old_sid_str).id;
+        let oid = make_svc(&w2)
+            .register(
+                &Caller {
+                    session: Some(SessionRef::Id(old_id)),
+                    source: Source::Agent,
+                },
+                &RegisterRequest {
+                    type_key: "file".into(),
+                    raw: RawLocator::new("/w/auth.txt", "/w"),
+                    origin: "test".into(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id;
+        w2.hook(harness, event, p_new, &HookEnv::default());
+        let new_id = w2.session(harness, new_sid_str).id;
+        let prov2 = read(&w2.store, |r| r.related_session_provenance(new_id)).unwrap();
+        assert!(
+            prov2.contains(&(old_id, ScopeProvenance::Authoritative)),
+            "{harness} clearedFrom must stay Authoritative: {prov2:?}"
+        );
+        let new_caller = Caller {
+            session: Some(SessionRef::Id(new_id)),
+            source: Source::Agent,
+        };
+        let listed2 = make_svc(&w2)
+            .object_list(
+                &new_caller,
+                &ListQuery {
+                    scope: Scope::Caller,
+                    ..ListQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(listed2.len(), 1);
+        assert_eq!(listed2[0].id, oid);
+        assert_eq!(
+            listed2[0].via_inferred_link, None,
+            "{harness} clearedFrom must NOT mark via_inferred_link"
+        );
+        // Authoritative clearedFrom retains agent disposal authority (`dry_run` clean succeeds)!
+        let env2 = w2.clean_env.clone().unwrap();
+        let cp2 = CleanPorts {
+            at: &w2.fs,
+            fs: &w2.fs,
+            mounts: &w2.fs,
+            git: &git_run,
+            forge: &forge_fx,
+            trash: &trash,
+            locks: &locks,
+            signals: &signals,
+            tokens: &tokens,
+            checkpoints: &checkpoints,
+            env: &env2,
+        };
+        make_svc(&w2)
+            .object_clean(
+                &new_caller,
+                &CleanRequest {
+                    ids: &[oid],
+                    mode: None,
+                    dry_run: true,
+                    force: false,
+                    force_agent: false,
+                    overrides: &[],
+                    reason: None,
+                    yes: true,
+                    fail_fast: false,
+                    no_input: true,
+                    stdin_tty: false,
+                    config: &w2.config,
+                    confirm: &confirm,
+                    forge: &forge,
+                    liveness: &w2.live,
+                    caller_cwd: None,
+                    from_sweep: true,
+                    human_tty_session_target: false,
+                },
+                &cp2,
+            )
+            .unwrap_or_else(|e| panic!("{harness} authoritative clearedFrom must retain disposal authority: {e:?}"));
+    }
 }
