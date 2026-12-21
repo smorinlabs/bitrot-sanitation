@@ -21,8 +21,9 @@ use crate::clean::git::{Listing, ref_exists, refs, worktree_listing};
 use crate::clean::quarantine::sweep::{self, SweepScope};
 use crate::clean::quarantine::{capture, delete, identity};
 use crate::clean::recovery::{
-    Action as Act, AssumeLost, ClaimFacts, Decision, Facts, Located, Probe, ReleaseTo, RepoProbe,
-    RowFacts, RowState, Stuck, assume_lost as assume_lost_rule, claim_kind, decide,
+    Action as Act, AssumeLost, BackupRefFacts, BackupRestoreState, ClaimFacts, Decision, Facts,
+    Located, Probe, ReleaseTo, RepoProbe, RestoreKind, RowFacts, RowState, Stuck, TargetPresence,
+    assume_lost as assume_lost_rule, claim_kind, decide,
 };
 use crate::clean::{Checkpoint, End};
 use crate::context::Caller;
@@ -61,6 +62,7 @@ struct Gathered {
     object: ObjectRow,
     claim: Option<ClaimRow>,
     row: Option<QuarantineRow>,
+    held_backup_refs: Vec<BackupRefRow>,
     locator: Option<Locator>,
 }
 
@@ -77,6 +79,7 @@ fn label(a: Act) -> &'static str {
         Act::Report(Stuck::DeletionRemainder) => "deletion-remainder",
         Act::Report(Stuck::WorktreeStillListed) => "worktree-still-listed",
         Act::Report(Stuck::RepositoryUnreadable) => "repository-unreadable",
+        Act::Report(Stuck::InterruptedRestore) => "interrupted-restore",
         Act::Anomaly(_) => "anomaly",
         Act::Release { .. } => "released",
         Act::MoveBackThenRelease { .. } => "moved-back-and-released",
@@ -88,15 +91,45 @@ fn label(a: Act) -> &'static str {
         Act::FinishHeldPurge => "purge-finished",
         Act::ClearRestoreMarker => "restore-marker-cleared",
         Act::CompleteRestore => "restore-completed",
+        Act::RollbackBackupRefRestore => "backup-ref-restore-rolled-back",
+        Act::CompleteBackupRefRestore => "backup-ref-restore-completed",
     }
 }
 
-/// One sentence for a person about an action.
-fn explain(id: ObjectId, a: Act) -> String {
+/// Human explanation incorporating object-specific path / restore variant guidance.
+fn explain_with(
+    id: ObjectId,
+    a: Act,
+    restore_kind: Option<RestoreKind>,
+    worktree_path: Option<&Path>,
+) -> String {
     match a {
         Act::LockHeld => "a clean, restore or purge is running; nothing was changed".into(),
         Act::NotLeader(l) => format!("member of the claim group led by {l}; recovered with it"),
         Act::Nothing => "nothing to recover".into(),
+        Act::Report(Stuck::InterruptedRestore) => match (restore_kind, worktree_path) {
+            (Some(RestoreKind::WorktreeArchive | RestoreKind::WorktreeBackupRef), Some(path)) => {
+                format!(
+                    "an interrupted worktree restore left partial state; inspect or remove the partial \
+                 worktree at {}, run 'brot doctor --fix --object {id}' to roll back the \
+                 interrupted restore, and then retry 'brot object restore {id}' (or declare it \
+                 lost with 'brot doctor --fix --assume-lost {id} --reason <text>')",
+                    path.display()
+                )
+            }
+            (Some(RestoreKind::LocalBranchBackupRef | RestoreKind::RemoteBranchBackupRef), _) => {
+                format!(
+                    "an interrupted branch restore left partial or divergent ref state (BROT507); \
+                 inspect the branch and backup ref manually, then run 'brot doctor --fix --object \
+                 {id}' or 'brot doctor --fix --assume-lost {id} --reason <text>'"
+                )
+            }
+            _ => format!(
+                "an interrupted restore left ambiguous state between the quarantine item and its \
+                 original path; nothing was changed; inspect both paths, then run 'brot doctor \
+                 --fix --object {id}' or 'brot doctor --fix --assume-lost {id} --reason <text>'"
+            ),
+        },
         Act::Report(s) => {
             let what = match s {
                 Stuck::EvidenceUnavailable => {
@@ -111,6 +144,7 @@ fn explain(id: ObjectId, a: Act) -> String {
                     "git still lists the worktree although its removal was started"
                 }
                 Stuck::RepositoryUnreadable => "the repository cannot be read",
+                Stuck::InterruptedRestore => unreachable!("handled above"),
             };
             format!(
                 "{what}; nothing was changed; a later 'brot doctor --fix --object {id}' or \
@@ -179,6 +213,38 @@ impl Gathered {
             .map(String::as_str)
     }
 
+    fn restore_kind(&self) -> Option<RestoreKind> {
+        if self.object.planes.ledger_state != LedgerState::Restoring {
+            return None;
+        }
+        if self
+            .row
+            .as_ref()
+            .is_some_and(|r| r.state == QuarantineState::Held && r.restore_started_at.is_some())
+        {
+            return Some(if self.object.type_key == "worktree" {
+                RestoreKind::WorktreeArchive
+            } else {
+                RestoreKind::FileOrDir
+            });
+        }
+        if self
+            .held_backup_refs
+            .iter()
+            .any(|b| b.restore_started_at.is_some())
+        {
+            return match self.object.type_key.as_str() {
+                "worktree" => Some(RestoreKind::WorktreeBackupRef),
+                "branch" if self.field("remote").is_some() => {
+                    Some(RestoreKind::RemoteBranchBackupRef)
+                }
+                "branch" => Some(RestoreKind::LocalBranchBackupRef),
+                _ => None,
+            };
+        }
+        None
+    }
+
     fn facts(&self, lock_free: bool) -> Facts {
         let remote = self.field("remote").is_some();
         Facts {
@@ -206,22 +272,33 @@ impl Gathered {
                     restore_started: r.restore_started_at.is_some(),
                 })
             }),
+            held_backup_refs: BackupRefFacts {
+                held_count: self.held_backup_refs.len(),
+                restore_started: self
+                    .held_backup_refs
+                    .iter()
+                    .any(|b| b.restore_started_at.is_some()),
+            },
+            restore_kind: self.restore_kind(),
             evidence: None,
             worktree_listed: None,
             backup_ref: None,
             remote_branch_exists: None,
             located: None,
+            target_presence: None,
+            backup_restore_state: None,
         }
     }
 }
 
 impl Services<'_> {
     fn gather(&self, id: ObjectId) -> Result<Gathered, BrotError> {
-        let (object, claim, row) = store::read(self.store, |r| {
+        let (object, claim, row, held_backup_refs) = store::read(self.store, |r| {
             Ok((
                 require_object(r, id)?,
                 r.claim(id)?,
                 r.live_quarantine_item(id)?,
+                r.backup_refs_for_object(id, &[BackupRefState::Held])?,
             ))
         })?;
         let locator = self.types.get(&object.type_key).ok().and_then(|t| {
@@ -237,8 +314,179 @@ impl Services<'_> {
             object,
             claim,
             row,
+            held_backup_refs,
             locator,
         })
+    }
+
+    /// Probe external state for a standalone `backup_refs` restore
+    /// (worktree backup-ref, local branch, or remote branch; ADR-0001 §2.3.3).
+    fn probe_backup_restore_state(
+        &self,
+        g: &Gathered,
+        ports: &CleanPorts<'_>,
+    ) -> BackupRestoreState {
+        let Some(kind) = g.restore_kind() else {
+            return BackupRestoreState::Partial;
+        };
+        let restoring_refs: Vec<&BackupRefRow> = g
+            .held_backup_refs
+            .iter()
+            .filter(|b| b.restore_started_at.is_some())
+            .collect();
+        if restoring_refs.is_empty() {
+            return BackupRestoreState::Partial;
+        }
+        match kind {
+            RestoreKind::WorktreeBackupRef => {
+                let Some(primary) = restoring_refs
+                    .iter()
+                    .rev()
+                    .find(|b| !b.ref_name.contains(".private/"))
+                    .copied()
+                else {
+                    return BackupRestoreState::Partial;
+                };
+                let Some(wt_path_str) = g.field("path") else {
+                    return BackupRestoreState::Partial;
+                };
+                let common_dir = PathBuf::from(&primary.repo_common_dir);
+                let wt_path = PathBuf::from(wt_path_str);
+                if crate::ports::OpenDir::open(ports.fs, &common_dir).is_err() {
+                    return BackupRestoreState::Unreadable;
+                }
+                let listed = worktree_listing(&common_dir, &wt_path, ports.git, ports.at);
+                if matches!(listed, Listing::CannotTell(_)) {
+                    return BackupRestoreState::Unreadable;
+                }
+                let on_disk = match FsPort::lstat(self.ports.fs, &wt_path) {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    Err(_) => return BackupRestoreState::Unreadable,
+                };
+                let private_prefix = format!("{}.private/", primary.ref_name);
+                let private_refs: Vec<&BackupRefRow> = restoring_refs
+                    .iter()
+                    .copied()
+                    .filter(|b| b.ref_name.starts_with(&private_prefix))
+                    .collect();
+
+                if !on_disk && matches!(listed, Listing::NotListed) {
+                    // Safe rollback only if ALL held backup refs still point to their recorded SHAs.
+                    for b in std::iter::once(primary).chain(private_refs.iter().copied()) {
+                        match refs::read_ref(&common_dir, &b.ref_name, ports.git) {
+                            Ok(Some(found)) if found == b.sha => {}
+                            Ok(_) => return BackupRestoreState::Partial,
+                            Err(_) => return BackupRestoreState::Unreadable,
+                        }
+                    }
+                    return BackupRestoreState::RollbackSafe;
+                }
+
+                // Auto-finalize ONLY when the worktree exists cleanly at exact `primary.sha`
+                // AND every held private backup ref's target ref (`refs/<rest>`) exists at exact `sha`.
+                if !(on_disk && matches!(listed, Listing::Listed)) {
+                    return BackupRestoreState::Partial;
+                }
+                let head_call = crate::clean::git::call::plain(
+                    &wt_path,
+                    crate::ports::GitClass::Read,
+                    &["rev-parse", "--verify", "HEAD^{commit}"],
+                );
+                let Ok(head_out) = ports.git.run(&head_call) else {
+                    return BackupRestoreState::Unreadable;
+                };
+                if !head_out.success()
+                    || String::from_utf8_lossy(&head_out.stdout).trim() != primary.sha
+                {
+                    return BackupRestoreState::Partial;
+                }
+                let status_call = crate::clean::git::call::plain(
+                    &wt_path,
+                    crate::ports::GitClass::Read,
+                    &["status", "--porcelain=v1", "--untracked-files=all"],
+                );
+                let Ok(status_out) = ports.git.run(&status_call) else {
+                    return BackupRestoreState::Unreadable;
+                };
+                if !status_out.success() || !status_out.stdout.is_empty() {
+                    return BackupRestoreState::Partial;
+                }
+                for p in &private_refs {
+                    let Some(rest) = p.ref_name.strip_prefix(&private_prefix) else {
+                        return BackupRestoreState::Partial;
+                    };
+                    let target_ref = format!("refs/{rest}");
+                    match refs::read_ref(&wt_path, &target_ref, ports.git) {
+                        Ok(Some(found)) if found == p.sha => {}
+                        Ok(_) => return BackupRestoreState::Partial,
+                        Err(_) => return BackupRestoreState::Unreadable,
+                    }
+                }
+                BackupRestoreState::Complete
+            }
+            RestoreKind::LocalBranchBackupRef => {
+                let Some(b) = restoring_refs.last().copied() else {
+                    return BackupRestoreState::Partial;
+                };
+                let Some(branch_ref) = g.field("ref") else {
+                    return BackupRestoreState::Partial;
+                };
+                let common_dir = PathBuf::from(&b.repo_common_dir);
+                if crate::ports::OpenDir::open(ports.fs, &common_dir).is_err() {
+                    return BackupRestoreState::Unreadable;
+                }
+                match refs::read_ref(&common_dir, branch_ref, ports.git) {
+                    Ok(Some(found)) if found == b.sha => BackupRestoreState::Complete,
+                    Ok(Some(_)) => BackupRestoreState::Partial,
+                    Ok(None) => match refs::read_ref(&common_dir, &b.ref_name, ports.git) {
+                        Ok(Some(found)) if found == b.sha => BackupRestoreState::RollbackSafe,
+                        Ok(_) => BackupRestoreState::Partial,
+                        Err(_) => BackupRestoreState::Unreadable,
+                    },
+                    Err(_) => BackupRestoreState::Unreadable,
+                }
+            }
+            RestoreKind::RemoteBranchBackupRef => {
+                let Some(b) = restoring_refs.last().copied() else {
+                    return BackupRestoreState::Partial;
+                };
+                let (Some(remote), Some(branch_ref)) = (g.field("remote"), g.field("ref")) else {
+                    return BackupRestoreState::Partial;
+                };
+                let common_dir = PathBuf::from(&b.repo_common_dir);
+                if crate::ports::OpenDir::open(ports.fs, &common_dir).is_err() {
+                    return BackupRestoreState::Unreadable;
+                }
+                let expected_url = g.field("url").unwrap_or("");
+                if crate::clean::git::remote::verify_remote_url(
+                    &common_dir,
+                    remote,
+                    expected_url,
+                    ports.git,
+                )
+                .is_err()
+                {
+                    return BackupRestoreState::Unreadable;
+                }
+                match crate::clean::git::remote::probe_remote_ref(
+                    &common_dir,
+                    remote,
+                    branch_ref,
+                    ports.git,
+                ) {
+                    Ok(Some(found)) if found == b.sha => BackupRestoreState::Complete,
+                    Ok(Some(_)) => BackupRestoreState::Partial,
+                    Ok(None) => match refs::read_ref(&common_dir, &b.ref_name, ports.git) {
+                        Ok(Some(found)) if found == b.sha => BackupRestoreState::RollbackSafe,
+                        Ok(_) => BackupRestoreState::Partial,
+                        Err(_) => BackupRestoreState::Unreadable,
+                    },
+                    Err(_) => BackupRestoreState::Unreadable,
+                }
+            }
+            RestoreKind::FileOrDir | RestoreKind::WorktreeArchive => BackupRestoreState::Partial,
+        }
     }
 
     /// `locate` for the stored locator; any failure is unknown.
@@ -335,6 +583,19 @@ impl Services<'_> {
                         Located::NotGone
                     });
                 }
+                Decision::Need(Probe::TargetPresence) => {
+                    f.target_presence = Some(match g.original() {
+                        Some(p) => match FsPort::lstat(self.ports.fs, &p) {
+                            Ok(Some(_)) => TargetPresence::Present,
+                            Ok(None) => TargetPresence::Absent,
+                            Err(_) => TargetPresence::Unknown,
+                        },
+                        None => TargetPresence::Unknown,
+                    });
+                }
+                Decision::Need(Probe::BackupRestoreState) => {
+                    f.backup_restore_state = Some(self.probe_backup_restore_state(g, ports));
+                }
             }
         }
         Err(BrotError::new(
@@ -372,7 +633,12 @@ impl Services<'_> {
             action: label(a).to_owned(),
             detail: json!({ "recovery": label(a), "would_change": !a.changes_nothing() }),
             changed: false,
-            notes: vec![explain(id, a)],
+            notes: vec![explain_with(
+                id,
+                a,
+                g.restore_kind(),
+                g.original().as_deref(),
+            )],
             failure: None,
         })
     }
@@ -436,7 +702,12 @@ impl Services<'_> {
         if changed {
             self.sweep_rows(&g, ports, &mut notes);
         } else {
-            notes.push(explain(id, done));
+            notes.push(explain_with(
+                id,
+                done,
+                g.restore_kind(),
+                g.original().as_deref(),
+            ));
         }
         let out = Recovered {
             leader: id,
@@ -664,6 +935,11 @@ impl Services<'_> {
                             false,
                             &now,
                         )?;
+                        // ADR-0001 §2.3.3: if a rolled-back legacy quarantined row
+                        // still carries un-migrated pre-v16 post-hold registrations,
+                        // split them onto a fresh live ObjectId now that the live slot
+                        // is freed.
+                        self.split_legacy_post_hold_on_rollback_tx(tx, id, &now)?;
                     }
                     self.fixed(tx, actor, id, a, Some(r), &now)
                 })?;
@@ -681,10 +957,20 @@ impl Services<'_> {
                     for b in &linked {
                         tx.set_backup_ref_state(b.id, BackupRefState::Restored, &now)?;
                     }
-                    Self::refresh(
+                    let planes = ObjectPlanes {
+                        intent: Intent::Ephemeral,
+                        observed_state: ObservedState::Exists,
+                        observed_confidence: Some(ObservedConfidence::Verified),
+                        observed_fingerprint: g.object.planes.observed_fingerprint.clone(),
+                        observed_reason: Some("restored from quarantine".to_owned()),
+                        observed_at: Some(now.clone()),
+                        ledger_state: LedgerState::None,
+                    };
+                    Self::refresh_planes(
                         tx,
                         id,
-                        Some((Status::Active, "restored from quarantine")),
+                        planes,
+                        Some("restored from quarantine"),
                         None,
                         true,
                         &now,
@@ -701,6 +987,78 @@ impl Services<'_> {
                     Ok(linked)
                 })?;
                 best_effort_delete_backup_refs(&linked, ports);
+            }
+            Act::RollbackBackupRefRestore => {
+                let now = self.now();
+                store::write(self.store, |tx| {
+                    let held = tx.backup_refs_for_object(id, &[BackupRefState::Held])?;
+                    for b in &held {
+                        if b.restore_started_at.is_some() {
+                            tx.set_backup_ref_restore_started(b.id, None)?;
+                        }
+                    }
+                    let planes = ObjectPlanes {
+                        intent: Intent::Ephemeral,
+                        observed_state: ObservedState::Unknown,
+                        observed_confidence: None,
+                        observed_fingerprint: g.object.planes.observed_fingerprint.clone(),
+                        observed_reason: None,
+                        observed_at: None,
+                        ledger_state: LedgerState::Disposed,
+                    };
+                    Self::refresh_planes(
+                        tx,
+                        id,
+                        planes,
+                        Some("cleaned by brot"),
+                        None,
+                        false,
+                        &now,
+                    )?;
+                    self.fixed(tx, actor, id, a, None, &now)
+                })?;
+            }
+            Act::CompleteBackupRefRestore => {
+                let now = self.now();
+                let restored_refs = store::write(self.store, |tx| {
+                    let held: Vec<BackupRefRow> = tx
+                        .backup_refs_for_object(id, &[BackupRefState::Held])?
+                        .into_iter()
+                        .filter(|b| b.restore_started_at.is_some())
+                        .collect();
+                    for b in &held {
+                        tx.set_backup_ref_state(b.id, BackupRefState::Restored, &now)?;
+                    }
+                    let planes = ObjectPlanes {
+                        intent: Intent::Ephemeral,
+                        observed_state: ObservedState::Exists,
+                        observed_confidence: Some(ObservedConfidence::Verified),
+                        observed_fingerprint: g.object.planes.observed_fingerprint.clone(),
+                        observed_reason: Some("restored from backup ref".to_owned()),
+                        observed_at: Some(now.clone()),
+                        ledger_state: LedgerState::None,
+                    };
+                    Self::refresh_planes(
+                        tx,
+                        id,
+                        planes,
+                        Some("restored from backup ref"),
+                        None,
+                        true,
+                        &now,
+                    )?;
+                    self.log(
+                        tx,
+                        actor,
+                        Action::Restore,
+                        Some(id),
+                        &json!({ "kind": "backup-ref", "outcome": "recovered" }),
+                        &now,
+                    )?;
+                    self.fixed(tx, actor, id, a, None, &now)?;
+                    Ok(held)
+                })?;
+                best_effort_delete_backup_refs(&restored_refs, ports);
             }
             Act::LockHeld
             | Act::NotLeader(_)
@@ -1055,13 +1413,40 @@ impl Services<'_> {
             "item": item,
             "members": members.iter().map(ToString::to_string).collect::<Vec<_>>(),
         });
-        store::write(self.store, |tx| {
-            if let Some(r) = tx.live_quarantine_item(id)? {
+        let detached_ids = store::write(self.store, |tx| {
+            // An explicit write: the caller's session is created or revived
+            // and recorded (coordinator's decision), unlike plain recovery.
+            let actor = self.actor(tx, caller, &now)?;
+            let abandoned_quarantine = if let Some(r) = tx.live_quarantine_item(id)? {
                 tx.set_quarantine_state(r.id, QuarantineState::Abandoned, &now)?;
-            }
+                true
+            } else {
+                false
+            };
+            // ADR-0001 §2.2 item 5: when `--assume-lost` abandons a `quarantined`
+            // or `restoring` worktree archive OR ends a standalone `backup_refs`
+            // restore (`ledger_state == Restoring` with no active quarantine item),
+            // detach every still-`held` `backup_refs` generation onto its own
+            // dedicated historical `disposed` `ObjectId` in the SAME transaction
+            // (clearing `quarantine_item_id = NULL` and `restore_started_at = NULL`
+            // and logging `backup_ref_detached`) whether the object ends `abandoned`
+            // or `active`.
+            let src_obj = require_object(tx, id)?;
+            let should_detach_backups =
+                abandoned_quarantine || src_obj.planes.ledger_state == LedgerState::Restoring;
+            let detached = if should_detach_backups {
+                self.detach_held_backup_refs_tx(tx, &actor, &src_obj, &now)?
+            } else {
+                Vec::new()
+            };
             tx.delete_claims(id)?;
             for (m, present) in &found {
-                let starts_live = tx.object(*m)?.is_some_and(|o| o.is_live_locator());
+                let starts_live = tx.object(*m)?.is_some_and(|o| {
+                    matches!(
+                        o.planes.ledger_state,
+                        LedgerState::Claiming | LedgerState::Restoring
+                    )
+                });
                 if *present && starts_live {
                     let planes = ObjectPlanes {
                         intent: Intent::Ephemeral,
@@ -1089,23 +1474,44 @@ impl Services<'_> {
                     Self::refresh_planes(tx, *m, planes, Some(&why), None, true, &now)?;
                 }
             }
-            // An explicit write: the caller's session is created or revived
-            // and recorded (coordinator's decision), unlike plain recovery.
-            let actor = self.actor(tx, caller, &now)?;
-            self.log(tx, &actor, Action::DoctorFix, Some(id), &detail, &now)
-                .map(drop)
+            let mut log_detail = detail.clone();
+            if !detached.is_empty() {
+                log_detail["detached_backup_objects"] =
+                    json!(detached.iter().map(ToString::to_string).collect::<Vec<_>>());
+            }
+            self.log(tx, &actor, Action::DoctorFix, Some(id), &log_detail, &now)?;
+            Ok(detached)
         })?;
-        let mut notes = vec![explain(id, reported)];
+        let mut notes = vec![explain_with(
+            id,
+            reported,
+            g.restore_kind(),
+            g.original().as_deref(),
+        )];
         if let Some(p) = item {
             notes.push(format!(
                 "the item is left where it is: {p}; its record.json says where it came from; \
                  move or delete it by hand"
             ));
         }
+        for hist_id in &detached_ids {
+            notes.push(format!(
+                "held backup ref detached onto {hist_id}; restore with 'brot object restore {hist_id}'"
+            ));
+        }
+        let mut out_detail = detail;
+        if !detached_ids.is_empty() {
+            out_detail["detached_backup_objects"] = json!(
+                detached_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+            );
+        }
         Ok(Recovered {
             leader: id,
             action: "assumed-lost".to_owned(),
-            detail,
+            detail: out_detail,
             changed: true,
             notes,
             failure: None,

@@ -473,7 +473,7 @@ fn is_gone_history_action(action: &str) -> bool {
     )
 }
 
-fn backup_generation_base(ref_name: &str) -> &str {
+pub(crate) fn backup_generation_base(ref_name: &str) -> &str {
     ref_name.split(".private/").next().unwrap_or(ref_name)
 }
 
@@ -2169,16 +2169,11 @@ pub fn validate_v16_semantic_integrity(tables: &Tables) -> Result<(), BrotError>
                 }
                 held_q_objs.insert(oid);
                 if str_col(row, "restore_started_at").is_some() {
-                    // Transitional L1A allowance: permit `Quarantined` while
-                    // non-worktree restore stamps `restore_started_at` prior to
-                    // `L1B-LIFECYCLE` shipping Phase R1 atomic `restoring`
-                    // reservation (tracked via carry-forward to `L1B-LIFECYCLE`).
-                    if !matches!(
-                        info.planes.ledger_state,
-                        LedgerState::Restoring | LedgerState::Quarantined
-                    ) {
+                    // CF-1 / ADR-0001 §2.3.3 Phase R1: held quarantine_items with
+                    // `restore_started_at` require `ledger_state = 'restoring'` strictly.
+                    if info.planes.ledger_state != LedgerState::Restoring {
                         return Err(bad(format!(
-                            "quarantine_items {qid}: held row with restore_started_at requires ledger_state 'restoring' or 'quarantined' (got '{}')",
+                            "quarantine_items {qid}: held row with restore_started_at requires ledger_state = 'restoring' (got '{}')",
                             info.planes.ledger_state
                         )));
                     }
@@ -2232,17 +2227,12 @@ pub fn validate_v16_semantic_integrity(tables: &Tables) -> Result<(), BrotError>
                 }
             } else if !matches!(
                 info.planes.ledger_state,
-                LedgerState::Disposed
-                    | LedgerState::Restoring
-                    | LedgerState::None
-                    | LedgerState::Claiming
+                LedgerState::Disposed | LedgerState::Restoring
             ) {
-                // Transitional L1A allowance: permit `None`/`Claiming` when a
-                // cleaned branch holding a backup ref is revived prior to
-                // `L1B-LIFECYCLE` shipping ADR-0001 §2.3.2 Case B fresh-ID
-                // allocation (tracked via carry-forward to `L1B-LIFECYCLE`).
+                // CF-1 / ADR-0001 §2.3.2 Case B & §2.4 Step 3b: unlinked held
+                // backup_refs belong strictly to `disposed` or `restoring` objects.
                 return Err(bad(format!(
-                    "backup_refs {bid}: unlinked held backup_ref on object {oid} has invalid ledger_state '{}' (expected disposed, restoring, none, or claiming)",
+                    "backup_refs {bid}: unlinked held backup_ref on object {oid} has invalid ledger_state '{}' (expected disposed or restoring)",
                     info.planes.ledger_state
                 )));
             }

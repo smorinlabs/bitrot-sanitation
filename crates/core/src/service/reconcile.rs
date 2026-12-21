@@ -256,6 +256,21 @@ pub struct ReopenedClose {
     pub reason: String,
 }
 
+/// One false-close reopen skipped at commit time because another live object
+/// owns the locator (`BROT507`) or the object lock was held elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SkippedReopen {
+    /// `obj_<n>`.
+    pub id: ObjectId,
+    /// Type key.
+    #[serde(rename = "type")]
+    pub type_key: String,
+    /// Locator without type prefix.
+    pub locator: String,
+    /// Why reopening this row was skipped without aborting the batch.
+    pub reason: String,
+}
+
 /// One stale-open object reconciled to reality by Pass 2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReconciledOpen {
@@ -332,6 +347,10 @@ pub struct ReconcileReport {
     pub verified_closes: Vec<VerifiedClose>,
     /// Pass 1: false closes reopened to their prior status.
     pub reopened_closes: Vec<ReopenedClose>,
+    /// Pass 1: false closes skipped because another live object owns the
+    /// locator (`BROT507`) or the object lock was busy. Absent from JSON when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reopen_skipped: Vec<SkippedReopen>,
     /// Pass 1: unverified closes skipped (network disabled, cap, unreachable, unverifiable).
     pub verify_skipped: usize,
     /// Pass 2: total open objects inspected.
@@ -592,7 +611,9 @@ pub(crate) fn summary_in_tx(
             if is_past_sla(o, config, now) {
                 summary.past_sla += 1;
             }
-            if !matches!(o.type_key.as_str(), "cloud" | "custom") {
+            if !matches!(o.type_key.as_str(), "cloud" | "custom")
+                && !is_pinned_non_pr_already_absent(o)
+            {
                 if object_needs_network(o) {
                     if !is_in_backoff(&backoff, o.id, now)
                         && age_since(&o.status_checked_at, now)
@@ -970,7 +991,9 @@ impl Services<'_> {
             let mut pass2_candidates: Vec<&ObjectRow> = scoped_objects
                 .iter()
                 .filter(|row| {
-                    is_reconcilable_open(row.status) && !row.is_pending_unverified_close()
+                    is_reconcilable_open(row.status)
+                        && !row.is_pending_unverified_close()
+                        && !is_pinned_non_pr_already_absent(row)
                 })
                 .collect();
             pass2_candidates.sort_by(|a, b| {
@@ -1077,6 +1100,8 @@ impl Services<'_> {
                         }
                         let new_status = if row.type_key == "pr" {
                             Status::Cleaned
+                        } else if row.planes.intent == Intent::Pinned {
+                            Status::Keep
                         } else {
                             Status::Gone
                         };
@@ -1128,6 +1153,7 @@ impl Services<'_> {
         // ---------------------------------------------------------------------
         let mut verified_closes: Vec<VerifiedClose> = Vec::new();
         let mut reopened_closes: Vec<ReopenedClose> = Vec::new();
+        let mut reopen_skipped: Vec<SkippedReopen> = Vec::new();
         let mut reconciled_open: Vec<ReconciledOpen> = Vec::new();
         let mut open_confirmed_alive = 0usize;
         let mut superseded = 0usize;
@@ -1136,6 +1162,17 @@ impl Services<'_> {
         let mut network_applied = 0usize;
         let mut network_superseded = 0usize;
         let mut alive_ids: BTreeSet<ObjectId> = BTreeSet::new();
+        struct DeferredReopen {
+            row: ObjectRow,
+            observed_clean_action_id: Option<i64>,
+            prior_needs_validation: Option<bool>,
+            prior_validation_reason: Option<crate::model::ValidationReason>,
+            reason: String,
+        }
+        // Deferred `Disposed` false-close reopens executed one-by-one under
+        // `LockName::Object(id)` so backup-ref detachment serializes cleanly
+        // with `quarantine purge` (ADR-0001 §2.2 item 2).
+        let mut deferred_reopens: Vec<DeferredReopen> = Vec::new();
         // Deferred local vanished-item reconciliations executed one-by-one under
         // `LockName::Object(id)` when advisory locks are available (mirroring `doctor --fix`).
         let mut deferred_local: Vec<(ObjectRow, Status, String)> = Vec::new();
@@ -1154,14 +1191,37 @@ impl Services<'_> {
                             });
                         }
                         VerifyDecision::Reopen { row, reason, .. } => {
+                            if !row.is_live_locator()
+                                && let Some(other) =
+                                    r.object_by_locator(&row.type_key, &row.locator_key)?
+                                && other.id != row.id
+                            {
+                                verify_skipped += 1;
+                                reopen_skipped.push(SkippedReopen {
+                                    id: row.id,
+                                    type_key: row.type_key.clone(),
+                                    locator: display_locator(&row.locator_key).to_owned(),
+                                    reason: format!(
+                                        "{} is already owned by live object {}",
+                                        display_locator(&row.locator_key),
+                                        other.id
+                                    ),
+                                });
+                                continue;
+                            }
                             let open_blockers = r
                                 .blockers(Some(row.id))?
                                 .into_iter()
                                 .filter(|b| b.state == BlockerState::Open)
                                 .count();
                             let rule_label = row.close.rule.as_deref().unwrap_or("hook");
+                            let prior_for_dry = if row.planes.intent == Intent::Pinned {
+                                Some(Status::Keep)
+                            } else {
+                                row.close.prior_status
+                            };
                             let (restored_status, _) = restored_status_and_reason(
-                                row.close.prior_status,
+                                prior_for_dry,
                                 open_blockers,
                                 rule_label,
                             );
@@ -1185,16 +1245,25 @@ impl Services<'_> {
                             reason,
                             ..
                         } => {
+                            let is_pinned_non_pr =
+                                row.type_key != "pr" && row.planes.intent == Intent::Pinned;
                             let open_blockers = r
                                 .blockers(Some(row.id))?
                                 .into_iter()
                                 .filter(|b| b.state == BlockerState::Open)
                                 .count();
-                            let bypass = row.status == Status::Keep || open_blockers > 0;
-                            let missed_hook_candidate = matches!(
-                                row.type_key.as_str(),
-                                "file" | "directory" | "worktree" | "branch" | "pr"
-                            );
+                            let bypass = !is_pinned_non_pr
+                                && (row.status == Status::Keep || open_blockers > 0);
+                            let missed_hook_candidate = !is_pinned_non_pr
+                                && matches!(
+                                    row.type_key.as_str(),
+                                    "file" | "directory" | "worktree" | "branch" | "pr"
+                                );
+                            let report_reason = if is_pinned_non_pr {
+                                format!("missing on disk (pinned keep preserved): {reason}")
+                            } else {
+                                reason.clone()
+                            };
                             reconciled_open.push(ReconciledOpen {
                                 id: row.id,
                                 type_key: row.type_key.clone(),
@@ -1203,7 +1272,7 @@ impl Services<'_> {
                                 new_status: *new_status,
                                 bypass,
                                 missed_hook_candidate,
-                                reason: reason.clone(),
+                                reason: report_reason,
                             });
                         }
                         OpenDecision::Alive { id, .. } => {
@@ -1259,29 +1328,7 @@ impl Services<'_> {
                                 superseded += 1;
                                 continue;
                             }
-                            let mut next_close = cur.close.clone();
-                            next_close.verified = Some(CloseVerification::Verified);
-                            tx.set_close_metadata(cur.id, &next_close)?;
-                            let verified_planes = ObjectPlanes {
-                                intent: Intent::Ephemeral,
-                                observed_state: ObservedState::Absent,
-                                observed_confidence: Some(ObservedConfidence::Verified),
-                                observed_fingerprint: cur.planes.observed_fingerprint.clone(),
-                                observed_reason: Some(reason.clone()),
-                                observed_at: Some(now.clone()),
-                                ledger_state: LedgerState::Disposed,
-                            };
-                            tx.set_status(
-                                cur.id,
-                                &StatusUpdate {
-                                    status: Status::Cleaned,
-                                    reason: cur.status_reason.clone(),
-                                    needs_validation: false,
-                                    checked_at: now.clone(),
-                                    now: now.clone(),
-                                    planes: verified_planes,
-                                },
-                            )?;
+                            Self::confirm_pending_close_tx(tx, &cur, reason, &now)?;
                             self.log(
                                 tx,
                                 &actor,
@@ -1309,112 +1356,35 @@ impl Services<'_> {
                             prior_validation_reason,
                             reason,
                         } => {
-                            let Some(cur) = tx.object(row.id)? else {
-                                superseded += 1;
-                                continue;
-                            };
-                            // CAS guard: never reopen a superseded close.
-                            if !cur.needs_close_verification()
-                                || cur.close != row.close
-                                || cur.updated_at != row.updated_at
-                                || cur.revision != row.revision
-                                || latest_clean_hook(tx, &cur)?.action_id
-                                    != *observed_clean_action_id
+                            if row.planes.ledger_state == LedgerState::Disposed
+                                && req.locks.is_some()
                             {
-                                superseded += 1;
+                                deferred_reopens.push(DeferredReopen {
+                                    row: row.as_ref().clone(),
+                                    observed_clean_action_id: *observed_clean_action_id,
+                                    prior_needs_validation: *prior_needs_validation,
+                                    prior_validation_reason: *prior_validation_reason,
+                                    reason: reason.clone(),
+                                });
                                 continue;
                             }
-                            // Never reopen a terminal row when another live row already
-                            // occupies the same raw `(type, locator_key)` slot
-                            // (`objects_live_locator`).
-                            if !cur.is_live_locator()
-                                && tx
-                                    .object_by_locator(&cur.type_key, &cur.locator_key)?
-                                    .is_some_and(|other| other.id != cur.id)
-                            {
-                                superseded += 1;
-                                continue;
-                            }
-                            // Never reopen a `Cleaned` legacy PR alias while a canonical
-                            // sibling currently holds an active `Cleaning` claim.
-                            if cur.type_key == "pr"
-                                && super::pr_alias::has_skipped_v14_pr_collisions(tx)?
-                            {
-                                let canon_key = crate::dbio::pr_url_from_row_v14(
-                                    &cur.locator_key,
-                                    &cur.locator_json,
-                                )
-                                .map_or_else(
-                                    || cur.locator_key.clone(),
-                                    |u| crate::types::pr_locator_key(&u),
-                                );
-                                if super::pr_alias::live_pr_aliases(tx, &canon_key)?
-                                    .into_iter()
-                                    .any(|other| {
-                                        other.id != cur.id && other.status == Status::Cleaning
-                                    })
-                                {
-                                    superseded += 1;
-                                    continue;
-                                }
-                            }
-                            let open_blockers = tx
-                                .blockers(Some(cur.id))?
-                                .into_iter()
-                                .filter(|b| b.state == BlockerState::Open)
-                                .count();
-                            let rule_label = cur.close.rule.as_deref().unwrap_or("hook");
-                            let (restored_planes, restored_status, restored_reason) =
-                                restored_planes_and_status(
-                                    &cur,
-                                    open_blockers,
-                                    rule_label,
-                                    reason,
-                                    &now,
-                                );
-                            let needs_validation =
-                                restored_needs_validation(tx, cur.id, *prior_needs_validation)?;
-                            tx.set_status(
-                                cur.id,
-                                &StatusUpdate {
-                                    status: restored_status,
-                                    reason: restored_reason,
-                                    needs_validation,
-                                    checked_at: now.clone(),
-                                    now: now.clone(),
-                                    planes: restored_planes,
-                                },
-                            )?;
-                            if needs_validation {
-                                let mut prov = cur.provenance.clone();
-                                prov.validation_reason = prior_validation_reason
-                                    .or(Some(crate::model::ValidationReason::Revived));
-                                tx.set_provenance(cur.id, &prov)?;
-                            }
-                            tx.set_close_metadata(cur.id, &CloseMetadata::NONE)?;
-                            self.log(
+                            match self.apply_reopen_in_tx(
                                 tx,
                                 &actor,
-                                Action::ReconcileReopen,
-                                Some(cur.id),
-                                &json!({
-                                    "false_close": true,
-                                    "rule_code": cur.close.rule,
-                                    "prior_status": cur.close.prior_status.map(Status::as_str),
-                                    "restored_status": restored_status.as_str(),
-                                    "restored_needs_validation": needs_validation,
-                                    "reason": reason,
-                                }),
+                                row,
+                                *observed_clean_action_id,
+                                *prior_needs_validation,
+                                *prior_validation_reason,
+                                reason,
                                 &now,
-                            )?;
-                            reopened_closes.push(ReopenedClose {
-                                id: cur.id,
-                                type_key: cur.type_key,
-                                locator: display_locator(&cur.locator_key).to_owned(),
-                                rule: cur.close.rule,
-                                restored_status,
-                                reason: reason.clone(),
-                            });
+                            )? {
+                                ReopenOutcome::Reopened(r) => reopened_closes.push(r),
+                                ReopenOutcome::Skipped(s) => {
+                                    verify_skipped += 1;
+                                    reopen_skipped.push(s);
+                                }
+                                ReopenOutcome::Superseded => superseded += 1,
+                            }
                         }
                         VerifyDecision::Skipped => {}
                     }
@@ -1545,6 +1515,63 @@ impl Services<'_> {
                 }
                 Ok(())
             })?;
+
+            // Apply deferred `Disposed` false-close reopens under `LockName::Object(id)`
+            // so backup-ref detachment serializes cleanly with `quarantine purge`
+            // (ADR-0001 §2.2 item 2). Busy locks or occupied-locator collisions are
+            // reported in `reopen_skipped` without aborting the batch.
+            if let Some(locks) = req.locks
+                && !deferred_reopens.is_empty()
+            {
+                for DeferredReopen {
+                    row,
+                    observed_clean_action_id,
+                    prior_needs_validation,
+                    prior_validation_reason,
+                    reason,
+                } in deferred_reopens
+                {
+                    if req.forge.cancelled() {
+                        return Err(BrotError::new(
+                            req.forge.signal().unwrap_or(ErrorCode::Interrupted),
+                            "reconcile interrupted",
+                        ));
+                    }
+                    let Ok(Some(_guard)) =
+                        locks.try_lock(LockName::Object(row.id), LockMode::Exclusive)
+                    else {
+                        verify_skipped += 1;
+                        reopen_skipped.push(SkippedReopen {
+                            id: row.id,
+                            type_key: row.type_key.clone(),
+                            locator: display_locator(&row.locator_key).to_owned(),
+                            reason: "object lock is held by another brot process".to_owned(),
+                        });
+                        continue;
+                    };
+                    let outcome = store::write(self.store, |tx| {
+                        let actor = super::doctor::observed_actor(tx, caller)?;
+                        self.apply_reopen_in_tx(
+                            tx,
+                            &actor,
+                            &row,
+                            observed_clean_action_id,
+                            prior_needs_validation,
+                            prior_validation_reason,
+                            &reason,
+                            &now,
+                        )
+                    })?;
+                    match outcome {
+                        ReopenOutcome::Reopened(r) => reopened_closes.push(r),
+                        ReopenOutcome::Skipped(s) => {
+                            verify_skipped += 1;
+                            reopen_skipped.push(s);
+                        }
+                        ReopenOutcome::Superseded => superseded += 1,
+                    }
+                }
+            }
 
             // Apply deferred local vanished-item updates one object lock at a time,
             // re-verifying local absence under the lock so concurrent cleans or
@@ -1743,6 +1770,7 @@ impl Services<'_> {
             verify_checked,
             verified_closes,
             reopened_closes,
+            reopen_skipped,
             verify_skipped,
             open_checked,
             reconciled_open,
@@ -1755,6 +1783,106 @@ impl Services<'_> {
             unverified_closes_remaining,
             bypasses_total,
         })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reopen helper verifies CAS guard, detaches held backup refs, reopens through transition_to_live_checked, and logs ReconcileReopen"
+    )]
+    fn apply_reopen_in_tx(
+        &self,
+        tx: &mut dyn crate::store::StoreTx,
+        actor: &super::Actor,
+        row: &ObjectRow,
+        observed_clean_action_id: Option<i64>,
+        prior_needs_validation: Option<bool>,
+        prior_validation_reason: Option<crate::model::ValidationReason>,
+        reason: &str,
+        now: &str,
+    ) -> Result<ReopenOutcome, BrotError> {
+        let Some(cur) = tx.object(row.id)? else {
+            return Ok(ReopenOutcome::Superseded);
+        };
+        // CAS guard: never reopen a superseded close.
+        if !cur.needs_close_verification()
+            || cur.close != row.close
+            || cur.updated_at != row.updated_at
+            || cur.revision != row.revision
+            || latest_clean_hook(tx, &cur)?.action_id != observed_clean_action_id
+        {
+            return Ok(ReopenOutcome::Superseded);
+        }
+        // Never reopen a `Cleaned` legacy PR alias while a canonical
+        // sibling currently holds an active `Cleaning` claim.
+        if cur.type_key == "pr" && super::pr_alias::has_skipped_v14_pr_collisions(tx)? {
+            let canon_key = crate::dbio::pr_url_from_row_v14(&cur.locator_key, &cur.locator_json)
+                .map_or_else(
+                    || cur.locator_key.clone(),
+                    |u| crate::types::pr_locator_key(&u),
+                );
+            if super::pr_alias::live_pr_aliases(tx, &canon_key)?
+                .into_iter()
+                .any(|other| other.id != cur.id && other.status == Status::Cleaning)
+            {
+                return Ok(ReopenOutcome::Superseded);
+            }
+        }
+        let rule_label = cur.close.rule.as_deref().unwrap_or("hook");
+        let reopen_reason = format!("reopened: auto-close ({rule_label}) did not hold");
+        let needs_validation = if cur.is_pending_unverified_close() {
+            cur.needs_validation
+        } else {
+            restored_needs_validation(tx, cur.id, prior_needs_validation)?
+        };
+        let (summary, detached) = match self.reopen_false_close_tx(
+            tx,
+            actor,
+            &cur,
+            &reopen_reason,
+            reason,
+            needs_validation,
+            prior_validation_reason,
+            now,
+        ) {
+            Ok(ok) => ok,
+            Err(e) if e.code == ErrorCode::TargetMoved => {
+                return Ok(ReopenOutcome::Skipped(SkippedReopen {
+                    id: cur.id,
+                    type_key: cur.type_key,
+                    locator: display_locator(&cur.locator_key).to_owned(),
+                    reason: e.message,
+                }));
+            }
+            Err(e) => return Err(e),
+        };
+        let mut detail = json!({
+            "false_close": true,
+            "rule_code": cur.close.rule,
+            "prior_status": cur.close.prior_status.map(Status::as_str),
+            "restored_status": summary.status.as_str(),
+            "restored_needs_validation": summary.needs_validation,
+            "reason": reason,
+        });
+        if !detached.is_empty() {
+            detail["detached_backup_objects"] =
+                json!(detached.iter().map(ToString::to_string).collect::<Vec<_>>());
+        }
+        self.log(
+            tx,
+            actor,
+            Action::ReconcileReopen,
+            Some(cur.id),
+            &detail,
+            now,
+        )?;
+        Ok(ReopenOutcome::Reopened(ReopenedClose {
+            id: cur.id,
+            type_key: cur.type_key,
+            locator: display_locator(&cur.locator_key).to_owned(),
+            rule: cur.close.rule,
+            restored_status: summary.status,
+            reason: reason.to_owned(),
+        }))
     }
 
     fn apply_open_reconcile_in_tx(
@@ -1780,6 +1908,54 @@ impl Services<'_> {
             return Ok(None);
         }
         let prior = cur.status;
+        // ADR-0001 §2.2 item 3: a non-PR pinned (`keep`) object verified absent
+        // in Pass 2 records `absent(verified)` while keeping `intent = 'pinned'`
+        // and `status = 'keep'` (never projecting `Status::Gone`).
+        if cur.type_key != "pr" && cur.planes.intent == Intent::Pinned {
+            let mut next_planes = cur.planes.clone();
+            next_planes.intent = Intent::Pinned;
+            next_planes.ledger_state = LedgerState::None;
+            next_planes.observed_state = ObservedState::Absent;
+            next_planes.observed_confidence = Some(ObservedConfidence::Verified);
+            next_planes.observed_reason = Some(reason.to_owned());
+            next_planes.observed_at = Some(now.to_owned());
+            tx.set_status(
+                cur.id,
+                &StatusUpdate {
+                    status: Status::Keep,
+                    reason: cur.status_reason.clone(),
+                    needs_validation: cur.needs_validation,
+                    checked_at: now.to_owned(),
+                    now: now.to_owned(),
+                    planes: next_planes,
+                },
+            )?;
+            let report_reason = format!("missing on disk (pinned keep preserved): {reason}");
+            self.log(
+                tx,
+                actor,
+                Action::Reconcile,
+                Some(cur.id),
+                &json!({
+                    "direction": "pinned-missing",
+                    "prior_status": prior.as_str(),
+                    "new_status": Status::Keep.as_str(),
+                    "bypass": false,
+                    "reason": reason,
+                }),
+                now,
+            )?;
+            return Ok(Some(ReconciledOpen {
+                id: cur.id,
+                type_key: cur.type_key,
+                locator: display_locator(&cur.locator_key).to_owned(),
+                prior_status: prior,
+                new_status: Status::Keep,
+                bypass: false,
+                missed_hook_candidate: false,
+                reason: report_reason,
+            }));
+        }
         let open_blockers = tx
             .blockers(Some(cur.id))?
             .into_iter()
@@ -1857,36 +2033,19 @@ impl Services<'_> {
     }
 }
 
-fn restored_planes_and_status(
-    cur: &ObjectRow,
-    open_blockers: usize,
-    rule_label: &str,
-    observed_reason: &str,
-    now: &str,
-) -> (ObjectPlanes, Status, String) {
-    let reopen_reason = format!("reopened: auto-close ({rule_label}) did not hold");
-    let intent = if cur.close.prior_status == Some(Status::Keep) {
-        Intent::Pinned
-    } else {
-        Intent::Ephemeral
-    };
-    let planes = ObjectPlanes {
-        intent,
-        observed_state: ObservedState::Exists,
-        observed_confidence: Some(ObservedConfidence::Verified),
-        observed_fingerprint: cur.planes.observed_fingerprint.clone(),
-        observed_reason: Some(observed_reason.to_owned()),
-        observed_at: Some(now.to_owned()),
-        ledger_state: LedgerState::None,
-    };
-    let (status, reason) = derive_status(&StatusFacts {
-        planes: &planes,
-        current: cur.status,
-        current_reason: &cur.status_reason,
-        requested_reason: Some(&reopen_reason),
-        open_blockers,
-    });
-    (planes, status, reason)
+enum ReopenOutcome {
+    Reopened(ReopenedClose),
+    Skipped(SkippedReopen),
+    Superseded,
+}
+
+/// Non-PR pinned (`keep`) rows already marked `observed = absent(verified)` are
+/// skipped by Pass 2 until re-observed or unpinned (ADR-0001 §2.2 item 3).
+fn is_pinned_non_pr_already_absent(o: &ObjectRow) -> bool {
+    o.type_key != "pr"
+        && o.planes.intent == Intent::Pinned
+        && o.planes.observed_state == ObservedState::Absent
+        && o.planes.observed_confidence == Some(ObservedConfidence::Verified)
 }
 
 fn restored_status_and_reason(
@@ -3338,10 +3497,443 @@ mod tests {
             )
             .expect("reconcile must skip superseded false-close instead of colliding on unique live locator");
         assert!(rep.reopened_closes.is_empty());
-        assert_eq!(rep.superseded, 1);
+        assert_eq!(rep.reopen_skipped.len(), 1);
+        assert_eq!(rep.verify_skipped, 1);
+        assert_eq!(rep.reopen_skipped[0].id, hist_id);
+        assert!(
+            rep.reopen_skipped[0].reason.contains(&live_id.to_string()),
+            "skipped reopen must name occupying live object: {:?}",
+            rep.reopen_skipped[0]
+        );
         let hist_after = store::read(&store, |r| r.object(hist_id)).unwrap().unwrap();
         assert_eq!(hist_after.status, Status::Cleaned);
         let live_after = store::read(&store, |r| r.object(live_id)).unwrap().unwrap();
         assert_eq!(live_after.status, Status::Active);
+    }
+
+    /// ADR-0001 §2.2 items 2 & 4: offline `mark-cleaned` on a verifiable pending
+    /// unverified PR close disposes while keeping `close_verified = unverified`
+    /// and `Unknown`, keeping `object-cleaned` blockers blocked; online
+    /// `reconcile --verify-only` confirms absence and unblocks dependents.
+    #[test]
+    fn l1b_offline_mark_cleaned_then_online_reconcile_verifies_and_unblocks() {
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let types = builtin_registry();
+        let now = "2026-12-20T00:00:00Z";
+        let clock = FixedClock::new(now.parse().unwrap());
+        let host = test_host();
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        let url = "https://github.com/o/r/pull/401";
+        let key = format!("pr:{url}");
+        let loc_json = format!(r#"{{"url":"{url}"}}"#);
+
+        let pr_id = store::write(&store, |tx| {
+            let id = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: key.clone(),
+                locator_json: loc_json.clone(),
+                status: Status::Active,
+                status_reason: "auto-closed by hook (X201)".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Absent,
+                    observed_confidence: Some(ObservedConfidence::Unverified),
+                    observed_fingerprint: None,
+                    observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                    observed_at: Some(now.to_owned()),
+                    ledger_state: LedgerState::None,
+                },
+            })?;
+            tx.set_close_metadata(
+                id,
+                &CloseMetadata {
+                    verified: Some(CloseVerification::Unverified),
+                    rule: Some("X201".to_owned()),
+                    prior_status: Some(Status::Active),
+                    bypass: false,
+                },
+            )?;
+            Ok(id)
+        })
+        .unwrap();
+
+        // Offline `mark-cleaned` -> Disposed + preserved Unverified + Unknown.
+        let mc = svc
+            .object_mark_cleaned(
+                &caller(),
+                pr_id,
+                None,
+                crate::service::Checks::Skip("offline"),
+            )
+            .unwrap();
+        assert_eq!(mc.verified, crate::service::Verified::Unverifiable);
+        let mid = store::read(&store, |r| r.object(pr_id)).unwrap().unwrap();
+        assert_eq!(mid.status, Status::Cleaned);
+        assert_eq!(mid.planes.ledger_state, LedgerState::Disposed);
+        assert_eq!(mid.planes.observed_state, ObservedState::Unknown);
+        assert_eq!(mid.close.verified, Some(CloseVerification::Unverified));
+        assert!(mid.needs_close_verification());
+        let blocked = store::read(&store, |r| {
+            crate::service::evaluate::object_cleaned(r, Some(&pr_id.to_string()))
+        })
+        .unwrap();
+        assert!(matches!(blocked, crate::types::Tri::FalseBecause(_)));
+
+        // Online `reconcile --verify-only` confirms closed -> unblocks dependents!
+        let forge = FakeForge::new();
+        forge.pr(url, PrState::Closed);
+        let cfg = ReconcileConfig {
+            network: true,
+            ..Default::default()
+        };
+        let rep = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(true),
+                    verify_only: true,
+                    open_only: false,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(rep.verified_closes.len(), 1);
+        assert_eq!(rep.verified_closes[0].id, pr_id);
+        let done = store::read(&store, |r| r.object(pr_id)).unwrap().unwrap();
+        assert_eq!(done.status, Status::Cleaned);
+        assert_eq!(done.planes.ledger_state, LedgerState::Disposed);
+        assert_eq!(done.planes.observed_state, ObservedState::Absent);
+        assert_eq!(
+            done.planes.observed_confidence,
+            Some(ObservedConfidence::Verified)
+        );
+        assert_eq!(done.close.verified, Some(CloseVerification::Verified));
+        assert!(!done.needs_close_verification());
+        let unblocked = store::read(&store, |r| {
+            crate::service::evaluate::object_cleaned(r, Some(&pr_id.to_string()))
+        })
+        .unwrap();
+        assert_eq!(unblocked, crate::types::Tri::True);
+    }
+
+    /// ADR-0001 §2.2 item 2: false-close `exists` reopen on a `Disposed` row
+    /// under `LockName::Object(id)` restores `keep` pin, detaches held
+    /// `backup_refs` onto dedicated historical `disposed` `ObjectId`s (clearing
+    /// `quarantine_item_id = NULL` and logging `backup_ref_detached = true`),
+    /// and skips locked or locator-occupied siblings in the same batch without
+    /// aborting.
+    #[test]
+    fn l1b_false_close_reopen_restores_keep_detaches_backups_and_skips_locked_or_occupied() {
+        use crate::fakes::FakeLocks;
+        use crate::model::{BackupRefState, NewBackupRef};
+        use crate::ports::{LockMode, LockName, LockPort};
+
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let locks = FakeLocks::new();
+        let types = builtin_registry();
+        let now = "2026-12-20T00:00:00Z";
+        let clock = FixedClock::new(now.parse().unwrap());
+        let host = test_host();
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        let url_ok = "https://github.com/o/r/pull/501";
+        let url_locked = "https://github.com/o/r/pull/502";
+        let url_occupied = "https://github.com/o/r/pull/503";
+
+        let (ok_id, locked_id, occ_hist_id, occ_live_id, bref_id) = store::write(&store, |tx| {
+            let mk_disposed = |tx: &mut dyn crate::store::StoreTx,
+                               url: &str,
+                               prior: Status|
+             -> crate::store::StoreResult<ObjectId> {
+                let id = tx.insert_object(&NewObject {
+                    type_key: "pr".to_owned(),
+                    subtype: None,
+                    locator_key: format!("pr:{url}"),
+                    locator_json: format!(r#"{{"url":"{url}"}}"#),
+                    status: Status::Cleaned,
+                    status_reason: "auto-closed by hook (X201)".to_owned(),
+                    needs_validation: false,
+                    now: now.to_owned(),
+                    planes: ObjectPlanes {
+                        intent: Intent::Ephemeral,
+                        observed_state: ObservedState::Absent,
+                        observed_confidence: Some(ObservedConfidence::Unverified),
+                        observed_fingerprint: None,
+                        observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                        observed_at: Some(now.to_owned()),
+                        ledger_state: LedgerState::Disposed,
+                    },
+                })?;
+                tx.set_close_metadata(
+                    id,
+                    &CloseMetadata {
+                        verified: Some(CloseVerification::Unverified),
+                        rule: Some("X201".to_owned()),
+                        prior_status: Some(prior),
+                        bypass: prior == Status::Keep,
+                    },
+                )?;
+                Ok(id)
+            };
+            let ok_id = mk_disposed(tx, url_ok, Status::Keep)?;
+            let bref_id = tx.insert_backup_ref(&NewBackupRef {
+                object_id: ok_id,
+                quarantine_item_id: None,
+                repo_common_dir: "/r/.git".to_owned(),
+                ref_name: "refs/brot/backup/1/1".to_owned(),
+                sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                now: now.to_owned(),
+            })?;
+            let locked_id = mk_disposed(tx, url_locked, Status::Active)?;
+            let occ_hist_id = mk_disposed(tx, url_occupied, Status::Active)?;
+            let occ_live_id = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: format!("pr:{url_occupied}"),
+                locator_json: format!(r#"{{"url":"{url_occupied}"}}"#),
+                status: Status::Active,
+                status_reason: "registered".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
+            })?;
+            Ok((ok_id, locked_id, occ_hist_id, occ_live_id, bref_id))
+        })
+        .unwrap();
+
+        let _held_lock = locks
+            .try_lock(LockName::Object(locked_id), LockMode::Exclusive)
+            .unwrap()
+            .expect("acquire lock on locked_id");
+        let forge = FakeForge::new();
+        forge.pr(url_ok, PrState::Open);
+        forge.pr(url_locked, PrState::Open);
+        forge.pr(url_occupied, PrState::Open);
+        let cfg = ReconcileConfig {
+            network: true,
+            ..Default::default()
+        };
+        let rep = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(true),
+                    verify_only: true,
+                    open_only: false,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: Some(&locks),
+                },
+            )
+            .unwrap();
+
+        // Row 1 reopened with Keep pin restored and backup_ref detached onto historical disposed ObjectId!
+        assert_eq!(rep.reopened_closes.len(), 1);
+        assert_eq!(rep.reopened_closes[0].id, ok_id);
+        assert_eq!(rep.reopened_closes[0].restored_status, Status::Keep);
+        // Rows 2 & 3 skipped in reopen_skipped without aborting the batch!
+        assert_eq!(rep.reopen_skipped.len(), 2, "{:?}", rep.reopen_skipped);
+        assert!(rep.reopen_skipped.iter().any(|s| s.id == locked_id));
+        assert!(
+            rep.reopen_skipped
+                .iter()
+                .any(|s| s.id == occ_hist_id && s.reason.contains(&occ_live_id.to_string()))
+        );
+
+        store::read(&store, |r| {
+            let ok = r.object(ok_id)?.unwrap();
+            assert_eq!(ok.status, Status::Keep);
+            assert_eq!(ok.planes.intent, Intent::Pinned);
+            assert_eq!(ok.planes.observed_state, ObservedState::Exists);
+            assert_eq!(
+                ok.planes.observed_confidence,
+                Some(ObservedConfidence::Verified)
+            );
+            assert!(ok.close.is_empty());
+            assert!(
+                r.backup_refs_for_object(ok_id, &[BackupRefState::Held])?
+                    .is_empty(),
+                "reopened live object must not retain held backup_refs"
+            );
+            let moved_bref = r.backup_ref(bref_id)?.unwrap();
+            assert_ne!(moved_bref.object_id, ok_id);
+            assert_eq!(moved_bref.quarantine_item_id, None);
+            let hist = r.object(moved_bref.object_id)?.unwrap();
+            assert_eq!(hist.planes.ledger_state, LedgerState::Disposed);
+            assert_eq!(hist.status, Status::Cleaned);
+            let acts = r.actions(Some(ok_id))?;
+            assert!(acts.iter().any(|a| {
+                a.action == Action::DoctorFix
+                    && a.detail.contains("\"backup_ref_detached\":true")
+                    && a.detail.contains(&hist.id.to_string())
+            }));
+            // Locked & occupied rows stayed Cleaned untouched.
+            assert_eq!(r.object(locked_id)?.unwrap().status, Status::Cleaned);
+            assert_eq!(r.object(occ_hist_id)?.unwrap().status, Status::Cleaned);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// ADR-0001 §2.2 item 3: Pass 2 preserves `Status::Keep` on absent non-PR
+    /// pinned objects (recording `Absent(Verified)` and skipping re-probing on
+    /// subsequent passes), while still disposing absent pinned PRs to `Cleaned`.
+    #[test]
+    fn l1b_reconcile_pass2_non_pr_pinned_keeps_pin_and_skips_reprobe_while_pinned_pr_disposes() {
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        fs.dir("/w");
+        let git = FakeGit::new();
+        let types = builtin_registry();
+        let now = "2026-12-20T00:00:00Z";
+        let clock = FixedClock::new(now.parse().unwrap());
+        let host = test_host();
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        let pr_url = "https://github.com/o/r/pull/601";
+
+        let (file_id, pr_id) = store::write(&store, |tx| {
+            let fid = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/w/pinned-gone.txt".to_owned(),
+                locator_json: r#"{"path":"/w/pinned-gone.txt"}"#.to_owned(),
+                status: Status::Keep,
+                status_reason: "pinned".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Pinned,
+                    ..ObjectPlanes::ephemeral_unknown()
+                },
+            })?;
+            let pid = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: format!("pr:{pr_url}"),
+                locator_json: format!(r#"{{"url":"{pr_url}"}}"#),
+                status: Status::Keep,
+                status_reason: "pinned pr".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Pinned,
+                    ..ObjectPlanes::ephemeral_unknown()
+                },
+            })?;
+            Ok((fid, pid))
+        })
+        .unwrap();
+
+        let forge = FakeForge::new();
+        forge.pr(pr_url, PrState::Merged);
+        let cfg = ReconcileConfig {
+            network: true,
+            ..Default::default()
+        };
+        let rep1 = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(true),
+                    verify_only: false,
+                    open_only: false,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(rep1.open_checked, 2);
+        let f_after = store::read(&store, |r| r.object(file_id)).unwrap().unwrap();
+        assert_eq!(f_after.status, Status::Keep);
+        assert_eq!(f_after.planes.intent, Intent::Pinned);
+        assert_eq!(f_after.planes.observed_state, ObservedState::Absent);
+        assert_eq!(
+            f_after.planes.observed_confidence,
+            Some(ObservedConfidence::Verified)
+        );
+        assert_eq!(f_after.planes.ledger_state, LedgerState::None);
+
+        let p_after = store::read(&store, |r| r.object(pr_id)).unwrap().unwrap();
+        assert_eq!(p_after.status, Status::Cleaned);
+        assert_eq!(p_after.planes.ledger_state, LedgerState::Disposed);
+        assert!(p_after.close.bypass);
+        assert_eq!(p_after.close.prior_status, Some(Status::Keep));
+        assert_eq!(
+            store::read(&store, |r| {
+                crate::service::evaluate::object_cleaned(r, Some(&pr_id.to_string()))
+            })
+            .unwrap(),
+            crate::types::Tri::True
+        );
+
+        // Second Pass 2 run skips the non-PR pinned row already marked Absent(Verified)!
+        let rep2 = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(true),
+                    verify_only: false,
+                    open_only: false,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            rep2.open_checked, 0,
+            "non-PR pinned row already Absent(Verified) must not be re-probed"
+        );
     }
 }

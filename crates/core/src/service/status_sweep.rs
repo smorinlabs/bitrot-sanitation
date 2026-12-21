@@ -1403,8 +1403,12 @@ impl Services<'_> {
         let mut stop_on_error = false;
         let mut cleaned_worktree_ids: BTreeSet<ObjectId> = BTreeSet::new();
         let mut worktree_id_by_path: BTreeMap<PathBuf, ObjectId> = BTreeMap::new();
+        // ADR-0001 §2.2: index live-locator worktrees ONLY so a historical
+        // `quarantined` worktree at the same path never shadows a live worktree.
         for item in &items {
-            if let Some(p) = &item.worktree_path {
+            if item.status.is_live_locator()
+                && let Some(p) = &item.worktree_path
+            {
                 worktree_id_by_path.insert(normalize(p), item.id);
                 if let Ok(real) = self.ports.fs.realpath(p) {
                     worktree_id_by_path.insert(normalize(&real), item.id);
@@ -1759,11 +1763,14 @@ impl Services<'_> {
                 .filter(|o| o.status.is_outstanding())
                 .collect();
 
-            // Map every tracked worktree path (and its realpath for macOS `/var` -> `/private/var`)
-            // to its ObjectId so checked-out branches link cleanly.
+            // Map every live-locator tracked worktree path (and its realpath for
+            // macOS `/var` -> `/private/var`) to its ObjectId so checked-out
+            // branches link cleanly without historical quarantined rows shadowing
+            // live worktrees (ADR-0001 §2.2).
             let mut worktree_by_path = BTreeMap::new();
             for o in &all_outstanding {
                 if o.type_key == "worktree"
+                    && o.is_live_locator()
                     && let Ok(loc) = Locator::from_stored(
                         "worktree",
                         o.subtype.clone(),
@@ -4155,7 +4162,7 @@ impl Services<'_> {
                 ));
             }
             let actor = self.actor(tx, &req.status.context.caller, &now)?;
-            let confirmed_pending_close = cur.is_pending_unverified_close();
+            let confirmed_pending_close = cur.needs_close_verification();
             if confirmed_pending_close {
                 Self::confirm_pending_close_tx(tx, &cur, "confirmed absent by sweep", &now)?;
             } else {
@@ -4324,7 +4331,7 @@ impl Services<'_> {
                 ));
             }
             let actor = self.actor(tx, &req.status.context.caller, &now)?;
-            let confirmed_pending_close = cur.is_pending_unverified_close();
+            let confirmed_pending_close = cur.needs_close_verification();
             if confirmed_pending_close {
                 Self::confirm_pending_close_tx(
                     tx,

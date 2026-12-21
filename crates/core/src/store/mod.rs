@@ -20,8 +20,9 @@ use crate::model::{
     BlockerState, ClaimRow, CloseMetadata, HarnessSlug, HookEventRow, Liveness, NewBackupRef,
     NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow,
     ObjectProvenance, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow,
-    QuarantineState, QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd, SessionId,
-    SessionLinkRow, SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
+    QuarantineState, QuarantineSummary, RegistrationId, RegistrationRow, ScopeProvenance,
+    SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource,
+    StatusUpdate,
 };
 
 /// Action kinds that do not relate a session to an object by intent, so
@@ -214,6 +215,18 @@ pub trait StoreRead {
     /// # Errors
     /// Storage failure.
     fn related_sessions(&self, session: SessionId) -> StoreResult<Vec<SessionId>>;
+
+    /// Sessions in `session`'s D-21 scope paired with whether each session is
+    /// authoritatively reachable (`hook`/`human` path exists) or reachable
+    /// only via at least one `inferred` link (`SCOPE_CTE` provenance), ordered
+    /// by session ID.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn related_session_provenance(
+        &self,
+        session: SessionId,
+    ) -> StoreResult<Vec<(SessionId, ScopeProvenance)>>;
 
     /// Objects with an action-log entry from any of
     /// [`related_sessions`](Self::related_sessions)`(session)`, ordered by ID.
@@ -686,6 +699,53 @@ pub trait StoreTx: StoreRead {
         id: BackupRefId,
         at: Option<&str>,
     ) -> StoreResult<()>;
+
+    /// Increment `objects.lifetime` by 1 and bump `objects.revision` without
+    /// changing status (ADR-0001 §2.3.2 Case A: pending unverified close revival
+    /// increments lifetime before inserting the new registration).
+    ///
+    /// # Errors
+    /// Storage failure, or the object does not exist.
+    fn increment_lifetime(&mut self, id: ObjectId) -> StoreResult<()>;
+
+    /// Detach a `backup_refs` row onto a dedicated historical `disposed`
+    /// `ObjectId`, clearing `quarantine_item_id` and `restore_started_at`
+    /// atomically (ADR-0001 §2.4 Step 3b runtime detachment).
+    ///
+    /// # Errors
+    /// Foreign-key violation or storage failure.
+    fn detach_backup_ref(&mut self, id: BackupRefId, new_object: ObjectId) -> StoreResult<()>;
+
+    /// Reassign post-hold registrations, notes, blockers, and inbound
+    /// dependencies from a rolled-back legacy quarantined object onto a fresh
+    /// live `ObjectId` (ADR-0001 §2.3.3 / §2.4 Step 3a).
+    ///
+    /// # Errors
+    /// Foreign-key violation or storage failure.
+    fn reassign_post_hold_rows(&mut self, spec: &PostHoldSplit) -> StoreResult<()>;
+}
+
+/// Reassignment specification for splitting un-migrated post-hold rows off a
+/// legacy quarantined object onto a fresh live [`ObjectId`] during restore
+/// rollback (ADR-0001 §2.3.3 / §2.4 Step 3a).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostHoldSplit {
+    /// Legacy quarantined source object.
+    pub old_object: ObjectId,
+    /// Newly allocated live destination object.
+    pub new_object: ObjectId,
+    /// Post-hold registration IDs to move onto `new_object`.
+    pub registrations: Vec<RegistrationId>,
+    /// Lifetime generation stamped onto all moved registrations.
+    pub new_lifetime: i64,
+    /// 0-based indices into `old_object`'s notes (ordered by ID) to move onto `new_object`.
+    pub note_indices: Vec<usize>,
+    /// Post-hold blocker IDs on `old_object` to move onto `new_object`.
+    pub blockers: Vec<BlockerId>,
+    /// Post-hold inbound `object-cleaned` blocker IDs whose `reference` moves to `new_object`.
+    pub inbound_blockers: Vec<BlockerId>,
+    /// Source object IDs of post-hold inbound `depends_on` links whose `dst` moves to `new_object`.
+    pub inbound_link_srcs: Vec<ObjectId>,
 }
 
 /// The persistence port: short read and write transactions.

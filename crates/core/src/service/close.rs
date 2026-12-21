@@ -34,6 +34,7 @@ use crate::model::{
 use crate::ports::Ports;
 use crate::recognize::{DeleteRule, DeleteTarget};
 use crate::rules::CloseRuleAction;
+use crate::status::{StatusFacts, derive_status};
 use crate::store::{Store, StoreResult, StoreTx};
 use crate::types::{
     RawLocator, TypeRegistry, canonical_pr_url, local_branch_locator_key, pr_locator_key,
@@ -1020,25 +1021,55 @@ pub(super) fn apply_closes(
         let import = tx.newest_action(Action::Import)?;
         let prior_validation_reason =
             super::scope::effective_validation_reason(tx, &m.obj, import.as_ref())?;
-        let confidence = match m.verified {
-            CloseVerification::Verified => ObservedConfidence::Verified,
-            CloseVerification::Unverified => ObservedConfidence::Unverified,
-        };
-        let planes = ObjectPlanes {
-            intent: Intent::Ephemeral,
-            observed_state: ObservedState::Absent,
-            observed_confidence: Some(confidence),
-            observed_fingerprint: m.obj.planes.observed_fingerprint.clone(),
-            observed_reason: Some(reason.clone()),
-            observed_at: Some(now.to_owned()),
-            ledger_state: LedgerState::Disposed,
+        // ADR-0001 §2.2 item 2 (CF-2): verified hook closes dispose the object
+        // (`Cleaned`); unverified hook closes record `absent(unverified)` with
+        // `ledger_state = 'none'`, preserving `intent`, `needs_validation`, and
+        // `validation_reason` so derived status stays `active`/`blocked`/`keep`
+        // until verified.
+        let (planes, next_status, next_reason, next_needs_validation) = match m.verified {
+            CloseVerification::Verified => {
+                let planes = ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Absent,
+                    observed_confidence: Some(ObservedConfidence::Verified),
+                    observed_fingerprint: m.obj.planes.observed_fingerprint.clone(),
+                    observed_reason: Some(reason.clone()),
+                    observed_at: Some(now.to_owned()),
+                    ledger_state: LedgerState::Disposed,
+                };
+                (planes, Status::Cleaned, reason, false)
+            }
+            CloseVerification::Unverified => {
+                let planes = ObjectPlanes {
+                    intent: m.obj.planes.intent,
+                    observed_state: ObservedState::Absent,
+                    observed_confidence: Some(ObservedConfidence::Unverified),
+                    observed_fingerprint: m.obj.planes.observed_fingerprint.clone(),
+                    observed_reason: Some(reason.clone()),
+                    observed_at: Some(now.to_owned()),
+                    ledger_state: LedgerState::None,
+                };
+                let (derived_status, derived_reason) = derive_status(&StatusFacts {
+                    planes: &planes,
+                    current: m.obj.status,
+                    current_reason: &m.obj.status_reason,
+                    requested_reason: Some(&reason),
+                    open_blockers,
+                });
+                (
+                    planes,
+                    derived_status,
+                    derived_reason,
+                    m.obj.needs_validation,
+                )
+            }
         };
         tx.set_status(
             m.obj.id,
             &StatusUpdate {
-                status: Status::Cleaned,
-                reason,
-                needs_validation: false,
+                status: next_status,
+                reason: next_reason,
+                needs_validation: next_needs_validation,
                 checked_at: now.to_owned(),
                 now: now.to_owned(),
                 planes,
@@ -2376,5 +2407,333 @@ mod tests {
             .unwrap();
             assert_eq!(tri, crate::types::Tri::True, "{id}");
         }
+    }
+
+    /// ADR-0001 §2.2 items 2 & 4 (CF-2): unverified hook closes write
+    /// `Absent/Unverified/None`, preserve `intent`, `needs_validation`, and
+    /// `validation_reason`, reopen previously `Satisfied` `object-cleaned`
+    /// blockers via `Tri::FalseBecause`, prevent `scope::cleanup_state` from
+    /// reporting `Clean`, skip objects with active claims or `Restoring`
+    /// while closing unclaimed orphaned `Claiming` rows, and keep
+    /// `close_verified = unverified` when `mark-cleaned` disposes an
+    /// unverifiable `cloud`/`custom` pending close.
+    #[test]
+    fn l1b_unverified_hook_close_planes_blockers_exclusions_and_unverifiable_mark_cleaned() {
+        use crate::fakes::{FakeFs, FakeGit, FixedClock};
+        use crate::model::{
+            BlockerKind, BlockerState, ConditionKind, Harness, NewBlocker, NewObject,
+            ObjectProvenance, Source, StartSource, ValidationReason,
+        };
+        use crate::service::clean_tx::ClaimSpec;
+        use crate::service::{Caller, HostFacts};
+        use crate::store::{self, InMemoryStore};
+        use crate::types::builtin_registry;
+
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let now = "2026-12-20T00:00:00Z";
+        let clock = FixedClock::new(now.parse().unwrap());
+        let host = HostFacts {
+            hostname: "host-a".to_owned(),
+            os_user: "dev".to_owned(),
+            brot_version: "0.12.0".to_owned(),
+        };
+        let types = builtin_registry();
+        let ports = Ports { fs: &fs, git: &git };
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports,
+            clock: &clock,
+            host: &host,
+        };
+        let cfg = Config::default();
+
+        let (sid, pr_pinned, dep_obj, claimed_pr, restoring_pr, orphan_pr, cloud_obj) =
+            store::write(&store, |tx| {
+                let sid = tx.insert_session(
+                    &Harness::ClaudeCode.slug(),
+                    "s-l1b-close",
+                    StartSource::Startup,
+                    now,
+                )?;
+                let actor = Actor {
+                    session: Some((sid, Harness::ClaudeCode.slug())),
+                    source: Source::Hook,
+                };
+                // 1. Pinned PR with needs_validation=true + HookCapture validation_reason.
+                let pr_pinned = tx.insert_object(&NewObject {
+                    type_key: "pr".to_owned(),
+                    subtype: None,
+                    locator_key: "pr:https://github.com/acme/app/pull/101".to_owned(),
+                    locator_json: json!({"url": "https://github.com/acme/app/pull/101"})
+                        .to_string(),
+                    status: Status::Keep,
+                    needs_validation: true,
+                    status_reason: "pinned by user".to_owned(),
+                    now: now.to_owned(),
+                    planes: ObjectPlanes {
+                        intent: Intent::Pinned,
+                        ..ObjectPlanes::ephemeral_unknown()
+                    },
+                })?;
+                tx.set_provenance(
+                    pr_pinned,
+                    &ObjectProvenance {
+                        validation_reason: Some(ValidationReason::HookCapture),
+                        ..ObjectProvenance::NONE
+                    },
+                )?;
+                tx.insert_registration(pr_pinned, Some(sid), Source::Hook, "hook", now)?;
+                svc.log(
+                    tx,
+                    &actor,
+                    Action::Register,
+                    Some(pr_pinned),
+                    &json!({}),
+                    now,
+                )?;
+
+                // Dependent object whose `object-cleaned` blocker starts `Satisfied`.
+                let dep_obj = tx.insert_object(&NewObject {
+                    type_key: "file".to_owned(),
+                    subtype: None,
+                    locator_key: "file:/w/dep.txt".to_owned(),
+                    locator_json: json!({"path": "/w/dep.txt"}).to_string(),
+                    status: Status::Active,
+                    needs_validation: false,
+                    status_reason: "registered".to_owned(),
+                    now: now.to_owned(),
+                    planes: ObjectPlanes::ephemeral_unknown(),
+                })?;
+                let bid = tx.insert_blocker(
+                    dep_obj,
+                    &NewBlocker {
+                        kind: BlockerKind::Checked,
+                        condition: Some(ConditionKind::ObjectCleaned),
+                        reference: Some(pr_pinned.to_string()),
+                        text: None,
+                    },
+                    None,
+                    now,
+                )?;
+                tx.record_evaluation(bid, "true", BlockerState::Satisfied, now)?;
+
+                // 2. PR with an active claim row -> hook close MUST skip.
+                let claimed_pr = tx.insert_object(&NewObject {
+                    type_key: "pr".to_owned(),
+                    subtype: None,
+                    locator_key: "pr:https://github.com/acme/app/pull/102".to_owned(),
+                    locator_json: json!({"url": "https://github.com/acme/app/pull/102"})
+                        .to_string(),
+                    status: Status::Active,
+                    needs_validation: false,
+                    status_reason: "registered".to_owned(),
+                    now: now.to_owned(),
+                    planes: ObjectPlanes::ephemeral_unknown(),
+                })?;
+                svc.claim_tx(
+                    tx,
+                    &actor,
+                    &ClaimSpec {
+                        leader: claimed_pr,
+                        members: &[],
+                        mode: None,
+                        backup_ref: None,
+                        quarantine: None,
+                        override_detail: None,
+                    },
+                    now,
+                )?;
+
+                // 3. PR in `LedgerState::Restoring` (no claim row) -> hook close MUST skip.
+                let restoring_pr = tx.insert_object(&NewObject {
+                    type_key: "pr".to_owned(),
+                    subtype: None,
+                    locator_key: "pr:https://github.com/acme/app/pull/103".to_owned(),
+                    locator_json: json!({"url": "https://github.com/acme/app/pull/103"})
+                        .to_string(),
+                    status: Status::Cleaning,
+                    needs_validation: false,
+                    status_reason: "restoring".to_owned(),
+                    now: now.to_owned(),
+                    planes: ObjectPlanes {
+                        ledger_state: LedgerState::Restoring,
+                        ..ObjectPlanes::ephemeral_unknown()
+                    },
+                })?;
+
+                // 4. Unclaimed orphaned `Claiming` PR (no claim row) -> hook close clears
+                //    `ledger_state` to `None` so `is_pending_unverified_close()` holds.
+                let orphan_pr = tx.insert_object(&NewObject {
+                    type_key: "pr".to_owned(),
+                    subtype: None,
+                    locator_key: "pr:https://github.com/acme/app/pull/104".to_owned(),
+                    locator_json: json!({"url": "https://github.com/acme/app/pull/104"})
+                        .to_string(),
+                    status: Status::Cleaning,
+                    needs_validation: false,
+                    status_reason: "orphan cleaning".to_owned(),
+                    now: now.to_owned(),
+                    planes: ObjectPlanes {
+                        ledger_state: LedgerState::Claiming,
+                        ..ObjectPlanes::ephemeral_unknown()
+                    },
+                })?;
+
+                // 5. Unverifiable cloud object with pending unverified close.
+                let cloud_obj = tx.insert_object(&NewObject {
+                    type_key: "cloud".to_owned(),
+                    subtype: None,
+                    locator_key: "cloud:gcp/proj/us/bucket/tmp".to_owned(),
+                    locator_json: json!({"resource": "gcp/proj/us/bucket/tmp"}).to_string(),
+                    status: Status::Active,
+                    needs_validation: false,
+                    status_reason: "registered".to_owned(),
+                    now: now.to_owned(),
+                    planes: ObjectPlanes {
+                        intent: Intent::Ephemeral,
+                        observed_state: ObservedState::Absent,
+                        observed_confidence: Some(ObservedConfidence::Unverified),
+                        observed_fingerprint: None,
+                        observed_reason: Some("custom hook close".to_owned()),
+                        observed_at: Some(now.to_owned()),
+                        ledger_state: LedgerState::None,
+                    },
+                })?;
+                tx.set_close_metadata(
+                    cloud_obj,
+                    &CloseMetadata {
+                        verified: Some(CloseVerification::Unverified),
+                        rule: Some("UX101".to_owned()),
+                        prior_status: Some(Status::Active),
+                        bypass: false,
+                    },
+                )?;
+
+                Ok((
+                    sid,
+                    pr_pinned,
+                    dep_obj,
+                    claimed_pr,
+                    restoring_pr,
+                    orphan_pr,
+                    cloud_obj,
+                ))
+            })
+            .unwrap();
+
+        let targets = [101u64, 102, 103, 104]
+            .into_iter()
+            .map(|n| DeleteTarget::Pr {
+                url: Some(format!("https://github.com/acme/app/pull/{n}")),
+                number: Some(n),
+                repo: None,
+                cwd: None,
+                rule: DeleteRule::GhPrClose,
+            })
+            .collect::<Vec<_>>();
+        let prep = prepare(&targets, &cfg, true, false, None, &types, &ports);
+        let closed = store::write(&store, |tx| {
+            let actor = Actor {
+                session: Some((sid, Harness::ClaudeCode.slug())),
+                source: Source::Hook,
+            };
+            apply_closes(&svc, tx, &actor, &prep, "post-tool-use", now)
+        })
+        .unwrap();
+        assert_eq!(closed.len(), 2, "only pr_pinned and orphan_pr should close");
+
+        // 1. Pinned PR stays Keep (intent=Pinned), preserves needs_validation +
+        //    validation_reason, sets Absent/Unverified/None, prevents Clean session,
+        //    and reopens Satisfied `object-cleaned` blocker via Tri::FalseBecause!
+        store::read(&store, |r| {
+            let p = r.object(pr_pinned)?.unwrap();
+            assert_eq!(p.status, Status::Keep);
+            assert_eq!(p.planes.intent, Intent::Pinned);
+            assert_eq!(p.planes.observed_state, ObservedState::Absent);
+            assert_eq!(
+                p.planes.observed_confidence,
+                Some(ObservedConfidence::Unverified)
+            );
+            assert_eq!(p.planes.ledger_state, LedgerState::None);
+            assert!(p.is_pending_unverified_close());
+            assert!(p.needs_validation);
+            assert_eq!(
+                p.provenance.validation_reason,
+                Some(ValidationReason::HookCapture)
+            );
+            assert_eq!(p.close.verified, Some(CloseVerification::Unverified));
+            assert!(p.close.bypass);
+
+            // Session cleanup_state MUST NOT report Clean.
+            let cs = super::super::scope::cleanup_state(r, sid)?;
+            assert_ne!(cs, crate::service::CleanupState::Clean);
+
+            // `evaluate::object_cleaned` returns Tri::FalseBecause and reopens Satisfied!
+            let tri = super::super::evaluate::object_cleaned(r, Some(&pr_pinned.to_string()))?;
+            assert!(
+                matches!(tri, crate::types::Tri::FalseBecause(_)),
+                "expected FalseBecause, got {tri:?}"
+            );
+            assert_eq!(
+                super::super::evaluate::next_state(&tri, BlockerState::Satisfied),
+                BlockerState::Open,
+                "previously Satisfied object-cleaned blocker MUST reopen to Open"
+            );
+
+            // Claimed & Restoring PRs were skipped untouched.
+            let c = r.object(claimed_pr)?.unwrap();
+            assert_eq!(c.status, Status::Cleaning);
+            assert_eq!(c.planes.ledger_state, LedgerState::Claiming);
+            assert!(c.close.is_empty());
+
+            let rs = r.object(restoring_pr)?.unwrap();
+            assert_eq!(rs.status, Status::Cleaning);
+            assert_eq!(rs.planes.ledger_state, LedgerState::Restoring);
+            assert!(rs.close.is_empty());
+
+            // Unclaimed orphaned Claiming PR cleared ledger_state to None -> pending close!
+            let orph = r.object(orphan_pr)?.unwrap();
+            assert_eq!(orph.status, Status::Active);
+            assert_eq!(orph.planes.ledger_state, LedgerState::None);
+            assert!(orph.is_pending_unverified_close());
+            assert!(orph.close.bypass);
+            let _ = dep_obj;
+            Ok(())
+        })
+        .unwrap();
+
+        // 5. Unverifiable cloud pending close -> explicit mark-cleaned disposes
+        //    while strictly preserving close_verified = Unverified and Unknown.
+        let mc = svc
+            .object_mark_cleaned(
+                &Caller {
+                    session: None,
+                    source: Source::Human,
+                },
+                cloud_obj,
+                None,
+                crate::service::NO_CHECKS,
+            )
+            .unwrap();
+        assert_eq!(mc.object.status, Status::Cleaned);
+        let cloud_after = store::read(&store, |r| r.object(cloud_obj))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cloud_after.planes.ledger_state, LedgerState::Disposed);
+        assert_eq!(cloud_after.planes.observed_state, ObservedState::Unknown);
+        assert_eq!(cloud_after.planes.observed_confidence, None);
+        assert_eq!(
+            cloud_after.close.verified,
+            Some(CloseVerification::Unverified)
+        );
+        assert!(cloud_after.needs_close_verification());
+        let cloud_tri = store::read(&store, |r| {
+            super::super::evaluate::object_cleaned(r, Some(&cloud_obj.to_string()))
+        })
+        .unwrap();
+        assert!(matches!(cloud_tri, crate::types::Tri::FalseBecause(_)));
     }
 }

@@ -440,7 +440,7 @@ fn compute_status(
     existence: &Existence,
 ) -> (Status, String, Option<String>) {
     let stored = o.status;
-    let confirming_pending_close = o.is_pending_unverified_close()
+    let confirming_pending_close = o.needs_close_verification()
         && matches!(existence, Existence::Gone)
         && stored != Status::Keep;
     let requested = if confirming_pending_close {
@@ -869,7 +869,13 @@ impl Services<'_> {
         // they are written in the run's transaction, as before (P03).
         let deferred: Vec<bool> = gathered
             .iter()
-            .map(|g| req.clean.is_some() && gone_request(g.row.status, &g.existence).is_some())
+            .map(|g| {
+                req.clean.is_some()
+                    && (gone_request(g.row.status, &g.existence).is_some()
+                        || (g.row.needs_close_verification()
+                            && matches!(g.existence, Existence::Gone)
+                            && g.row.status != Status::Keep))
+            })
             .collect();
         let (flagged, written) = store::write(self.store, |tx| {
             // The objects this run flags `orphaned` (review R4-N2: only a
@@ -1261,19 +1267,20 @@ impl Services<'_> {
             .filter(|b| b.state == BlockerState::Open)
             .count();
         let (status, _, _) = compute_status(&row, open, &g.existence);
-        if status != row.status {
-            if status == Status::Cleaned
-                && row.is_pending_unverified_close()
-                && matches!(g.existence, Existence::Gone)
-            {
-                Self::confirm_pending_close_tx(tx, &row, GONE_REASON, now)?;
-            } else {
-                let requested = (status == Status::Gone).then_some((Status::Gone, GONE_REASON));
-                Self::refresh(tx, row.id, requested, None, true, now)?;
-            }
+        let confirming_close = row.needs_close_verification()
+            && matches!(g.existence, Existence::Gone)
+            && row.status != Status::Keep;
+        if confirming_close {
+            Self::confirm_pending_close_tx(tx, &row, GONE_REASON, now)?;
+        } else if status != row.status {
+            let requested = (status == Status::Gone).then_some((Status::Gone, GONE_REASON));
+            Self::refresh(tx, row.id, requested, None, true, now)?;
         }
         let after = require_object(tx, row.id)?;
-        let changed = after.status != row.status || after.orphaned != row.orphaned || fixes.flagged;
+        let changed = confirming_close
+            || after.status != row.status
+            || after.orphaned != row.orphaned
+            || fixes.flagged;
         if !(changed || fixes.blockers) {
             return Ok(false);
         }
@@ -1358,6 +1365,11 @@ fn object_check(
             "status {} → {computed} ({computed_reason})",
             o.status
         ));
+    } else if o.needs_close_verification()
+        && matches!(g.existence, Existence::Gone)
+        && o.status != Status::Keep
+    {
+        changes.push("unverified close confirmed absent".to_owned());
     }
     if computed_orphaned != o.orphaned {
         changes.push("orphaned: no active session has it in scope".to_owned());

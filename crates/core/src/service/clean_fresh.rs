@@ -225,7 +225,7 @@ impl Services<'_> {
         })?;
 
         // 2b, 2d and 2e.
-        let confirming_pending_close = row.is_pending_unverified_close()
+        let confirming_pending_close = row.needs_close_verification()
             && matches!(existence, Existence::Gone)
             && row.status != Status::Keep;
         let mut needs_validation = if confirming_pending_close {
@@ -546,24 +546,32 @@ impl Services<'_> {
                 )?;
             }
             if matches!(status, Status::Cleaned | Status::Gone)
-                && current.is_pending_unverified_close()
+                && current.needs_close_verification()
             {
                 Self::confirm_pending_close_tx(tx, &current, reason, &now)?;
+            } else if revived {
+                let mut p = current.planes.clone();
+                p.intent = Intent::Ephemeral;
+                p.ledger_state = LedgerState::None;
+                p.observed_state = ObservedState::Exists;
+                p.observed_confidence = Some(ObservedConfidence::Verified);
+                p.observed_reason = Some(reason.to_owned());
+                p.observed_at = Some(now.clone());
+                Self::transition_to_live_checked(
+                    tx,
+                    row.id,
+                    p,
+                    (status != row.status).then_some(reason),
+                    Some(needs_validation),
+                    true,
+                    &now,
+                )?;
             } else {
                 let next_planes = if status == Status::Gone {
                     let mut p = current.planes.clone();
                     p.intent = Intent::Ephemeral;
                     p.ledger_state = LedgerState::None;
                     p.observed_state = ObservedState::Absent;
-                    p.observed_confidence = Some(ObservedConfidence::Verified);
-                    p.observed_reason = Some(reason.to_owned());
-                    p.observed_at = Some(now.clone());
-                    p
-                } else if revived {
-                    let mut p = current.planes.clone();
-                    p.intent = Intent::Ephemeral;
-                    p.ledger_state = LedgerState::None;
-                    p.observed_state = ObservedState::Exists;
                     p.observed_confidence = Some(ObservedConfidence::Verified);
                     p.observed_reason = Some(reason.to_owned());
                     p.observed_at = Some(now.clone());

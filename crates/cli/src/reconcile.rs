@@ -63,6 +63,7 @@ pub(crate) fn run(
                     verify_checked: 0,
                     verified_closes: Vec::new(),
                     reopened_closes: Vec::new(),
+                    reopen_skipped: Vec::new(),
                     verify_skipped: 0,
                     open_checked: 0,
                     reconciled_open: Vec::new(),
@@ -199,6 +200,16 @@ pub(crate) fn table(r: &ReconcileReport, out: &mut dyn Write) -> io::Result<()> 
                 o.locator,
                 o.restored_status,
                 o.reason
+            )?;
+        }
+        for s in &r.reopen_skipped {
+            row!(
+                out,
+                "    {}  {}  {}  reopen skipped ({})",
+                s.id,
+                s.type_key,
+                s.locator,
+                s.reason
             )?;
         }
     }
