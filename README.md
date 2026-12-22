@@ -514,9 +514,11 @@ brot config validate
 
 ```sh
 make check       # verify Rust >= 1.96, just, git, cargo-nextest, cargo-deny
-just all         # fmt-check, clippy -D warnings, check, nextest + doctests, cargo-deny, no-tokio
+just all         # fmt-check, tool versions (Python 3.11+), clippy -D warnings, check, nextest + doctests, cargo-deny, no-tokio
 just test-slow   # slow integration, PTY, mount, and hook latency benchmark tests
 just release     # build optimized binary at target/release/brot
 ```
+
+If you use [mise](https://mise.jdx.dev) or [Flox](https://flox.dev), `mise install` or `flox activate` gives you `just`, `cargo-nextest`, and `cargo-deny` at pinned versions. Both are optional, and Rust still comes from `rustup`. The Flox environment does not support Intel Macs. If mise already manages your shell, it reads `mise.toml` as soon as you enter the folder, and it can download a listed tool the first time you run it. To change a version, edit `mise.toml` and `.flox/env/manifest.toml`, plus the workflow files if CI pins that tool, and run `flox activate` once to update the lock file. `just check-tool-drift` names any file that still differs.
 
 Everyday builds carry no debug info, to keep `target/` small. For a debugger or complete backtraces, run `cargo build --profile debugging` (binary at `target/debugging/brot`), or `cargo nextest run --cargo-profile debugging` for tests.

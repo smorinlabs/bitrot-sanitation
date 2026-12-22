@@ -1,0 +1,7 @@
+# Optional: `mise install` installs this repository's development tools at these versions.
+# .flox/env/manifest.toml lists the same tools for Flox. `just check-tool-drift` compares the two.
+# Rust isn't listed, because rustup manages it.
+[tools]
+cargo-deny = "0.20.2"
+cargo-nextest = "0.9.146"
+just = "1.59.0"

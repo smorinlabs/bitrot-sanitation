@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Check that every file listing a development tool gives the same version.
+
+Compares mise.toml, the Flox environment in .flox/env/, and any versions pinned in the justfile,
+GitHub workflows, install scripts, and nix/ recipes. It only reads files, so it needs neither
+mise nor Flox. Run it from the repository's root folder. Needs Python 3.11 or newer.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    sys.exit("check_tool_drift.py needs Python 3.11 or newer")
+
+MISE = "mise.toml"
+FLOX = ".flox/env/manifest.toml"
+LOCK = ".flox/env/manifest.lock"
+PIN_FILES = (
+    "[Jj]ustfile",
+    ".github/**/*.yml",
+    ".github/**/*.yaml",
+    "scripts/install-*.sh",
+)
+VERSION = r"v?(\d+\.\d+\.\d+)"
+# An entry in the justfile's tool table, such as `lychee:ubi:lycheeverse/lychee@lychee-v0.24.2`.
+TABLE_ENTRY = re.compile(rf"(?<![\w:/.-])(?!ubi:)([a-z][\w-]*):[\w:/.-]+@(?:[a-z]+-)?{VERSION}")
+
+
+def pin_pattern(tool: str) -> re.Pattern[str]:
+    """Match `tool@1.2.3`, `tool_1.2.3`, `tool 1.2.3`, `tool_version := "1.2.3"`, and `tool@<commit> # v1.2.3`."""
+    name = re.escape(tool)
+    underscored = re.escape(tool.replace("-", "_"))
+    return re.compile(
+        rf"(?<![\w.-])(?:{name}(?:-cli)?(?:@[0-9a-f]{{40}} # |[@_ ](?:{name}-)?)"
+        rf"|{underscored}_version\W+){VERSION}",
+        re.IGNORECASE,
+    )
+
+
+def find_problems(root: Path) -> list[str]:
+    problems: list[str] = []
+
+    mise: dict[str, str] = {}
+    for key, value in tomllib.loads((root / MISE).read_text(encoding="utf-8"))["tools"].items():
+        # `github:owenlamont/ryl` installs `ryl`.
+        mise[re.split("[:/]", key)[-1]] = value["version"] if isinstance(value, dict) else value
+
+    install = tomllib.loads((root / FLOX).read_text(encoding="utf-8"))["install"]
+    lock = json.loads((root / LOCK).read_text(encoding="utf-8"))
+    if lock["manifest"]["install"] != install:
+        problems.append(f"{LOCK} is older than {FLOX}: run `flox activate` once, then commit both")
+        return problems
+    locked = {package["install_id"]: package["version"] for package in lock["packages"]}
+    # A flake names a recipe instead of a version, so its version is only in the lock file.
+    flox = {
+        name: locked.get(name, "") if "flake" in entry else entry.get("version", "")
+        for name, entry in install.items()
+    }
+
+    for tool in sorted(mise.keys() | flox.keys()):
+        if tool not in mise or tool not in flox:
+            present, absent = (MISE, FLOX) if tool in mise else (FLOX, MISE)
+            problems.append(f"{tool} is in {present} but not in {absent}")
+            continue
+        inexact = [
+            f"{file} has {version or 'none'!r}"
+            for file, version in ((MISE, mise[tool]), (FLOX, flox[tool]))
+            if not re.fullmatch(VERSION, version)
+        ]
+        if inexact:
+            problems.append(f"{tool} needs an exact version: {', '.join(inexact)}")
+        elif mise[tool] != flox[tool]:
+            problems.append(f"{tool} is {mise[tool]} in {MISE} but {flox[tool]} in {FLOX}")
+
+    known = {tool: version for tool, version in mise.items() if flox.get(tool) == version}
+    patterns = {tool: pin_pattern(tool) for tool in known}
+    pins: set[tuple[str, str, str]] = set()
+    for path in sorted({path for glob in PIN_FILES for path in root.glob(glob)}):
+        file, text = path.relative_to(root).as_posix(), path.read_text(encoding="utf-8")
+        for tool, pattern in patterns.items():
+            pins |= {(tool, file, version) for version in pattern.findall(text)}
+        if path.name.lower() == "justfile":
+            table = {tool for tool, _ in TABLE_ENTRY.findall(text)}
+            for tool in sorted(table - mise.keys() - flox.keys()):
+                problems.append(f"{tool} is in {file} but not in {MISE} or {FLOX}")
+    for path in root.glob("nix/*/flake.nix"):
+        for version in re.findall(rf'\bversion = "{VERSION}"', path.read_text(encoding="utf-8")):
+            pins.add((path.parent.name, path.relative_to(root).as_posix(), version))
+    for tool, file, version in sorted(pins):
+        if tool in known and version != known[tool]:
+            problems.append(f"{tool} is {version} in {file} but {known[tool]} in {MISE} and {FLOX}")
+    return problems
+
+
+def main() -> int:
+    problems = find_problems(Path.cwd())
+    for problem in problems:
+        print(f"DRIFT {problem}", file=sys.stderr)
+    if problems:
+        return 1
+    print("Tool versions match in mise.toml, the Flox environment, and the other pins.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -191,7 +191,7 @@ jobs:
           tool: ${{ matrix.os == 'ubuntu-latest' && 'just,cargo-deny@0.20.2' || 'just' }}
       - name: lints (Linux)
         if: steps.changes.outputs.code == 'true' && runner.os == 'Linux'
-        run: just fmt-check lint deny no-tokio
+        run: just fmt-check check-tool-drift lint deny no-tokio
       - name: lints (macOS)
         if: steps.changes.outputs.code == 'true' && runner.os == 'macOS'
         run: just lint no-tokio
