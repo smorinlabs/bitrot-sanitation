@@ -518,3 +518,5 @@ just all         # fmt-check, clippy -D warnings, check, nextest + doctests, car
 just test-slow   # slow integration, PTY, mount, and hook latency benchmark tests
 just release     # build optimized binary at target/release/brot
 ```
+
+Everyday builds carry no debug info, to keep `target/` small. For a debugger or complete backtraces, run `cargo build --profile debugging` (binary at `target/debugging/brot`), or `cargo nextest run --cargo-profile debugging` for tests.
