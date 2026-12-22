@@ -2069,3 +2069,31 @@ cargo build --profile debugging   # target/debugging/brot and brot.dSYM
 
 ### Manual Verification
 - `lldb target/debugging/brot` resolves functions in this workspace to source files and lines
+
+## [x] Project P44: Optional mise and Flox setups (version not assigned)
+**Goal/Requirement**: Let people who use mise or Flox install the development tools at pinned versions, and fail the checks when the version lists differ.
+- **`mise.toml` and `.flox/`:** both list `just`, `cargo-nextest`, and `cargo-deny`. Both are optional, and every existing command works without them.
+- **`just check-tool-drift`:** compares both lists, the Flox lock file, and the versions CI pins. It only reads files. It runs in `just all` and in CI's Linux `lints` job, and needs Python 3.11 or newer.
+
+**Out of Scope**
+- Installing Rust through mise or Flox, and running recipes or CI through either one.
+
+### Tests & Tasks
+- [x] [P44-TS01] `scripts/test_tool_drift.py` covers different, missing, inexact, and out-of-date versions
+- [x] [P44-T01] Add `mise.toml` and the Flox environment
+- [x] [P44-T02] Add `just check-tool-drift`, and run it in `just all` and CI
+- [x] [P44-T03] Document both setups in the README's Development section
+- [x] Regression Test Status
+      2026-12-22, macOS arm64, Rust 1.100.1, tools from Flox: `make check` and `just all` (1627 tests) pass.
+
+### Deliverable
+```sh
+flox activate            # or: mise install
+just check-tool-drift
+```
+
+### Automated Verification
+- `make check` and `just all` pass
+
+### Manual Verification
+- `flox activate` in a new clone finds all three tools

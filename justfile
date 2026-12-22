@@ -2,7 +2,7 @@
 
 default: all
 
-all: fmt-check lint typecheck test deny no-tokio
+all: fmt-check check-tool-drift lint typecheck test deny no-tokio
 
 fmt:
     cargo fmt --all
@@ -46,6 +46,11 @@ test-all:
 
 deny:
     cargo deny --all-features check bans
+
+# mise.toml, the Flox environment, and the versions pinned in CI must agree. Needs Python 3.11+.
+check-tool-drift:
+    python3 -m unittest discover -s scripts -p 'test_tool_drift.py'
+    python3 scripts/check_tool_drift.py
 
 # R05: no async executor in the normal dependency tree.
 no-tokio:
