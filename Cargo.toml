@@ -89,6 +89,23 @@ nix = { version = "0.31.3", default-features = false, features = ["fs"] }  # chf
 rustix = { version = "1.1.6", features = ["fs", "process"] }  # handle-relative fs calls, exclusive rename (V10)
 trash = { version = "5.3.0", default-features = false }  # `trash` mode, macOS only (FR-DEL-12)
 
+# Everyday dev and test builds carry no debuginfo, which keeps `target/` small.
+# A panic still reports its file and line; other backtrace frames show only
+# function names.
+[profile.dev]
+debug = 0
+
+# Full debuginfo for workspace crates, for use with a debugger or for complete
+# backtraces: `cargo build --profile debugging` writes to `target/debugging/`.
+# `packed` keeps macOS from leaving a set of object files behind for every build.
+[profile.debugging]
+inherits = "dev"
+debug = "full"
+split-debuginfo = "packed"
+
+[profile.debugging.package."*"]
+debug = false
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

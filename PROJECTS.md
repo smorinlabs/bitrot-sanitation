@@ -2038,3 +2038,34 @@ brot check view K301                # maps BROT506:stateful-file (overridable) a
 - **Open questions:**
   - Which transport and capability-handshake format (length-prefixed JSON-RPC over stdio vs. WASM component model) best preserves `brot`'s fail-closed safety guarantees without introducing a resident daemon?
   - Which subset of `libbrot` types should form the versioned C-ABI surface once a concrete second embedder arrives?
+
+---
+
+## [x] Project P43: Light everyday builds and a `debugging` Cargo profile (version not assigned)
+**Goal/Requirement**: Keep `target/` small in everyday local builds, and keep full debug info one command away.
+- **`dev`:** `debug = 0`. The cost is that backtrace frames show function names without file and line. The panic message itself still names the file and line.
+- **`debugging`:** inherits `dev` and adds full debug info for this workspace's crates only. `split-debuginfo = "packed"` writes one `.dSYM` on macOS instead of leaving object files in `target/`.
+- **CI does not change:** `.github/workflows/ci.yml` sets `CARGO_PROFILE_DEV_DEBUG: line-tables-only`, which overrides `dev`, so a green CI run does not cover `debug = 0`.
+- **Measured (2026-12-22, macOS arm64, Rust 1.100.1, clean checkouts at `e64c792`):** `cargo nextest run --workspace --locked --no-run` leaves 1,433 MiB in `target/`, down from 2,247 MiB. `cargo build --profile debugging` leaves 1,120 MiB after 15 s.
+
+**Out of Scope**
+- New `just` recipes, a `profiling` profile, a pinned Rust version, and automatic cleanup of old builds.
+- `packed` on Linux, which has not been tried here.
+
+### Tests & Tasks
+- [x] [P43-TS01] `dev_profile_is_light_and_debugging_profile_is_full` (`tests/integration/workspace_edges.rs`) pins both profiles; it failed before `P43-T01`
+- [x] [P43-T01] Add the two profiles to the root `Cargo.toml`
+- [x] [P43-T02] Document `--profile debugging` in the README's Development section
+- [x] Regression Test Status
+      2026-12-22, macOS arm64, Rust 1.100.1: `make check`, `just all` (1627 tests), and `just check-no-sqlite` pass. `just test-slow-p05` was not run.
+
+### Deliverable
+```sh
+cargo build --profile debugging   # target/debugging/brot and brot.dSYM
+```
+
+### Automated Verification
+- `make check` and `just all` pass
+
+### Manual Verification
+- `lldb target/debugging/brot` resolves functions in this workspace to source files and lines
