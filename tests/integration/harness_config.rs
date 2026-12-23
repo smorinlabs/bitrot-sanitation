@@ -12,9 +12,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use bitrot_sanitation::harness_config::HarnessConfigFiles;
-use bitrot_sanitation_core::harness_config::{Declaration, HookConfig, Trust};
+use bitrot_sanitation_core::harness_config::{Declaration, HarnessConfigPort, HookConfig, Trust};
 use bitrot_sanitation_core::model::Harness;
-use bitrot_sanitation_core::ports::HarnessConfigPort;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/harness-config");
 const SECRET: &str = "fixture-secret-do-not-print";

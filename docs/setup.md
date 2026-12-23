@@ -9,11 +9,14 @@ The agent workflow guide ships directly inside the `brot` binary (`brot skill vi
 ```sh
 brot skill status                        # inspect plugin vs. direct skill and hook status
 brot skill install --dry-run             # preview changes without writing anything
+brot skill install --print               # print canonical stub + hook config to stdout without writing files
 brot skill install                       # install thin skill stubs + direct hooks (skips plugin-managed harnesses)
 brot skill install --harness opencode    # target a single harness
 brot skill install --skill-only          # install thin skill stubs only (no hooks)
 brot skill uninstall                     # remove CLI-owned stubs and exact CLI-owned hooks (leaves plugins/symlinks untouched)
 ```
+
+Direct installs record per-entry SHA-256 receipts under `$XDG_STATE_HOME/brot/install-receipts/` so future `brot skill install` upgrades replace unmodified CLI-installed stubs cleanly without `--force`, while preserving any hand-edited or plugin-owned file.
 
 Agents with only the CLI installed can read the same progressive-disclosure guide directly:
 

@@ -257,7 +257,7 @@ pub(super) fn revive(tx: &mut dyn StoreTx, session: SessionId, now: &str) -> Res
 fn resolve_session(r: &dyn StoreRead, s: &SessionRef) -> Result<SessionRow, BrotError> {
     match s {
         SessionRef::Id(id) => r.session(*id)?,
-        SessionRef::Harness(h, hid) => r.session_by_harness(&h.slug(), hid)?,
+        SessionRef::Harness(h, hid) => r.session_by_harness(h, hid)?,
     }
     .ok_or_else(|| not_found("such session"))
 }
@@ -582,7 +582,7 @@ mod tests {
 
     fn agent(session: &str) -> Caller {
         Caller {
-            session: Some(SessionRef::Harness(Harness::ClaudeCode, session.to_owned())),
+            session: Some(SessionRef::from_harness(Harness::ClaudeCode, session)),
             source: Source::Agent,
         }
     }
@@ -793,7 +793,7 @@ mod tests {
             w.svc()
                 .session_adopt(
                     &agent("dead"),
-                    &SessionRef::Harness(Harness::ClaudeCode, "dead".to_owned())
+                    &SessionRef::from_harness(Harness::ClaudeCode, "dead"),
                 )
                 .unwrap_err()
                 .code,

@@ -1,10 +1,25 @@
-//! Calling-context resolution (design §10.2; FR-HOOK-5, D-14).
+//! Calling-context resolution (design §10.2; FR-HOOK-5, D-14; ADR-0001 §3.2).
 //!
-//! Pure: the front end gathers the inputs (flags, environment values, TTY
-//! state) and this module decides the session and the trust level.
+//! Pure engine module: the front end gathers the inputs (flags, data-driven
+//! harness session environment variables, TTY state) and this module decides
+//! the session ([`HarnessSlug`]) and trust level without importing any
+//! integration module.
 
 use crate::error::{BrotError, ErrorCode};
-use crate::model::{Harness, SessionId, Source};
+use crate::model::{Harness, HarnessSlug, SessionId, Source};
+
+/// One ambient harness session environment variable gathered by the caller in
+/// priority order (populated from `harness_spec::HARNESS_SPECS` at the CLI/facade
+/// boundary so engine code never hardcodes harness tables).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessEnvEntry {
+    /// Environment variable name (for example `"CLAUDE_CODE_SESSION_ID"`).
+    pub env_var: &'static str,
+    /// Validated harness slug associated with `env_var`.
+    pub harness: HarnessSlug,
+    /// Raw session ID value read from the environment (empty counts as unset).
+    pub session_id: String,
+}
 
 /// A reference to a session as a caller names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,17 +27,28 @@ pub enum SessionRef {
     /// `ses_<n>`: an existing brot session.
     Id(SessionId),
     /// `<harness>:<harness-session-id>`, or a harness variable.
-    Harness(Harness, String),
+    Harness(HarnessSlug, String),
 }
 
 impl SessionRef {
+    /// Convenience constructor from a compiled [`Harness`] variant.
+    #[must_use]
+    pub fn from_harness(harness: Harness, id: impl Into<String>) -> Self {
+        Self::Harness(harness.slug(), id.into())
+    }
+
     /// Parse a `--session` / `BROT_SESSION` value: `ses_<n>` or
     /// `<harness>:<harness-session-id>`.
+    ///
+    /// Accepts any validated [`HarnessSlug`] without whitespace so sessions
+    /// recorded by unknown future harnesses round-trip cleanly (ADR-0001 §2.4).
     ///
     /// # Errors
     /// `BROT201` when the value has neither form.
     pub fn parse(value: &str) -> Result<Self, BrotError> {
-        if let Some(rest) = value.strip_prefix("ses_") {
+        if let Some(rest) = value.strip_prefix("ses_")
+            && !value.contains(':')
+        {
             return rest
                 .parse::<i64>()
                 .ok()
@@ -31,8 +57,11 @@ impl SessionRef {
                 .ok_or_else(|| bad_session(value));
         }
         let (harness, id) = value.split_once(':').ok_or_else(|| bad_session(value))?;
-        let harness = harness.parse::<Harness>().map_err(|_| bad_session(value))?;
-        if id.is_empty() {
+        if harness.chars().any(char::is_whitespace) {
+            return Err(bad_session(value));
+        }
+        let harness = HarnessSlug::try_new(harness).map_err(|_| bad_session(value))?;
+        if id.is_empty() || id.chars().any(char::is_control) {
             return Err(bad_session(value));
         }
         Ok(SessionRef::Harness(harness, id.to_owned()))
@@ -45,7 +74,7 @@ fn bad_session(value: &str) -> BrotError {
         format!("invalid session '{value}': expected ses_<n> or <harness>:<id>"),
     )
     .with_hint(
-        "harnesses: claude-code, codex, opencode, muse, antigravity, borg1, pi, deepseek-harness, other",
+        "built-in harnesses: claude-code, codex, opencode, muse, antigravity, borg1, pi, deepseek-harness, other",
     )
 }
 
@@ -121,23 +150,8 @@ pub struct ContextInputs {
     pub flag: Option<String>,
     /// `BROT_SESSION`.
     pub brot_session: Option<String>,
-    /// `CLAUDE_CODE_SESSION_ID`.
-    pub claude_code_session_id: Option<String>,
-    /// `CODEX_THREAD_ID`.
-    pub codex_thread_id: Option<String>,
-    /// `MUSE_SESSION_ID`.
-    pub muse_session_id: Option<String>,
-    /// `OPENCODE_SESSION_ID`, which OpenCode 2.3.0 sets in the agent shell
-    /// (captured, P04-TS01 D7).
-    pub opencode_session_id: Option<String>,
-    /// `ANTIGRAVITY_CONVERSATION_ID`, which Antigravity sets in the agent shell.
-    pub antigravity_conversation_id: Option<String>,
-    /// `BORG1_SESSION_ID`, which Borg One sets in the agent shell.
-    pub borg1_session_id: Option<String>,
-    /// `PI_SESSION_ID`, which Pi sets in the `bash` and `powershell` tool shells.
-    pub pi_session_id: Option<String>,
-    /// `DSH_SESSION_ID`, which DeepSeek Harness (`dsh`) sets in the agent shell.
-    pub dsh_session_id: Option<String>,
+    /// Ambient harness session environment variables in priority order.
+    pub harness_env: Vec<HarnessEnvEntry>,
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
     /// `--as-human`.
@@ -152,12 +166,11 @@ fn set(v: Option<&String>) -> Option<&str> {
 
 /// Resolve the calling context.
 ///
-/// Session order: `--session` → `BROT_SESSION` → `CLAUDE_CODE_SESSION_ID` →
-/// `CODEX_THREAD_ID` → `MUSE_SESSION_ID` → `OPENCODE_SESSION_ID` →
-/// `ANTIGRAVITY_CONVERSATION_ID` → `BORG1_SESSION_ID` → `PI_SESSION_ID` → `DSH_SESSION_ID`. Trust: `--as-human` (TTY only)
-/// gives `human` with no session; a session gives `agent`, or
-/// `agent-requested` with `--on-behalf-of user`; no session gives `human`
-/// with a TTY on stdin and `unattributed` without one.
+/// Session order: `--session` → `BROT_SESSION` → first non-empty entry in
+/// [`ContextInputs::harness_env`]. Trust: `--as-human` (TTY only) gives `human`
+/// with no session; a session gives `agent`, or `agent-requested` with
+/// `--on-behalf-of user`; no session gives `human` with a TTY on stdin and
+/// `unattributed` without one.
 ///
 /// # Errors
 /// - `BROT201` for a malformed session value, an `--on-behalf-of` other than
@@ -173,36 +186,12 @@ pub fn resolve(inputs: &ContextInputs) -> Result<Caller, BrotError> {
 /// # Errors
 /// Same as [`resolve`].
 pub fn resolve_detailed(inputs: &ContextInputs) -> Result<ResolvedContext, BrotError> {
-    let harness_vars: [(&'static str, Harness, &Option<String>); 8] = [
-        (
-            "CLAUDE_CODE_SESSION_ID",
-            Harness::ClaudeCode,
-            &inputs.claude_code_session_id,
-        ),
-        ("CODEX_THREAD_ID", Harness::Codex, &inputs.codex_thread_id),
-        ("MUSE_SESSION_ID", Harness::Muse, &inputs.muse_session_id),
-        (
-            "OPENCODE_SESSION_ID",
-            Harness::OpenCode,
-            &inputs.opencode_session_id,
-        ),
-        (
-            "ANTIGRAVITY_CONVERSATION_ID",
-            Harness::Antigravity,
-            &inputs.antigravity_conversation_id,
-        ),
-        ("BORG1_SESSION_ID", Harness::Borg1, &inputs.borg1_session_id),
-        ("PI_SESSION_ID", Harness::Pi, &inputs.pi_session_id),
-        (
-            "DSH_SESSION_ID",
-            Harness::DeepSeekHarness,
-            &inputs.dsh_session_id,
-        ),
-    ];
-    let has_ambient_agent_env = set(inputs.brot_session.as_ref()).is_some()
-        || harness_vars
-            .iter()
-            .any(|(_, _, v)| set(v.as_ref()).is_some());
+    let first_harness_env = inputs
+        .harness_env
+        .iter()
+        .find(|entry| !entry.session_id.is_empty());
+    let has_ambient_agent_env =
+        set(inputs.brot_session.as_ref()).is_some() || first_harness_env.is_some();
     let explicit_session_flag = set(inputs.flag.as_ref()).is_some();
 
     let (session, session_via) = if let Some(v) = set(inputs.flag.as_ref()) {
@@ -215,13 +204,13 @@ pub fn resolve_detailed(inputs: &ContextInputs) -> Result<ResolvedContext, BrotE
             Some(SessionRef::parse(v)?),
             Some(DetectionSource::EnvVar("BROT_SESSION")),
         )
-    } else if let Some((var_name, h, id)) = harness_vars
-        .into_iter()
-        .find_map(|(name, h, v)| set(v.as_ref()).map(|id| (name, h, id)))
-    {
+    } else if let Some(entry) = first_harness_env {
         (
-            Some(SessionRef::Harness(h, id.to_owned())),
-            Some(DetectionSource::EnvVar(var_name)),
+            Some(SessionRef::Harness(
+                entry.harness.clone(),
+                entry.session_id.clone(),
+            )),
+            Some(DetectionSource::EnvVar(entry.env_var)),
         )
     } else {
         (None, None)
@@ -302,7 +291,15 @@ mod tests {
     }
 
     fn h(harness: Harness, id: &str) -> Option<SessionRef> {
-        Some(SessionRef::Harness(harness, id.to_owned()))
+        Some(SessionRef::from_harness(harness, id))
+    }
+
+    fn env_entry(env_var: &'static str, harness: Harness, id: &str) -> HarnessEnvEntry {
+        HarnessEnvEntry {
+            env_var,
+            harness: harness.slug(),
+            session_id: id.to_owned(),
+        }
     }
 
     /// P02-TS05: the resolution table (design §10.2, FR-HOOK-5).
@@ -311,9 +308,11 @@ mod tests {
         let all = ContextInputs {
             flag: s("ses_4"),
             brot_session: s("codex:b"),
-            claude_code_session_id: s("c"),
-            codex_thread_id: s("d"),
-            muse_session_id: s("e"),
+            harness_env: vec![
+                env_entry("CLAUDE_CODE_SESSION_ID", Harness::ClaudeCode, "c"),
+                env_entry("CODEX_THREAD_ID", Harness::Codex, "d"),
+                env_entry("MUSE_SESSION_ID", Harness::Muse, "e"),
+            ],
             ..ContextInputs::default()
         };
         let rows: Vec<(&str, ContextInputs, Option<SessionRef>, Source)> = vec![
@@ -333,7 +332,7 @@ mod tests {
                 Source::Agent,
             ),
             (
-                "Claude Code variable next",
+                "first harness env entry wins",
                 ContextInputs {
                     flag: None,
                     brot_session: None,
@@ -343,76 +342,43 @@ mod tests {
                 Source::Agent,
             ),
             (
-                "Codex variable next",
+                "empty earlier harness env entry is skipped",
                 ContextInputs {
-                    flag: None,
-                    brot_session: None,
-                    claude_code_session_id: None,
-                    ..all.clone()
+                    harness_env: vec![
+                        env_entry("CLAUDE_CODE_SESSION_ID", Harness::ClaudeCode, ""),
+                        env_entry("CODEX_THREAD_ID", Harness::Codex, "d"),
+                    ],
+                    ..ContextInputs::default()
                 },
                 h(Harness::Codex, "d"),
                 Source::Agent,
             ),
             (
-                "Muse variable next",
+                "open-ended future harness slug in --session",
                 ContextInputs {
-                    muse_session_id: s("e"),
-                    opencode_session_id: s("f"),
+                    flag: s("acme-future:thread-9"),
                     ..ContextInputs::default()
                 },
-                h(Harness::Muse, "e"),
+                Some(SessionRef::Harness(
+                    HarnessSlug::try_new("acme-future").expect("valid slug"),
+                    "thread-9".to_owned(),
+                )),
                 Source::Agent,
             ),
             (
-                "OpenCode variable next",
+                "open-ended future harness slug in harness_env",
                 ContextInputs {
-                    opencode_session_id: s("ses_f"),
-                    antigravity_conversation_id: s("agy-1"),
+                    harness_env: vec![HarnessEnvEntry {
+                        env_var: "ACME_SESSION_ID",
+                        harness: HarnessSlug::try_new("acme-future").expect("valid slug"),
+                        session_id: "s-42".to_owned(),
+                    }],
                     ..ContextInputs::default()
                 },
-                h(Harness::OpenCode, "ses_f"),
-                Source::Agent,
-            ),
-            (
-                "Antigravity variable next",
-                ContextInputs {
-                    antigravity_conversation_id: s("ec33ebf9-0cba-4100-8142-c61503f6c587"),
-                    borg1_session_id: s("b1-1"),
-                    pi_session_id: s("pi-1"),
-                    dsh_session_id: s("session-dsh-1"),
-                    ..ContextInputs::default()
-                },
-                h(Harness::Antigravity, "ec33ebf9-0cba-4100-8142-c61503f6c587"),
-                Source::Agent,
-            ),
-            (
-                "Borg One variable next",
-                ContextInputs {
-                    borg1_session_id: s("20261217-160000-abcdef12"),
-                    pi_session_id: s("pi-1"),
-                    dsh_session_id: s("session-dsh-1"),
-                    ..ContextInputs::default()
-                },
-                h(Harness::Borg1, "20261217-160000-abcdef12"),
-                Source::Agent,
-            ),
-            (
-                "Pi variable next",
-                ContextInputs {
-                    pi_session_id: s("11111111-1111-4111-8111-111111111111"),
-                    dsh_session_id: s("session-dsh-1"),
-                    ..ContextInputs::default()
-                },
-                h(Harness::Pi, "11111111-1111-4111-8111-111111111111"),
-                Source::Agent,
-            ),
-            (
-                "DeepSeek Harness variable last",
-                ContextInputs {
-                    dsh_session_id: s("session-dsh-1"),
-                    ..ContextInputs::default()
-                },
-                h(Harness::DeepSeekHarness, "session-dsh-1"),
+                Some(SessionRef::Harness(
+                    HarnessSlug::try_new("acme-future").expect("valid slug"),
+                    "s-42".to_owned(),
+                )),
                 Source::Agent,
             ),
             (
@@ -420,7 +386,7 @@ mod tests {
                 ContextInputs {
                     flag: s(""),
                     brot_session: s(""),
-                    codex_thread_id: s("d"),
+                    harness_env: vec![env_entry("CODEX_THREAD_ID", Harness::Codex, "d")],
                     ..ContextInputs::default()
                 },
                 h(Harness::Codex, "d"),
@@ -504,7 +470,16 @@ mod tests {
             }),
             Err(ErrorCode::Usage)
         );
-        for bad in ["nope", "ses_x", "ses_0", "claude:1", "codex:", "ses_+1"] {
+        for bad in [
+            "nope",
+            "ses_x",
+            "ses_0",
+            ":1",
+            "bad slug:1",
+            "codex:",
+            "codex:bad\nid",
+            "ses_+1",
+        ] {
             assert_eq!(
                 code(ContextInputs {
                     flag: s(bad),
@@ -518,7 +493,6 @@ mod tests {
 
     #[test]
     fn resolve_detailed_tracks_detection_source_and_human_tty_session_target() {
-        // Human at a TTY passing `--session ses_4` without agent env targets that session.
         let human_flag = resolve_detailed(&ContextInputs {
             flag: s("ses_4"),
             stdin_tty: true,
@@ -530,10 +504,13 @@ mod tests {
         assert!(!human_flag.has_ambient_agent_env);
         assert!(human_flag.is_human_tty_session_target());
 
-        // Agent (ambient CLAUDE_CODE_SESSION_ID) passing `--session ses_4` is NOT a human TTY target.
         let agent_flag = resolve_detailed(&ContextInputs {
             flag: s("ses_4"),
-            claude_code_session_id: s("own"),
+            harness_env: vec![env_entry(
+                "CLAUDE_CODE_SESSION_ID",
+                Harness::ClaudeCode,
+                "own",
+            )],
             stdin_tty: true,
             ..ContextInputs::default()
         })
@@ -543,9 +520,12 @@ mod tests {
         assert!(agent_flag.has_ambient_agent_env);
         assert!(!agent_flag.is_human_tty_session_target());
 
-        // Ambient env var alone reports the exact env var name.
         let env_agent = resolve_detailed(&ContextInputs {
-            claude_code_session_id: s("abc"),
+            harness_env: vec![env_entry(
+                "CLAUDE_CODE_SESSION_ID",
+                Harness::ClaudeCode,
+                "abc",
+            )],
             stdin_tty: false,
             ..ContextInputs::default()
         })
@@ -557,7 +537,6 @@ mod tests {
         assert!(!env_agent.explicit_session_flag);
         assert!(env_agent.has_ambient_agent_env);
 
-        // Plain human TTY without session flags.
         let human_tty = resolve_detailed(&ContextInputs {
             stdin_tty: true,
             ..ContextInputs::default()
@@ -566,7 +545,6 @@ mod tests {
         assert_eq!(human_tty.via, DetectionSource::Tty);
         assert_eq!(human_tty.caller.source, Source::Human);
 
-        // Unattributed non-TTY without session.
         let unattr = resolve_detailed(&ContextInputs::default()).unwrap();
         assert_eq!(unattr.via, DetectionSource::Unattributed);
         assert_eq!(unattr.caller.source, Source::Unattributed);

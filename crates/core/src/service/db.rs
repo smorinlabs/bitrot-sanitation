@@ -440,7 +440,7 @@ mod tests {
 
     fn agent() -> Caller {
         Caller {
-            session: Some(SessionRef::Harness(Harness::ClaudeCode, "s-1".to_owned())),
+            session: Some(SessionRef::from_harness(Harness::ClaudeCode, "s-1")),
             source: Source::Agent,
         }
     }

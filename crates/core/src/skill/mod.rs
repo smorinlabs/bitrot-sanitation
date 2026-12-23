@@ -1,14 +1,11 @@
 //! Built-in progressive-disclosure agent guide (`brot skill view`, `list`) and
-//! plugin-aware harness integration (`brot skill status`, `install`,
-//! `uninstall`).
+//! static canonical templates shared with `bitrot-sanitation-setup`.
 //!
-//! All content and reconciliation logic in this module is pure and performs no
-//! OS I/O directly; production filesystem access lives in the facade adapter
-//! behind [`install::SkillInstallPort`].
+//! All content here is pure static data compiled into the binary; setup
+//! reconciliation, receipts, and `--print` live in `crates/setup`
+//! (`bitrot-sanitation-setup`, ADR-0001 §3.2).
 
 pub mod catalog;
-pub mod install;
-pub mod json_hooks;
 
 pub use catalog::{
     ANTIGRAVITY_HOOKS_JSON, CLAUDE_HOOKS_JSON, CODEX_HOOKS_JSON, OPENCODE_BROT_JS_CLI,

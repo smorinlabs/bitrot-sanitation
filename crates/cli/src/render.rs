@@ -98,9 +98,11 @@ pub enum Rendered {
     /// `skill list` (rendered by `crate::skill`).
     SkillList(crate::skill::SkillListPayload),
     /// `skill status` (rendered by `crate::skill`).
-    SkillStatus(bitrot_sanitation_core::skill::install::SkillStatusReport),
+    SkillStatus(bitrot_sanitation_setup::install::SkillStatusReport),
     /// `skill install` / `skill uninstall` (rendered by `crate::skill`).
-    SkillMutation(bitrot_sanitation_core::skill::install::SkillMutationReport),
+    SkillMutation(bitrot_sanitation_setup::install::SkillMutationReport),
+    /// `skill install --print` (rendered by `crate::skill`).
+    SkillPrint(bitrot_sanitation_setup::print::SkillPrintReport),
     /// Wrapper adding top-level `"maintenance_due": true` in JSON output (`Q5.A`).
     WithMaintenanceDue(Box<Rendered>),
 }
@@ -505,6 +507,7 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::SkillList(v) => crate::skill::list_table(v, out),
         Rendered::SkillStatus(v) => crate::skill::status_table(v, out),
         Rendered::SkillMutation(v) => crate::skill::mutation_table(v, out),
+        Rendered::SkillPrint(v) => crate::skill::print_table(v, out),
         Rendered::WithValidation(inner, items) => {
             table(inner, out)?;
             if items.is_empty() {
@@ -601,6 +604,7 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::SkillList(v) => crate::skill::list_names(v),
         Rendered::SkillStatus(v) => crate::skill::status_names(v),
         Rendered::SkillMutation(v) => crate::skill::mutation_names(v),
+        Rendered::SkillPrint(v) => crate::skill::print_names(v),
         Rendered::Hinted(inner, _)
         | Rendered::WithValidation(inner, _)
         | Rendered::WithMaintenanceDue(inner) => {
@@ -660,6 +664,7 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::SkillList(v) => crate::skill::list_json(v),
         Rendered::SkillStatus(v) => json!(v),
         Rendered::SkillMutation(v) => json!(v),
+        Rendered::SkillPrint(v) => json!(v),
         Rendered::WithValidation(inner, items) => {
             let mut doc = json_document(inner);
             if let Some(map) = doc.as_object_mut() {
@@ -721,6 +726,7 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::SkillList(v) => crate::skill::list_jsonl(v, out),
             Rendered::SkillStatus(v) => crate::skill::status_jsonl(v, out),
             Rendered::SkillMutation(v) => crate::skill::mutation_jsonl(v, out),
+            Rendered::SkillPrint(v) => crate::skill::print_jsonl(v, out),
             Rendered::Held(h) => {
                 for i in &h.held {
                     json_line(out, i)?;

@@ -10,14 +10,15 @@
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
+use super::doctor_core::{DatabaseCheck, DoctorCoreReport};
 use crate::error::BrotError;
 use crate::harness_config::{
-    Declaration, HOOK_CONTRACT, HookConfig, HookSource, IntegrationReport, KNOWN_HARNESSES, Trust,
-    consent_advice, harness_display_name,
+    Declaration, HOOK_CONTRACT, HarnessConfigPort, HookConfig, HookSource, IntegrationReport,
+    KNOWN_HARNESSES, Trust, consent_advice, harness_display_name,
 };
+use crate::harness_spec::find_spec;
 use crate::model::{Harness, HookOutcome, format_ts};
-use crate::ports::HarnessConfigPort;
-use crate::store::{HookEventStats, RegistrationStats, StoreRead};
+use crate::store::{self, HookEventStats, RegistrationStats, Store, StoreRead};
 
 /// "Firing" means a `hook_events` row within this window (design §10.5).
 /// Recent errors are counted over the same window.
@@ -251,27 +252,64 @@ fn advice(
     out
 }
 
-/// What a `suspect` verdict means (design §10.2).
+/// Composed `doctor` report combining [`DoctorCoreReport`] (engine) with
+/// optional machine-wide hook and attribution sections (integrations),
+/// serialized identically to the flat `doctor` JSON schema (ADR-0001 §3.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorReport {
+    /// Core engine diagnostics (database, objects, sessions, recovery, discover, reconcile).
+    #[serde(flatten)]
+    pub core: DoctorCoreReport,
+    /// Hooks per harness (FR-HOOK-9); absent when not checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<HooksSection>,
+    /// Attribution per harness (FR-HOOK-5a); absent when not checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<AttributionSection>,
+}
+
+impl DoctorReport {
+    /// Compose an engine [`DoctorCoreReport`] with integration hook and
+    /// attribution sections.
+    #[must_use]
+    pub const fn from_core(
+        core: DoctorCoreReport,
+        hooks: Option<HooksSection>,
+        attribution: Option<AttributionSection>,
+    ) -> Self {
+        Self {
+            core,
+            hooks,
+            attribution,
+        }
+    }
+
+    /// Unchecked report for a database not opened yet, plus read-only hook
+    /// configuration sections (no event counts or attribution).
+    #[must_use]
+    pub fn unchecked_with_hooks(database: DatabaseCheck, hooks: HooksSection) -> Self {
+        Self {
+            core: DoctorCoreReport::unchecked(database),
+            hooks: Some(hooks),
+            attribution: None,
+        }
+    }
+
+    /// Record explicit `unresolved-attribution` on an unchecked report when an
+    /// unattributed caller omitted `--all` and `--object`.
+    #[must_use]
+    pub fn with_unresolved_attribution(mut self, unresolved: bool) -> Self {
+        self.core = self.core.with_unresolved_attribution(unresolved);
+        self
+    }
+}
+
+/// What a `suspect` verdict means (design §10.2), sourced from [`crate::harness_spec::HARNESS_SPECS`].
 fn suspect_meaning(h: Harness) -> String {
     let base = "explicit brot calls from the agent's shell arrive unattributed";
-    match h {
-        Harness::ClaudeCode => format!("{base}: CLAUDE_CODE_SESSION_ID may not reach the shell"),
-        Harness::Codex => format!(
-            "{base}: CODEX_THREAD_ID may not reach the shell; check Codex's shell_environment_policy"
-        ),
-        Harness::Muse => format!("{base}: MUSE_SESSION_ID may not reach the shell"),
-        Harness::OpenCode => format!(
-            "{base}: OPENCODE_SESSION_ID may not reach the shell (OpenCode sets it from 2.3.0); otherwise the plugin must prefix each shell command with BROT_SESSION=opencode:<id> (design §10.2, {HOOK_CONTRACT} §2)"
-        ),
-        Harness::Antigravity => {
-            format!("{base}: ANTIGRAVITY_CONVERSATION_ID may not reach the shell")
-        }
-        Harness::Borg1 => format!("{base}: BORG1_SESSION_ID may not reach the shell"),
-        Harness::Pi => format!("{base}: PI_SESSION_ID may not reach the shell"),
-        Harness::DeepSeekHarness => {
-            format!("{base}: DSH_SESSION_ID may not reach the shell")
-        }
-        Harness::Other => base.to_owned(),
+    match find_spec(h) {
+        Some(spec) => format!("{base}: {}", spec.attribution_suspect_detail),
+        None => base.to_owned(),
     }
 }
 
@@ -345,7 +383,7 @@ const NO_EVENTS_YET: &str = "no events recorded yet";
 ///
 /// # Errors
 /// Storage failure.
-pub(super) fn sections(
+pub fn sections(
     r: &dyn StoreRead,
     configs: &[(Harness, HookConfig)],
     now: Timestamp,
@@ -371,6 +409,22 @@ pub(super) fn sections(
             .collect(),
     };
     Ok((hooks, attribution))
+}
+
+/// Build the machine-wide hook and attribution sections from `store` and
+/// `port` (composed with `Services::doctor_core` at the CLI/facade boundary —
+/// ADR-0001 §3.2).
+///
+/// # Errors
+/// Storage failure.
+pub fn sections_for_store(
+    store: &dyn Store,
+    port: &dyn HarnessConfigPort,
+    now: Timestamp,
+    scoped: bool,
+) -> Result<(HooksSection, AttributionSection), BrotError> {
+    let configs = IntegrationReport::new(port).all();
+    store::read(store, |r| sections(r, &configs, now, scoped))
 }
 
 fn attribution_for(
@@ -409,7 +463,7 @@ fn attribution_for(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fakes::FakeHarnessConfig;
+    use crate::harness_config::FakeHarnessConfig;
     use crate::model::{HookEventRow, NewObject, Source, StartSource, Status};
     use crate::store::{InMemoryStore, read, write};
 

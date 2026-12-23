@@ -3,6 +3,7 @@
 use crate::support;
 
 use bitrot_sanitation::sqlite::SqliteStore;
+use bitrot_sanitation_core::hook::contract::assert_integration_store_contract;
 use bitrot_sanitation_core::store::contract::assert_store_contract;
 use bitrot_sanitation_core::store::{self, Store, StoreRead, StoreResult, StoreTx};
 use rusqlite::Connection;
@@ -32,11 +33,13 @@ impl Store for GuardedStore {
 /// P02-TS01: the shared contract, one fresh pre-migrated database file per case.
 #[test]
 fn sqlite_store_meets_the_store_contract() {
-    assert_store_contract(|| {
+    let make = || {
         let db = support::fresh_migrated_db("contract");
         let inner = SqliteStore::open(&db).unwrap();
         GuardedStore { inner, _db: db }
-    });
+    };
+    assert_store_contract(make);
+    assert_integration_store_contract(make);
 }
 
 /// P02-TS01: the triggers refuse raw UPDATE and DELETE on `action_log`

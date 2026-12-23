@@ -1,21 +1,29 @@
-//! In-memory fake for [`SkillInstallPort`] and [`HarnessConfigPort`].
+//! In-memory fake for [`SkillInstallPort`] and [`HarnessConfigPort`]
+//! (ADR-0001 §3.2).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::error::{BrotError, ErrorCode};
-use crate::harness_config::HookConfig;
-use crate::model::Harness;
-use crate::ports::{HarnessConfigPort, SignalPort};
-use crate::skill::install::{ExpectedPrior, FileState, HarnessTargetPaths, SkillInstallPort};
+use bitrot_sanitation_core::harness_config::{HarnessConfigPort, HookConfig};
+use bitrot_sanitation_core::harness_spec::find_spec;
+use bitrot_sanitation_core::model::Harness;
+use bitrot_sanitation_core::ports::SignalPort;
+use bitrot_sanitation_core::{BrotError, ErrorCode};
 
-/// In-memory fake harness filesystem for testing `brot skill` status, install,
-/// and uninstall without touching the host OS.
+use crate::install::{ExpectedPrior, FileState, HarnessTargetPaths, SkillInstallPort};
+use crate::receipts::{InstallReceipt, ReceiptOp, sha256_hex};
+
+/// Alias matching ADR-0001 §3.2 naming (`FakeSkillInstallPort`).
+pub type FakeSkillInstallPort = FakeSkillInstall;
+
+/// In-memory fake harness filesystem and receipt store for testing `brot skill`
+/// status, install, `--print`, and uninstall without touching the host OS.
 #[derive(Debug, Default)]
 pub struct FakeSkillInstall {
     detected: BTreeSet<&'static str>,
     files: Mutex<BTreeMap<PathBuf, FileState>>,
+    receipts: Mutex<BTreeMap<PathBuf, InstallReceipt>>,
     hook_configs: Mutex<BTreeMap<&'static str, HookConfig>>,
     fail_writes: Mutex<BTreeSet<PathBuf>>,
 }
@@ -39,6 +47,33 @@ impl FakeSkillInstall {
                 file_id: None,
             },
         );
+    }
+
+    /// Seed a per-entry installation receipt for `path`.
+    pub fn seed_receipt(&self, path: impl Into<PathBuf>, receipt: InstallReceipt) {
+        self.receipts
+            .lock()
+            .expect("fake skill receipts lock")
+            .insert(path.into(), receipt);
+    }
+
+    /// Return the current stored installation receipt for `path`, if any.
+    #[must_use]
+    pub fn receipt(&self, path: impl AsRef<Path>) -> Option<InstallReceipt> {
+        self.receipts
+            .lock()
+            .expect("fake skill receipts lock")
+            .get(path.as_ref())
+            .cloned()
+    }
+
+    /// Return the number of stored installation receipts.
+    #[must_use]
+    pub fn receipt_count(&self) -> usize {
+        self.receipts
+            .lock()
+            .expect("fake skill receipts lock")
+            .len()
     }
 
     /// Seed a symlink at `path`.
@@ -99,6 +134,17 @@ impl FakeSkillInstall {
 impl SkillInstallPort for FakeSkillInstall {
     fn harness_paths(&self, harness: Harness, project: bool) -> HarnessTargetPaths {
         let detected = self.detected.contains(harness.as_str());
+        let unavailable = |project_scope: bool| {
+            find_spec(harness)
+                .and_then(|s| {
+                    if project_scope {
+                        s.hook_unavailable_project
+                    } else {
+                        s.hook_unavailable_user
+                    }
+                })
+                .map(str::to_owned)
+        };
         if project {
             let (skill_path, hook_path, reason) = match harness {
                 Harness::ClaudeCode => (
@@ -111,38 +157,19 @@ impl SkillInstallPort for FakeSkillInstall {
                     Some(PathBuf::from("/repo/.codex/hooks.json")),
                     None,
                 ),
-                Harness::Muse => (
-                    Some(PathBuf::from("/repo/.agents/skills/brot/SKILL.md")),
-                    None,
-                    Some("Muse hooks require a native plugin".to_owned()),
-                ),
-                Harness::OpenCode => (
-                    Some(PathBuf::from("/repo/.agents/skills/brot/SKILL.md")),
-                    None,
-                    Some("OpenCode hooks are user-scoped".to_owned()),
-                ),
                 Harness::Antigravity => (
                     Some(PathBuf::from("/repo/.agents/skills/brot/SKILL.md")),
                     Some(PathBuf::from("/repo/.agents/hooks.json")),
                     None,
                 ),
-                Harness::Borg1 => (
+                Harness::Muse
+                | Harness::OpenCode
+                | Harness::Borg1
+                | Harness::Pi
+                | Harness::DeepSeekHarness => (
                     Some(PathBuf::from("/repo/.agents/skills/brot/SKILL.md")),
                     None,
-                    Some("Borg One hooks live in config.toml".to_owned()),
-                ),
-                Harness::Pi => (
-                    Some(PathBuf::from("/repo/.agents/skills/brot/SKILL.md")),
-                    None,
-                    Some("Pi extensions are managed via pi install or .pi/extensions/".to_owned()),
-                ),
-                Harness::DeepSeekHarness => (
-                    Some(PathBuf::from("/repo/.agents/skills/brot/SKILL.md")),
-                    None,
-                    Some(
-                        "DeepSeek Harness Cordis plugins are managed via dsh plugin or ~/.dsh/cordis.patch.yml"
-                            .to_owned(),
-                    ),
+                    unavailable(true),
                 ),
                 Harness::Other => (None, None, Some("unsupported harness".to_owned())),
             };
@@ -165,11 +192,6 @@ impl SkillInstallPort for FakeSkillInstall {
                 Some(PathBuf::from("/home/.codex/hooks.json")),
                 None,
             ),
-            Harness::Muse => (
-                Some(PathBuf::from("/home/.agents/skills/brot/SKILL.md")),
-                None,
-                Some("Muse hooks require a native plugin".to_owned()),
-            ),
             Harness::OpenCode => (
                 Some(PathBuf::from("/home/.agents/skills/brot/SKILL.md")),
                 Some(PathBuf::from("/home/.config/opencode/plugins/brot.js")),
@@ -180,26 +202,10 @@ impl SkillInstallPort for FakeSkillInstall {
                 Some(PathBuf::from("/home/.gemini/config/hooks.json")),
                 None,
             ),
-            Harness::Borg1 => (
+            Harness::Muse | Harness::Borg1 | Harness::Pi | Harness::DeepSeekHarness => (
                 Some(PathBuf::from("/home/.agents/skills/brot/SKILL.md")),
                 None,
-                Some("Borg One hooks live in config.toml".to_owned()),
-            ),
-            Harness::Pi => (
-                Some(PathBuf::from("/home/.agents/skills/brot/SKILL.md")),
-                None,
-                Some(
-                    "Pi extensions are managed via pi install or ~/.pi/agent/extensions/"
-                        .to_owned(),
-                ),
-            ),
-            Harness::DeepSeekHarness => (
-                Some(PathBuf::from("/home/.agents/skills/brot/SKILL.md")),
-                None,
-                Some(
-                    "DeepSeek Harness Cordis plugins are managed via dsh plugin or ~/.dsh/cordis.patch.yml"
-                        .to_owned(),
-                ),
+                unavailable(false),
             ),
             Harness::Other => (None, None, Some("unsupported harness".to_owned())),
         };
@@ -224,6 +230,7 @@ impl SkillInstallPort for FakeSkillInstall {
             match harness {
                 Harness::Borg1 => vec![PathBuf::from("/repo/.borg1/skills/brot/SKILL.md")],
                 Harness::Pi => vec![PathBuf::from("/repo/.pi/skills/brot/SKILL.md")],
+                Harness::DeepSeekHarness => vec![PathBuf::from("/repo/.dsh/skills/brot/SKILL.md")],
                 _ => Vec::new(),
             }
         } else {
@@ -236,6 +243,7 @@ impl SkillInstallPort for FakeSkillInstall {
                 ],
                 Harness::Borg1 => vec![PathBuf::from("/home/.borg1/skills/brot/SKILL.md")],
                 Harness::Pi => vec![PathBuf::from("/home/.pi/agent/skills/brot/SKILL.md")],
+                Harness::DeepSeekHarness => vec![PathBuf::from("/home/.dsh/skills/brot/SKILL.md")],
                 _ => Vec::new(),
             }
         }
@@ -254,12 +262,21 @@ impl SkillInstallPort for FakeSkillInstall {
             .unwrap_or(FileState::Missing)
     }
 
+    fn read_receipt(&self, path: &Path) -> Option<InstallReceipt> {
+        self.receipts
+            .lock()
+            .expect("fake skill receipts lock")
+            .get(path)
+            .cloned()
+    }
+
     fn commit_write(
         &self,
         path: &Path,
         expected: &ExpectedPrior,
         content: &str,
         _is_settings_json: bool,
+        receipt_op: &ReceiptOp,
         signals: &dyn SignalPort,
     ) -> Result<(), BrotError> {
         if let Some(sig) = signals.pending() {
@@ -310,6 +327,17 @@ impl SkillInstallPort for FakeSkillInstall {
                 file_id: None,
             },
         );
+        drop(files);
+        let mut receipts = self.receipts.lock().expect("fake skill receipts lock");
+        match receipt_op {
+            ReceiptOp::Write(r) => {
+                receipts.insert(path.to_path_buf(), r.clone());
+            }
+            ReceiptOp::Remove => {
+                receipts.remove(path);
+            }
+            ReceiptOp::Keep => {}
+        }
         Ok(())
     }
 
@@ -336,6 +364,11 @@ impl SkillInstallPort for FakeSkillInstall {
                 },
             ) if want == &got && (want_id.is_none() || *want_id == got_id) => {
                 files.remove(path);
+                drop(files);
+                self.receipts
+                    .lock()
+                    .expect("fake skill receipts lock")
+                    .remove(path);
                 Ok(())
             }
             (_, FileState::Symlink { .. }) => Err(BrotError::new(
@@ -346,6 +379,30 @@ impl SkillInstallPort for FakeSkillInstall {
                 ErrorCode::TargetChanged,
                 format!("{} changed since planning; re-run command", path.display()),
             )),
+        }
+    }
+
+    fn bootstrap_receipt(
+        &self,
+        path: &Path,
+        receipt: &InstallReceipt,
+        signals: &dyn SignalPort,
+    ) -> Result<(), BrotError> {
+        if let Some(sig) = signals.pending() {
+            return Err(BrotError::new(sig, "interrupted by signal"));
+        }
+        let files = self.files.lock().expect("fake skill lock");
+        match files.get(path) {
+            Some(FileState::File { content, .. })
+                if sha256_hex(content.as_bytes()) == receipt.sha256 =>
+            {
+                self.receipts
+                    .lock()
+                    .expect("fake skill receipts lock")
+                    .insert(path.to_path_buf(), receipt.clone());
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 }

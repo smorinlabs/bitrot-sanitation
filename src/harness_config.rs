@@ -17,12 +17,11 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use bitrot_sanitation_core::harness_config::{
-    CommandMatch, Declaration, HookConfig, HookSource, SourceMatch, SourceScope, Trust, argv_match,
-    command_match, js_plugin_match, names_brot, opencode_plugin_id, opencode_plugin_match,
-    pi_extension_match,
+    CommandMatch, Declaration, HarnessConfigPort, HookConfig, HookSource, SourceMatch, SourceScope,
+    Trust, argv_match, command_match, js_plugin_match, names_brot, opencode_plugin_id,
+    opencode_plugin_match, pi_extension_match,
 };
 use bitrot_sanitation_core::model::Harness;
-use bitrot_sanitation_core::ports::HarnessConfigPort;
 use serde_json::{Map, Value};
 
 /// The most bytes read from one configuration file.

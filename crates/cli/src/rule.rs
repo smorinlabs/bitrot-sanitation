@@ -1796,8 +1796,8 @@ pub(crate) fn explain_names(v: &RuleExplainView) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use bitrot_sanitation_core::config::{Layer, LayerTable, resolve};
-    use bitrot_sanitation_core::rules;
+    use bitrot_sanitation_core::config::{Layer, LayerTable};
+    use bitrot_sanitation_core::rules::{self, resolve_config as resolve};
     use serde_json::json;
 
     use crate::tests_support::Harness;

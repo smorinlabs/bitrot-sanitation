@@ -394,7 +394,8 @@ impl Services<'_> {
         let mut requested = if confirming_pending_close {
             Some((Status::Cleaned, GONE_REASON.to_owned()))
         } else {
-            super::doctor::gone_request(row.status, &existence).map(|s| (s, GONE_REASON.to_owned()))
+            super::doctor_core::gone_request(row.status, &existence)
+                .map(|s| (s, GONE_REASON.to_owned()))
         };
         if row.status == Status::Gone && existence == Existence::Exists {
             requested = Some((Status::Active, BACK_REASON.to_owned()));

@@ -11,7 +11,7 @@ use crate::fakes::{FakeCommand, FakeForge, FakeFs, FakeGit, FakeLiveness, FixedC
 use crate::model::{Action, BlockerState, ConditionKind, Harness, ObjectId, Source, Status};
 use crate::ports::{CommandExit, Ports};
 use crate::service::{
-    BlockerSpec, Checks, DatabaseCheck, DoctorRequest, HostFacts, REFRESH_SKIPS_CHECKS,
+    BlockerSpec, Checks, DatabaseCheck, DoctorCoreRequest, HostFacts, REFRESH_SKIPS_CHECKS,
     RegisterRequest, SchemaCheck, SchemaState, Scope, Services, Verified,
 };
 use crate::store::{self, InMemoryStore};
@@ -220,7 +220,7 @@ fn human() -> Caller {
 
 fn agent() -> Caller {
     Caller {
-        session: Some(SessionRef::Harness(Harness::ClaudeCode, "s-1".to_owned())),
+        session: Some(SessionRef::from_harness(Harness::ClaudeCode, "s-1")),
         source: Source::Agent,
     }
 }
@@ -576,7 +576,7 @@ fn cloud_gone_runs_the_check_command_only_in_scope() {
     let mut file = cloud_req("/w/f");
     file.type_key = "file".to_owned();
     let mine = Caller {
-        session: Some(SessionRef::Harness(Harness::Codex, "mine".to_owned())),
+        session: Some(SessionRef::from_harness(Harness::Codex, "mine")),
         source: Source::Agent,
     };
     let f = w.svc().register(&mine, &file).unwrap().object.id;
@@ -602,11 +602,10 @@ fn cloud_gone_runs_the_check_command_only_in_scope() {
 fn doctor_request<'a>(
     forge: &'a FakeForge,
     live: &'a FakeLiveness,
-    config: &'a crate::fakes::FakeHarnessConfig,
     checks: Checks<'a>,
     fix: bool,
-) -> DoctorRequest<'a> {
-    DoctorRequest {
+) -> DoctorCoreRequest<'a> {
+    DoctorCoreRequest {
         checks,
         scope: Scope::All,
         object: None,
@@ -627,8 +626,6 @@ fn doctor_request<'a>(
                 latest: 3,
             },
         ),
-        harness_config: config,
-        scoped: false,
         clean: None,
         assume_lost: None,
         reconcile: None,
@@ -642,17 +639,10 @@ fn doctor_runs_check_commands_only_with_fix() {
     let w = World::new();
     w.command.answer("/opt/stub/check", CommandExit::Code(1));
     let api = w.cloud(API, Some(&["/opt/stub/check"]));
-    let (forge, live, config) = (
-        FakeForge::new(),
-        FakeLiveness::new(),
-        crate::fakes::FakeHarnessConfig::new(),
-    );
+    let (forge, live) = (FakeForge::new(), FakeLiveness::new());
     let report = w
         .svc()
-        .doctor(
-            &human(),
-            &doctor_request(&forge, &live, &config, w.run(), false),
-        )
+        .doctor_core(&human(), &doctor_request(&forge, &live, w.run(), false))
         .unwrap();
     let o = &report.objects[0];
     assert_eq!(o.existence, "unknown");
@@ -668,19 +658,16 @@ fn doctor_runs_check_commands_only_with_fix() {
     assert!(w.check_runs(api).is_empty());
 
     // Without the on-demand trigger, --fix runs none either.
-    let mut off = doctor_request(&forge, &live, &config, w.run(), true);
+    let mut off = doctor_request(&forge, &live, w.run(), true);
     off.evaluate = false;
-    let report = w.svc().doctor(&human(), &off).unwrap();
+    let report = w.svc().doctor_core(&human(), &off).unwrap();
     assert_eq!(report.objects[0].existence, "unknown");
     assert!(w.command.calls().is_empty());
     assert_eq!(w.status(api), Status::Active);
 
     let report = w
         .svc()
-        .doctor(
-            &human(),
-            &doctor_request(&forge, &live, &config, w.run(), true),
-        )
+        .doctor_core(&human(), &doctor_request(&forge, &live, w.run(), true))
         .unwrap();
     assert_eq!(report.objects[0].existence, "gone");
     assert_eq!(w.status(api), Status::Gone);
@@ -798,17 +785,10 @@ fn an_interrupted_check_run_aborts_and_is_logged_once() {
     assert_eq!(w.check_runs(id).len(), 1);
     assert_eq!(w.check_runs(id)[0]["exit"], "interrupted");
 
-    let (forge, live, config) = (
-        FakeForge::new(),
-        FakeLiveness::new(),
-        crate::fakes::FakeHarnessConfig::new(),
-    );
+    let (forge, live) = (FakeForge::new(), FakeLiveness::new());
     let e = w
         .svc()
-        .doctor(
-            &human(),
-            &doctor_request(&forge, &live, &config, w.run(), true),
-        )
+        .doctor_core(&human(), &doctor_request(&forge, &live, w.run(), true))
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::Interrupted);
     assert_eq!(w.status(id), Status::Active);
@@ -932,17 +912,10 @@ fn no_notice_when_a_pending_signal_cancels_the_start() {
         .object_mark_cleaned(&agent(), id, None, w.run())
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::Terminated, "mark-cleaned");
-    let (forge, live, config) = (
-        FakeForge::new(),
-        FakeLiveness::new(),
-        crate::fakes::FakeHarnessConfig::new(),
-    );
+    let (forge, live) = (FakeForge::new(), FakeLiveness::new());
     let e = w
         .svc()
-        .doctor(
-            &human(),
-            &doctor_request(&forge, &live, &config, w.run(), true),
-        )
+        .doctor_core(&human(), &doctor_request(&forge, &live, w.run(), true))
         .unwrap_err();
     assert_eq!(e.code, ErrorCode::Terminated, "doctor --fix");
     let b = w.cloud("gcp/p/r/t/b", None);
@@ -1025,7 +998,7 @@ fn an_imported_object_reads_imported_by_its_importer() {
 
     // A registration on this machine after the import counts as itself.
     let other = Caller {
-        session: Some(SessionRef::Harness(Harness::ClaudeCode, "s-2".to_owned())),
+        session: Some(SessionRef::from_harness(Harness::ClaudeCode, "s-2")),
         source: Source::Agent,
     };
     w.svc()
@@ -1770,17 +1743,10 @@ fn a_signal_stops_a_check_with_its_own_code() {
             .object_mark_cleaned(&agent(), id, None, w.run())
             .unwrap_err();
         assert_eq!(e.code, code, "mark-cleaned");
-        let (forge, live, config) = (
-            FakeForge::new(),
-            FakeLiveness::new(),
-            crate::fakes::FakeHarnessConfig::new(),
-        );
+        let (forge, live) = (FakeForge::new(), FakeLiveness::new());
         let e = w
             .svc()
-            .doctor(
-                &human(),
-                &doctor_request(&forge, &live, &config, w.run(), true),
-            )
+            .doctor_core(&human(), &doctor_request(&forge, &live, w.run(), true))
             .unwrap_err();
         assert_eq!(e.code, code, "doctor --fix");
         let b = w.cloud("gcp/p/r/t/b", None);

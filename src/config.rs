@@ -7,7 +7,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use bitrot_sanitation_core::config::{self, Config, ConfigSources, Layer, LayerTable};
+use bitrot_sanitation_core::config::{Config, ConfigSources, Layer, LayerTable};
+use bitrot_sanitation_core::rules;
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 
 use crate::paths::Dirs;
@@ -95,7 +96,7 @@ pub fn load(
     if let Some(p) = &project {
         layers.extend(read_layer(Layer::Project, p, false)?);
     }
-    let mut config = config::resolve(&layers)?;
+    let mut config = rules::resolve_config(&layers)?;
     config.sources = ConfigSources {
         system: system.to_vec(),
         explicit,

@@ -93,7 +93,7 @@ fn seed(label: &str) -> Seeded {
             host: &host,
         };
         let who = Caller {
-            session: Some(SessionRef::Harness(Harness::Codex, p05::AGENT.to_owned())),
+            session: Some(SessionRef::from_harness(Harness::Codex, p05::AGENT)),
             source: Source::Agent,
         };
         let cwd = support::isolated_cwd();

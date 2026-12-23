@@ -2300,14 +2300,13 @@ fn a_v12_database_upgrades_to_v13_rekeying_and_merging_prs() {
     };
     let forge = bitrot_sanitation_core::fakes::FakeForge::new();
     let liveness = bitrot_sanitation_core::fakes::FakeLiveness::new();
-    let hc = bitrot_sanitation_core::fakes::FakeHarnessConfig::new();
     let doc = svc
-        .doctor(
+        .doctor_core(
             &bitrot_sanitation_core::context::Caller {
                 session: None,
                 source: bitrot_sanitation_core::model::Source::Human,
             },
-            &bitrot_sanitation_core::service::DoctorRequest {
+            &bitrot_sanitation_core::service::DoctorCoreRequest {
                 checks: bitrot_sanitation_core::service::NO_CHECKS,
                 scope: bitrot_sanitation_core::service::Scope::All,
                 object: None,
@@ -2328,8 +2327,6 @@ fn a_v12_database_upgrades_to_v13_rekeying_and_merging_prs() {
                         state: bitrot_sanitation_core::service::SchemaState::Current,
                     },
                 ),
-                harness_config: &hc,
-                scoped: false,
                 clean: None,
                 assume_lost: None,
                 reconcile: None,
@@ -2469,9 +2466,9 @@ fn importing_a_v12_export_rekeys_and_merges_legacy_prs() {
     // Imported hook registration must NOT be coalesced with a local hook repeat
     // (provenance boundary: imported vs local).
     let hook_caller = bitrot_sanitation_core::context::Caller {
-        session: Some(bitrot_sanitation_core::context::SessionRef::Harness(
+        session: Some(bitrot_sanitation_core::context::SessionRef::from_harness(
             bitrot_sanitation_core::model::Harness::ClaudeCode,
-            "s-1".to_owned(),
+            "s-1",
         )),
         source: bitrot_sanitation_core::model::Source::Hook,
     };
@@ -2910,7 +2907,7 @@ fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
     use bitrot_sanitation_core::ports::Ports;
     use bitrot_sanitation_core::recognize::{DeleteCall, recognize_deletes_with_config};
     use bitrot_sanitation_core::service::{
-        DoctorRequest, HostFacts, RegisterRequest, Scope, Services,
+        DoctorCoreRequest, HostFacts, RegisterRequest, Scope, Services,
     };
     use bitrot_sanitation_core::store::read;
     use bitrot_sanitation_core::types::RawLocator;
@@ -3017,14 +3014,13 @@ fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
     // 3. Doctor reports the non-canonical PR keys with concrete remediation guidance.
     let forge = FakeForge::default();
     let liveness = bitrot_sanitation_core::fakes::FakeLiveness::new();
-    let hc = bitrot_sanitation_core::fakes::FakeHarnessConfig::new();
     let report = svc
-        .doctor(
+        .doctor_core(
             &Caller {
                 session: None,
                 source: Source::Human,
             },
-            &DoctorRequest {
+            &DoctorCoreRequest {
                 checks: bitrot_sanitation_core::service::NO_CHECKS,
                 scope: Scope::All,
                 object: None,
@@ -3046,9 +3042,7 @@ fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
                 forge: &forge,
                 liveness: &liveness,
                 clean: None,
-                harness_config: &hc,
                 reconcile: None,
-                scoped: false,
                 warn: &|_| {},
             },
         )
@@ -3116,9 +3110,9 @@ fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
         source: Source::Human,
     };
     let doc2 = svc2
-        .doctor(
+        .doctor_core(
             &human,
-            &DoctorRequest {
+            &DoctorCoreRequest {
                 checks: bitrot_sanitation_core::service::NO_CHECKS,
                 scope: Scope::All,
                 object: None,
@@ -3140,9 +3134,7 @@ fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
                 forge: &forge,
                 liveness: &liveness,
                 clean: None,
-                harness_config: &hc,
                 reconcile: None,
-                scoped: false,
                 warn: &|_| {},
             },
         )
@@ -4043,7 +4035,7 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
     use bitrot_sanitation_core::ports::{CleanPorts, Ports, PrState};
     use bitrot_sanitation_core::service::hook::{HookHandler, HookPorts};
     use bitrot_sanitation_core::service::{
-        CleanRequest, DoctorRequest, HostFacts, RegisterRequest, Scope, Services,
+        CleanRequest, DoctorCoreRequest, HostFacts, RegisterRequest, Scope, Services,
     };
     use bitrot_sanitation_core::store::read;
     use bitrot_sanitation_core::types::RawLocator;
@@ -4150,7 +4142,6 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
     };
     let cfg = Config::default();
     let liveness = FakeLiveness::new();
-    let hc = bitrot_sanitation_core::fakes::FakeHarnessConfig::new();
     let human = Caller {
         session: None,
         source: Source::Human,
@@ -4294,9 +4285,9 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
     );
 
     // 2. Recover Group 1 (`doctor --fix`) then `mark-cleaned obj_1`!
-    svc.doctor(
+    svc.doctor_core(
         &human,
-        &DoctorRequest {
+        &DoctorCoreRequest {
             checks: bitrot_sanitation_core::service::NO_CHECKS,
             scope: Scope::All,
             object: None,
@@ -4318,9 +4309,7 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
             forge: &forge,
             liveness: &liveness,
             clean: Some(&clean_ports),
-            harness_config: &hc,
             reconcile: None,
-            scoped: false,
             warn: &|_| {},
         },
     )
@@ -4433,9 +4422,9 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
         )
         .unwrap();
     }
-    svc.doctor(
+    svc.doctor_core(
         &human,
-        &DoctorRequest {
+        &DoctorCoreRequest {
             checks: bitrot_sanitation_core::service::NO_CHECKS,
             scope: Scope::All,
             object: None,
@@ -4457,9 +4446,7 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
             forge: &forge,
             liveness: &liveness,
             clean: Some(&clean_ports),
-            harness_config: &hc,
             reconcile: None,
-            scoped: false,
             warn: &|_| {},
         },
     )
@@ -4527,10 +4514,7 @@ fn v14_ma05_pre_upgrade_revived_object_does_not_coalesce_across_v14_boundary() {
         host: &host,
     };
     let hook_caller = Caller {
-        session: Some(SessionRef::Harness(
-            Harness::ClaudeCode,
-            "ses-ma05".to_owned(),
-        )),
+        session: Some(SessionRef::from_harness(Harness::ClaudeCode, "ses-ma05")),
         source: Source::Hook,
     };
     let reg = svc

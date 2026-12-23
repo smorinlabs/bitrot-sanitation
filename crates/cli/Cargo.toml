@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 bitrot-sanitation-core = { path = "../core", version = "0.12.0" }
+bitrot-sanitation-setup = { path = "../setup", version = "0.12.0" }
 clap.workspace = true
 clap_complete.workspace = true
 serde.workspace = true

@@ -12,9 +12,9 @@ use bitrot_sanitation_core::context::Caller;
 use bitrot_sanitation_core::harness_config::{Declaration, Trust};
 use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::service::{
-    Attribution, AttributionSection, Checks, DatabaseCheck, DoctorReport, DoctorRequest,
+    Attribution, AttributionSection, Checks, DatabaseCheck, DoctorCoreRequest, DoctorReport,
     HarnessHooks, HooksSection, ObjectCheck, REPORT_ONLY_SKIPS_CHECKS, ReconcileSummary,
-    SchemaCheck, SchemaState, Scope, Services, hooks_without_store,
+    SchemaCheck, SchemaState, Scope, Services, hooks_without_store, sections_for_store,
 };
 use bitrot_sanitation_core::store::Store;
 use serde_json::{Value, json};
@@ -100,9 +100,9 @@ pub(crate) fn run(
             (rt.warn)(line);
         }
     };
-    let report = svc.doctor(
+    let core = svc.doctor_core(
         caller,
-        &DoctorRequest {
+        &DoctorCoreRequest {
             checks: match (a.fix, rt.command) {
                 (true, Some(port)) => Checks::Run(port, &warn),
                 (true, None) => Checks::Skip("check commands do not run in this process"),
@@ -119,13 +119,15 @@ pub(crate) fn run(
             liveness: rt.liveness,
             warn: &warn,
             database,
-            harness_config: rt.harness_config,
-            scoped: session_flag || a.all || a.object.is_some() || !a.type_.is_empty(),
             clean: rt.clean_error.is_none().then_some(rt.clean),
             assume_lost: a.assume_lost.zip(a.reason.as_deref()),
             reconcile: Some(&config.reconcile),
         },
     )?;
+    let scoped = session_flag || a.all || a.object.is_some() || !a.type_.is_empty();
+    let now = core.checked_at.unwrap_or_else(|| rt.clock.now());
+    let (hooks, attribution) = sections_for_store(store.as_ref(), rt.harness_config, now, scoped)?;
+    let report = DoctorReport::from_core(core, Some(hooks), Some(attribution));
     Ok((Rendered::Doctor(Box::new(report)), Some(store)))
 }
 
@@ -195,20 +197,21 @@ pub(crate) fn table(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
 }
 
 fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
-    if d.database.network {
+    let core = &d.core;
+    if core.database.network {
         crate::render::row!(
             out,
             "warning: {} is on a network filesystem ({}); SQLite needs every process on one host",
-            d.database.path,
-            d.database.filesystem.as_deref().unwrap_or("unknown")
+            core.database.path,
+            core.database.filesystem.as_deref().unwrap_or("unknown")
         )?;
     }
-    if let Some(line) = schema_line(&d.database) {
+    if let Some(line) = schema_line(&core.database) {
         crate::render::row!(out, "{line}")?;
     }
-    if !d.checked {
-        if d.scope == Some(bitrot_sanitation_core::service::UNRESOLVED_ATTRIBUTION_KIND) {
-            for h in &d.hints {
+    if !core.checked {
+        if core.scope == Some(bitrot_sanitation_core::service::UNRESOLVED_ATTRIBUTION_KIND) {
+            for h in &core.hints {
                 crate::render::row!(out, "{}", h.message)?;
             }
         }
@@ -217,23 +220,23 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
         }
         return Ok(());
     }
-    if let Some(why) = &d.evaluation.skipped {
+    if let Some(why) = &core.evaluation.skipped {
         crate::render::row!(out, "blocker evaluation skipped: {why}")?;
     }
-    if d.scope == Some(bitrot_sanitation_core::service::UNRESOLVED_ATTRIBUTION_KIND) {
-        for h in &d.hints {
+    if core.scope == Some(bitrot_sanitation_core::service::UNRESOLVED_ATTRIBUTION_KIND) {
+        for h in &core.hints {
             crate::render::row!(out, "{}", h.message)?;
         }
-    } else if d.objects.is_empty() {
+    } else if core.objects.is_empty() {
         crate::render::row!(out, "no objects in scope")?;
     }
-    for o in &d.objects {
-        crate::render::row!(out, "{}", object_line(o, d.fix))?;
+    for o in &core.objects {
+        crate::render::row!(out, "{}", object_line(o, core.fix))?;
         for n in &o.notes {
             crate::render::row!(out, "  note: {n}")?;
         }
     }
-    for s in d.sessions.iter().filter(|s| s.computed != s.stored) {
+    for s in core.sessions.iter().filter(|s| s.computed != s.stored) {
         crate::render::row!(
             out,
             "{}  liveness {} → {}  ({})  {}",
@@ -241,20 +244,25 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
             s.stored,
             s.computed,
             s.reason,
-            if d.fix { "fixed" } else { "fix recommended" }
+            if core.fix { "fixed" } else { "fix recommended" }
         )?;
     }
-    if !d.cleaning.objects.is_empty() {
-        let ids: Vec<String> = d.cleaning.objects.iter().map(ToString::to_string).collect();
+    if !core.cleaning.objects.is_empty() {
+        let ids: Vec<String> = core
+            .cleaning
+            .objects
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         crate::render::row!(
             out,
             "{} stuck in cleaning ({}); {}",
             plural(ids.len(), "object"),
             ids.join(", "),
-            d.cleaning.recovery
+            core.cleaning.recovery
         )?;
     }
-    for r in &d.recovery {
+    for r in &core.recovery {
         let state = match (r.changed, r.detail["would_change"] == true) {
             (true, _) => "fixed",
             (false, true) => "fix recommended",
@@ -265,13 +273,13 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
             crate::render::row!(out, "  note: {n}")?;
         }
     }
-    for p in &d.quarantine_left {
+    for p in &core.quarantine_left {
         crate::render::row!(
             out,
             "left for a person (brot-owned, not empty, no row needs it): {p}"
         )?;
     }
-    for b in &d.legacy_blockers {
+    for b in &core.legacy_blockers {
         crate::render::row!(
             out,
             "{} on {}: branch-merged '{}' {}",
@@ -281,7 +289,7 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
             b.advice
         )?;
     }
-    if let Some(disc) = &d.discover {
+    if let Some(disc) = &core.discover {
         if disc.candidates.is_empty() {
             crate::render::row!(out, "discover: no unregistered candidates found")?;
         } else {
@@ -300,13 +308,13 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
     if let Some(a) = &d.attribution {
         attribution_table(a, out)?;
     }
-    if let Some(r) = &d.reconcile {
+    if let Some(r) = &core.reconcile {
         reconcile_table(r, out)?;
     }
     // Creating or migrating the database is itself a change `--fix` made.
     let applied =
-        usize::from(d.database.created || d.database.schema.state == SchemaState::Migrated);
-    match (d.changes + applied, d.fix) {
+        usize::from(core.database.created || core.database.schema.state == SchemaState::Migrated);
+    match (core.changes + applied, core.fix) {
         (0, _) => crate::render::row!(out, "no changes"),
         (n, false) => crate::render::row!(
             out,
@@ -474,7 +482,7 @@ fn reconcile_table(r: &ReconcileSummary, out: &mut dyn Write) -> io::Result<()> 
 /// several, the first error and exit status 1). A state that recovery
 /// reports and leaves is a finding, not a failure, and keeps exit 0.
 pub(crate) fn exit_error(d: &DoctorReport) -> Option<crate::render::ReportedExit> {
-    let mut failed = d.recovery.iter().filter_map(|r| r.failure.clone());
+    let mut failed = d.core.recovery.iter().filter_map(|r| r.failure.clone());
     let first = failed.next()?;
     let several = failed.next().is_some();
     Some(crate::render::ReportedExit {
@@ -488,12 +496,13 @@ pub(crate) fn exit_error(d: &DoctorReport) -> Option<crate::render::ReportedExit
 /// named.
 pub(crate) fn names(d: &DoctorReport) -> Vec<String> {
     let mut out: Vec<String> = d
+        .core
         .objects
         .iter()
         .filter(|o| o.fix_recommended)
         .map(|o| o.id.to_string())
         .collect();
-    for r in &d.recovery {
+    for r in &d.core.recovery {
         let id = r.leader.to_string();
         if (r.changed || r.detail["would_change"] == true) && !out.contains(&id) {
             out.push(id);
@@ -514,16 +523,16 @@ fn with_kind(kind: &str, v: &impl serde::Serialize) -> Value {
 /// check (`hooks`) and harness attribution check (`attribution`), each with
 /// a `kind`, then one `summary` line with the other sections.
 pub(crate) fn jsonl(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
-    for o in &d.objects {
+    for o in &d.core.objects {
         json_line(out, &with_kind("object", o))?;
     }
-    for s in &d.sessions {
+    for s in &d.core.sessions {
         json_line(out, &with_kind("session", s))?;
     }
-    for r in &d.recovery {
+    for r in &d.core.recovery {
         json_line(out, &with_kind("recovery", r))?;
     }
-    if let Some(disc) = &d.discover {
+    if let Some(disc) = &d.core.discover {
         for c in &disc.candidates {
             json_line(out, &with_kind("candidate", c))?;
         }

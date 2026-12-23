@@ -626,7 +626,7 @@ fn ts04_orphaned_is_reported() {
 /// `quarantined`, `cleaning` and `cleaned` never do.
 #[test]
 fn ts18_existence_precedence() {
-    use super::super::doctor::gone_request;
+    use super::super::doctor_core::gone_request;
     for s in [Status::Active, Status::Blocked, Status::Ready] {
         assert_eq!(gone_request(s, &Existence::Gone), Some(Status::Gone), "{s}");
     }

@@ -1723,7 +1723,7 @@ mod tests {
         );
 
         // 4. Custom `directory` close rule must not close an exact tracked `file` at same path.
-        let dir_cfg = crate::config::resolve(&[crate::config::LayerTable {
+        let dir_cfg = crate::rules::resolve_config(&[crate::config::LayerTable {
             layer: crate::config::Layer::User,
             origin: "/u/brot_config.toml".to_owned(),
             table: json!({

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::doctor::observed_actor;
+use super::doctor_core::observed_actor;
 use super::{
     Actor, ObjectSummary, RegisterRequest, Registered, Services, UNATTRIBUTED_HINT,
     refuse_cleaning, require_object, summary,

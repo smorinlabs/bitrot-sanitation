@@ -32,12 +32,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use bitrot_sanitation_core::config::{Config, Layer, LayerTable, resolve as resolve_config};
+use bitrot_sanitation_core::config::{Config, Layer, LayerTable};
 use bitrot_sanitation_core::recognize::{
     CommandCall, DeleteCall, DeleteRule, DeleteTarget, recognize_closes_with_config,
     recognize_command_with_config, recognize_deletes_with_config,
 };
-use bitrot_sanitation_core::rules;
+use bitrot_sanitation_core::rules::{self, resolve_config};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 

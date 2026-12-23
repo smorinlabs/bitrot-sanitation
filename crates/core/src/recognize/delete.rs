@@ -2996,7 +2996,7 @@ mod close_certainty_tests {
         assert_eq!(run("rm /Users/dev/tmp/x.txt; echo done").len(), 1);
 
         // Custom `arg:0` must not shift a later literal past an unresolved `$VAR`.
-        let custom_cfg = crate::config::resolve(&[crate::config::LayerTable {
+        let custom_cfg = crate::rules::resolve_config(&[crate::config::LayerTable {
             layer: crate::config::Layer::User,
             origin: "/u/brot_config.toml".to_owned(),
             table: serde_json::json!({

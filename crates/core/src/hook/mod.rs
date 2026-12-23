@@ -16,6 +16,7 @@ pub mod antigravity;
 pub mod borg1;
 pub mod claude_code;
 pub mod codex;
+pub mod contract;
 pub mod deepseek_harness;
 pub mod dispatch;
 pub mod event;
@@ -31,6 +32,7 @@ pub use event::{
 };
 
 use crate::error::BrotError;
+use crate::harness_spec::find_spec;
 use crate::model::Harness;
 
 /// The most payload bytes a hook reads (design §10.1: 1 MiB).
@@ -47,16 +49,7 @@ pub const MAX_ID: usize = 256;
 /// payload. The facade does not read stdin for any other event (E1).
 #[must_use]
 pub fn reads_payload(harness: Harness, event: &str) -> bool {
-    match harness {
-        Harness::ClaudeCode | Harness::Codex => claude_code::EVENTS.contains(&event),
-        Harness::Muse => claude_code::EVENTS.contains(&event) || event == "session-fork",
-        Harness::OpenCode => opencode::EVENTS.contains(&event),
-        Harness::Antigravity => antigravity::EVENTS.contains(&event),
-        Harness::Borg1 => borg1::EVENTS.contains(&event),
-        Harness::Pi => pi::EVENTS.contains(&event),
-        Harness::DeepSeekHarness => deepseek_harness::EVENTS.contains(&event),
-        Harness::Other => false,
-    }
+    find_spec(harness).is_some_and(|spec| spec.hook_events.contains(&event))
 }
 
 /// The small view of the hook process's environment an adapter may read.

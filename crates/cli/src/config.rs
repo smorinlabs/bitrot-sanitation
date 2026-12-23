@@ -740,7 +740,8 @@ pub(crate) fn validate_table(v: &ConfigValidation, out: &mut dyn Write) -> io::R
 
 #[cfg(test)]
 mod tests {
-    use bitrot_sanitation_core::config::{Layer, LayerTable, resolve};
+    use bitrot_sanitation_core::config::{Layer, LayerTable};
+    use bitrot_sanitation_core::rules::resolve_config as resolve;
     use serde_json::json;
 
     use crate::tests_support::Harness;

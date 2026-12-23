@@ -2,17 +2,79 @@
 //! hook (design §10.5; FR-HOOK-9, 17), and the pure rule that recognizes a
 //! brot hook declaration (`docs/hook-contract.md` §8).
 //!
-//! The facts come from [`crate::ports::HarnessConfigPort`]. The adapter
-//! reads files and nothing else; this module holds only what it reports and
-//! the matcher, so every harness uses one rule.
+//! The facts come from [`HarnessConfigPort`]. The adapter reads files and
+//! nothing else; this module holds the port, its in-memory fake, what it
+//! reports, [`IntegrationReport`], and the matcher, so every harness uses one
+//! rule without leaking harness configuration into engine ports or fakes
+//! (ADR-0001 §3.2).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
 
+use crate::harness_spec::doctor_display_name;
 use crate::model::Harness;
-use crate::ports::HarnessConfigPort;
+
+/// Reads a harness's own configuration for the brot hook (design §10.5;
+/// FR-HOOK-9, 17). Read-only: an adapter opens only the files design §10.5
+/// names, writes, creates and repairs nothing, and runs no harness.
+/// Infallible: a file it cannot read or understand gives
+/// [`Declaration::Unknown`] with a fixed reason that never quotes the file.
+pub trait HarnessConfigPort: Send + Sync {
+    /// What `harness`'s configuration says about the brot hook.
+    fn hook_config(&self, harness: Harness) -> HookConfig;
+}
+
+/// A [`HarnessConfigPort`] answering from an in-memory table: a harness not
+/// set reads as not declared, with nothing read.
+#[derive(Debug, Default)]
+pub struct FakeHarnessConfig {
+    configs: Mutex<BTreeMap<&'static str, HookConfig>>,
+    calls: Mutex<Vec<Harness>>,
+}
+
+impl FakeHarnessConfig {
+    /// Nothing declared anywhere.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `harness`'s configuration reads as `config`.
+    pub fn set(&self, harness: Harness, config: HookConfig) -> &Self {
+        self.configs
+            .lock()
+            .expect("fake harness config lock")
+            .insert(harness.as_str(), config);
+        self
+    }
+
+    /// Harnesses queried via [`HarnessConfigPort::hook_config`], in call order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<Harness> {
+        self.calls
+            .lock()
+            .expect("fake harness config calls lock")
+            .clone()
+    }
+}
+
+impl HarnessConfigPort for FakeHarnessConfig {
+    fn hook_config(&self, harness: Harness) -> HookConfig {
+        self.calls
+            .lock()
+            .expect("fake harness config calls lock")
+            .push(harness);
+        self.configs
+            .lock()
+            .expect("fake harness config lock")
+            .get(harness.as_str())
+            .cloned()
+            .unwrap_or_else(|| HookConfig::not_declared("no configuration", Vec::new()))
+    }
+}
 
 /// The harnesses brot has hook integrations for, in canonical report order.
 pub const KNOWN_HARNESSES: [Harness; 8] = [
@@ -31,18 +93,8 @@ pub const HOOK_CONTRACT: &str = "docs/hook-contract.md";
 
 /// The harness as people name it.
 #[must_use]
-pub const fn harness_display_name(h: Harness) -> &'static str {
-    match h {
-        Harness::ClaudeCode => "Claude Code",
-        Harness::Codex => "Codex",
-        Harness::Muse => "Muse",
-        Harness::OpenCode => "OpenCode",
-        Harness::Antigravity => "Antigravity",
-        Harness::Borg1 => "Borg One",
-        Harness::Pi => "Pi",
-        Harness::DeepSeekHarness => "DeepSeek Harness",
-        Harness::Other => "the harness",
-    }
+pub fn harness_display_name(h: Harness) -> &'static str {
+    doctor_display_name(h)
 }
 
 const fn harness_slot(h: Harness) -> usize {
@@ -1535,7 +1587,7 @@ mod tests {
 
     #[test]
     fn integration_report_is_lazy_and_memoizes_per_harness() {
-        let port = crate::fakes::FakeHarnessConfig::new();
+        let port = FakeHarnessConfig::new();
         port.set(
             Harness::ClaudeCode,
             HookConfig {
