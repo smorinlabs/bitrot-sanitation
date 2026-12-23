@@ -1229,12 +1229,15 @@ impl Run<'_, '_> {
                 caller_cwd: self.req.caller_cwd.map(Path::to_path_buf),
             };
             match sanity::run_with_context(&plan, &self.check_ports(), &deny, &ctx) {
-                Ok(s) => {
-                    let c = store::read(svc.store, |r| {
-                        contained::find(r, id, &plan, &s, svc.types, &svc.ports)
-                    })?;
-                    (s, c)
-                }
+                Ok(s) => match store::read(svc.store, |r| {
+                    contained::find(r, id, &plan, &s, svc.types, &svc.ports)
+                }) {
+                    Ok(c) => (s, c),
+                    Err(e) => {
+                        record_pre_gate(&mut pre_gate, &mut primary_err, "stage-6", e);
+                        (s, Contained::default())
+                    }
+                },
                 Err(e) => {
                     record_pre_gate(&mut pre_gate, &mut primary_err, "stage-6", e);
                     (SanityReport::default(), Contained::default())

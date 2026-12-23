@@ -641,6 +641,37 @@ impl Services<'_> {
             dry_run_assumed_removed: &[],
             batch_order_note,
         };
+        // When a human at a TTY invokes `confirm-batch` with `--expect-plan`
+        // without `--yes` on multiple objects, prompt ONCE for the entire batch
+        // before executing any claiming target (never partial approval).
+        let use_batch_prompt = multi_object
+            && policy_cfg == CleanPolicy::ConfirmBatch
+            && caller.source == Source::Human
+            && req.stdin_tty
+            && !req.yes
+            && !req.no_input;
+        let mut batch_approved = true;
+        let mut prompt_err: Option<BrotError> = None;
+        if use_batch_prompt {
+            let views: Vec<(ObjectId, &PlanView)> = staged
+                .iter()
+                .filter_map(|item| match item {
+                    Staged::Execute(id, p) => Some((*id, &p.view)),
+                    _ => None,
+                })
+                .collect();
+            if !views.is_empty() {
+                match prompt_batch_plans(policy_cfg, &views, req.confirm) {
+                    Ok(yes) => batch_approved = yes,
+                    Err(e) => {
+                        batch_approved = false;
+                        prompt_err = Some(e);
+                    }
+                }
+            }
+        }
+        let prompt_signalled = prompt_err.as_ref().is_some_and(|e| e.code.is_signal());
+
         let mut executed = Vec::new();
         for item in staged {
             let result = match item {
@@ -672,21 +703,49 @@ impl Services<'_> {
                 }
                 Staged::PrintOnly(id, p) => {
                     executed.push(id);
-                    match exec_run.execute_print_only(id, &p) {
-                        Ok(r) => r,
-                        Err(e) if !batch => return Err(e),
-                        Err(e) => {
-                            CleanResult::refused_with_risk(id, policy_cfg, p.view.risk_class, e)
+                    if let Some(err) = prompt_err.as_ref().filter(|_| prompt_signalled) {
+                        CleanResult::refused_with_risk(
+                            id,
+                            policy_cfg,
+                            p.view.risk_class,
+                            err.clone(),
+                        )
+                    } else {
+                        match exec_run.execute_print_only(id, &p) {
+                            Ok(r) => r,
+                            Err(e) if !batch => return Err(e),
+                            Err(e) => {
+                                CleanResult::refused_with_risk(id, policy_cfg, p.view.risk_class, e)
+                            }
                         }
                     }
                 }
                 Staged::Execute(id, p) => {
                     executed.push(id);
                     let risk = p.view.risk_class;
-                    match exec_run.execute_plan_bound(id, *p, multi_object, &actual_fp) {
-                        Ok(r) => r,
-                        Err(e) if !batch => return Err(e),
-                        Err(e) => CleanResult::refused_with_risk(id, policy_cfg, risk, e),
+                    if use_batch_prompt {
+                        if let Some(err) = &prompt_err {
+                            CleanResult::refused_with_risk(id, policy_cfg, risk, err.clone())
+                        } else if !batch_approved {
+                            let err = BrotError::new(
+                                ErrorCode::ConsentUnavailable,
+                                format!("{id} was not cleaned: the prompt was declined"),
+                            )
+                            .with_hint("pass --yes to consent without a prompt");
+                            CleanResult::refused_with_risk(id, policy_cfg, risk, err)
+                        } else {
+                            match exec_run.execute_batch_confirmed(id, *p, &actual_fp) {
+                                Ok(r) => r,
+                                Err(e) if !batch => return Err(e),
+                                Err(e) => CleanResult::refused_with_risk(id, policy_cfg, risk, e),
+                            }
+                        }
+                    } else {
+                        match exec_run.execute_plan_bound(id, *p, multi_object, &actual_fp) {
+                            Ok(r) => r,
+                            Err(e) if !batch => return Err(e),
+                            Err(e) => CleanResult::refused_with_risk(id, policy_cfg, risk, e),
+                        }
                     }
                 }
             };
@@ -831,37 +890,17 @@ impl Services<'_> {
             return Ok(report);
         }
 
-        let claim_count = staged
+        let views: Vec<(ObjectId, &PlanView)> = staged
             .iter()
-            .filter(|s| matches!(s, Staged::Claim(_, _)))
-            .count();
+            .filter_map(|item| match item {
+                Staged::Claim(id, p) => Some((*id, &p.view)),
+                _ => None,
+            })
+            .collect();
         let mut batch_approved = true;
         let mut prompt_err: Option<BrotError> = None;
-        if claim_count > 0 {
-            let noun = if claim_count == 1 {
-                "object"
-            } else {
-                "objects"
-            };
-            let mut text = format!(
-                "clean {claim_count} {noun} (policy: {}):\n",
-                policy.as_str()
-            );
-            for item in &staged {
-                if let Staged::Claim(id, p) = item {
-                    text.push_str(&format!("{id}:\n"));
-                    for l in plan_view::lines(&p.view) {
-                        text.push_str(&l);
-                        text.push('\n');
-                    }
-                }
-            }
-            if claim_count == 1 {
-                text.push_str("proceed?");
-            } else {
-                text.push_str(&format!("proceed with all {claim_count} objects?"));
-            }
-            match (req.confirm)(&text) {
+        if !views.is_empty() {
+            match prompt_batch_plans(policy, &views, req.confirm) {
                 Ok(yes) => batch_approved = yes,
                 Err(e) => {
                     batch_approved = false;
@@ -955,4 +994,36 @@ impl Services<'_> {
     ) -> Result<Restored, BrotError> {
         self.restore(caller, id, ports)
     }
+}
+
+/// Prompt once for a whole batch of claiming plans under interactive TTY
+/// `confirm-batch` (shared by `clean_confirm_batch` and `clean_expect_plan`).
+fn prompt_batch_plans(
+    policy: CleanPolicy,
+    views: &[(ObjectId, &PlanView)],
+    confirm: &dyn Fn(&str) -> Result<bool, BrotError>,
+) -> Result<bool, BrotError> {
+    let claim_count = views.len();
+    let noun = if claim_count == 1 {
+        "object"
+    } else {
+        "objects"
+    };
+    let mut text = format!(
+        "clean {claim_count} {noun} (policy: {}):\n",
+        policy.as_str()
+    );
+    for (id, view) in views {
+        text.push_str(&format!("{id}:\n"));
+        for l in plan_view::lines(view) {
+            text.push_str(&l);
+            text.push('\n');
+        }
+    }
+    if claim_count == 1 {
+        text.push_str("proceed?");
+    } else {
+        text.push_str(&format!("proceed with all {claim_count} objects?"));
+    }
+    confirm(&text)
 }

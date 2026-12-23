@@ -2959,3 +2959,102 @@ fn l2_unevaluated_blocker_fingerprint_stable_across_clock_ticks() {
     assert_eq!(res_ag.objects[0].outcome, "already-gone");
     assert_eq!(w2.row(id2).status, Status::Cleaned);
 }
+
+/// L2-CLEAN-PLAN (Greptile P1 #1): at an interactive TTY under `confirm-batch`,
+/// passing `--expect-plan <fp>` without `--yes` prompts ONCE for the whole
+/// batch (never partially removing object 1 before asking about object 2).
+#[test]
+fn l2_confirm_batch_tty_with_expect_plan_prompts_once_and_declines_atomically() {
+    use crate::config::CleanPolicy;
+
+    let mut w = World::new();
+    w.caller = Caller {
+        session: None,
+        source: Source::Human,
+    };
+    w.config.clean.policy = CleanPolicy::ConfirmBatch;
+    w.cw.fs
+        .write("/w/cb-a.txt", b"aaa\n")
+        .write("/w/cb-b.txt", b"bbb\n");
+    let a = w.insert(
+        "file",
+        "/w/cb-a.txt",
+        &[("path", "/w/cb-a.txt")],
+        Status::Active,
+    );
+    let b = w.insert(
+        "file",
+        "/w/cb-b.txt",
+        &[("path", "/w/cb-b.txt")],
+        Status::Active,
+    );
+
+    let dry_r = w.clean(&[a, b], &dry()).unwrap();
+    let fp = dry_r.plan_fingerprint.as_deref().unwrap().to_owned();
+
+    // 1. Declining the single batch prompt leaves BOTH objects untouched.
+    *w.answer.lock().unwrap() = Some(false);
+    let declined = w
+        .clean_with_expect_plan(&[a, b], &tty(), Some(&fp))
+        .unwrap();
+    assert_eq!(w.prompts.lock().unwrap().len(), 1, "must prompt ONCE");
+    assert_eq!(declined.objects[0].outcome, "refused");
+    assert_eq!(declined.objects[1].outcome, "refused");
+    assert_eq!(w.row(a).status, Status::Active);
+    assert_eq!(w.row(b).status, Status::Active);
+
+    // 2. Approving the single batch prompt cleans BOTH objects with 1 prompt.
+    w.prompts.lock().unwrap().clear();
+    *w.answer.lock().unwrap() = Some(true);
+    let approved = w
+        .clean_with_expect_plan(&[a, b], &tty(), Some(&fp))
+        .unwrap();
+    assert_eq!(w.prompts.lock().unwrap().len(), 1, "must prompt ONCE");
+    assert_eq!(approved.objects[0].outcome, "quarantined");
+    assert_eq!(approved.objects[1].outcome, "quarantined");
+}
+
+/// L2-CLEAN-PLAN (Greptile P1 #2): in a multi-object `--dry-run`, a directory
+/// holding a separately registered child object (`contained::find` returning
+/// `BROT503`) records a `stage-6` pre-gate refusal on that directory and keeps
+/// previewing the remaining targets instead of aborting the entire batch.
+#[test]
+fn l2_dry_run_contained_child_refusal_does_not_abort_batch_preview() {
+    let w = World::new();
+    w.cw.fs.write("/w/independent.txt", b"ok\n");
+    let dir_id = w.insert(
+        "directory",
+        "/w/tree",
+        &[("path", "/w/tree")],
+        Status::Active,
+    );
+    // Register child file inside `/w/tree` as a separate object -> `contained::find` refuses `BROT503`.
+    let _child_id = w.insert(
+        "file",
+        "/w/tree/a",
+        &[("path", "/w/tree/a")],
+        Status::Active,
+    );
+    let other_id = w.insert(
+        "file",
+        "/w/independent.txt",
+        &[("path", "/w/independent.txt")],
+        Status::Active,
+    );
+
+    let rep = w.clean(&[dir_id, other_id], &dry()).unwrap();
+    assert!(rep.plan_fingerprint.is_some());
+    assert_eq!(rep.objects.len(), 2, "{rep:?}");
+    assert_eq!(rep.objects[0].id, dir_id);
+    assert_eq!(rep.objects[0].outcome, "refused");
+    assert!(
+        rep.objects[0]
+            .pre_gate_refusals
+            .iter()
+            .any(|p| p.stage == "stage-6" && p.code == "BROT503"),
+        "{:?}",
+        rep.objects[0]
+    );
+    assert_eq!(rep.objects[1].id, other_id);
+    assert_eq!(rep.objects[1].outcome, "planned");
+}
