@@ -530,4 +530,5 @@ Cargo never removes old build output, so it piles up with every version:
 
 - `just clean` removes brot's own output and keeps compiled third-party packages. `just clean-all` removes everything. Both wait for a running build.
 - `just hooks-install` turns on an optional Git hook, which needs [lefthook](https://lefthook.dev/install) and `python3`. After a pull that changes brot's version, it does what `just clean` does. It skips the cleanup if a build is running.
+- `just seed-target <checkout>`, in a new worktree, copies the third-party packages compiled in another checkout of this repository. The first build then compiles only brot's own packages and any that differ.
 - A finished worktree keeps its own `target/`. Remove the worktree through `brot` once its PR merges.

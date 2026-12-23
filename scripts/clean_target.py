@@ -40,10 +40,11 @@ def made_by_cargo(folder: Path) -> bool:
     return is_default or (folder / "CACHEDIR.TAG").is_file()
 
 
-def target_folder() -> Path:
-    """The target folder that Cargo really uses. Its configuration can move it."""
+def target_folder(checkout: Path = Path()) -> Path:
+    """The target folder that Cargo really uses in a checkout. Its configuration can move it."""
     metadata = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        cwd=checkout,
         stdout=subprocess.PIPE,
         text=True,
         check=True,

@@ -1,4 +1,4 @@
-"""Tests for clean_target.py and doctor.py. Standard library only, but they run the real Cargo."""
+"""Tests for clean_target.py, seed_target.py, and doctor.py. Standard library only, but they run the real Cargo."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ SLOW_BUILD_SCRIPT = """fn main() {
 """
 
 
-class CleanTargetSpec(unittest.TestCase):
+class WorkspaceCase(unittest.TestCase):
     """Each test gets a workspace with one package, `demo`, which depends on `outside`, a package
     that isn't part of the workspace."""
 
@@ -60,10 +60,13 @@ class CleanTargetSpec(unittest.TestCase):
         self.build()
         self.commit("first")
 
-    def run_in_repo(self, *command: str, **env: str) -> subprocess.CompletedProcess[str]:
+    def run_in(self, folder: Path, *command: str, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            command, cwd=self.repo, env=self.env | env, capture_output=True, text=True, check=False
+            command, cwd=folder, env=self.env | env, capture_output=True, text=True, check=False
         )
+
+    def run_in_repo(self, *command: str, **env: str) -> subprocess.CompletedProcess[str]:
+        return self.run_in(self.repo, *command, **env)
 
     def git(self, *args: str) -> None:
         identity = ("-c", "user.name=test", "-c", "user.email=test@example.invalid")
@@ -75,12 +78,30 @@ class CleanTargetSpec(unittest.TestCase):
         self.git("add", "--all")
         self.git("commit", "--quiet", "--message", message)
 
-    def build(self) -> list[str]:
+    def build(self, folder: Path | None = None) -> list[str]:
         """Build, and return the packages that Cargo compiled."""
-        done = self.run_in_repo("cargo", "build", "--offline")
+        done = self.run_in(folder or self.repo, "cargo", "build", "--offline")
         self.assertEqual(done.returncode, 0, done.stderr)
         return sorted(re.findall(r"Compiling (\S+) ", done.stderr))
 
+    def start_held_build(self, message: str) -> subprocess.Popen[bytes]:
+        """Commit a build script that waits for the file `go`, and return once it is running."""
+        (self.repo / "build.rs").write_text(SLOW_BUILD_SCRIPT, encoding="utf-8")
+        self.commit(message)
+        build = subprocess.Popen(
+            ["cargo", "build", "--offline", "--quiet"], cwd=self.repo, env=self.env
+        )
+        self.addCleanup(build.wait)
+        self.addCleanup((self.repo / "go").touch)
+        for _ in range(400):
+            if (self.repo / "started").exists():
+                break
+            time.sleep(0.05)
+        self.assertTrue((self.repo / "started").exists(), "the build must have started")
+        return build
+
+
+class CleanTargetSpec(WorkspaceCase):
     def clean(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
         return self.run_in_repo(sys.executable, "-B", str(SCRIPTS / "clean_target.py"), *args, **env)
 
@@ -128,18 +149,7 @@ class CleanTargetSpec(unittest.TestCase):
 
     def test_does_not_break_a_running_build(self) -> None:
         self.set_version("0.2.0")
-        (self.repo / "build.rs").write_text(SLOW_BUILD_SCRIPT, encoding="utf-8")
-        self.commit("new version")
-        build = subprocess.Popen(
-            ["cargo", "build", "--offline", "--quiet"], cwd=self.repo, env=self.env
-        )
-        self.addCleanup(build.wait)
-        self.addCleanup((self.repo / "go").touch)
-        for _ in range(400):
-            if (self.repo / "started").exists():
-                break
-            time.sleep(0.05)
-        self.assertTrue((self.repo / "started").exists(), "the build must have started")
+        build = self.start_held_build("new version")
 
         self.assertIn("a build is running", self.after_pull())
 
@@ -175,6 +185,53 @@ class CleanTargetSpec(unittest.TestCase):
         )
         self.assertIn("[missing] Rust 1.", done.stdout)
         self.assertFalse((empty / "toolchains").exists(), "nothing was installed")
+
+
+class SeedTargetSpec(WorkspaceCase):
+    """`just seed-target`, run in a second worktree of the same repository."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.worktree = self.root / "worktree"
+        self.git("worktree", "add", "--quiet", str(self.worktree))
+
+    def seed(self, folder: Path, source: Path) -> subprocess.CompletedProcess[str]:
+        return self.run_in(folder, sys.executable, "-B", str(SCRIPTS / "seed_target.py"), str(source))
+
+    def refusal(self, folder: Path, source: Path) -> str:
+        done = self.seed(folder, source)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        return done.stderr
+
+    def test_copies_only_outside_packages(self) -> None:
+        (self.worktree / "src/main.rs").write_text(
+            'fn main() { println!("from the worktree"); }\n', encoding="utf-8"
+        )
+        done = self.seed(self.worktree, Path("../repo"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        left = sorted(path.name for path in (self.worktree / "target").iterdir())
+        self.assertEqual(left, [".rustc_info.json", "CACHEDIR.TAG", "debug"])
+
+        self.assertEqual(self.build(self.worktree), ["demo"])
+        printed = self.run_in(self.worktree, "target/debug/demo").stdout
+        self.assertEqual(printed, "from the worktree\n")
+        self.assertEqual(self.build(), [], "the source is intact")
+
+    def test_refuses_unsafe_sources(self) -> None:
+        self.assertIn("already has", self.refusal(self.repo, self.worktree))
+        self.assertIn("nothing to copy", self.refusal(self.worktree, self.worktree))
+        self.assertIn("not a checkout of this", self.refusal(self.worktree, self.root / "outside"))
+
+        build = self.start_held_build("held build")
+        self.assertIn("a build is running", self.refusal(self.worktree, self.repo))
+        self.assertFalse((self.worktree / "target").exists(), "a refusal leaves nothing behind")
+        (self.repo / "go").touch()
+        self.assertEqual(build.wait(), 0, "the build must finish")
+
+        # A failure part of the way through must not leave output that Cargo would trust.
+        (self.worktree / "Cargo.lock").write_text("not a lock file", encoding="utf-8")
+        self.refusal(self.worktree, self.repo)
+        self.assertFalse((self.worktree / "target/debug").exists(), "no half-finished output")
 
 
 if __name__ == "__main__":
