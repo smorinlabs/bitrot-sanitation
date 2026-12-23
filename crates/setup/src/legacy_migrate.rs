@@ -111,16 +111,27 @@ mod tests {
     }
 
     #[test]
-    fn frozen_pre_receipt_tables_cover_v0120_and_reject_future_unreceipted_stubs() {
+    fn frozen_pre_receipt_tables_cover_v0110_v0120_fixtures_and_reject_future_stubs() {
+        const V0_11_0_STUB: &str =
+            include_str!("../../../tests/fixtures/skill/skill_stub_cli_v0.11.0.md");
+        const V0_12_0_STUB: &str =
+            include_str!("../../../tests/fixtures/skill/skill_stub_cli_v0.12.0.md");
+        const V0_12_0_OPENCODE_JS: &str =
+            include_str!("../../../tests/fixtures/skill/opencode_brot_cli_v0.12.0.js");
+
         assert_eq!(FROZEN_PRE_RECEIPT_CLI_STUB_SHA256.len(), 6);
         assert_eq!(FROZEN_PRE_RECEIPT_OPENCODE_JS_SHA256.len(), 8);
         assert!(
-            is_legacy_pre_receipt_cli_stub(THIN_STUB_CLI_MD),
-            "v0.12.0 shipped without receipts and must be recognized by the frozen table"
+            is_legacy_pre_receipt_cli_stub(V0_11_0_STUB),
+            "v0.11.0 fixture must be recognized by the frozen table"
         );
         assert!(
-            is_legacy_pre_receipt_opencode_js(OPENCODE_BROT_JS_CLI),
-            "v0.12.0 OpenCode CLI brot.js shipped without receipts and must be recognized"
+            is_legacy_pre_receipt_cli_stub(V0_12_0_STUB),
+            "v0.12.0 fixture shipped without receipts and must be recognized by the frozen table"
+        );
+        assert!(
+            is_legacy_pre_receipt_opencode_js(V0_12_0_OPENCODE_JS),
+            "v0.12.0 OpenCode CLI brot.js fixture shipped without receipts and must be recognized"
         );
         assert!(
             !is_legacy_pre_receipt_cli_stub(

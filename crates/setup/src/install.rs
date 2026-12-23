@@ -623,7 +623,7 @@ pub fn harness_display_name(harness: Harness) -> &'static str {
 }
 
 /// Classify a `SKILL.md` file with strict CLI-vs-plugin ownership backed by
-/// per-entry `sha2` receipts and frozen one-time pre-receipt (`<= v0.11.0`)
+/// per-entry `sha2` receipts and frozen one-time pre-receipt (`<= v0.12.0`)
 /// migration fallback (`C1`, `H4`, `Q6.B`).
 #[must_use]
 pub fn classify_skill_stub(state: &FileState, receipt: Option<&InstallReceipt>) -> ItemStatus {
@@ -652,7 +652,7 @@ pub fn classify_skill_stub(state: &FileState, receipt: Option<&InstallReceipt>) 
 }
 
 /// Classify an OpenCode `brot.js` file backed by per-entry `sha2` receipts and
-/// frozen one-time pre-receipt (`<= v0.11.0`) migration fallback (`H1`, `H4`, `Q6.B`).
+/// frozen one-time pre-receipt (`<= v0.12.0`) migration fallback (`H1`, `H4`, `Q6.B`).
 #[must_use]
 pub fn classify_opencode_plugin_file(
     state: &FileState,

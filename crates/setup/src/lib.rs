@@ -4,7 +4,7 @@
 //! All setup logic lives here rather than in `bitrot-sanitation-core`:
 //! - [`receipts`]: per-entry `$XDG_STATE_HOME/brot/install-receipts/` receipt
 //!   format and `sha2` SHA-256 digest verification.
-//! - [`legacy_migrate`]: frozen, non-growing pre-receipt (`<= v0.11.0`) legacy
+//! - [`legacy_migrate`]: frozen, non-growing pre-receipt (`<= v0.12.0`) legacy
 //!   bootstrap matcher preserving user-edited and plugin-owned files.
 //! - [`json_hooks`]: lossless JSON validation and exact-ownership hook patching
 //!   for Claude Code, Codex, and Antigravity.
