@@ -210,7 +210,7 @@ fn run_compat(
     } else {
         require.iter().map(String::as_str).collect()
     };
-    let opt_refs: Vec<&str> = if optional.is_empty() && require.is_empty() {
+    let opt_refs: Vec<&str> = if optional.is_empty() {
         OPTIONAL_PLUGIN_CAPABILITIES.to_vec()
     } else {
         optional.iter().map(String::as_str).collect()
@@ -1381,6 +1381,27 @@ mod tests {
                 .lines()
                 .count(),
             1
+        );
+
+        // Passing `--require` without `--optional` preserves the documented `hook-v2` optional default.
+        let req_only = h.ok(&[
+            "brot",
+            "skill",
+            "compat",
+            "--require",
+            "guide-v1",
+            "-o",
+            "json",
+        ]);
+        let req_only_doc: serde_json::Value = serde_json::from_str(&req_only).unwrap();
+        assert_eq!(req_only_doc["compatible"], true);
+        assert_eq!(
+            req_only_doc["satisfied_required"],
+            serde_json::json!(["guide-v1"])
+        );
+        assert_eq!(
+            req_only_doc["satisfied_optional"],
+            serde_json::json!(["hook-v2"])
         );
 
         // Missing required capability fails with BROT501 while printing report on stdout.

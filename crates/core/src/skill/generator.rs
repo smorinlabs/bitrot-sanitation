@@ -583,7 +583,10 @@ pub fn render_borg1_hooks_toml() -> String {
     out
 }
 
-/// Render canonical Muse `hooks/muse-hooks.json` (`capabilities.hooks` array).
+/// Render canonical Muse `hooks/muse-hooks.json` — the declarative
+/// `capabilities.hooks` fragment consumed by the companion plugin repo when
+/// projecting hooks into `.muse-plugin/plugin.json` without overwriting
+/// plugin-owned release version metadata from `plugin.meta.toml`.
 #[must_use]
 pub fn render_muse_hooks_json() -> String {
     let mut out = String::from("{\n  \"hooks\": [\n");
