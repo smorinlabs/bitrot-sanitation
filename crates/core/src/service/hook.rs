@@ -964,18 +964,22 @@ impl HookHandler<'_> {
 
     /// Backfill `instance_id` on `row` when the event carries one and the row
     /// has no active owner yet, was just reopened from `ended`/`presumed-dead`,
-    /// or belongs to a no-PID shared-server harness whose acting event arrived
-    /// from a restarted instance (#9).
+    /// or `allow_no_pid_transfer` is true (tool execution events only, never
+    /// server-broadcast stream events like `execution-ended`, `post-compact`,
+    /// or `subagent-start`) on a no-PID shared-server harness (#9).
     fn backfill_instance_id(
         tx: &mut dyn StoreTx,
         row: &SessionRow,
         was_inactive: bool,
         instance_id: Option<&str>,
+        allow_no_pid_transfer: bool,
     ) -> StoreResult<()> {
         if let Some(inst) = instance_id
             && (row.instance_id.is_none()
                 || was_inactive
-                || (row.harness_pid.is_none() && row.instance_id.as_deref() != Some(inst)))
+                || (allow_no_pid_transfer
+                    && row.harness_pid.is_none()
+                    && row.instance_id.as_deref() != Some(inst)))
         {
             tx.set_session_instance_id(row.id, Some(inst))?;
         }
@@ -985,7 +989,7 @@ impl HookHandler<'_> {
     /// Touch the acting session for a non-start event, linking `parent spawned
     /// child` when the event came from a subagent, and backfill missing
     /// `start_cwd` / `transcript_path` / `instance_id` on the session that owns
-    /// them without overwriting existing active owners or changing `harness_pid`.
+    /// them without changing `harness_pid`.
     fn touch_actor(
         &self,
         tx: &mut dyn StoreTx,
@@ -996,6 +1000,12 @@ impl HookHandler<'_> {
         let cwd = event.cwd.as_deref();
         let transcript = event.transcript.as_deref();
         let instance_id = event.instance_id.as_deref();
+        let allow_no_pid_transfer = matches!(
+            event.kind,
+            EventKind::ToolUsed { .. }
+                | EventKind::PreToolUse { .. }
+                | EventKind::PreToolTargets { .. }
+        );
         match event.subagent.as_ref().filter(|c| **c != event.session) {
             Some(child) => {
                 let prev_child_inactive = tx
@@ -1017,7 +1027,13 @@ impl HookHandler<'_> {
                         Self::backfill_session_meta(tx, &child_row, cwd, None)?;
                     }
                 }
-                Self::backfill_instance_id(tx, &child_row, prev_child_inactive, instance_id)?;
+                Self::backfill_instance_id(
+                    tx,
+                    &child_row,
+                    prev_child_inactive,
+                    instance_id,
+                    allow_no_pid_transfer,
+                )?;
                 Ok(child_row.id)
             }
             None => {
@@ -1026,7 +1042,13 @@ impl HookHandler<'_> {
                     .is_some_and(|s| s.liveness != Liveness::Active);
                 let row = self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?;
                 Self::backfill_session_meta(tx, &row, cwd, transcript)?;
-                Self::backfill_instance_id(tx, &row, prev_inactive, instance_id)?;
+                Self::backfill_instance_id(
+                    tx,
+                    &row,
+                    prev_inactive,
+                    instance_id,
+                    allow_no_pid_transfer,
+                )?;
                 Ok(row.id)
             }
         }
@@ -1779,6 +1801,7 @@ impl HookDispatcher for HookHandler<'_> {
                     &child_row,
                     prev_child_inactive,
                     event.instance_id.as_deref(),
+                    false,
                 )?;
                 // CF-5: attribute the subagent start event to the child session
                 // so `session current` verifies the child's own start hook

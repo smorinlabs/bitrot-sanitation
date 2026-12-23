@@ -693,8 +693,65 @@ fn l6_r1_reopened_predecessor_stays_ambiguous_and_incomplete_shutdown_never_wide
         .unwrap();
     assert_eq!(err_count, 4);
 
+    // R2 Finding 1 regression: a second live OpenCode plugin instance (`inst-R1-sibling`)
+    // forwarding broadcast stream events (`execution-ended`, `post-compact`) for `r1-oc-b`
+    // MUST NOT steal `instance_id` from `inst-R1`, and its subsequent instance shutdown
+    // MUST leave `r1-oc-b` active and still owned by `inst-R1`.
+    send_hook(
+        &sb,
+        "opencode",
+        "execution-ended",
+        &json!({
+            "v": 2,
+            "session": "r1-oc-b",
+            "instance_id": "inst-R1-sibling",
+            "cwd": repo_b_str,
+            "event": "execution-ended",
+            "evidence": { "reason": "idle" },
+            "harness_fields": {}
+        }),
+    );
+    send_hook(
+        &sb,
+        "opencode",
+        "post-compact",
+        &json!({
+            "v": 2,
+            "session": "r1-oc-b",
+            "instance_id": "inst-R1-sibling",
+            "cwd": repo_b_str,
+            "event": "post-compact",
+            "evidence": {},
+            "harness_fields": {}
+        }),
+    );
+    send_hook(
+        &sb,
+        "opencode",
+        "location-shutdown",
+        &json!({
+            "v": 2,
+            "instance_id": "inst-R1-sibling",
+            "event": "location-shutdown",
+            "evidence": { "scope": "instance", "reason": "shutdown" }
+        }),
+    );
+    assert_eq!(
+        liveness("r1-oc-b"),
+        "active",
+        "sibling stream events must NOT steal or end r1-oc-b"
+    );
+    let preserved_inst: Option<String> = conn
+        .query_row(
+            "SELECT instance_id FROM sessions WHERE harness = 'opencode' AND harness_session_id = 'r1-oc-b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(preserved_inst.as_deref(), Some("inst-R1"));
+
     // Finding 3 regression (OpenCode no-PID restart): after server crash/restart with a new
-    // instance_id, an acting tool event transfers `instance_id` so subsequent shutdown succeeds.
+    // instance_id, a tool execution event transfers `instance_id` so subsequent shutdown succeeds.
     send_hook(
         &sb,
         "opencode",
