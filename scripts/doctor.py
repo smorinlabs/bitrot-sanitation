@@ -38,9 +38,13 @@ def read_if_exists(path: str) -> str:
 
 def report_tools() -> None:
     pin = first_match(r'^channel = "([^"]+)"', read_if_exists("rust-toolchain.toml"))
+    # Without this, rustup downloads the pinned version when it is missing.
+    os.environ["RUSTUP_AUTO_INSTALL"] = "0"
     plain = first_match(r"^cargo (\S+)", output_of("cargo", "--version"))
-    if not plain:
+    if not shutil.which("cargo"):
         print("[missing] cargo (https://rustup.rs)")
+    elif not plain:
+        print(f"[missing] Rust {pin}, which the next build installs")
     elif plain == pin:
         print(f"[ok]      plain `cargo` is the pinned {pin}")
     else:

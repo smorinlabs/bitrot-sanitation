@@ -3,15 +3,15 @@
 
 `cargo clean --workspace` waits for a running build, but plain `cargo clean` does not. Before
 this script removes a whole folder, it takes the lock files that Cargo holds while it builds.
-It deletes only through `cargo clean`, and only in folders that Cargo made. Run it from the
-workspace root:
+It deletes only through `cargo clean`, and only in the default `target` folder or in one that has
+Cargo's `CACHEDIR.TAG` file. Run it from the workspace root:
 
     clean_target.py workspace         Remove this workspace's own output in every profile.
                                       Compiled third-party packages stay.
     clean_target.py all               Remove everything.
     clean_target.py version OLD NEW   For a git hook. Remove this workspace's own output if the
                                       project version differs between two commits. Skip it if
-                                      a build is running, so git never waits.
+                                      a build is running, so git doesn't wait for it.
 """
 
 from __future__ import annotations

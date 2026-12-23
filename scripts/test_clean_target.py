@@ -168,6 +168,14 @@ class CleanTargetSpec(unittest.TestCase):
         self.assertIn("[missing] cleanup after a version change", large.stdout)
         self.assertIn(f"MiB  {self.repo}", large.stdout)
 
+    def test_doctor_does_not_install_rust(self) -> None:
+        empty = self.root / "rustup"
+        done = self.run_in_repo(
+            sys.executable, "-B", str(SCRIPTS / "doctor.py"), "1000", RUSTUP_HOME=str(empty)
+        )
+        self.assertIn("[missing] Rust 1.", done.stdout)
+        self.assertFalse((empty / "toolchains").exists(), "nothing was installed")
+
 
 if __name__ == "__main__":
     unittest.main()
