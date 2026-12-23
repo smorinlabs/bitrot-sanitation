@@ -39,13 +39,25 @@ const INTEGRATION_ROOT_MODULES: &[&str] = &[
 /// Submodules under `crates/core/src/service/` that belong to `integrations`.
 const INTEGRATION_SERVICE_MODULES: &[&str] = &["hook", "guard", "close", "doctor_hooks"];
 
-/// Integration / setup port and fake type identifiers forbidden in engine code.
+/// Integration / setup port, fake, and re-exported service symbols forbidden in engine code.
 const FORBIDDEN_ENGINE_SYMBOLS: &[&str] = &[
     "HarnessConfigPort",
     "FakeHarnessConfig",
     "SkillInstallPort",
     "FakeSkillInstall",
     "FakeSkillInstallPort",
+    // Integration items re-exported through the `service.rs` composition root
+    "DoctorReport",
+    "HooksSection",
+    "AttributionSection",
+    "HarnessHooks",
+    "HarnessAttribution",
+    "Attribution",
+    "LastEvent",
+    "hooks_without_store",
+    "sections_for_store",
+    "HookHandler",
+    "HookPorts",
 ];
 
 fn metadata() -> Value {
@@ -581,9 +593,17 @@ fn engine_import_guard_catches_single_inline_multiline_and_ignores_comments() {
         "must catch relative super:: integration import"
     );
 
-    // 5. Forbidden port/fake symbol
+    // 5. Forbidden port/fake symbol and integration items re-exported via `service.rs`
     let v5 = scan_engine_source("ports.rs", "pub trait HarnessConfigPort {}\n");
     assert!(!v5.is_empty(), "must catch HarnessConfigPort in engine");
+    let v5b = scan_engine_source(
+        "service/doctor_core.rs",
+        "use crate::service::{DoctorReport, sections_for_store};\n",
+    );
+    assert!(
+        !v5b.is_empty(),
+        "must catch integration items re-exported via service.rs"
+    );
 
     // 6. Comments and legitimate engine paths must NOT trigger false positives.
     let ok = scan_engine_source(

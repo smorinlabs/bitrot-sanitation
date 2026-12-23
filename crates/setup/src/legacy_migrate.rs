@@ -1,12 +1,13 @@
-//! Frozen one-time legacy receipt bootstrap for pre-receipt (`<= v0.11.0`)
+//! Frozen one-time legacy receipt bootstrap for pre-receipt (`<= v0.12.0`)
 //! CLI-installed files (ADR-0001 §3.2 / Q6.B).
 //!
-//! **FROZEN — DO NOT APPEND NEW RELEASES HERE.** Starting in `v0.12.0`, every
-//! `brot skill install` writes a per-entry SHA-256 receipt under
+//! **FROZEN — DO NOT APPEND NEW RELEASES HERE.** Starting with the release
+//! introducing per-entry receipts (post-`v0.12.0`), every `brot skill install`
+//! writes a per-entry SHA-256 receipt under
 //! `$XDG_STATE_HOME/brot/install-receipts/`, so future template upgrades are
 //! recognized strictly by receipt digest rather than commit-hash lists.
 //!
-//! This module exists solely so users upgrading from pre-receipt `brot <= 0.11.0`
+//! This module exists solely so users upgrading from pre-receipt `brot <= 0.12.0`
 //! can upgrade or uninstall unmodified CLI-installed stubs and OpenCode `brot.js`
 //! copies once without `--force`, while strictly preserving hand-edited and
 //! plugin-owned (`THIN_STUB_PLUGIN_MD` / `brot-managed-by: "plugin"`) files.
@@ -15,8 +16,8 @@ use bitrot_sanitation_core::skill::catalog::THIN_STUB_PLUGIN_MD;
 
 use crate::receipts::sha256_hex;
 
-/// Frozen pre-receipt (`<= v0.11.0`) CLI `SKILL.md` stub digests.
-/// Never grows for `v0.12.0+` (future versions use per-entry receipts).
+/// Frozen pre-receipt (`<= v0.12.0`) CLI `SKILL.md` stub digests.
+/// Never grows for post-`v0.12.0` releases (which write per-entry receipts).
 const FROZEN_PRE_RECEIPT_CLI_STUB_SHA256: &[&str] = &[
     // P32 pre-receipt revisions through v0.11.0
     "499ba4268dc5f1f5a816d97f26bb62ee9f21b45bfde4b0efaec8148b34b97c0a",
@@ -24,10 +25,12 @@ const FROZEN_PRE_RECEIPT_CLI_STUB_SHA256: &[&str] = &[
     "258a4df280ec977144a521aed10ab2d18ea363d9553c339262906b2578843e1a",
     "73444818865e389038c5ea142ee3afc67ae951d1b019fd0f5de1e8f509d0c4b7",
     "69a35581b11ec096482c1609a0840f5dfe63c59c74b174c354b153500b44a7f6",
+    // Final pre-receipt release (v0.12.0, tagged before per-entry receipts)
+    "c0c1b20e9d3b1718a70938e7acc289a04fa10c22a86ccd193941e0b8240f7637",
 ];
 
-/// Frozen pre-receipt (`<= v0.11.0`) CLI OpenCode `brot.js` digests.
-/// Never grows for `v0.12.0+` (future versions use per-entry receipts).
+/// Frozen pre-receipt (`<= v0.12.0`) CLI OpenCode `brot.js` digests.
+/// Never grows for post-`v0.12.0` releases (which write per-entry receipts).
 const FROZEN_PRE_RECEIPT_OPENCODE_JS_SHA256: &[&str] = &[
     // P32 pre-receipt revisions through v0.11.0
     "334214edf246d130763a94472c216414db2a8416801d47dce4d3038b7ffcc566",
@@ -37,6 +40,8 @@ const FROZEN_PRE_RECEIPT_OPENCODE_JS_SHA256: &[&str] = &[
     "68627c51221e1994f33f5e94f2a179e2a34fa872a2145105503ae633ef3879d2",
     "b21a6e454a14dc8d214548c5c30de89c84463e81ac879eb2e7f39939a72cd935",
     "98fcf8f92c3e17a7453d81bd4faf7bfa3935e69516aeed405d4e48c0445977c2",
+    // Final pre-receipt release (v0.12.0, tagged before per-entry receipts)
+    "1a1048e77a11399f04d55446c93d0c7ad8476af1947e6ba7dc07363f90b551b2",
 ];
 
 /// Extract the value of `key` inside closed YAML frontmatter (`---` ... `---`).
@@ -65,7 +70,7 @@ pub fn is_plugin_stub(text: &str) -> bool {
     text == THIN_STUB_PLUGIN_MD || frontmatter_field(text, "brot-managed-by:") == Some("plugin")
 }
 
-/// One-time pre-receipt check for an unmodified `<= v0.11.0` CLI-installed
+/// One-time pre-receipt check for an unmodified `<= v0.12.0` CLI-installed
 /// `SKILL.md` stub. Always returns `false` for plugin-owned or hand-edited files.
 #[must_use]
 pub fn is_legacy_pre_receipt_cli_stub(text: &str) -> bool {
@@ -76,7 +81,7 @@ pub fn is_legacy_pre_receipt_cli_stub(text: &str) -> bool {
     FROZEN_PRE_RECEIPT_CLI_STUB_SHA256.contains(&digest.as_str())
 }
 
-/// One-time pre-receipt check for an unmodified `<= v0.11.0` CLI-installed
+/// One-time pre-receipt check for an unmodified `<= v0.12.0` CLI-installed
 /// OpenCode `brot.js` file.
 #[must_use]
 pub fn is_legacy_pre_receipt_opencode_js(text: &str) -> bool {
@@ -106,12 +111,22 @@ mod tests {
     }
 
     #[test]
-    fn frozen_pre_receipt_tables_stay_bounded_and_do_not_include_current_v012_stub() {
-        assert_eq!(FROZEN_PRE_RECEIPT_CLI_STUB_SHA256.len(), 5);
-        assert_eq!(FROZEN_PRE_RECEIPT_OPENCODE_JS_SHA256.len(), 7);
+    fn frozen_pre_receipt_tables_cover_v0120_and_reject_future_unreceipted_stubs() {
+        assert_eq!(FROZEN_PRE_RECEIPT_CLI_STUB_SHA256.len(), 6);
+        assert_eq!(FROZEN_PRE_RECEIPT_OPENCODE_JS_SHA256.len(), 8);
         assert!(
-            !is_legacy_pre_receipt_cli_stub(THIN_STUB_CLI_MD),
-            "v0.12.0+ stubs must rely on receipts rather than growing legacy arrays"
+            is_legacy_pre_receipt_cli_stub(THIN_STUB_CLI_MD),
+            "v0.12.0 shipped without receipts and must be recognized by the frozen table"
+        );
+        assert!(
+            is_legacy_pre_receipt_opencode_js(OPENCODE_BROT_JS_CLI),
+            "v0.12.0 OpenCode CLI brot.js shipped without receipts and must be recognized"
+        );
+        assert!(
+            !is_legacy_pre_receipt_cli_stub(
+                "---\nname: brot\nbrot-stub-version: \"3\"\nbrot-managed-by: \"cli\"\n---\n# future\n"
+            ),
+            "future post-v0.12.0 stubs must rely on per-entry receipts"
         );
     }
 }

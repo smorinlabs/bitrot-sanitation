@@ -2771,6 +2771,7 @@ pub fn execute_plan(
             continue;
         }
 
+        let is_bootstrap = matches!(exec, ExecutionSpec::BootstrapReceipt { .. });
         let res = match &exec {
             ExecutionSpec::Write {
                 path,
@@ -2807,6 +2808,17 @@ pub fn execute_plan(
                 skipped.outcome = ActionOutcome::Skipped;
                 skipped.detail = "skipped (interrupted by signal)".to_owned();
                 actions.push(skipped);
+            }
+            Err(err) if is_bootstrap => {
+                // Target file is already up to date and was not modified; keep a
+                // no-op install non-fatal when receipt state cannot be written
+                // while surfacing the exact reason in `detail`.
+                let mut noted = target.action;
+                noted.detail = format!(
+                    "{}; install receipt not recorded ({})",
+                    noted.detail, err.code
+                );
+                actions.push(noted);
             }
             Err(err) => {
                 let mut failed = target.action;
@@ -3674,6 +3686,61 @@ mod tests {
             fake.receipt(skill_path)
                 .expect("bootstrapped receipt")
                 .matches(ReceiptKind::SkillStub, THIN_STUB_CLI_MD)
+        );
+    }
+
+    #[test]
+    fn bootstrap_receipt_errors_match_real_port_and_keep_noop_install_non_fatal() {
+        let fake = FakeSkillInstall::with_detected(&[Harness::ClaudeCode]);
+        let sig = FakeSignals::new();
+        let skill_path = Path::new("/home/.claude/skills/brot/SKILL.md");
+        let receipt =
+            InstallReceipt::for_content(ReceiptKind::SkillStub, skill_path, THIN_STUB_CLI_MD);
+
+        // Missing/changed -> TargetChanged, symlink -> NotCleanable, unreadable -> Io.
+        assert_eq!(
+            fake.bootstrap_receipt(skill_path, &receipt, &sig)
+                .unwrap_err()
+                .code,
+            ErrorCode::TargetChanged
+        );
+        fake.seed_symlink(skill_path, false, Some(THIN_STUB_CLI_MD.to_owned()));
+        assert_eq!(
+            fake.bootstrap_receipt(skill_path, &receipt, &sig)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotCleanable
+        );
+        fake.seed_unreadable(skill_path, "permission denied");
+        assert_eq!(
+            fake.bootstrap_receipt(skill_path, &receipt, &sig)
+                .unwrap_err()
+                .code,
+            ErrorCode::Io
+        );
+
+        // Plan against a current file, then simulate a race/failure before bootstrap executes:
+        // no-op install stays Unchanged (exit 0) and notes the unrecorded receipt.
+        fake.seed_file(skill_path, THIN_STUB_CLI_MD);
+        let plan = plan_install(
+            &fake,
+            &fake,
+            &InstallOptions {
+                harnesses: vec![Harness::ClaudeCode],
+                skill_only: true,
+                ..Default::default()
+            },
+        );
+        fake.seed_unreadable(skill_path, "state dir read-only");
+        let rep = execute_plan(plan, &fake, &sig);
+        assert_eq!(rep.exit_decision(), ExitDecision::Success);
+        assert_eq!(rep.actions[0].outcome, ActionOutcome::Unchanged);
+        assert!(
+            rep.actions[0]
+                .detail
+                .contains("install receipt not recorded (BROT101)"),
+            "expected receipt note in detail, got: {}",
+            rep.actions[0].detail
         );
     }
 }

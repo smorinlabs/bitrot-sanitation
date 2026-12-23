@@ -12,7 +12,7 @@ use bitrot_sanitation_core::ports::SignalPort;
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 
 use crate::install::{ExpectedPrior, FileState, HarnessTargetPaths, SkillInstallPort};
-use crate::receipts::{InstallReceipt, ReceiptOp, sha256_hex};
+use crate::receipts::{InstallReceipt, ReceiptOp};
 
 /// Alias matching ADR-0001 §3.2 naming (`FakeSkillInstallPort`).
 pub type FakeSkillInstallPort = FakeSkillInstall;
@@ -393,16 +393,28 @@ impl SkillInstallPort for FakeSkillInstall {
         }
         let files = self.files.lock().expect("fake skill lock");
         match files.get(path) {
-            Some(FileState::File { content, .. })
-                if sha256_hex(content.as_bytes()) == receipt.sha256 =>
-            {
+            Some(FileState::File { content, .. }) if receipt.matches(receipt.kind, content) => {
                 self.receipts
                     .lock()
                     .expect("fake skill receipts lock")
                     .insert(path.to_path_buf(), receipt.clone());
                 Ok(())
             }
-            _ => Ok(()),
+            Some(FileState::Symlink { .. }) => Err(BrotError::new(
+                ErrorCode::NotCleanable,
+                format!(
+                    "refusing to bootstrap receipt for symlink {}",
+                    path.display()
+                ),
+            )),
+            Some(FileState::Unreadable(msg)) => Err(BrotError::new(ErrorCode::Io, msg.clone())),
+            _ => Err(BrotError::new(
+                ErrorCode::TargetChanged,
+                format!(
+                    "{} changed before bootstrapping install receipt",
+                    path.display()
+                ),
+            )),
         }
     }
 }

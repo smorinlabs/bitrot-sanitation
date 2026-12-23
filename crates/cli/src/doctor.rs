@@ -126,8 +126,19 @@ pub(crate) fn run(
     )?;
     let scoped = session_flag || a.all || a.object.is_some() || !a.type_.is_empty();
     let now = core.checked_at.unwrap_or_else(|| rt.clock.now());
-    let (hooks, attribution) = sections_for_store(store.as_ref(), rt.harness_config, now, scoped)?;
-    let report = DoctorReport::from_core(core, Some(hooks), Some(attribution));
+    let (hooks, attribution) =
+        match sections_for_store(store.as_ref(), rt.harness_config, now, scoped) {
+            Ok((h, a)) => (Some(h), Some(a)),
+            Err(err) if core.fix => {
+                warn(&format!(
+                    "could not read hook and attribution sections after applying fixes: {}",
+                    err.message
+                ));
+                (None, None)
+            }
+            Err(err) => return Err(err),
+        };
+    let report = DoctorReport::from_core(core, hooks, attribution);
     Ok((Rendered::Doctor(Box::new(report)), Some(store)))
 }
 
