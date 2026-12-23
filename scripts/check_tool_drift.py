@@ -3,7 +3,7 @@
 
 Compares mise.toml, the Flox environment in .flox/env/, and any versions pinned in the justfile,
 GitHub workflows, install scripts, and nix/ recipes. It only reads files, so it needs neither
-mise nor Flox. Run it from the repository's root folder. Needs Python 3.11 or newer.
+mise nor Flox. Run it from the repository's root folder.
 """
 
 from __future__ import annotations
@@ -12,11 +12,6 @@ import json
 import re
 import sys
 from pathlib import Path
-
-try:
-    import tomllib
-except ModuleNotFoundError:
-    sys.exit("check_tool_drift.py needs Python 3.11 or newer")
 
 MISE = "mise.toml"
 FLOX = ".flox/env/manifest.toml"
@@ -33,25 +28,49 @@ TABLE_ENTRY = re.compile(rf"(?<![\w:/.-])(?!ubi:)([a-z][\w-]*):[\w:/.-]+@(?:[a-z
 
 
 def pin_pattern(tool: str) -> re.Pattern[str]:
-    """Match `tool@1.2.3`, `tool_1.2.3`, `tool 1.2.3`, `tool_version := "1.2.3"`, and `tool@<commit> # v1.2.3`."""
+    """Match `tool@1.2.3`, `tool_1.2.3`, `tool 1.2.3`, `tool_version := "1.2.3"`, `tool@<commit> # v1.2.3`,
+    and `tool/releases/download/v1.2.3`."""
     name = re.escape(tool)
     underscored = re.escape(tool.replace("-", "_"))
     return re.compile(
-        rf"(?<![\w.-])(?:{name}(?:-cli)?(?:@[0-9a-f]{{40}} # |[@_ ](?:{name}-)?)"
+        rf"(?<![\w.-])(?:{name}(?:-cli)?(?:@[0-9a-f]{{40}} # |(?:[@_ ]|/releases/download/)(?:{name}-)?)"
         rf"|{underscored}_version\W+){VERSION}",
         re.IGNORECASE,
     )
 
 
+class UnsupportedLine(Exception):
+    pass
+
+
+def read_table(root: Path, file: str, table: str) -> dict[str, str]:
+    """Read the `key = "value"` lines of one TOML table. Python before 3.11 has no TOML reader."""
+    values: dict[str, str] = {}
+    current = ""
+    for line in (root / file).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if header := re.fullmatch(r"\[([^\[\]]+)\]", line):
+            current = header[1]
+        elif current == table and line and not line.startswith("#"):
+            entry = re.fullmatch(r'("?)([^"=\s]+)\1 = "([^"]*)"', line)
+            if not entry:
+                raise UnsupportedLine(f'{file} has a line other than `tool = "version"`: {line}')
+            values[entry[2]] = entry[3]
+    return values
+
+
 def find_problems(root: Path) -> list[str]:
     problems: list[str] = []
 
-    mise: dict[str, str] = {}
-    for key, value in tomllib.loads((root / MISE).read_text(encoding="utf-8"))["tools"].items():
+    install: dict[str, dict[str, str]] = {}
+    try:
         # `github:owenlamont/ryl` installs `ryl`.
-        mise[re.split("[:/]", key)[-1]] = value["version"] if isinstance(value, dict) else value
-
-    install = tomllib.loads((root / FLOX).read_text(encoding="utf-8"))["install"]
+        mise = {re.split("[:/]", k)[-1]: v for k, v in read_table(root, MISE, "tools").items()}
+        for key, value in read_table(root, FLOX, "install").items():
+            name, _, field = key.partition(".")
+            install.setdefault(name, {})[field] = value
+    except UnsupportedLine as error:
+        return [str(error)]
     lock = json.loads((root / LOCK).read_text(encoding="utf-8"))
     if lock["manifest"]["install"] != install:
         problems.append(f"{LOCK} is older than {FLOX}: run `flox activate` once, then commit both")
@@ -89,9 +108,12 @@ def find_problems(root: Path) -> list[str]:
             table = {tool for tool, _ in TABLE_ENTRY.findall(text)}
             for tool in sorted(table - mise.keys() - flox.keys()):
                 problems.append(f"{tool} is in {file} but not in {MISE} or {FLOX}")
-    for path in root.glob("nix/*/flake.nix"):
-        for version in re.findall(rf'\bversion = "{VERSION}"', path.read_text(encoding="utf-8")):
-            pins.add((path.parent.name, path.relative_to(root).as_posix(), version))
+    # These name the tool in their path: nix/<tool>/flake.nix and scripts/install-<tool>.sh.
+    named = [(path.parent.name, path) for path in root.glob("nix/*/flake.nix")]
+    named += [(path.stem[len("install-") :], path) for path in root.glob("scripts/install-*.sh")]
+    for tool, path in named:
+        for version in re.findall(rf'\bversion ?= ?"?{VERSION}', path.read_text(encoding="utf-8")):
+            pins.add((tool, path.relative_to(root).as_posix(), version))
     for tool, file, version in sorted(pins):
         if tool in known and version != known[tool]:
             problems.append(f"{tool} is {version} in {file} but {known[tool]} in {MISE} and {FLOX}")

@@ -47,10 +47,10 @@ test-all:
 deny:
     cargo deny --all-features check bans
 
-# mise.toml, the Flox environment, and the versions pinned in CI must agree. Needs Python 3.11+.
+# mise.toml, the Flox environment, and the versions pinned in CI must agree.
 check-tool-drift:
-    python3 -m unittest discover -s scripts -p 'test_tool_drift.py'
-    python3 scripts/check_tool_drift.py
+    python3 -B -m unittest discover -s scripts -p 'test_tool_drift.py'
+    python3 -B scripts/check_tool_drift.py
 
 # R05: no async executor in the normal dependency tree.
 no-tokio:
@@ -190,7 +190,7 @@ ci-local *args:
     fi
     echo "[ci-local] target_os=${target_os}"
     if [ "$target_os" = "macos" ]; then
-        echo "[ci-local] SKIP (Linux-only): fmt-check, deny, msrv (1.96)"
+        echo "[ci-local] SKIP (Linux-only): fmt-check, check-tool-drift, deny, msrv (1.96)"
         steps=(
             "just lint"
             "just no-tokio"
@@ -200,6 +200,7 @@ ci-local *args:
     else
         steps=(
             "just fmt-check"
+            "just check-tool-drift"
             "just lint"
             "just deny"
             "just no-tokio"

@@ -514,7 +514,7 @@ brot config validate
 
 ```sh
 make check       # verify Rust >= 1.96, just, git, cargo-nextest, cargo-deny
-just all         # fmt-check, tool versions (Python 3.11+), clippy -D warnings, check, nextest + doctests, cargo-deny, no-tokio
+just all         # fmt-check, tool versions (needs python3), clippy -D warnings, check, nextest + doctests, cargo-deny, no-tokio
 just test-slow   # slow integration, PTY, mount, and hook latency benchmark tests
 just release     # build optimized binary at target/release/brot
 ```

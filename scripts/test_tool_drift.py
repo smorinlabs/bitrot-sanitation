@@ -1,4 +1,4 @@
-"""Tests for check_tool_drift.py. Standard library only, Python 3.11 or newer."""
+"""Tests for check_tool_drift.py. Standard library only."""
 
 from __future__ import annotations
 
@@ -100,8 +100,12 @@ class ToolDriftSpec(unittest.TestCase):
             ".github/workflows/lint.yaml": f"uses: someone/typos@{'a' * 40} # v4.5.0",
             "scripts/install-typos.sh": "# Install Typos 4.5.0 from upstream",
             "nix/typos/flake.nix": 'version = "4.5.0";',
+            ".github/actions/get/action.yml": "curl -L https://github.com/x/typos/releases/download/v4.5.0/t.gz",
+            ".github/actions/url/action.yml": 'url="https://github.com/x/typos/releases/download/typos-v4.5.0/a"',
+            "scripts/install-typos.sh ": "version=4.5.0",
         }.items():
             with self.subTest(name=name):
+                name = name.strip()
                 self.write(name, text)
                 self.assert_problem("typos", name, "4.5.0", "4.5.6")
                 (self.root / name).unlink()
@@ -116,6 +120,14 @@ class ToolDriftSpec(unittest.TestCase):
     def test_a_tool_in_the_justfile_table_must_be_in_both_files(self) -> None:
         self.write("Justfile", 'ubi_tools := "lychee:ubi:someone/lychee@lychee-v0.1.0"')
         self.assert_problem("lychee", "Justfile", "mise.toml")
+
+    def test_a_line_the_reader_does_not_support_is_reported(self) -> None:
+        self.write("mise.toml", MISE + 'lychee = { version = "0.1.0" }\n')
+        self.assert_problem("mise.toml", "lychee = {")
+
+    def test_comments_and_other_tables_are_ignored(self) -> None:
+        self.write("mise.toml", '[env]\nX = { a = 1 }\n' + MISE + '# note\n\n[settings]\ny = true\n')
+        self.assertEqual(check_tool_drift.find_problems(self.root), [])
 
     def test_an_installer_prefix_is_not_a_tool(self) -> None:
         self.write("Justfile", "# just install-tool ubi:someone/lychee@v0.1.0")
