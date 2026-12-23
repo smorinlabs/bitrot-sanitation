@@ -242,6 +242,11 @@ clean:
 clean-all:
     python3 scripts/clean_target.py all
 
+# Fill a new worktree's empty target folder with the third-party packages compiled in another checkout.
+[positional-arguments]
+seed-target checkout:
+    python3 -B scripts/seed_target.py "$1"
+
 # Turn on the optional Git hooks in lefthook.yml.
 hooks-install:
     @command -v lefthook >/dev/null 2>&1 || { echo "Missing prerequisite: lefthook 2.1.14 or newer (https://lefthook.dev/install)" >&2; exit 1; }

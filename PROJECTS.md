@@ -2108,7 +2108,7 @@ just check-tool-drift
 
 **Out of Scope**
 - Cleanup after a branch switch: that hook would run the commands of the branch you switch to.
-- Copying build output into a new worktree.
+- Copying build output into a new worktree: see P46.
 
 ### Tests & Tasks
 - [x] [P45-TS01] `scripts/test_clean_target.py` covers what is kept, a custom folder without Cargo's tag, a running build, and `just doctor`; it failed before `P45-T02`
@@ -2131,3 +2131,30 @@ just clean
 
 ### Manual Verification
 - After `just hooks-install`, a pull that changes the version prints "The project version changed"
+
+## [x] Project P46: Faster first build in a new worktree (version not assigned)
+**Goal/Requirement**: `just seed-target <checkout>` copies the third-party packages compiled in another checkout of this repository, so a new worktree compiles only brot's own packages and any that differ.
+- It copies the `dev` output only, and then removes brot's own packages from the copy, so the worktree always runs its own code.
+- It refuses if this worktree already has a target folder, if the source is not a checkout of this repository or was never built, or if a build is running there.
+- A failure part of the way through removes the unfinished copy, because Cargo would trust it.
+
+**Out of Scope**
+- Sharing one `target/` between worktrees: builds would wait for each other.
+
+### Tests & Tasks
+- [x] [P46-TS01] `SeedTargetSpec` in `scripts/test_clean_target.py` covers what is copied, every refusal, and a failed copy; it failed before `P46-T01`
+- [x] [P46-T01] Add `scripts/seed_target.py` and `just seed-target`
+- [x] [P46-T02] Document the command in the README's Development section
+- [x] Regression Test Status
+      2026-12-22, macOS arm64, Rust 1.100.1: `just all` passes. The first build of all tests in a new worktree took 15 s with the copy instead of 17 s, compiled 3 packages instead of 116, and used 1,159 MiB of new disk space instead of 1,357 MiB.
+
+### Deliverable
+```sh
+just seed-target ../bitrot-sanitation
+```
+
+### Automated Verification
+- `just test-scripts` and `just all` pass
+
+### Manual Verification
+- In a new worktree, `just seed-target <checkout>` and then `cargo build` compile only brot's own packages
