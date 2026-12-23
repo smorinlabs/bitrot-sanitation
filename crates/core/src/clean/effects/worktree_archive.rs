@@ -179,7 +179,7 @@ fn open_rel_parent<'a>(
 /// Best-effort cleanup of the archive attempt directory when a subsequent
 /// `GitWorktreeRemove` releases the claim before removing the worktree.
 pub(crate) fn discard_archive(plan: &ApprovedPlan, cx: &ExecCx<'_>) {
-    let (Some(capture), Some(item)) = (plan.plan.captures.first(), cx.item) else {
+    let (Some(capture), Some(item)) = (plan.plan().captures.first(), cx.item) else {
         return;
     };
     let place = Place::new(
@@ -270,7 +270,7 @@ pub(super) fn run(
         )));
     };
     let machine_id = plan
-        .plan
+        .plan()
         .captures
         .first()
         .map(|c| c.machine_id.as_str())

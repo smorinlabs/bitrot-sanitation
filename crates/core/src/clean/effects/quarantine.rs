@@ -20,7 +20,7 @@ pub(super) fn capture_root<'a>(
     cx: &ExecCx<'a>,
 ) -> Result<Captured<'a>, ExecFailure> {
     let planned: &PlannedCapture = plan
-        .plan
+        .plan()
         .captures
         .iter()
         .find(|c| c.root == root)

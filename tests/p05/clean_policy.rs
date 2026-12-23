@@ -314,7 +314,7 @@ fn p22_ts03_confirm_each_and_confirm_batch_enforcement() {
     .stdout(contains("BROT205"));
     assert!(f1.exists() && f2.exists());
 
-    // Agent with --on-behalf-of user --yes on ONE object under confirm-each -> succeeds!
+    // Q3.B: `--on-behalf-of user --yes` WITHOUT `--expect-plan` is refused BROT205!
     agent(
         &s,
         &[
@@ -323,6 +323,36 @@ fn p22_ts03_confirm_each_and_confirm_batch_enforcement() {
             &id1,
             "--on-behalf-of",
             "user",
+            "--yes",
+            "-o",
+            "json",
+        ],
+    )
+    .assert()
+    .code(2)
+    .stderr(contains("BROT205"));
+    assert!(f1.exists());
+
+    // Q3.B: preview `--dry-run`, obtain `plan_fingerprint`, then `--expect-plan <fp> --yes` succeeds!
+    let dry1: Value = serde_json::from_slice(
+        &agent(&s, &["object", "clean", &id1, "--dry-run", "-o", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    let fp1 = dry1["clean"]["plan_fingerprint"].as_str().unwrap();
+    agent(
+        &s,
+        &[
+            "object",
+            "clean",
+            &id1,
+            "--on-behalf-of",
+            "user",
+            "--expect-plan",
+            fp1,
             "--yes",
             "-o",
             "json",
@@ -343,7 +373,7 @@ fn p22_ts03_confirm_each_and_confirm_batch_enforcement() {
         .stdout(contains("BROT205"));
     assert!(f2.exists() && f3.exists());
 
-    // Agent with --on-behalf-of user --yes covers the WHOLE batch!
+    // Q3.B: `--on-behalf-of user --yes` WITHOUT `--expect-plan` is refused BROT205!
     agent(
         &s,
         &[
@@ -353,6 +383,39 @@ fn p22_ts03_confirm_each_and_confirm_batch_enforcement() {
             &id3,
             "--on-behalf-of",
             "user",
+            "--yes",
+        ],
+    )
+    .assert()
+    .code(1)
+    .stdout(contains("BROT205"));
+    assert!(f2.exists() && f3.exists());
+
+    // Q3.B: preview batch `--dry-run`, obtain `plan_fingerprint`, then `--expect-plan <fp> --yes`
+    // covers the WHOLE batch!
+    let dry_batch: Value = serde_json::from_slice(
+        &agent(
+            &s,
+            &["object", "clean", &id2, &id3, "--dry-run", "-o", "json"],
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout,
+    )
+    .unwrap();
+    let fp_batch = dry_batch["clean"]["plan_fingerprint"].as_str().unwrap();
+    agent(
+        &s,
+        &[
+            "object",
+            "clean",
+            &id2,
+            &id3,
+            "--on-behalf-of",
+            "user",
+            "--expect-plan",
+            fp_batch,
             "--yes",
             "-o",
             "json",
@@ -438,7 +501,7 @@ fn p22_ts03_auto_low_risk_and_direct_enforcement() {
         .stderr(contains("BROT205"));
     assert_eq!(status(&s, &custom_id), "active");
 
-    // Soft-risk with `--on-behalf-of user --yes`: allowed!
+    // Q3.B: `--on-behalf-of user --yes` WITHOUT `--expect-plan` is refused BROT205!
     agent(
         &s,
         &[
@@ -453,16 +516,71 @@ fn p22_ts03_auto_low_risk_and_direct_enforcement() {
         ],
     )
     .assert()
+    .code(2)
+    .stderr(contains("BROT205"));
+    assert!(hard_file.exists());
+
+    // Q3.B: Soft-risk with `--dry-run` -> `--expect-plan <fp> --yes`: allowed!
+    let dry_hard: Value = serde_json::from_slice(
+        &agent(
+            &s,
+            &[
+                "object",
+                "clean",
+                &hard_id,
+                "--mode",
+                "hard",
+                "--dry-run",
+                "-o",
+                "json",
+            ],
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout,
+    )
+    .unwrap();
+    let fp_hard = dry_hard["clean"]["plan_fingerprint"].as_str().unwrap();
+    agent(
+        &s,
+        &[
+            "object",
+            "clean",
+            &hard_id,
+            "--mode",
+            "hard",
+            "--on-behalf-of",
+            "user",
+            "--expect-plan",
+            fp_hard,
+            "--yes",
+        ],
+    )
+    .assert()
     .success();
     assert!(!hard_file.exists());
     assert_eq!(status(&s, &hard_id), "cleaned");
 
+    let mut dry_custom_args = vec!["object", "clean", &custom_id, "--dry-run", "-o", "json"];
+    dry_custom_args.extend(CLEAR_NO_CHECK);
+    let dry_custom: Value = serde_json::from_slice(
+        &agent(&s, &dry_custom_args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    let fp_custom = dry_custom["clean"]["plan_fingerprint"].as_str().unwrap();
     let mut args = vec![
         "object",
         "clean",
         &custom_id,
         "--on-behalf-of",
         "user",
+        "--expect-plan",
+        fp_custom,
         "--yes",
     ];
     args.extend(CLEAR_NO_CHECK);

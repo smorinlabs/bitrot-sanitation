@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bitrot_sanitation::adapters::{
-    GhCli, GitCli, SystemClock, SystemFs, SystemLiveness, filesystem_type, host_facts,
+    GhCli, GitCli, SystemClock, SystemDigest, SystemFs, SystemLiveness, filesystem_type, host_facts,
 };
 use bitrot_sanitation::clean_env::{EnvCheckpoints, SystemTokens, clean_env};
 use bitrot_sanitation::dbio::ExportFiles;
@@ -530,6 +530,7 @@ static MOUNTS: SystemMounts = SystemMounts;
 static GIT_RUNNER: GitRunner = GitRunner;
 static TRASH: MacTrash = MacTrash;
 static TOKENS: SystemTokens = SystemTokens;
+static DIGEST: SystemDigest = SystemDigest;
 
 impl Parts {
     fn clean_ports(&self) -> CleanPorts<'_> {
@@ -544,6 +545,7 @@ impl Parts {
             signals: &self.signals,
             tokens: &TOKENS,
             checkpoints: &self.checkpoints,
+            digest: &DIGEST,
             env: self.clean_env.as_ref().unwrap_or(&self.no_clean_env),
         }
     }

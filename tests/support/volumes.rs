@@ -482,6 +482,7 @@ impl Real {
             signals: &self.signals,
             tokens: &self.tokens,
             checkpoints: &self.checkpoints,
+            digest: &bitrot_sanitation::adapters::SystemDigest,
             env: &self.env,
         }
     }
@@ -612,7 +613,10 @@ impl Real {
             brot_version: "0.5.0",
             manifests: &manifests,
         };
-        let out = t.execute(&plan.approve(&[]), &cx);
+        let out = t.execute(
+            &bitrot_sanitation_core::fakes::approve_plan_for_test(plan.clone(), &[]),
+            &cx,
+        );
         let now = format_ts(self.clock.now());
         store::write(&self.store, |tx| {
             let (row_state, status) = match &out {

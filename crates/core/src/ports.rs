@@ -575,6 +575,18 @@ pub trait FsAtPort: Send + Sync {
     /// `NotFound`; `InvalidData` when it is larger than `max` or not a
     /// regular file (a symlink included); or an I/O error.
     fn read_file_at(&self, dir: DirId, name: &OsStr, max: usize) -> io::Result<Vec<u8>>;
+
+    /// Stream-hash the regular file `name` inside `dir` without following
+    /// symlinks (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`), returning
+    /// its 32-byte SHA-256 content digest (ADR-0001 §3.2 item 4).
+    ///
+    /// Fails closed (`InvalidData`) for symlinks, directories, FIFOs, sockets,
+    /// or any other non-regular file.
+    ///
+    /// # Errors
+    /// `NotFound`; `InvalidData` when `name` is not a regular file (a symlink
+    /// included); `PermissionDenied`; or another I/O error.
+    fn file_digest(&self, dir: DirId, name: &OsStr) -> io::Result<[u8; 32]>;
 }
 
 /// The mutations of design §9.5. Reached only from `execute`, `object
@@ -1084,6 +1096,15 @@ pub trait CheckpointPort: Send + Sync {
     fn reach(&self, at: crate::clean::Checkpoint);
 }
 
+/// Cryptographic SHA-256 digest port (ADR-0001 §3.2 item 4).
+///
+/// Implemented in the root facade (`bitrot-sanitation`) using `sha2` so
+/// `bitrot-sanitation-core` remains strictly within its 5-crate allow-list.
+pub trait DigestPort: Send + Sync {
+    /// Return the 32-byte SHA-256 digest of `bytes`.
+    fn sha256(&self, bytes: &[u8]) -> [u8; 32];
+}
+
 /// Every port of the clean pipeline and its recovery.
 #[derive(Clone, Copy)]
 pub struct CleanPorts<'a> {
@@ -1107,6 +1128,8 @@ pub struct CleanPorts<'a> {
     pub tokens: &'a dyn TokenPort,
     /// Test boundaries.
     pub checkpoints: &'a dyn CheckpointPort,
+    /// SHA-256 digest port for canonical `plan_fingerprint` hashing.
+    pub digest: &'a dyn DigestPort,
     /// What the facade resolved once.
     pub env: &'a crate::clean::CleanEnv,
 }

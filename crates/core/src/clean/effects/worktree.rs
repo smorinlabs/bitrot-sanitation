@@ -23,7 +23,7 @@ pub(super) fn run(
     cx: &ExecCx<'_>,
 ) -> Result<Step, ExecFailure> {
     let release = |e: BrotError| {
-        if plan.plan.mode == Some(crate::config::DeleteMode::Archive) {
+        if plan.plan().mode == Some(crate::config::DeleteMode::Archive) {
             super::worktree_archive::discard_archive(plan, cx);
         }
         ExecFailure::release(e)
@@ -72,7 +72,7 @@ pub(super) fn run(
     // remove` deletes gitignored nested repositories without `--force`, P25).
     let mut force = *force && !*stale_entry;
     let cleared_ignored_repo =
-        !*stale_entry && plan.cleared.contains(&RefusalKey::IgnoredRepository);
+        !*stale_entry && plan.cleared().contains(&RefusalKey::IgnoredRepository);
     if force || cleared_ignored_repo {
         let again = cx.host.reverify().map_err(release)?;
         if force {
@@ -208,7 +208,7 @@ pub(super) fn run(
                 e.message
                     .push_str(&format!("; the directory {path_text} is left over"));
             }
-            let end = if plan.plan.mode == Some(crate::config::DeleteMode::Archive) {
+            let end = if plan.plan().mode == Some(crate::config::DeleteMode::Archive) {
                 End::Quarantined
             } else {
                 End::Cleaned
@@ -223,7 +223,7 @@ pub(super) fn run(
                         {
                             "effect": "GitBackupRefs",
                             "detail": { "backup_refs": plan
-                                .plan
+                                .plan()
                                 .backup_refs
                                 .iter()
                                 .map(|r| serde_json::json!({ "ref": r.name, "sha": r.target }))
@@ -250,7 +250,7 @@ fn force_after_repeat(again: &TypeCheck, plan: &ApprovedPlan) -> Result<bool, Br
     let keys = again.keys();
     let uncleared: Vec<String> = keys
         .iter()
-        .filter(|k| !plan.cleared.contains(k))
+        .filter(|k| !plan.cleared().contains(k))
         .map(ToString::to_string)
         .collect();
     if !uncleared.is_empty() {
@@ -263,7 +263,7 @@ fn force_after_repeat(again: &TypeCheck, plan: &ApprovedPlan) -> Result<bool, Br
             ),
         ));
     }
-    let lists = &plan.plan.lists;
+    let lists = &plan.plan().lists;
     for r in &again.refusals {
         let listed = match r.key {
             RefusalKey::DirtyTree => &lists.dirty,

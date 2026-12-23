@@ -24,6 +24,7 @@ jiff.workspace = true
 rusqlite.workspace = true
 rusqlite_migration.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -41,6 +42,7 @@ trash.workspace = true
 jiff.workspace = true
 
 [dev-dependencies]
+bitrot-sanitation-core = { path = "crates/core", version = "0.12.0", features = ["test-util"] }
 # `trace`: the statement-text test in src/sqlite.rs (no extra crates).
 rusqlite = { workspace = true, features = ["trace"] }
 assert_cmd.workspace = true
@@ -88,6 +90,8 @@ toml = "1.2.1"
 nix = { version = "0.31.3", default-features = false, features = ["fs"] }  # chflags on macOS (V13)
 rustix = { version = "1.1.6", features = ["fs", "process"] }  # handle-relative fs calls, exclusive rename (V10)
 trash = { version = "5.3.0", default-features = false }  # `trash` mode, macOS only (FR-DEL-12)
+# Chosen at L2-CLEAN-PLAN (ADR-0001 §3.2 item 4; facade-only, crates/core stays sha2-free)
+sha2 = "0.11.3"
 
 # Everyday dev and test builds carry no debuginfo, which keeps `target/` small.
 # A panic still reports its file and line; other backtrace frames show only

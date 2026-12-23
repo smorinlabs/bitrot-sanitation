@@ -1162,7 +1162,7 @@ fn p36_ts07_policy_confirm_batch_and_confirm_each_and_cloud_skip() {
         sw_refused.stdout
     );
     assert!(
-        sw_refused.stderr.contains("--on-behalf-of user --yes"),
+        sw_refused.stderr.contains("--expect-plan"),
         "{}",
         sw_refused.stderr
     );
@@ -1171,7 +1171,18 @@ fn p36_ts07_policy_confirm_batch_and_confirm_each_and_cloud_skip() {
         "file must not be cleaned when confirm-batch refuses"
     );
 
-    // Policy `confirm-each`: non-TTY agent stays report-only (exit 2) even with `--on-behalf-of user --yes`.
+    // Q3.B: `--on-behalf-of user --yes` WITHOUT `--expect-plan` is also refused BROT205!
+    let sw_obo_only = run_brot(
+        &db,
+        &cfg,
+        &dir,
+        &["sweep", "--on-behalf-of", "user", "--yes"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-1")],
+    );
+    assert_eq!(sw_obo_only.code, Some(2), "{}", sw_obo_only.stderr);
+    assert!(f.exists());
+
+    // Policy `confirm-each`: non-TTY agent refuses BROT205 without `--expect-plan` even with `--on-behalf-of user --yes`.
     std::fs::write(
         brot_cfg_dir.join("brot_config.toml"),
         "[clean]\npolicy = \"confirm-each\"\n",
@@ -1187,17 +1198,37 @@ fn p36_ts07_policy_confirm_batch_and_confirm_each_and_cloud_skip() {
     assert_eq!(sw_each.code, Some(2), "{}", sw_each.stderr);
     assert!(f.exists());
 
-    // Back to `confirm-batch` + `--on-behalf-of user --yes`: succeeds and quarantines `cleanme.txt`!
+    // Back to `confirm-batch` + `--dry-run` -> `--expect-plan <fp> --on-behalf-of user --yes`: succeeds and quarantines `cleanme.txt`!
     std::fs::write(
         brot_cfg_dir.join("brot_config.toml"),
         "[clean]\npolicy = \"confirm-batch\"\n",
     )
     .unwrap();
+    let sw_dry = run_brot(
+        &db,
+        &cfg,
+        &dir,
+        &["sweep", "--dry-run", "--json"],
+        &[("CLAUDE_CODE_SESSION_ID", "agent-1")],
+    );
+    assert_eq!(sw_dry.code, Some(0), "{}", sw_dry.stderr);
+    let sw_fp = sw_dry.json()["plan_fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let sw_ok = run_brot(
         &db,
         &cfg,
         &dir,
-        &["sweep", "--on-behalf-of", "user", "--yes", "--json"],
+        &[
+            "sweep",
+            "--on-behalf-of",
+            "user",
+            "--expect-plan",
+            &sw_fp,
+            "--yes",
+            "--json",
+        ],
         &[("CLAUDE_CODE_SESSION_ID", "agent-1")],
     );
     assert_eq!(

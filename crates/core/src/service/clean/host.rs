@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::pipeline::{LsRemoteCache, Planned, Run};
 use crate::clean::walk::{MountTable, diff, walk};
-use crate::clean::{Checkpoint, PhaseMarker, RefusalKey, TypeCheck};
+use crate::clean::{ApprovedPlan, Checkpoint, PhaseMarker, RefusalKey, TypeCheck};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{ObjectId, QuarantineItemId, QuarantineMarker};
 use crate::ports::OpenDir;
@@ -17,6 +17,7 @@ struct Claimed<'p> {
     t: &'p dyn ObjectType,
     view: ObjectView<'p>,
     plan: &'p Planned,
+    approved: &'p ApprovedPlan,
     item: Option<QuarantineItemId>,
 }
 
@@ -42,6 +43,7 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
         t: &'h dyn ObjectType,
         view: ObjectView<'h>,
         plan: &'h Planned,
+        approved: &'h ApprovedPlan,
         item: Option<QuarantineItemId>,
     ) -> Self {
         Self {
@@ -50,6 +52,7 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
                 t,
                 view,
                 plan,
+                approved,
                 item,
             }),
         }
@@ -106,7 +109,7 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
             self.run
                 .check_ports_with(verify_git, self.run.ports.forge, Some(c.plan.plan_mode));
         let check = c.t.check(&c.view, &cports)?;
-        let cleared = &c.plan.approved.cleared;
+        let cleared = c.approved.cleared();
         let new: Vec<RefusalKey> = check
             .keys()
             .into_iter()
@@ -271,7 +274,7 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
             )?;
             let reversible_effect = c.plan.is_zero_deletion
                 || !matches!(
-                    c.plan.approved.plan.mode,
+                    c.approved.plan().mode,
                     Some(crate::config::DeleteMode::Hard)
                 );
             let live_decision =
@@ -317,9 +320,8 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
         // Fail closed: every root of the plan must have been walked in
         // step 6a, or there is nothing to compare it with.
         if let Some(r) = c
-            .plan
             .approved
-            .plan
+            .plan()
             .roots
             .iter()
             .find(|r| !manifests.iter().any(|(p, _)| *p == r.path))
@@ -378,7 +380,7 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
                 caller_cwd: self.run.req.caller_cwd.map(Path::to_path_buf),
             };
             let now_sanity = crate::clean::sanity::reverify_with_manifests(
-                &c.plan.approved.plan,
+                c.approved.plan(),
                 &fresh_manifests,
                 &cports,
                 &deny,

@@ -19,7 +19,8 @@ use crate::ports::{FileKind, FsAtPort, OpenDir};
 const MAX_CACHE_DEPTH: usize = 64;
 
 /// Why one gitignored entry blocks automatic sweep into `Data at risk`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum IgnoredBlockReason {
     /// Entry matches a hard-forbidden stateful file pattern (`.env*`, `*.sqlite*`, `*.db`, `*.pem`).
     StatefulFile,
@@ -30,12 +31,184 @@ pub enum IgnoredBlockReason {
 }
 
 /// One blocked ignored entry discovered during `B1` verification.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub struct IgnoredFinding {
     /// Worktree-relative path (POSIX-style `/` separator).
     pub path: String,
     /// Why it blocks sweep.
     pub reason: IgnoredBlockReason,
+}
+
+/// Structured `B1` `.env`/ignored-loss report for a live worktree plan
+/// (ADR-0001 / L2-CLEAN-PLAN).
+///
+/// Gitignored entries are never archived into quarantine; this report exposes
+/// every permanent-loss gitignored category (`stateful_files`,
+/// `not_allowlisted`, `nested_git_repos`, and `allowlisted_entries`) in
+/// deterministic sorted JSON for humans, agents, and `plan_fingerprint`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct IgnoredLossReport {
+    /// `"clean"`, `"blocked"`, or `"unknown"` (fail-closed).
+    pub status: &'static str,
+    /// Number of allow-listed cache entries verified clean.
+    pub allowlisted_verified: usize,
+    /// Allow-listed ignored entries verified clean (still deleted with the worktree).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowlisted_entries: Vec<String>,
+    /// Hard-forbidden stateful paths (`.env*`, `*.pem`, `*.db`, `*.sqlite*`,
+    /// excluding compiler `.build/**/build.db`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stateful_files: Vec<String>,
+    /// Ignored paths not matching `[sweep] ignored-allowlist`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_allowlisted: Vec<String>,
+    /// Hidden nested `.git` repositories inside gitignored directories.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nested_git_repos: Vec<String>,
+    /// Full sorted list of `B1` blocked findings (`path` + `reason`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<IgnoredFinding>,
+    /// Fail-closed diagnostic reason when `status == "unknown"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown_reason: Option<String>,
+}
+
+impl IgnoredLossReport {
+    /// Build a structured `B1` report from raw `git status --ignored` entries,
+    /// the [`IgnoredVerdict`] returned by [`verify_worktree_ignored`], and any
+    /// additional deep stateful paths discovered during Stage 6 (`P41`).
+    #[must_use]
+    pub fn from_verdict(
+        ignored_entries: &[String],
+        verdict: &IgnoredVerdict,
+        extra_stateful: &[String],
+    ) -> Self {
+        use std::collections::BTreeSet;
+
+        match verdict {
+            IgnoredVerdict::Unknown { reason } => {
+                let mut stateful: BTreeSet<String> = extra_stateful.iter().cloned().collect();
+                let mut findings: Vec<IgnoredFinding> = stateful
+                    .iter()
+                    .map(|p| IgnoredFinding {
+                        path: p.clone(),
+                        reason: IgnoredBlockReason::StatefulFile,
+                    })
+                    .collect();
+                findings.sort();
+                findings.dedup();
+                Self {
+                    status: "unknown",
+                    allowlisted_verified: 0,
+                    allowlisted_entries: Vec::new(),
+                    stateful_files: std::mem::take(&mut stateful).into_iter().collect(),
+                    not_allowlisted: Vec::new(),
+                    nested_git_repos: Vec::new(),
+                    findings,
+                    unknown_reason: Some(reason.clone()),
+                }
+            }
+            IgnoredVerdict::Clean { verified_entries } => {
+                let mut allowlisted: Vec<String> = ignored_entries.to_vec();
+                allowlisted.sort();
+                allowlisted.dedup();
+                let mut stateful_set: BTreeSet<String> = extra_stateful.iter().cloned().collect();
+                let mut findings: Vec<IgnoredFinding> = stateful_set
+                    .iter()
+                    .map(|p| IgnoredFinding {
+                        path: p.clone(),
+                        reason: IgnoredBlockReason::StatefulFile,
+                    })
+                    .collect();
+                findings.sort();
+                findings.dedup();
+                let status = if findings.is_empty() {
+                    "clean"
+                } else {
+                    "blocked"
+                };
+                Self {
+                    status,
+                    allowlisted_verified: *verified_entries,
+                    allowlisted_entries: allowlisted,
+                    stateful_files: std::mem::take(&mut stateful_set).into_iter().collect(),
+                    not_allowlisted: Vec::new(),
+                    nested_git_repos: Vec::new(),
+                    findings,
+                    unknown_reason: None,
+                }
+            }
+            IgnoredVerdict::Blocked { findings: raw } => {
+                let mut all_findings = raw.clone();
+                for path in extra_stateful {
+                    all_findings.push(IgnoredFinding {
+                        path: path.clone(),
+                        reason: IgnoredBlockReason::StatefulFile,
+                    });
+                }
+                all_findings.sort();
+                all_findings.dedup();
+
+                let mut stateful = BTreeSet::new();
+                let mut not_allowlisted = BTreeSet::new();
+                let mut nested_git_repos = BTreeSet::new();
+                let mut blocked_top = BTreeSet::new();
+                for f in &all_findings {
+                    blocked_top.insert(f.path.as_str());
+                    match f.reason {
+                        IgnoredBlockReason::StatefulFile => {
+                            stateful.insert(f.path.clone());
+                        }
+                        IgnoredBlockReason::NotAllowlisted => {
+                            not_allowlisted.insert(f.path.clone());
+                        }
+                        IgnoredBlockReason::NestedGitRepo => {
+                            nested_git_repos.insert(f.path.clone());
+                        }
+                    }
+                }
+                let mut allowlisted: Vec<String> = ignored_entries
+                    .iter()
+                    .filter(|entry| {
+                        let trimmed = entry.trim_end_matches('/');
+                        !blocked_top.contains(entry.as_str())
+                            && !blocked_top.contains(trimmed)
+                            && !all_findings.iter().any(|f| {
+                                let fp = f.path.trim_end_matches('/');
+                                fp == trimmed || fp.starts_with(&format!("{trimmed}/"))
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                allowlisted.sort();
+                allowlisted.dedup();
+                let allowlisted_verified = allowlisted.len();
+                Self {
+                    status: "blocked",
+                    allowlisted_verified,
+                    allowlisted_entries: allowlisted,
+                    stateful_files: stateful.into_iter().collect(),
+                    not_allowlisted: not_allowlisted.into_iter().collect(),
+                    nested_git_repos: nested_git_repos.into_iter().collect(),
+                    findings: all_findings,
+                    unknown_reason: None,
+                }
+            }
+        }
+    }
+
+    /// Construct a fail-closed `"unknown"` report when `git status --ignored`
+    /// itself could not run.
+    #[must_use]
+    pub fn unknown(reason: impl Into<String>, extra_stateful: &[String]) -> Self {
+        Self::from_verdict(
+            &[],
+            &IgnoredVerdict::Unknown {
+                reason: reason.into(),
+            },
+            extra_stateful,
+        )
+    }
 }
 
 impl IgnoredFinding {

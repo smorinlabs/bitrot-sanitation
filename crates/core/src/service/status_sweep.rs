@@ -214,6 +214,10 @@ pub struct StatusSweepItem {
     /// Error code when `verdict == SweepVerdict::Error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<&'static str>,
+    /// Structured `B1` `.env`/ignored-loss report for live worktrees
+    /// (L2-CLEAN-PLAN).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignored_loss: Option<crate::clean::ignored::IgnoredLossReport>,
     /// Full 4-state check outcomes (`K101`–`K405`).
     pub checks: Vec<CheckOutcome>,
     /// Internal: worktree path blocking this branch (`K103`), used for post-worktree live re-evaluation.
@@ -280,6 +284,12 @@ pub struct StatusSweepReport {
     pub scope: ScopeDiagnostic,
     /// Effective `[clean] policy`.
     pub policy: CleanPolicy,
+    /// Canonical SHA-256 fingerprint of the sweep's planned ready set,
+    /// effects, content-hashed filesystem manifests, Git SHAs, ignored-loss
+    /// reports, and effective policy (`Some` for `brot sweep`, `None` for
+    /// `brot status`; ADR-0001 §3.2 item 4, `Q3.B`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_fingerprint: Option<String>,
     /// Whether `--dry-run` was set.
     pub dry_run: bool,
     /// Whether `--offline` was set.
@@ -357,6 +367,10 @@ pub struct SweepRequest<'a> {
     pub fetch: bool,
     /// `-y` / `--yes`.
     pub yes: bool,
+    /// `--expect-plan <fp>`: canonical `plan_fingerprint` from `brot sweep
+    /// --dry-run` required by `Q3.B` for non-TTY confirmation policies and
+    /// drift verification (`BROT509` on mismatch).
+    pub expect_plan: Option<&'a str>,
     /// `--fail-fast`.
     pub fail_fast: bool,
     /// `--no-input`.
@@ -394,6 +408,7 @@ pub fn preflight_missing_db(
         registered: false,
         scope,
         policy: req.config.clean.policy,
+        plan_fingerprint: None,
         dry_run: false,
         offline: req.offline,
         local_only: req.local_only,
@@ -1188,6 +1203,7 @@ impl Services<'_> {
                 registered: false,
                 scope: plan.diagnostic,
                 policy: req.config.clean.policy,
+                plan_fingerprint: None,
                 dry_run: false,
                 offline: req.offline,
                 local_only: req.local_only,
@@ -1227,22 +1243,186 @@ impl Services<'_> {
             cache.is_rate_limited(),
             cache.is_budget_exceeded(),
             None,
+            None,
+        ))
+    }
+
+    /// Compute the canonical `plan_fingerprint` over all `StatusBucket::Ready`
+    /// items of a `brot sweep` invocation using the exact shared serializer
+    /// from [`crate::clean::policy::compute_plan_fingerprint`] (including
+    /// streaming SHA-256 content digests via `FsAtPort::file_digest` for
+    /// ready file/directory/worktree roots).
+    fn compute_sweep_plan_fingerprint(
+        &self,
+        req: &SweepRequest<'_>,
+        items: &[StatusSweepItem],
+        cache: &ProbeCache<'_>,
+    ) -> Result<String, BrotError> {
+        use crate::clean::policy::{
+            CanonicalGitSha, CanonicalTarget, PlanFingerprintInput, canonical_effect,
+            compute_plan_fingerprint, encode_ignored_exact, extract_plan_git_shas,
+            hash_walk_manifest,
+        };
+        use crate::clean::walk::{MountTable, walk};
+        use crate::ports::OpenDir;
+
+        let machine_id = store::read(self.store, |r| r.machine_id())?;
+        let mounts = MountTable::read(req.status.clean.mounts);
+        let mut targets = Vec::new();
+
+        for item in items {
+            if item.bucket != StatusBucket::Ready {
+                continue;
+            }
+            let Some(row) = item.row.as_ref() else {
+                continue;
+            };
+            let Some(stored) = item.stored_locator.as_ref() else {
+                continue;
+            };
+            if item.planned_action == PlannedAction::Reconcile {
+                let mut git_shas = Vec::new();
+                if item.type_key == "pr" {
+                    git_shas.push(CanonicalGitSha {
+                        kind: "pr-state".to_owned(),
+                        name: row.locator_key.clone(),
+                        value: "terminal".to_owned(),
+                    });
+                } else if item.is_remote_branch {
+                    git_shas.push(CanonicalGitSha {
+                        kind: "remote-absent".to_owned(),
+                        name: row.locator_key.clone(),
+                        value: "absent".to_owned(),
+                    });
+                }
+                targets.push(CanonicalTarget {
+                    id: item.id,
+                    type_key: item.type_key.clone(),
+                    canonical_locator: row.locator_key.clone(),
+                    outcome_kind: "reconcile".to_owned(),
+                    delete_mode: None,
+                    effective_policy: req.status.config.clean.policy,
+                    risk_class: crate::clean::RiskClass::Low,
+                    effects: Vec::new(),
+                    manifests: Vec::new(),
+                    git_shas,
+                    ignored_exact_hex: Vec::new(),
+                    ignored_loss: item.ignored_loss.clone(),
+                    refusals: Vec::new(),
+                    pre_gate_refusals: Vec::new(),
+                });
+                continue;
+            }
+
+            let t = self.types.get(&row.type_key)?;
+            let effective_mode = item.mode.unwrap_or(DeleteMode::Quarantine);
+            let check_ports = CheckPorts {
+                local: self.ports,
+                at: req.status.clean.at,
+                mounts: req.status.clean.mounts,
+                git: cache,
+                forge: cache,
+                check_pr_merge: req.status.config.clean.check_pr_merge,
+                delete_mode: Some(effective_mode),
+                env: req.status.clean.env,
+            };
+            let obj_view = ObjectView {
+                id: row.id,
+                locator: stored,
+                stored: row.status,
+                commands: &row.commands,
+            };
+            let plan = t.plan_clean(
+                &obj_view,
+                effective_mode,
+                &PlanPorts {
+                    check: check_ports,
+                    forge: cache,
+                    machine_id: &machine_id,
+                },
+            )?;
+            let mut hashed_manifests = Vec::with_capacity(plan.roots.len());
+            for root in &plan.roots {
+                let manifest = if root.must_be_absent {
+                    sanity::prove_absent(req.status.clean.at, &root.path)?;
+                    None
+                } else {
+                    let parent_path = root.path.parent().ok_or_else(|| {
+                        BrotError::new(
+                            ErrorCode::DenyList,
+                            format!("{}: a root without a parent", root.path.display()),
+                        )
+                    })?;
+                    let parent = OpenDir::open(req.status.clean.at, parent_path).map_err(|e| {
+                        BrotError::new(ErrorCode::Io, format!("{}: {e}", parent_path.display()))
+                    })?;
+                    Some(walk(req.status.clean.at, &parent, &root.path, &mounts)?)
+                };
+                hashed_manifests.push(hash_walk_manifest(
+                    req.status.clean.at,
+                    &root.path,
+                    manifest.as_ref(),
+                )?);
+            }
+            let mut git_shas = extract_plan_git_shas(&plan);
+            if row.type_key == "worktree"
+                && !git_shas
+                    .iter()
+                    .any(|g| g.kind == "head" || (g.kind == "backup-ref" && g.name == "HEAD"))
+                && let Some(wt_path) = stored.fields.get("path")
+                && let Ok(Some(sha)) = self.ports.git.rev_parse(Path::new(wt_path), "HEAD")
+            {
+                git_shas.push(CanonicalGitSha {
+                    kind: "head".to_owned(),
+                    name: "HEAD".to_owned(),
+                    value: sha,
+                });
+            }
+            targets.push(CanonicalTarget {
+                id: item.id,
+                type_key: item.type_key.clone(),
+                canonical_locator: row.locator_key.clone(),
+                outcome_kind: "clean".to_owned(),
+                delete_mode: plan.mode,
+                effective_policy: req.status.config.clean.policy,
+                risk_class: crate::clean::RiskClass::Low,
+                effects: plan.effects.iter().map(canonical_effect).collect(),
+                manifests: hashed_manifests,
+                git_shas,
+                ignored_exact_hex: encode_ignored_exact(plan.ignored_exact.as_deref()),
+                ignored_loss: item.ignored_loss.clone(),
+                refusals: Vec::new(),
+                pre_gate_refusals: Vec::new(),
+            });
+        }
+
+        Ok(compute_plan_fingerprint(
+            &PlanFingerprintInput {
+                command: "sweep",
+                effective_policy: req.status.config.clean.policy,
+                overrides: &[],
+                targets,
+            },
+            req.status.clean.digest,
         ))
     }
 
     /// Front-door `brot sweep`: evaluates via the exact same safety engine as
-    /// `status`, enforces `[clean] policy` for consent only, runs borrowers-first
-    /// worktree removal with live post-worktree branch re-evaluation, forces
-    /// reversible modes (`backup-ref` on Rung 4 remote branches), and classifies
-    /// execution races (`raced`, exit 0) separately from hard execution errors
-    /// (`error`, exit 1).
+    /// `status`, enforces `[clean] policy` via shared `Q3.B` rules for consent
+    /// only, runs borrowers-first worktree removal with live post-worktree
+    /// branch re-evaluation (deferring newly unblocked branches under
+    /// `--expect-plan`), forces reversible modes (`backup-ref` on Rung 4 remote
+    /// branches), and classifies execution races (`raced`, exit 0) separately
+    /// from hard execution errors (`error`, exit 1).
     ///
     /// # Errors
     /// `BROT402` (exit 4) for unattributed or agent `--session`; `BROT201` (exit 2)
-    /// for human outside Git; `BROT301` (exit 3) for missing explicit scope.
+    /// for human outside Git or empty `--expect-plan`; `BROT301` (exit 3) for
+    /// missing explicit scope.
     pub fn sweep(&self, req: &SweepRequest<'_>) -> Result<StatusSweepReport, BrotError> {
         enforce_sweep_auth(req.status.context)?;
         validate_scope_flags(&req.status)?;
+        crate::clean::policy::validate_expected_plan_flag(req.expect_plan)?;
 
         // Dry-run stays strictly read-only (never calls liveness_apply or fetch).
         if req.dry_run {
@@ -1262,6 +1442,10 @@ impl Services<'_> {
             );
             let deny = DenyList::build(req.status.clean.env, req.status.config)?;
             let items = self.evaluate_candidates(&req.status, &plan, &cache, &deny)?;
+            let plan_fp = self.compute_sweep_plan_fingerprint(req, &items, &cache)?;
+            let drift_err = req.expect_plan.and_then(|expected| {
+                crate::clean::policy::verify_expected_plan(expected, &plan_fp).err()
+            });
             return Ok(build_report(
                 "sweep",
                 &req.status,
@@ -1271,7 +1455,8 @@ impl Services<'_> {
                 items,
                 cache.is_rate_limited(),
                 cache.is_budget_exceeded(),
-                None,
+                Some(plan_fp),
+                drift_err,
             ));
         }
 
@@ -1307,6 +1492,30 @@ impl Services<'_> {
         );
         let deny = DenyList::build(req.status.clean.env, req.status.config)?;
         let mut items = self.evaluate_candidates(&req.status, &plan, &cache, &deny)?;
+        let plan_fp = self.compute_sweep_plan_fingerprint(req, &items, &cache)?;
+
+        // Verify `--expect-plan <fp>` BEFORE checking `ready_count == 0` so a
+        // stale fingerprint still refuses `BROT509` even if every ready item
+        // disappeared since `--dry-run`!
+        if let Some(expected) = req.expect_plan
+            && let Err(drift_err) = crate::clean::policy::verify_expected_plan(expected, &plan_fp)
+        {
+            for item in &mut items {
+                item.verdict = SweepVerdict::Skipped;
+            }
+            return Ok(build_report(
+                "sweep",
+                &req.status,
+                false,
+                fetched_repos,
+                plan.diagnostic,
+                items,
+                cache.is_rate_limited(),
+                cache.is_budget_exceeded(),
+                Some(plan_fp),
+                Some(drift_err),
+            ));
+        }
 
         let ready_count = items
             .iter()
@@ -1325,11 +1534,13 @@ impl Services<'_> {
                 items,
                 cache.is_rate_limited(),
                 cache.is_budget_exceeded(),
+                Some(plan_fp),
                 None,
             ));
         }
 
-        // Enforce `[clean] policy` consent ceiling (consent ONLY; never widens safety!).
+        // Enforce `[clean] policy` consent ceiling via shared Q3.B policy
+        // engine (consent ONLY; never widens safety!).
         let policy = req.status.config.clean.policy;
         let caller = &req.status.context.caller;
         let effective_source = if req.status.context.is_human_tty_session_target() {
@@ -1344,6 +1555,8 @@ impl Services<'_> {
             req.status.context.stdin_tty,
             req.no_input,
             req.yes,
+            req.expect_plan.is_some(),
+            &plan_fp,
             is_all_human,
             ready_count,
             &items,
@@ -1368,6 +1581,7 @@ impl Services<'_> {
                     items,
                     cache.is_rate_limited(),
                     cache.is_budget_exceeded(),
+                    Some(plan_fp),
                     None,
                 ));
             }
@@ -1382,6 +1596,7 @@ impl Services<'_> {
                     items,
                     cache.is_rate_limited(),
                     cache.is_budget_exceeded(),
+                    Some(plan_fp),
                     Some(consent_err),
                 ));
             }
@@ -1447,7 +1662,7 @@ impl Services<'_> {
                     Some("raced: owning session became active before reconciliation".to_owned());
                 continue;
             }
-            let errored = self.execute_reconcile_item(req, &mut items[idx]);
+            let errored = self.execute_reconcile_item(req, &mut items[idx], &plan_fp);
             if errored && req.fail_fast {
                 stop_on_error = true;
             }
@@ -1494,7 +1709,7 @@ impl Services<'_> {
                     Some("raced: owning session became active before worktree cleanup".to_owned());
                 continue;
             }
-            let errored = self.execute_clean_item(req, &mut items[idx], None);
+            let errored = self.execute_clean_item(req, &mut items[idx], None, &plan_fp);
             if items[idx].verdict == SweepVerdict::Swept {
                 cleaned_worktree_ids.insert(items[idx].id);
             }
@@ -1602,6 +1817,18 @@ impl Services<'_> {
                 items[idx].outcome_note = Some("skipped (--fail-fast)".to_owned());
                 continue;
             }
+            // Q3.B (ADR-0001 §3.2 item 4): under plan-bound `--expect-plan`,
+            // defer any newly unblocked Pass 3 branch that was blocked by a
+            // worktree during `--dry-run` so it is never deleted outside the
+            // approved plan.
+            if newly_unblocked && req.expect_plan.is_some() {
+                items[idx].verdict = SweepVerdict::Skipped;
+                items[idx].outcome_note = Some(
+                    "newly unblocked after worktree cleanup; re-run 'brot sweep --dry-run' and approve updated plan"
+                        .to_owned(),
+                );
+                continue;
+            }
             if (per_item_prompt || (newly_unblocked && prompted_batch_interactive))
                 && !prompt_one(&items[idx], req.confirm)?
             {
@@ -1621,9 +1848,9 @@ impl Services<'_> {
                 continue;
             }
             let errored = if items[idx].planned_action == PlannedAction::Reconcile {
-                self.execute_reconcile_item(req, &mut items[idx])
+                self.execute_reconcile_item(req, &mut items[idx], &plan_fp)
             } else {
-                self.execute_clean_item(req, &mut items[idx], Some(DeleteMode::BackupRef))
+                self.execute_clean_item(req, &mut items[idx], Some(DeleteMode::BackupRef), &plan_fp)
             };
             if errored && req.fail_fast {
                 stop_on_error = true;
@@ -1664,8 +1891,12 @@ impl Services<'_> {
                 );
                 continue;
             }
-            let errored =
-                self.execute_clean_item(req, &mut items[idx], Some(DeleteMode::BackupRef));
+            let errored = self.execute_clean_item(
+                req,
+                &mut items[idx],
+                Some(DeleteMode::BackupRef),
+                &plan_fp,
+            );
             if errored && req.fail_fast {
                 stop_on_error = true;
             }
@@ -1705,7 +1936,7 @@ impl Services<'_> {
                 continue;
             }
             let forced_mode = items[idx].mode.filter(|m| *m != DeleteMode::Hard);
-            let errored = self.execute_clean_item(req, &mut items[idx], forced_mode);
+            let errored = self.execute_clean_item(req, &mut items[idx], forced_mode, &plan_fp);
             if errored && req.fail_fast {
                 stop_on_error = true;
             }
@@ -1730,6 +1961,7 @@ impl Services<'_> {
             items,
             cache.is_rate_limited(),
             cache.is_budget_exceeded(),
+            Some(plan_fp),
             exit_error,
         ))
     }
@@ -2245,6 +2477,7 @@ impl Services<'_> {
         let mut is_zero_deletion = false;
         let mut proof: Option<EndOfLifeProof> = None;
         let mut legacy_missing_creation_sha = false;
+        let mut ignored_loss: Option<crate::clean::ignored::IgnoredLossReport> = None;
         let view_only = plan.diagnostic.view_only;
         let expand_checks = req.details || req.explain.is_some();
 
@@ -2316,6 +2549,7 @@ impl Services<'_> {
                 restore_command: None,
                 outcome_note: None,
                 error_code: None,
+                ignored_loss: None,
                 checks,
                 checked_out_in: None,
                 stale_tracking_hint: false,
@@ -2354,6 +2588,7 @@ impl Services<'_> {
                 restore_command: None,
                 outcome_note: None,
                 error_code: None,
+                ignored_loss: None,
                 checks,
                 checked_out_in: None,
                 stale_tracking_hint: false,
@@ -2389,6 +2624,7 @@ impl Services<'_> {
                 restore_command: None,
                 outcome_note: None,
                 error_code: None,
+                ignored_loss: None,
                 checks,
                 checked_out_in: None,
                 stale_tracking_hint: false,
@@ -2550,6 +2786,7 @@ impl Services<'_> {
                     &mut pr_url,
                     &mut stale_tracking_hint,
                     &mut legacy_missing_creation_sha,
+                    &mut ignored_loss,
                 )?;
             }
             ("file" | "directory", _) => {
@@ -2673,6 +2910,7 @@ impl Services<'_> {
             restore_command,
             outcome_note,
             error_code: None,
+            ignored_loss,
             checks,
             checked_out_in,
             stale_tracking_hint,
@@ -3442,6 +3680,7 @@ impl Services<'_> {
         pr_url: &mut Option<String>,
         stale_tracking_hint: &mut bool,
         legacy_missing_creation_sha: &mut bool,
+        ignored_loss: &mut Option<crate::clean::ignored::IgnoredLossReport>,
     ) -> Result<(), BrotError> {
         let common = PathBuf::from(stored.fields.get("repo").map_or("", String::as_str));
         let wt_path = PathBuf::from(stored.fields.get("path").map_or("", String::as_str));
@@ -3702,12 +3941,19 @@ impl Services<'_> {
             if expand_checks || !blocked_by_hard_fs {
                 match worktree_checks::list_ignored_entries(cache, &wt_path) {
                     Ok(ignored_entries) => {
-                        match ignored::verify_worktree_ignored(
+                        let verdict = ignored::verify_worktree_ignored(
                             &wt_path,
                             &ignored_entries,
                             &req.config.sweep.ignored_allowlist,
                             req.clean.at,
-                        ) {
+                        );
+                        *ignored_loss =
+                            Some(crate::clean::ignored::IgnoredLossReport::from_verdict(
+                                &ignored_entries,
+                                &verdict,
+                                &[],
+                            ));
+                        match verdict {
                             IgnoredVerdict::Clean { verified_entries } => {
                                 let msg = if verified_entries == 0 {
                                     "no gitignored files".to_owned()
@@ -3747,6 +3993,10 @@ impl Services<'_> {
                         }
                     }
                     Err(e) => {
+                        *ignored_loss = Some(crate::clean::ignored::IgnoredLossReport::unknown(
+                            format!("could not list gitignored files: {}", e.message),
+                            &[],
+                        ));
                         checks.push(CheckOutcome::unknown(
                             "K301",
                             format!("could not list gitignored files: {}", e.message),
@@ -4063,11 +4313,16 @@ impl Services<'_> {
     /// Execute one zero-deletion auto-reconciliation item (PR merged/closed,
     /// already-deleted remote branch, or confirmed-absent local item).
     /// Returns `true` when a hard execution error occurred (for `--fail-fast`).
-    fn execute_reconcile_item(&self, req: &SweepRequest<'_>, item: &mut StatusSweepItem) -> bool {
+    fn execute_reconcile_item(
+        &self,
+        req: &SweepRequest<'_>,
+        item: &mut StatusSweepItem,
+        plan_fp: &str,
+    ) -> bool {
         // For merged/closed PRs, run through `object_clean` (`MarkOnly`) so Step 10b
         // re-verifies live PR state and records `auto_validated_proof` in `action_log`.
         if item.type_key == "pr" {
-            let res = self.execute_clean_item(req, item, None);
+            let res = self.execute_clean_item(req, item, None, plan_fp);
             if item.verdict == SweepVerdict::Swept {
                 item.verdict = SweepVerdict::Reconciled;
                 item.restore_command = None;
@@ -4081,7 +4336,7 @@ impl Services<'_> {
         // were re-pushed concurrently, violating `--local-only`, `[sweep]
         // remote-branches = "off"`, and Rung 4 guards!).
         if item.is_remote_branch {
-            return self.reconcile_absent_remote_branch(req, item);
+            return self.reconcile_absent_remote_branch(req, item, plan_fp);
         }
 
         // Confirmed-absent local file/dir/branch/worktree: acquire exclusive
@@ -4195,7 +4450,14 @@ impl Services<'_> {
                     "reconciled-absent"
                 },
                 "via": "sweep",
+                "caller": crate::clean::policy::audit_caller_label(req.status.context.caller.source),
+                "plan_fingerprint": plan_fp,
             });
+            if let Some(obo) =
+                crate::clean::policy::on_behalf_of_hint(req.status.context.caller.source)
+            {
+                detail["on_behalf_of"] = json!(obo);
+            }
             if cur.needs_validation {
                 detail["auto_validated_proof"] = json!({
                     "proof_kind": "zero-deletion-reconcile",
@@ -4242,6 +4504,7 @@ impl Services<'_> {
         &self,
         req: &SweepRequest<'_>,
         item: &mut StatusSweepItem,
+        plan_fp: &str,
     ) -> bool {
         let Some(stored) = item.stored_locator.as_ref() else {
             item.verdict = SweepVerdict::Error;
@@ -4371,7 +4634,14 @@ impl Services<'_> {
                     "reconciled-remote-absent"
                 },
                 "via": "sweep",
+                "caller": crate::clean::policy::audit_caller_label(req.status.context.caller.source),
+                "plan_fingerprint": plan_fp,
             });
+            if let Some(obo) =
+                crate::clean::policy::on_behalf_of_hint(req.status.context.caller.source)
+            {
+                detail["on_behalf_of"] = json!(obo);
+            }
             if cur.needs_validation {
                 detail["auto_validated_proof"] = json!({
                     "proof_kind": "zero-deletion-reconcile",
@@ -4409,6 +4679,7 @@ impl Services<'_> {
         req: &SweepRequest<'_>,
         item: &mut StatusSweepItem,
         forced_mode: Option<DeleteMode>,
+        plan_fp: &str,
     ) -> bool {
         let mut sweep_config = req.status.config.clone();
         // Clamp every configured `Hard` delete mode to its reversible equivalent
@@ -4440,6 +4711,7 @@ impl Services<'_> {
             overrides: &[],
             reason: None,
             yes: true,
+            expect_plan: None,
             fail_fast: true,
             no_input: true,
             stdin_tty: req.status.context.stdin_tty,
@@ -4449,6 +4721,7 @@ impl Services<'_> {
             liveness: req.status.liveness,
             caller_cwd: req.status.cwd,
             from_sweep: true,
+            sweep_plan_fingerprint: Some(plan_fp),
             human_tty_session_target: req.status.context.is_human_tty_session_target(),
         };
         match self.object_clean(&req.status.context.caller, &clean_req, req.status.clean) {
@@ -4456,6 +4729,12 @@ impl Services<'_> {
                 if let Some(res) = report.objects.into_iter().next() {
                     if let Some(err) = res.error {
                         return classify_exec_failure(item, err);
+                    }
+                    if res.outcome == crate::clean::CleanOutcomeKind::AlreadyGone.as_str() {
+                        item.verdict = SweepVerdict::Reconciled;
+                        item.restore_command = None;
+                        item.outcome_note = Some("reconciled (already gone)".to_owned());
+                        return false;
                     }
                     item.verdict = SweepVerdict::Swept;
                     if let Some(p) = res.plan {
@@ -4989,6 +5268,8 @@ fn enforce_sweep_consent(
     stdin_tty: bool,
     no_input: bool,
     yes: bool,
+    plan_bound: bool,
+    plan_fingerprint: &str,
     is_all_human: bool,
     ready_count: usize,
     items: &[StatusSweepItem],
@@ -5015,28 +5296,28 @@ fn enforce_sweep_consent(
         };
     }
 
-    match source {
-        Source::Human => {
-            if yes || policy == CleanPolicy::Direct {
-                return Ok(ConsentPlan::Proceed {
-                    per_item_prompt: false,
-                });
-            }
-            if !stdin_tty || no_input {
-                return Err(BrotError::new(
-                    ErrorCode::ConsentUnavailable,
-                    format!(
-                        "policy '{}' requires confirmation to sweep {ready_count} item(s)",
-                        policy.as_str()
-                    ),
-                )
-                .with_hint("pass --yes, or run interactively at a TTY"));
-            }
-            if policy == CleanPolicy::ConfirmEach {
-                return Ok(ConsentPlan::Proceed {
-                    per_item_prompt: true,
-                });
-            }
+    let decision = crate::clean::policy::evaluate_sweep_policy(
+        crate::clean::policy::PolicyContext {
+            policy,
+            source,
+            risk: crate::clean::RiskClass::Low,
+            batch: ready_count > 1,
+            yes,
+            no_input,
+            stdin_tty,
+            plan_bound,
+        },
+        ready_count,
+        plan_fingerprint,
+    );
+    match decision {
+        crate::clean::policy::PolicyDecision::Proceed => Ok(ConsentPlan::Proceed {
+            per_item_prompt: false,
+        }),
+        crate::clean::policy::PolicyDecision::PromptObject => Ok(ConsentPlan::Proceed {
+            per_item_prompt: true,
+        }),
+        crate::clean::policy::PolicyDecision::PromptBatch => {
             let summary = compact_batch_prompt(ready_count, items);
             if confirm(&summary)? {
                 Ok(ConsentPlan::Proceed {
@@ -5046,41 +5327,7 @@ fn enforce_sweep_consent(
                 Ok(ConsentPlan::Declined)
             }
         }
-        Source::Agent | Source::AgentRequested => match policy {
-            CleanPolicy::Auto | CleanPolicy::AutoLowRisk | CleanPolicy::Direct => {
-                Ok(ConsentPlan::Proceed {
-                    per_item_prompt: false,
-                })
-            }
-            CleanPolicy::ConfirmBatch => {
-                if source == Source::AgentRequested && yes {
-                    Ok(ConsentPlan::Proceed {
-                        per_item_prompt: false,
-                    })
-                } else {
-                    Err(BrotError::new(
-                        ErrorCode::ConsentUnavailable,
-                        format!(
-                            "policy 'confirm-batch' requires confirmation before sweeping {ready_count} ready item(s)"
-                        ),
-                    )
-                    .with_hint(
-                        "confirm the preview with the user, then re-run 'brot sweep --on-behalf-of user --yes'",
-                    ))
-                }
-            }
-            CleanPolicy::ConfirmEach => Err(BrotError::new(
-                ErrorCode::ConsentUnavailable,
-                format!(
-                    "policy 'confirm-each' stays report-only for non-TTY agents ({ready_count} ready item(s))"
-                ),
-            )
-            .with_hint("have the user run 'brot sweep' interactively at a TTY")),
-        },
-        Source::Hook | Source::Unattributed => Err(BrotError::new(
-            ErrorCode::TrustRefused,
-            "caller lacks trust level for 'brot sweep'",
-        )),
+        crate::clean::policy::PolicyDecision::Refuse(err) => Err(err),
     }
 }
 
@@ -5169,6 +5416,7 @@ fn build_report(
     items: Vec<StatusSweepItem>,
     rate_limited: bool,
     budget_exceeded: bool,
+    plan_fingerprint: Option<String>,
     exit_error: Option<BrotError>,
 ) -> StatusSweepReport {
     let mut summary = StatusSweepSummary {
@@ -5218,6 +5466,7 @@ fn build_report(
         registered: true,
         scope,
         policy: req.config.clean.policy,
+        plan_fingerprint,
         dry_run,
         offline: req.offline,
         local_only: req.local_only,
@@ -5283,11 +5532,24 @@ fn compute_next_action(
 }
 
 fn unregistered_sweep_report(req: &SweepRequest<'_>, scope: ScopeDiagnostic) -> StatusSweepReport {
+    let plan_fp = crate::clean::policy::compute_plan_fingerprint(
+        &crate::clean::policy::PlanFingerprintInput {
+            command: "sweep",
+            effective_policy: req.status.config.clean.policy,
+            overrides: &[],
+            targets: Vec::new(),
+        },
+        req.status.clean.digest,
+    );
+    let drift_err = req
+        .expect_plan
+        .and_then(|expected| crate::clean::policy::verify_expected_plan(expected, &plan_fp).err());
     StatusSweepReport {
         command: "sweep",
         registered: false,
         scope,
         policy: req.status.config.clean.policy,
+        plan_fingerprint: Some(plan_fp),
         dry_run: req.dry_run,
         offline: req.status.offline,
         local_only: req.status.local_only,
@@ -5300,7 +5562,7 @@ fn unregistered_sweep_report(req: &SweepRequest<'_>, scope: ScopeDiagnostic) -> 
         next_action: Some("session not registered (0 evaluated)".to_owned()),
         details: req.status.details,
         explain: req.status.explain,
-        exit_error: None,
+        exit_error: drift_err,
     }
 }
 
@@ -5688,6 +5950,7 @@ mod tests {
             signals: &signals,
             tokens: &tokens,
             checkpoints: &checkpoints,
+            digest: &crate::fakes::FakeDigest,
             env: &env,
         };
         let ctx = ResolvedContext {
@@ -5720,6 +5983,7 @@ mod tests {
             dry_run: false,
             fetch: false,
             yes: true,
+            expect_plan: None,
             fail_fast: false,
             no_input: false,
             confirm: &confirm,

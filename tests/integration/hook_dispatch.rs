@@ -5439,10 +5439,11 @@ fn l1b_opencode_cleared_from_inferred_provenance_vs_borg1_and_pi_authoritative()
         signals: &signals,
         tokens: &tokens,
         checkpoints: &checkpoints,
+        digest: &bitrot_sanitation_core::fakes::FakeDigest,
         env: &clean_env,
     };
     let confirm = |_: &str| Ok(true);
-    let clean_err = make_svc(&w)
+    let clean_report = make_svc(&w)
         .object_clean(
             &oc_caller,
             &CleanRequest {
@@ -5454,6 +5455,7 @@ fn l1b_opencode_cleared_from_inferred_provenance_vs_borg1_and_pi_authoritative()
                 overrides: &[],
                 reason: None,
                 yes: true,
+                expect_plan: None,
                 fail_fast: false,
                 no_input: true,
                 stdin_tty: false,
@@ -5463,11 +5465,15 @@ fn l1b_opencode_cleared_from_inferred_provenance_vs_borg1_and_pi_authoritative()
                 liveness: &w.live,
                 caller_cwd: None,
                 from_sweep: true,
+                sweep_plan_fingerprint: None,
                 human_tty_session_target: false,
             },
             &clean_ports,
         )
-        .expect_err("OpenCode clearedFrom inferred link must deny agent disposal authority");
+        .expect("unified dry-run returns Ok(CleanReport)");
+    let clean_err = clean_report
+        .exit_error()
+        .expect("OpenCode clearedFrom inferred link must deny agent disposal authority");
     assert_eq!(
         clean_err.code,
         bitrot_sanitation_core::ErrorCode::TargetChanged,
@@ -5560,6 +5566,7 @@ fn l1b_opencode_cleared_from_inferred_provenance_vs_borg1_and_pi_authoritative()
             signals: &signals,
             tokens: &tokens,
             checkpoints: &checkpoints,
+            digest: &bitrot_sanitation_core::fakes::FakeDigest,
             env: &env2,
         };
         make_svc(&w2)
@@ -5574,6 +5581,7 @@ fn l1b_opencode_cleared_from_inferred_provenance_vs_borg1_and_pi_authoritative()
                     overrides: &[],
                     reason: None,
                     yes: true,
+                    expect_plan: None,
                     fail_fast: false,
                     no_input: true,
                     stdin_tty: false,
@@ -5583,6 +5591,7 @@ fn l1b_opencode_cleared_from_inferred_provenance_vs_borg1_and_pi_authoritative()
                     liveness: &w2.live,
                     caller_cwd: None,
                     from_sweep: true,
+                    sweep_plan_fingerprint: None,
                     human_tty_session_target: false,
                 },
                 &cp2,

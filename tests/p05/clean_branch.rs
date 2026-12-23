@@ -542,6 +542,7 @@ mod slow {
                 signals: &self.signals,
                 tokens: &self.tokens,
                 checkpoints: &self.checkpoints,
+                digest: &bitrot_sanitation::adapters::SystemDigest,
                 env: &self.env,
             };
             let host = RecordingHost::new();
@@ -555,7 +556,10 @@ mod slow {
                 brot_version: "0.5.0",
                 manifests: &[],
             };
-            BranchType.execute(&plan.approve(&[]), &cx)
+            BranchType.execute(
+                &bitrot_sanitation_core::fakes::approve_plan_for_test(plan, &[]),
+                &cx,
+            )
         }
     }
 

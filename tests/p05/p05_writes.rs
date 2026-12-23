@@ -197,16 +197,21 @@ fn ts22_refusals_of_stages_1_and_3_to_9_write_nothing() {
     }
 }
 
-/// Stage 2: a stale stored status. The object's path is gone: the
-/// correction (status `gone`, its reason) and one `update` action with
-/// `source` `clean-stage-2` are written, nothing else; then `BROT502`.
+/// Stage 2: a stale stored status. A linked worktree whose directory is gone
+/// while git still lists it is NOT zero-effect `already-gone`, so Stage 2
+/// writes ONLY the correction (status `gone`, its reason) and one `update`
+/// action with `source` `clean-stage-2`, nothing else; then `BROT502`.
 /// A changed locator form (`BROT509`) writes nothing.
 #[test]
 fn ts22_stage_2_writes_only_the_correction() {
     let lab = Lab::new("wr-stage2");
-    let f = lab.file("f", "f");
-    let id = lab.register_path(&f, "file");
-    std::fs::remove_file(&f).unwrap();
+    let repo = support::repo::Repo::init("wr-stage2-repo");
+    repo.add_bare_remote("origin");
+    repo.push("origin", "main");
+    let wt = repo.add_worktree("wt", "topic");
+    support::repo::git(&wt, &["push", "-q", "-u", "origin", "topic"]);
+    let id = lab.register_path(&wt, "worktree");
+    std::fs::remove_dir_all(&wt).unwrap();
     let (o, d) = refused(&lab, &["object", "clean", &id], 5, "BROT502");
     let tables: Vec<&String> = d.keys().collect();
     assert_eq!(tables, ["action_log", "objects"], "{d:#?}\n{}", o.text());

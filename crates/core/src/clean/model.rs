@@ -10,6 +10,73 @@ use crate::error::{BrotError, ErrorCode};
 use crate::model::{ObjectId, QuarantineItemId};
 use crate::ports::{EntryStat, FileId};
 
+pub use super::policy::ApprovedPlan;
+
+/// High-level outcome kind of one object in `brot object clean` (ADR-0001 §2.2 item 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CleanOutcomeKind {
+    /// Object was cleaned (deleted, branch removed, PR closed, or mark-only).
+    Cleaned,
+    /// Object payload was captured into quarantine and held for restore/purge.
+    Quarantined,
+    /// Object was positively verified absent with zero remaining physical or
+    /// remote effects and converged directly to `disposed` (`cleaned`).
+    AlreadyGone,
+    /// `--dry-run` preview of a cleanable or gate-checked plan.
+    Planned,
+    /// Print-only plan (`PrintCommand`); nothing executed or mutated.
+    Printed,
+    /// Stopped by a pre-gate, policy, drift, or execution refusal.
+    Refused,
+}
+
+impl CleanOutcomeKind {
+    /// Stable kebab-case wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cleaned => "cleaned",
+            Self::Quarantined => "quarantined",
+            Self::AlreadyGone => "already-gone",
+            Self::Planned => "planned",
+            Self::Printed => "printed",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+impl std::fmt::Display for CleanOutcomeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One pre-gate refusal collected before Stage 7 so single-target and
+/// multi-target `--dry-run` surface every blocker/gate/hard-stop refusal in
+/// one structured pass (L2-CLEAN-PLAN).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub struct PreGateRefusal {
+    /// Pipeline stage that raised this refusal (`stage-1`, `stage-2`,
+    /// `stage-3`, `stage-4`, `stage-5`, `stage-6`, `b1-ignored`, `eligibility`).
+    pub stage: &'static str,
+    /// Stable BROT error code (`BROT503`, `BROT504`, `BROT505`, `BROT506`, ...).
+    pub code: &'static str,
+    /// Refusal key when raised by a keyed check (for example `BROT504:locked`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<RefusalKey>,
+    /// Risk class (`soft-risk` or `hard-stop`).
+    pub risk_class: RiskClass,
+    /// Human-readable explanation.
+    pub message: String,
+    /// Concrete evidence lines, when any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    /// Remediation hint, when any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
 /// Risk classification of a clean plan, refusal, or clean outcome
 /// (design §9; P22, T4 `DEP-15`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize)]
@@ -655,14 +722,16 @@ impl CleanPlan {
         self.effects.iter().any(Effect::claims)
     }
 
-    /// The plan stage 7 approved, with the refusal keys it cleared. A
-    /// cleared `dirty-tree` or `submodules` selects one `--force` on a live
-    /// worktree's removal; the stale-entry plan never takes it (§9.2).
+    /// Return a copy of this plan with effect variants adjusted for `cleared`
+    /// keys (a cleared `dirty-tree` or `submodules` selects `--force` on a
+    /// live worktree removal, never on a stale entry; design §9.2).
+    ///
+    /// Used internally for `--dry-run` preview and inside [`super::policy`]
+    /// when sealing an [`ApprovedPlan`].
     #[must_use]
-    pub fn approve(self, cleared: &[RefusalKey]) -> ApprovedPlan {
+    pub(crate) fn with_cleared_variants(mut self, cleared: &[RefusalKey]) -> Self {
         let force = cleared.iter().any(|k| k.selects_force());
-        let mut plan = self;
-        for e in &mut plan.effects {
+        for e in &mut self.effects {
             if let Effect::GitWorktreeRemove {
                 force: f,
                 stale_entry,
@@ -672,20 +741,17 @@ impl CleanPlan {
                 *f = force && !*stale_entry;
             }
         }
-        ApprovedPlan {
-            plan,
-            cleared: cleared.to_vec(),
-        }
+        self
     }
-}
 
-/// A plan stage 7 approved: the only input `execute` accepts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovedPlan {
-    /// The plan, with the effect variants the cleared keys selected.
-    pub plan: CleanPlan,
-    /// The keys stage 7 cleared.
-    pub cleared: Vec<RefusalKey>,
+    /// Test-only helper inside `crates/core` unit tests to seal an
+    /// [`ApprovedPlan`] without running Stage 9. Production code must go
+    /// through [`super::policy`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn approve(self, cleared: &[RefusalKey]) -> ApprovedPlan {
+        super::policy::approve_for_test(self, cleared)
+    }
 }
 
 /// How a clean ends in step 10d (`finish_tx`).
@@ -929,7 +995,7 @@ mod tests {
 
     fn forced(p: &ApprovedPlan) -> bool {
         matches!(
-            p.plan.effects[0],
+            p.plan().effects[0],
             Effect::GitWorktreeRemove { force: true, .. }
         )
     }

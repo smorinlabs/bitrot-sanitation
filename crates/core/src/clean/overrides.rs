@@ -149,7 +149,7 @@ pub fn gate(collected: &[Refusal], overrides: &[RefusalKey]) -> Gate {
 /// removal the cleared keys selected it for.
 #[must_use]
 pub fn variants(plan: &ApprovedPlan) -> Vec<String> {
-    plan.plan
+    plan.plan()
         .effects
         .iter()
         .map(|e| match e {
@@ -174,7 +174,7 @@ pub fn detail(
         "trust": trust,
         "flag": if flags.force { "--force" } else { "--force-agent" },
         "reason": flags.reason.unwrap_or(""),
-        "cleared": plan.cleared,
+        "cleared": plan.cleared(),
         "variant": variants(plan),
     })
 }

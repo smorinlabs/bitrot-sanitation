@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# Enables test-only helpers for downstream integration test suites without
+# opening production constructors (for example `ApprovedPlan` sealing).
+test-util = []
+
 # Allow-list (design §1.1): serde, serde_json, thiserror, shell-words, jiff.
 # Enforced by tests/integration/workspace_edges.rs and deny.toml.
 [dependencies]

@@ -103,6 +103,7 @@ pub(crate) fn run_sweep(
     no_input: bool,
 ) -> Result<(Rendered, Option<Arc<dyn Store>>), BrotError> {
     enforce_sweep_auth(resolved)?;
+    bitrot_sanitation_core::clean::policy::validate_expected_plan_flag(a.expect_plan.as_deref())?;
     let status_req = StatusRequest {
         context: resolved,
         repo: a.repo.as_deref(),
@@ -123,6 +124,22 @@ pub(crate) fn run_sweep(
             UnmigratedStore::Missing => {
                 let mut report = preflight_missing_db("sweep", &status_req, rt.git)?;
                 report.dry_run = true;
+                let fp = bitrot_sanitation_core::clean::policy::compute_plan_fingerprint(
+                    &bitrot_sanitation_core::clean::policy::PlanFingerprintInput {
+                        command: "sweep",
+                        effective_policy: config.clean.policy,
+                        overrides: &[],
+                        targets: Vec::new(),
+                    },
+                    rt.clean.digest,
+                );
+                if let Some(expected) = a.expect_plan.as_deref()
+                    && let Err(e) =
+                        bitrot_sanitation_core::clean::policy::verify_expected_plan(expected, &fp)
+                {
+                    report.exit_error = Some(e);
+                }
+                report.plan_fingerprint = Some(fp);
                 return Ok((Rendered::StatusSweep(Box::new(report)), None));
             }
             UnmigratedStore::Behind(v) => {
@@ -133,7 +150,23 @@ pub(crate) fn run_sweep(
     } else {
         match (rt.open_unmigrated)()? {
             UnmigratedStore::Missing => {
-                let report = preflight_missing_db("sweep", &status_req, rt.git)?;
+                let mut report = preflight_missing_db("sweep", &status_req, rt.git)?;
+                let fp = bitrot_sanitation_core::clean::policy::compute_plan_fingerprint(
+                    &bitrot_sanitation_core::clean::policy::PlanFingerprintInput {
+                        command: "sweep",
+                        effective_policy: config.clean.policy,
+                        overrides: &[],
+                        targets: Vec::new(),
+                    },
+                    rt.clean.digest,
+                );
+                if let Some(expected) = a.expect_plan.as_deref()
+                    && let Err(e) =
+                        bitrot_sanitation_core::clean::policy::verify_expected_plan(expected, &fp)
+                {
+                    report.exit_error = Some(e);
+                }
+                report.plan_fingerprint = Some(fp);
                 return Ok((Rendered::StatusSweep(Box::new(report)), None));
             }
             UnmigratedStore::Behind(v) => {
@@ -157,6 +190,7 @@ pub(crate) fn run_sweep(
         dry_run: a.dry_run,
         fetch: a.fetch,
         yes: a.yes,
+        expect_plan: a.expect_plan.as_deref(),
         fail_fast: a.fail_fast,
         no_input,
         confirm: rt.prompt,
@@ -167,16 +201,17 @@ pub(crate) fn run_sweep(
 }
 
 /// Post-render exit error for `status` / `sweep` (R6.3):
-/// - `BROT205` (exit 2) when consent is unavailable after printing the preview
+/// - `BROT205` / `BROT201` (exit 2) when consent or usage failed after preview
+/// - `BROT509` (exit 5) when `--expect-plan` drifted
 /// - exit `1` when one or more items hit a mid-execution git/fs/transport error
 /// - `None` (exit 0) for findings, leftovers, and `raced` rechecks!
 #[must_use]
 pub(crate) fn exit_error(r: &StatusSweepReport) -> Option<ReportedExit> {
     let err = r.exit_error.as_ref()?;
-    let status = if err.code == ErrorCode::ConsentUnavailable {
-        Some(2)
-    } else {
-        Some(1)
+    let status = match err.code {
+        ErrorCode::ConsentUnavailable | ErrorCode::Usage => Some(2),
+        ErrorCode::TargetChanged => Some(5),
+        _ => Some(1),
     };
     Some(ReportedExit {
         error: err.clone(),
@@ -516,6 +551,9 @@ fn write_footers(r: &StatusSweepReport, out: &mut dyn Write) -> io::Result<()> {
             out,
             "Hint: some branches look unmerged locally; run 'brot sweep --fetch' to refresh refs/remotes/*"
         )?;
+    }
+    if let Some(fp) = &r.plan_fingerprint {
+        row!(out, "Plan fingerprint: {fp}")?;
     }
     if let Some(next) = &r.next_action {
         row!(out, "Next: {next}")?;
@@ -873,6 +911,7 @@ mod tests {
             signals: &h.signals,
             tokens: &h.tokens,
             checkpoints: &h.checkpoints,
+            digest: &bitrot_sanitation_core::fakes::FakeDigest,
             env: &h.clean_env,
         };
         let svc = Services {

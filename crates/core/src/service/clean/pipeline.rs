@@ -15,29 +15,35 @@ use crate::clean::contained::{self, Contained};
 use crate::clean::deny::DenyList;
 use crate::clean::eligibility::{self, AutoValidatedProof, EligibilityDecision, EligibilityInput};
 use crate::clean::git::nested::RegisteredPeer;
+use crate::clean::ignored::IgnoredLossReport;
 use crate::clean::overrides::{self, Gate, OverrideFlags};
 use crate::clean::plan_view::{self, NotEvaluated, PlanView, ViewInput};
 use crate::clean::policy::{self, PolicyContext, PolicyDecision};
 use crate::clean::quarantine::sweep::{self, SweepScope};
 use crate::clean::sanity::{self, SanityContext, SanityReport};
 use crate::clean::{
-    ApprovedPlan, Checkpoint, Effect, End, Refusal, RefusalKey, RiskClass, TypeCheck, mode,
+    ApprovedPlan, Checkpoint, CleanOutcomeKind, CleanPlan, Effect, End, PreGateRefusal, Refusal,
+    RefusalKey, RiskClass, TypeCheck, mode,
 };
 use crate::config::DeleteMode;
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    BlockerId, BlockerState, NewBackupRef, NewQuarantineItem, ObjectId, ObjectRow,
-    QuarantineItemId, QuarantineState, Source, Status, ValidationReason,
+    Action, BlockerId, BlockerState, CloseMetadata, Intent, LedgerState, NewBackupRef,
+    NewQuarantineItem, ObjectId, ObjectRow, ObservedConfidence, ObservedState, QuarantineItemId,
+    QuarantineState, Source, Status, ValidationReason,
 };
 use crate::ports::{
     BranchPrInfo, BranchProtection, CleanPorts, EvalPorts, ForgeEffects, ForgeFailure, FsAtPort,
     GitCall, GitClass, GitOutput, GitRunPort, LockMode, LockName, PrInfo, PrState,
 };
 use crate::service::clean_tx::ClaimSpec;
+use crate::service::evaluate::Timed;
 use crate::service::{CleanRequest, Fresh, FreshDeps, Services, require_object};
 use crate::store::{self, StoreRead};
-use crate::types::{CheckPorts, ClaimedItem, ExecCx, Locator, ObjectType, ObjectView, PlanPorts};
+use crate::types::{
+    CheckPorts, ClaimedItem, ExecCx, Existence, Locator, ObjectType, ObjectView, PlanPorts,
+};
 
 /// The stage-7 flags of one command.
 pub(super) fn flags<'a>(caller: &Caller, req: &CleanRequest<'a>) -> OverrideFlags<'a> {
@@ -65,7 +71,7 @@ fn gate_refusal(
     validation_reason: Option<ValidationReason>,
     fresh: &Fresh,
 ) -> Option<BrotError> {
-    if fresh.status == Status::Blocked {
+    if fresh.status == Status::Blocked || fresh.open_blockers > 0 {
         // An open blocker step 2c left out (design §9.3) is named, so a
         // dry run says it was not evaluated even though no plan exists.
         let skipped: Vec<String> = fresh
@@ -95,13 +101,63 @@ fn gate_refusal(
         return Some(not_cleanable(format!("{id} is pinned keep")));
     }
     if fresh.needs_validation
-        && !eligibility::may_auto_qualify(row, validation_reason, fresh.status == Status::Gone)
+        && !eligibility::may_auto_qualify(
+            row,
+            validation_reason,
+            fresh.status == Status::Gone || fresh.already_gone,
+        )
     {
         return Some(not_cleanable(format!(
             "{id} needs validation; run 'brot object validate {id}' first"
         )));
     }
     None
+}
+
+/// Whether `row` qualifies for Stage 1 Entry Path A `already-gone`
+/// convergence (ADR-0001 §2.2 item 6): verified absence (`Absent(Verified)`),
+/// `LedgerState::None` (explicitly excluding `Abandoned`), and NOT a cloud
+/// object with `--check-command`.
+fn is_verified_absent_gone(row: &ObjectRow) -> bool {
+    row.status == Status::Gone
+        && !crate::service::clean_fresh::UNKNOWN_BY_NATURE.contains(&row.type_key.as_str())
+        && row.planes.observed_state == ObservedState::Absent
+        && row.planes.observed_confidence == Some(ObservedConfidence::Verified)
+        && row.planes.ledger_state == LedgerState::None
+        && !crate::service::cloud::has_check(row)
+}
+
+fn record_pre_gate(
+    pre_gate: &mut Vec<PreGateRefusal>,
+    primary_err: &mut Option<BrotError>,
+    stage: &'static str,
+    err: BrotError,
+) {
+    pre_gate.push(pre_gate_from_error(stage, &err));
+    if primary_err.is_none() {
+        *primary_err = Some(err);
+    }
+}
+
+fn pre_gate_from_error(stage: &'static str, err: &BrotError) -> PreGateRefusal {
+    PreGateRefusal {
+        stage,
+        code: err.code.as_str(),
+        key: None,
+        risk_class: RiskClass::for_error(err.code),
+        message: err.message.clone(),
+        evidence: err
+            .details
+            .as_deref()
+            .map(|d| {
+                d.denials
+                    .iter()
+                    .map(|item| format!("{}: {} ({})", item.reason, item.path, item.detail))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        hint: err.hint.clone(),
+    }
 }
 
 fn claim_refused(message: String) -> BrotError {
@@ -112,9 +168,9 @@ pub(super) fn signal(code: ErrorCode, what: &str) -> BrotError {
     BrotError::new(code, format!("interrupted; {what}"))
 }
 
-/// Stage 1's decision (§9.4): whether the pipeline takes `row` in its
-/// stored status. Stage 2 asks it of a `gone` correction too, so the two
-/// can never disagree about what a second clean would do (P26 U1).
+/// Stage 1's decision (§9.4, ADR-0001 §2.2 item 6): whether the pipeline takes
+/// `row` in its stored status. Stage 2 asks it of a `gone` correction too, so
+/// the two can never disagree about what a second clean would do (P26 U1).
 pub(in crate::service) fn stage1(
     row: &ObjectRow,
     t: &dyn ObjectType,
@@ -122,12 +178,33 @@ pub(in crate::service) fn stage1(
     git: &dyn GitRunPort,
     at: &dyn FsAtPort,
 ) -> Result<(), BrotError> {
+    stage1_with_listing(row, t, stored, git, at).map(|_| ())
+}
+
+fn stage1_with_listing(
+    row: &ObjectRow,
+    t: &dyn ObjectType,
+    stored: &Locator,
+    git: &dyn GitRunPort,
+    at: &dyn FsAtPort,
+) -> Result<Option<bool>, BrotError> {
     let id = row.id;
     match row.status {
-        Status::Active | Status::Blocked | Status::Ready => Ok(()),
+        Status::Active | Status::Blocked | Status::Ready => Ok(None),
         Status::Cleaning => Err(claim_refused(format!(
             "{id} is being cleaned, or a clean of it stopped; run 'brot doctor --fix --object {id}'"
         ))),
+        Status::Gone if row.planes.ledger_state == LedgerState::Abandoned => Err(not_cleanable(
+            format!("{id} is recorded as abandoned (existence unknown); nothing to clean"),
+        )
+        .with_hint("if it is back on disk, register it again")),
+        // A way out for one wrongly marked gone (P09-T10).
+        Status::Gone if crate::service::cloud::has_check(row) => {
+            Err(not_cleanable(format!("{id} is gone")).with_hint(format!(
+                "if it still exists, run 'brot object mark-cleaned {id}': it runs the check \
+                 command again, and an answer of exists makes it active again"
+            )))
+        }
         Status::Gone if t.key() == "worktree" => {
             let field = |k: &str| stored.fields.get(k).map(Path::new);
             let (Some(repo), Some(path)) = (field("repo"), field("path")) else {
@@ -136,20 +213,17 @@ pub(in crate::service) fn stage1(
             // One matcher for every caller; "cannot tell" refuses with
             // its own error and is never read as "not listed".
             match crate::clean::git::worktree_listing(repo, path, git, at) {
-                crate::clean::git::Listing::Listed => Ok(()),
+                crate::clean::git::Listing::Listed => Ok(Some(true)),
+                crate::clean::git::Listing::NotListed if is_verified_absent_gone(row) => {
+                    Ok(Some(false))
+                }
                 crate::clean::git::Listing::NotListed => Err(not_cleanable(format!(
                     "{id} is gone and git no longer lists it"
                 ))),
                 crate::clean::git::Listing::CannotTell(e) => Err(e),
             }
         }
-        // A way out for one wrongly marked gone (P09-T10).
-        Status::Gone if crate::service::cloud::has_check(row) => {
-            Err(not_cleanable(format!("{id} is gone")).with_hint(format!(
-                "if it still exists, run 'brot object mark-cleaned {id}': it runs the check \
-                 command again, and an answer of exists makes it active again"
-            )))
-        }
+        Status::Gone if is_verified_absent_gone(row) => Ok(None),
         Status::Quarantined => Err(not_cleanable(format!(
             "{id} is quarantined; restore it ('brot object restore {id}') or purge it"
         ))),
@@ -192,11 +266,18 @@ impl CleanOneErr {
     }
 }
 
-/// What stages 1 to 7 produced for one object.
+/// What stages 1 to 7 produced for one object (before Stage 9 seals an
+/// [`ApprovedPlan`]).
 pub(super) struct Planned {
     pub row: ObjectRow,
     pub stored: Locator,
-    pub approved: ApprovedPlan,
+    /// The plan as stage 5 returned it (before clearing variants), which step
+    /// 10b compares a new plan with for a plan with a git footprint.
+    pub stage5: CleanPlan,
+    /// Stage 5 plan with cleared Stage 7 variants resolved, used only for
+    /// previewing and canonical `plan_fingerprint` calculation (NOT approved
+    /// for execution until Stage 9 mints [`ApprovedPlan`]).
+    pub preview_plan: CleanPlan,
     pub sanity: SanityReport,
     pub contained: Contained,
     pub gate: Gate,
@@ -205,9 +286,6 @@ pub(super) struct Planned {
     pub orphaned: bool,
     /// Whether the worktree check took the stale-entry plan.
     pub stale_entry: bool,
-    /// The plan as stage 5 returned it (before `approve`), which step 10b
-    /// compares a new plan with for a plan with a git footprint.
-    pub stage5: crate::clean::CleanPlan,
     /// The mode stage 5 planned with.
     pub plan_mode: DeleteMode,
     /// The registry's `machine_id`.
@@ -224,6 +302,15 @@ pub(super) struct Planned {
     pub auto_validated_proof: Option<AutoValidatedProof>,
     /// Whether the planned clean performs zero deletion (reconcile only).
     pub is_zero_deletion: bool,
+    /// Dedicated `already-gone` convergence path (ADR-0001 §2.2 item 6).
+    pub already_gone: bool,
+    /// Evaluated Stage 2c blockers awaiting atomic persistence in
+    /// `stage10_already_gone`.
+    pub timed_blockers: Vec<Timed>,
+    /// Structured `B1` `.env`/ignored-loss report for live worktrees.
+    pub ignored_loss: Option<IgnoredLossReport>,
+    /// Canonical target representation for `compute_plan_fingerprint`.
+    pub canonical_target: policy::CanonicalTarget,
 }
 
 /// Shares one `pr_info` read between stage 2 (`check`) and stage 5
@@ -444,63 +531,987 @@ impl Run<'_, '_> {
         })
     }
 
-    /// Every stage for object `id`. `Ok` carries a result that may still
-    /// hold a failure: a dry run's uncleared refusal, or an error the clean
-    /// exits with after step 10d.
-    pub(super) fn clean_one(&self, id: ObjectId, batch: bool) -> Result<CleanResult, CleanOneErr> {
+    /// Every stage for object `id` in sequential (non-`--dry-run`,
+    /// non-`--expect-plan`, non-interactive-batch) mode. `Ok` carries a result
+    /// that may still hold a failure: an error the clean exits with after step
+    /// 10d.
+    pub(super) fn clean_one(
+        &self,
+        id: ObjectId,
+        batch: bool,
+    ) -> Result<(CleanResult, policy::CanonicalTarget), CleanOneErr> {
         let p = self.plan(id).map_err(CleanOneErr::from_error)?;
-        let policy = self.req.config.clean.policy;
         let risk = p.view.risk_class;
-        let dry = self.req.dry_run;
-        // Stage 8.
-        if dry {
-            return Ok(CleanResult::new(
-                id,
-                "planned",
-                policy,
-                risk,
-                Some(p.view),
-                p.gate.error(),
-            ));
-        }
         if let Some(error) = p.gate.error() {
             return Err(CleanOneErr { risk, error });
         }
+        let target = p.canonical_target.clone();
+        let plan_fp = self.single_plan_fingerprint(&target);
         let t = self
             .svc
             .types
             .get(&p.row.type_key)
             .map_err(|error| CleanOneErr { risk, error })?;
-        if !p.approved.plan.claims() {
+        if !p.already_gone && !p.preview_plan.claims() {
+            let approved = policy::approve_print_only(p.stage5.clone(), &p.gate)
+                .map_err(|error| CleanOneErr { risk, error })?;
             return self
-                .print_only(id, t, &p)
+                .print_only(id, t, &p, &approved)
+                .map(|r| (r, target))
                 .map_err(|error| CleanOneErr { risk, error });
         }
-        // Stage 9.
-        self.confirm(id, &p.view, batch)
+        // Stage 9: enforce policy (`plan_bound: false` on sequential path) and
+        // seal `ApprovedPlan` ONLY after confirmation succeeds.
+        let (decision, interactive_confirmed) = self
+            .confirm(id, &p.view, batch, false, Some(&plan_fp))
             .map_err(|error| CleanOneErr { risk, error })?;
-        self.stage10(id, t, p)
-            .map_err(|error| CleanOneErr { risk, error })
+        let approved = policy::approve_claimed(
+            p.stage5.clone(),
+            &p.collected_view,
+            &p.gate,
+            p.stale_entry,
+            &decision,
+            interactive_confirmed,
+        )
+        .map_err(|error| CleanOneErr { risk, error })?;
+        let res = if p.already_gone {
+            self.stage10_already_gone(id, t, p, &approved, &plan_fp)
+        } else {
+            self.stage10(id, t, p, approved, &plan_fp)
+        }
+        .map_err(|error| CleanOneErr { risk, error })?;
+        Ok((res, target))
     }
 
-    /// Execute a staged print-only plan (used by `confirm-batch`).
+    /// Compute the canonical `plan_fingerprint` for a single planned target
+    /// (used for `action_log.detail` and `BROT205` hints in sequential mode).
+    fn single_plan_fingerprint(&self, target: &policy::CanonicalTarget) -> String {
+        policy::compute_plan_fingerprint(
+            &policy::PlanFingerprintInput {
+                command: "object-clean",
+                effective_policy: self.req.config.clean.policy,
+                overrides: self.req.overrides,
+                targets: vec![target.clone()],
+            },
+            self.ports.digest,
+        )
+    }
+
+    /// Execute a staged print-only plan (used by `confirm-batch` and
+    /// `--expect-plan`).
     pub(super) fn execute_print_only(
         &self,
         id: ObjectId,
         p: &Planned,
     ) -> Result<CleanResult, BrotError> {
         let t = self.svc.types.get(&p.row.type_key)?;
-        self.print_only(id, t, p)
+        let approved = policy::approve_print_only(p.stage5.clone(), &p.gate)?;
+        self.print_only(id, t, p, &approved)
     }
 
-    /// Execute a staged claiming plan after batch confirmation succeeded.
-    pub(super) fn execute_claimed(
+    /// Execute a staged claiming or `already-gone` plan after interactive
+    /// `confirm-batch` confirmation succeeded.
+    pub(super) fn execute_batch_confirmed(
         &self,
         id: ObjectId,
         p: Planned,
+        plan_fp: &str,
     ) -> Result<CleanResult, BrotError> {
         let t = self.svc.types.get(&p.row.type_key)?;
-        self.stage10(id, t, p)
+        let approved = policy::approve_claimed(
+            p.stage5.clone(),
+            &p.collected_view,
+            &p.gate,
+            p.stale_entry,
+            &PolicyDecision::PromptBatch,
+            true,
+        )?;
+        if p.already_gone {
+            self.stage10_already_gone(id, t, p, &approved, plan_fp)
+        } else {
+            self.stage10(id, t, p, approved, plan_fp)
+        }
+    }
+
+    /// Execute a staged claiming or `already-gone` plan after `--expect-plan`
+    /// fingerprint verification succeeded (`plan_bound: true`).
+    pub(super) fn execute_plan_bound(
+        &self,
+        id: ObjectId,
+        p: Planned,
+        batch: bool,
+        plan_fp: &str,
+    ) -> Result<CleanResult, BrotError> {
+        let t = self.svc.types.get(&p.row.type_key)?;
+        let (decision, interactive_confirmed) =
+            self.confirm(id, &p.view, batch, true, Some(plan_fp))?;
+        let approved = policy::approve_claimed(
+            p.stage5.clone(),
+            &p.collected_view,
+            &p.gate,
+            p.stale_entry,
+            &decision,
+            interactive_confirmed,
+        )?;
+        if p.already_gone {
+            self.stage10_already_gone(id, t, p, &approved, plan_fp)
+        } else {
+            self.stage10(id, t, p, approved, plan_fp)
+        }
+    }
+
+    /// Build the canonical target payload shared identically by `--dry-run`
+    /// and `--expect-plan` staging so `plan_fingerprint` is deterministic
+    /// across preview and execution (ADR-0001 §3.2 item 4).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "collects all canonical plan inputs for deterministic fingerprint hashing"
+    )]
+    fn build_canonical_target(
+        &self,
+        row: &ObjectRow,
+        stored: Option<&Locator>,
+        plan: &CleanPlan,
+        manifests: &[(PathBuf, Option<crate::clean::WalkManifest>)],
+        collected: &[Refusal],
+        gate: &Gate,
+        stale_entry: bool,
+        already_gone: bool,
+        proof: Option<&crate::clean::EndOfLifeProof>,
+        outcome_kind: &'static str,
+        ignored_loss: Option<IgnoredLossReport>,
+        pre_gate_refusals: Vec<PreGateRefusal>,
+    ) -> Result<policy::CanonicalTarget, BrotError> {
+        let mut hashed_manifests = Vec::with_capacity(manifests.len());
+        for (root, manifest) in manifests {
+            hashed_manifests.push(policy::hash_walk_manifest(
+                self.ports.at,
+                root,
+                manifest.as_ref(),
+            )?);
+        }
+        let mut git_shas = policy::extract_plan_git_shas(plan);
+        if row.type_key == "worktree"
+            && !stale_entry
+            && !already_gone
+            && !git_shas
+                .iter()
+                .any(|g| g.kind == "head" || (g.kind == "backup-ref" && g.name == "HEAD"))
+            && let Some(wt_path) = stored.and_then(|s| s.fields.get("path"))
+            && let Ok(Some(sha)) = self.svc.ports.git.rev_parse(Path::new(wt_path), "HEAD")
+        {
+            git_shas.push(policy::CanonicalGitSha {
+                kind: "head".to_owned(),
+                name: "HEAD".to_owned(),
+                value: sha,
+            });
+        }
+        if let Some(p) = proof {
+            match p {
+                crate::clean::EndOfLifeProof::PrTerminal { state } => {
+                    git_shas.push(policy::CanonicalGitSha {
+                        kind: "pr-state".to_owned(),
+                        name: row.locator_key.clone(),
+                        value: format!("{state:?}"),
+                    });
+                }
+                crate::clean::EndOfLifeProof::MergedPr {
+                    url,
+                    head_ref_oid,
+                    tip_sha,
+                    ..
+                } => {
+                    git_shas.push(policy::CanonicalGitSha {
+                        kind: "pr-head".to_owned(),
+                        name: url.clone(),
+                        value: format!("{head_ref_oid}:{tip_sha}"),
+                    });
+                }
+                crate::clean::EndOfLifeProof::LocalAncestor { base, tip_sha } => {
+                    git_shas.push(policy::CanonicalGitSha {
+                        kind: "tip".to_owned(),
+                        name: base.clone(),
+                        value: tip_sha.clone(),
+                    });
+                }
+                crate::clean::EndOfLifeProof::RemoteAbsent => {}
+            }
+        }
+        let mut risk_class = policy::classify_plan(plan, collected, stale_entry);
+        for pg in &pre_gate_refusals {
+            if pg.risk_class > risk_class {
+                risk_class = pg.risk_class;
+            }
+        }
+        let refusals = collected
+            .iter()
+            .map(|r| policy::CanonicalRefusal {
+                key: r.key,
+                risk_class: r.key.risk_class(stale_entry),
+                cleared: gate.cleared.contains(&r.key),
+                message: r.message.clone(),
+                evidence: r.evidence.clone(),
+            })
+            .collect();
+        Ok(policy::CanonicalTarget {
+            id: row.id,
+            type_key: row.type_key.clone(),
+            canonical_locator: row.locator_key.clone(),
+            outcome_kind: outcome_kind.to_owned(),
+            delete_mode: plan.mode,
+            effective_policy: self.req.config.clean.policy,
+            risk_class,
+            effects: plan.effects.iter().map(policy::canonical_effect).collect(),
+            manifests: hashed_manifests,
+            git_shas,
+            ignored_exact_hex: policy::encode_ignored_exact(plan.ignored_exact.as_deref()),
+            ignored_loss,
+            refusals,
+            pre_gate_refusals,
+        })
+    }
+
+    /// Unified single-target & multi-target `--dry-run` inspection
+    /// (L2-CLEAN-PLAN): collects ALL pre-gate refusals (Stage 1–6, B1, Q2, Q3,
+    /// Q1) in one read-only pass, attaches structured `B1` `.env`/ignored-loss
+    /// JSON (`IgnoredLossReport`) for live worktrees, and returns both the
+    /// rendered [`CleanResult`] and its [`policy::CanonicalTarget`].
+    pub(super) fn inspect_for_dry_run(
+        &self,
+        id: ObjectId,
+    ) -> Result<(CleanResult, policy::CanonicalTarget), BrotError> {
+        let svc = self.svc;
+        let policy_cfg = self.req.config.clean.policy;
+
+        let make_early_refusal = |row: Option<&ObjectRow>, stage: &'static str, err: BrotError| {
+            let pg = pre_gate_from_error(stage, &err);
+            let risk = RiskClass::for_error(err.code);
+            let target = policy::CanonicalTarget {
+                id,
+                type_key: row.map_or_else(String::new, |r| r.type_key.clone()),
+                canonical_locator: row.map_or_else(String::new, |r| r.locator_key.clone()),
+                outcome_kind: "refused".to_owned(),
+                delete_mode: None,
+                effective_policy: policy_cfg,
+                risk_class: risk,
+                effects: Vec::new(),
+                manifests: Vec::new(),
+                git_shas: Vec::new(),
+                ignored_exact_hex: Vec::new(),
+                ignored_loss: None,
+                refusals: Vec::new(),
+                pre_gate_refusals: vec![pg.clone()],
+            };
+            let mut res = CleanResult::refused_with_risk(id, policy_cfg, risk, err);
+            res.pre_gate_refusals = vec![pg];
+            (res, target)
+        };
+
+        let (row, colliding_pr_siblings) = store::read(svc.store, |r| {
+            let row = r.object(id)?;
+            let siblings = match &row {
+                Some(o)
+                    if o.type_key == "pr"
+                        && o.is_live_locator()
+                        && super::super::pr_alias::has_skipped_v14_pr_collisions(r)? =>
+                {
+                    let canon_key =
+                        crate::dbio::pr_url_from_row_v14(&o.locator_key, &o.locator_json)
+                            .map_or_else(
+                                || o.locator_key.clone(),
+                                |u| crate::types::pr_locator_key(&u),
+                            );
+                    super::super::pr_alias::live_pr_aliases(r, &canon_key)?
+                        .into_iter()
+                        .filter(|other| other.id != o.id)
+                        .map(|other| other.id)
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            Ok((row, siblings))
+        })?;
+        let Some(row) = row else {
+            let err = BrotError::new(
+                ErrorCode::NotFound,
+                format!("object {id} is not registered"),
+            );
+            return Ok(make_early_refusal(None, "stage-1", err));
+        };
+        if !colliding_pr_siblings.is_empty() {
+            let ids = colliding_pr_siblings
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let err = BrotError::new(
+                ErrorCode::CleanClaimRefused,
+                format!(
+                    "{id} shares a canonical PR identity with another live legacy entry ({ids}) \
+                     from a skipped migration v14 merge; nothing was cleaned"
+                ),
+            )
+            .with_hint(
+                "finish or recover cleaning/quarantine with 'brot doctor --fix', then mark the \
+                 duplicate alias cleaned with 'brot object mark-cleaned <id>'",
+            );
+            return Ok(make_early_refusal(Some(&row), "stage-1", err));
+        }
+        let t = svc.types.get(&row.type_key)?;
+        let stored = Locator::from_stored(
+            t.key(),
+            row.subtype.clone(),
+            &row.locator_key,
+            &row.locator_json,
+        )?;
+
+        let mut pre_gate: Vec<PreGateRefusal> = Vec::new();
+        let mut primary_err: Option<BrotError> = None;
+
+        // Stage 1: terminal / in-flight states cannot run Stage 2–6.
+        // `Status::Keep` is live, so on `--dry-run` we record its refusal and
+        // continue collecting Stage 2–6 refusals + B1 ignored-loss JSON.
+        let worktree_listed = if row.status == Status::Keep {
+            record_pre_gate(
+                &mut pre_gate,
+                &mut primary_err,
+                "stage-1",
+                not_cleanable(format!("{id} is pinned keep")),
+            );
+            None
+        } else {
+            match self.resolve(&row, t, &stored) {
+                Ok(listed) => listed,
+                Err(e) => return Ok(make_early_refusal(Some(&row), "stage-1", e)),
+            }
+        };
+
+        let remote_branch = t.key() == "branch" && stored.fields.contains_key("remote");
+        let github_remote = remote_branch && crate::clean::git::remote::is_github_remote(&stored);
+        let mode = match mode::resolve(
+            self.req.mode,
+            t.key(),
+            remote_branch,
+            github_remote,
+            self.req.config,
+            self.ports.trash.supported(),
+        ) {
+            Ok(m) => m,
+            Err(e) => return Ok(make_early_refusal(Some(&row), "stage-1", e)),
+        };
+
+        // Stage 2 (read-only).
+        let forge_cache = PlanForgeCache::new(self.ports.forge);
+        let plan_forge: &dyn ForgeEffects = if row.type_key == "pr" {
+            &forge_cache
+        } else {
+            self.ports.forge
+        };
+        let git_cache = LsRemoteCache::new(self.ports.git);
+        let plan_git: &dyn GitRunPort = if remote_branch {
+            &git_cache
+        } else {
+            self.ports.git
+        };
+        let deps = FreshDeps {
+            caller: self.caller,
+            eval: EvalPorts {
+                local: svc.ports,
+                forge: self.req.forge,
+            },
+            check: self.check_ports_with(plan_git, plan_forge, mode),
+            liveness: self.req.liveness,
+            config: self.req.config,
+            locks: self.ports.locks,
+            worktree_listed,
+        };
+        let fresh = match svc.fresh_status(&row, &deps, true) {
+            Ok(f) => f,
+            Err(e) => {
+                if pre_gate.is_empty() {
+                    return Ok(make_early_refusal(Some(&row), "stage-2", e));
+                }
+                record_pre_gate(&mut pre_gate, &mut primary_err, "stage-2", e);
+                let err = primary_err.expect("primary_err set when pre_gate is non-empty");
+                let risk = pre_gate
+                    .iter()
+                    .map(|p| p.risk_class)
+                    .max()
+                    .unwrap_or_else(|| RiskClass::for_error(err.code));
+                let target = self.build_canonical_target(
+                    &row,
+                    Some(&stored),
+                    &CleanPlan::default(),
+                    &[],
+                    &[],
+                    &Gate {
+                        cleared: Vec::new(),
+                        uncleared: Vec::new(),
+                        unused: Vec::new(),
+                    },
+                    false,
+                    false,
+                    None,
+                    "refused",
+                    None,
+                    pre_gate.clone(),
+                )?;
+                let mut res = CleanResult::refused_with_risk(id, policy_cfg, risk, err);
+                res.pre_gate_refusals = pre_gate;
+                return Ok((res, target));
+            }
+        };
+        let validation_reason = store::read(svc.store, |r| {
+            let import = r.newest_action(Action::Import)?;
+            crate::service::scope::effective_validation_reason(r, &row, import.as_ref())
+        })?;
+
+        // Stage 3: collect EVERY gate refusal without short-circuiting.
+        if fresh.status == Status::Blocked || fresh.open_blockers > 0 {
+            let skipped: Vec<String> = fresh
+                .not_evaluated
+                .iter()
+                .filter(|b| b.state == BlockerState::Open)
+                .map(|b| format!("{} ({})", b.blocker, b.condition))
+                .collect();
+            let mut msg = format!("{id} has an unresolved blocker; resolve it or wait for it");
+            if !skipped.is_empty() {
+                msg.push_str(&format!(
+                    "; not evaluated: {}: {}",
+                    skipped.join(", "),
+                    crate::service::CLEAN_SKIPS_CHECKS
+                ));
+            }
+            record_pre_gate(
+                &mut pre_gate,
+                &mut primary_err,
+                "stage-3",
+                not_cleanable(msg),
+            );
+        }
+        if fresh.status == Status::Keep && row.status != Status::Keep {
+            record_pre_gate(
+                &mut pre_gate,
+                &mut primary_err,
+                "stage-3",
+                not_cleanable(format!("{id} is pinned keep")),
+            );
+        }
+        let may_auto = eligibility::may_auto_qualify(
+            &row,
+            validation_reason,
+            fresh.status == Status::Gone || fresh.already_gone,
+        );
+        if fresh.needs_validation && !may_auto {
+            record_pre_gate(
+                &mut pre_gate,
+                &mut primary_err,
+                "stage-3",
+                not_cleanable(format!(
+                    "{id} needs validation; run 'brot object validate {id}' first"
+                )),
+            );
+        }
+
+        // Dedicated `already-gone` dry-run path.
+        if fresh.already_gone {
+            let stale = stale_unevaluated(&fresh.not_evaluated, svc.clock.now());
+            let collected: Vec<Refusal> = unevaluated_refusal(&stale).into_iter().collect();
+            let gate = overrides::gate(&collected, self.req.overrides);
+            if self.req.from_sweep
+                && !crate::service::scope::caller_has_disposal_authority(
+                    svc,
+                    self.caller,
+                    self.req.human_tty_session_target,
+                    id,
+                    self.req.liveness,
+                    self.req.config,
+                )?
+            {
+                record_pre_gate(
+                    &mut pre_gate,
+                    &mut primary_err,
+                    "eligibility",
+                    BrotError::new(
+                        ErrorCode::TargetChanged,
+                        format!("{id} is outside caller disposal authority during sweep"),
+                    ),
+                );
+            }
+            if fresh.needs_validation && may_auto {
+                let has_disposal_authority = crate::service::scope::caller_has_disposal_authority(
+                    svc,
+                    self.caller,
+                    self.req.human_tty_session_target,
+                    id,
+                    self.req.liveness,
+                    self.req.config,
+                )?;
+                if let EligibilityDecision::Gated { reason } =
+                    eligibility::evaluate(&EligibilityInput {
+                        row: &row,
+                        validation_reason,
+                        is_zero_deletion_reconcile: true,
+                        has_disposal_authority,
+                        proof: None,
+                        all_checks_low_risk: collected.is_empty(),
+                        reversible_effect: true,
+                    })
+                {
+                    record_pre_gate(
+                        &mut pre_gate,
+                        &mut primary_err,
+                        "eligibility",
+                        not_cleanable(format!(
+                            "{id} needs validation ({reason}); run 'brot object validate {id}' first"
+                        )),
+                    );
+                }
+            }
+            let empty_plan = CleanPlan::default();
+            let mut view = self.already_gone_view(id, &empty_plan, &collected, &gate, &fresh);
+            if let Some(note) = self.batch_order_note {
+                view.notes.push(note.to_owned());
+            }
+            let outcome_kind = if pre_gate.is_empty() {
+                CleanOutcomeKind::AlreadyGone.as_str()
+            } else {
+                "refused"
+            };
+            let target = self.build_canonical_target(
+                &row,
+                Some(&stored),
+                &empty_plan,
+                &[],
+                &collected,
+                &gate,
+                false,
+                true,
+                None,
+                outcome_kind,
+                None,
+                pre_gate.clone(),
+            )?;
+            let mut res = if let Some(err) = primary_err {
+                let risk = target.risk_class;
+                view.risk_class = risk;
+                CleanResult::new(id, "refused", policy_cfg, risk, Some(view), Some(err))
+            } else {
+                CleanResult::new(
+                    id,
+                    CleanOutcomeKind::AlreadyGone.as_str(),
+                    policy_cfg,
+                    view.risk_class,
+                    Some(view),
+                    gate.error(),
+                )
+            };
+            res.pre_gate_refusals = pre_gate;
+            return Ok((res, target));
+        }
+
+        // Stage 4: collect ALL never-overridable refusals without short-circuiting.
+        let stale_entry = fresh.check.stale_entry;
+        let stage4_err = stage4(&fresh.check).err();
+        if let Some(err) = stage4_err {
+            for r in &fresh.check.refusals {
+                if r.key.never_overridable() || (stale_entry && r.key == RefusalKey::Submodules) {
+                    pre_gate.push(PreGateRefusal {
+                        stage: "stage-4",
+                        code: r.key.code().as_str(),
+                        key: Some(r.key),
+                        risk_class: RiskClass::HardStop,
+                        message: r.message.clone(),
+                        evidence: r.evidence.clone(),
+                        hint: None,
+                    });
+                }
+            }
+            if primary_err.is_none() {
+                primary_err = Some(err);
+            }
+        }
+
+        // Stage 5: attempt planning even if earlier pre-gate refusals fired so
+        // Stage 6 deny-list and B1 ignored-loss JSON are surfaced in one pass.
+        let obj_view = ObjectView {
+            id,
+            locator: &stored,
+            stored: row.status,
+            commands: &row.commands,
+        };
+        let machine_id = store::read(svc.store, |r| r.machine_id())?;
+        let stage5_res = if self.req.mode == Some(DeleteMode::Archive)
+            && t.key() == "worktree"
+            && stale_entry
+        {
+            let path = stored
+                .fields
+                .get("path")
+                .map_or(stored.key.as_str(), String::as_str);
+            Err(not_cleanable(format!(
+                "cannot archive {path}: the worktree directory is missing"
+            ))
+            .with_hint(format!(
+                "clean without --mode archive (or with --mode backup-ref) to remove the stale entry: brot object clean {id}"
+            )))
+        } else {
+            t.plan_clean(
+                &obj_view,
+                mode.unwrap_or(DeleteMode::Quarantine),
+                &PlanPorts {
+                    check: self.check_ports_with(plan_git, plan_forge, mode),
+                    forge: plan_forge,
+                    machine_id: &machine_id,
+                },
+            )
+        };
+
+        let plan = match stage5_res {
+            Ok(p) => p,
+            Err(e) => {
+                // Only record a Stage 5 refusal when Stage 4 didn't already
+                // explain why planning failed (e.g. unborn HEAD).
+                if pre_gate.iter().all(|p| p.stage != "stage-4") {
+                    record_pre_gate(&mut pre_gate, &mut primary_err, "stage-5", e);
+                }
+                let ignored_loss = (t.key() == "worktree" && !stale_entry).then(|| {
+                    collect_worktree_b1_ignored_from_plan(
+                        &stored,
+                        self.req.config,
+                        plan_git,
+                        self.ports.at,
+                        None,
+                        &[],
+                    )
+                });
+                let err = primary_err.expect("primary_err set when Stage 5 failed");
+                let empty_plan = CleanPlan::default();
+                let empty_gate = Gate {
+                    cleared: Vec::new(),
+                    uncleared: Vec::new(),
+                    unused: Vec::new(),
+                };
+                let target = self.build_canonical_target(
+                    &row,
+                    Some(&stored),
+                    &empty_plan,
+                    &[],
+                    &fresh.check.refusals,
+                    &empty_gate,
+                    stale_entry,
+                    false,
+                    fresh.check.proof.as_ref(),
+                    "refused",
+                    ignored_loss.clone(),
+                    pre_gate.clone(),
+                )?;
+                let mut res =
+                    CleanResult::refused_with_risk(id, policy_cfg, target.risk_class, err);
+                res.pre_gate_refusals = pre_gate;
+                res.ignored_loss = ignored_loss;
+                return Ok((res, target));
+            }
+        };
+
+        // Stage 6: run sanity pass; on BROT505 record a pre-gate refusal and
+        // continue collecting B1 ignored-loss JSON + PlanView.
+        let (sanity, contained) = if plan.roots.is_empty() && plan.captures.is_empty() {
+            (SanityReport::default(), Contained::default())
+        } else {
+            let deny = DenyList::build(self.ports.env, self.req.config)?;
+            let ctx = SanityContext {
+                registered_peers: self.registered_peers()?,
+                dry_run_assumed_removed: self.dry_run_assumed_removed.to_vec(),
+                caller_cwd: self.req.caller_cwd.map(Path::to_path_buf),
+            };
+            match sanity::run_with_context(&plan, &self.check_ports(), &deny, &ctx) {
+                Ok(s) => {
+                    let c = store::read(svc.store, |r| {
+                        contained::find(r, id, &plan, &s, svc.types, &svc.ports)
+                    })?;
+                    (s, c)
+                }
+                Err(e) => {
+                    record_pre_gate(&mut pre_gate, &mut primary_err, "stage-6", e);
+                    (SanityReport::default(), Contained::default())
+                }
+            }
+        };
+
+        // Structured B1 `.env`/ignored-loss JSON for every live worktree.
+        let ignored_loss = (t.key() == "worktree" && !stale_entry).then(|| {
+            collect_worktree_b1_ignored_from_plan(
+                &stored,
+                self.req.config,
+                plan_git,
+                self.ports.at,
+                Some(&plan),
+                &sanity.stateful_files,
+            )
+        });
+        if let Some(loss) = &ignored_loss
+            && (self.req.from_sweep || fresh.needs_validation)
+            && let Some(reason) = b1_refusal_reason(&stored, loss)
+        {
+            record_pre_gate(
+                &mut pre_gate,
+                &mut primary_err,
+                "b1-ignored",
+                BrotError::new(ErrorCode::SanityRefused, reason),
+            );
+        }
+
+        // Stage 7.
+        let mut collected = fresh.check.refusals.clone();
+        collected.extend(sanity.refusals.iter().cloned());
+        let stale = if plan.claims() {
+            stale_unevaluated(&fresh.not_evaluated, svc.clock.now())
+        } else {
+            Vec::new()
+        };
+        collected.extend(unevaluated_refusal(&stale));
+        let gate = overrides::gate(&collected, self.req.overrides);
+        let preview_plan = plan.clone().with_cleared_variants(&gate.cleared);
+
+        // P36 Q2 local-only merge check.
+        let effective_proof = if (self.req.from_sweep || fresh.needs_validation)
+            && matches!(
+                fresh.check.proof,
+                Some(crate::clean::EndOfLifeProof::LocalAncestor { .. })
+            ) {
+            match verify_local_merge_q2(
+                &row,
+                &stored,
+                fresh.check.proof.as_ref(),
+                &self.check_ports_with(plan_git, plan_forge, mode),
+                svc.ports.fs,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    record_pre_gate(&mut pre_gate, &mut primary_err, "eligibility", e);
+                    None
+                }
+            }
+        } else {
+            fresh.check.proof.clone()
+        };
+
+        // P36 Q3 sweep disposal authority check.
+        if self.req.from_sweep {
+            for member_id in std::iter::once(id).chain(contained.joining.iter().copied()) {
+                if !crate::service::scope::caller_has_disposal_authority(
+                    svc,
+                    self.caller,
+                    self.req.human_tty_session_target,
+                    member_id,
+                    self.req.liveness,
+                    self.req.config,
+                )? {
+                    record_pre_gate(
+                        &mut pre_gate,
+                        &mut primary_err,
+                        "eligibility",
+                        BrotError::new(
+                            ErrorCode::TargetChanged,
+                            format!(
+                                "{member_id} is outside caller disposal authority during sweep"
+                            ),
+                        ),
+                    );
+                }
+            }
+        }
+
+        // P36 Q1 auto-eligibility check when `may_auto` deferred Stage 3.
+        let is_zero_deletion = preview_plan
+            .effects
+            .iter()
+            .all(|e| matches!(e, Effect::MarkOnly | Effect::GitTrackingRefPrune { .. }));
+        let reversible_effect =
+            is_zero_deletion || !matches!(preview_plan.mode, Some(DeleteMode::Hard));
+        if fresh.needs_validation && may_auto {
+            let has_disposal_authority = crate::service::scope::caller_has_disposal_authority(
+                svc,
+                self.caller,
+                self.req.human_tty_session_target,
+                id,
+                self.req.liveness,
+                self.req.config,
+            )?;
+            let all_checks_low_risk = collected.is_empty()
+                && fresh.check.forge_unknown.is_none()
+                && !fresh.check.rate_limited;
+            if let EligibilityDecision::Gated { reason } =
+                eligibility::evaluate(&EligibilityInput {
+                    row: &row,
+                    validation_reason,
+                    is_zero_deletion_reconcile: is_zero_deletion,
+                    has_disposal_authority,
+                    proof: effective_proof.as_ref(),
+                    all_checks_low_risk,
+                    reversible_effect,
+                })
+            {
+                record_pre_gate(
+                    &mut pre_gate,
+                    &mut primary_err,
+                    "eligibility",
+                    not_cleanable(format!(
+                        "{id} needs validation ({reason}); run 'brot object validate {id}' first"
+                    )),
+                );
+            }
+        }
+
+        let mut view = self.build_plan_view(
+            id,
+            &row,
+            &preview_plan,
+            &sanity,
+            &collected,
+            &gate,
+            fresh.orphaned,
+            stale_entry,
+            fresh.not_evaluated,
+            fresh.check.notes,
+            ignored_loss.clone(),
+        )?;
+
+        let outcome_kind = if !pre_gate.is_empty() {
+            "refused"
+        } else if !preview_plan.claims() {
+            "print"
+        } else {
+            "clean"
+        };
+        let target = self.build_canonical_target(
+            &row,
+            Some(&stored),
+            &preview_plan,
+            &sanity.manifests,
+            &collected,
+            &gate,
+            stale_entry,
+            false,
+            effective_proof.as_ref(),
+            outcome_kind,
+            ignored_loss.clone(),
+            pre_gate.clone(),
+        )?;
+        view.risk_class = target.risk_class;
+        let mut res = if let Some(err) = primary_err {
+            CleanResult::new(
+                id,
+                "refused",
+                policy_cfg,
+                target.risk_class,
+                Some(view),
+                Some(err),
+            )
+        } else {
+            CleanResult::new(
+                id,
+                "planned",
+                policy_cfg,
+                view.risk_class,
+                Some(view),
+                gate.error(),
+            )
+        };
+        res.pre_gate_refusals = pre_gate;
+        res.ignored_loss = ignored_loss;
+        Ok((res, target))
+    }
+
+    fn already_gone_view(
+        &self,
+        id: ObjectId,
+        plan: &CleanPlan,
+        collected: &[Refusal],
+        gate: &Gate,
+        fresh: &Fresh,
+    ) -> PlanView {
+        let mut view = plan_view::build(&ViewInput {
+            object: id,
+            plan,
+            manifests: &[],
+            collected,
+            gate,
+            orphaned: fresh.orphaned,
+            item: None,
+            effective_policy: self.req.config.clean.policy,
+            stale_entry: false,
+        });
+        view.mode = CleanOutcomeKind::AlreadyGone.as_str().to_owned();
+        view.not_evaluated.clone_from(&fresh.not_evaluated);
+        view.notes.push(
+            "target is verified absent; clean will converge it to cleaned (already-gone) \
+             without deleting files or running external commands"
+                .to_owned(),
+        );
+        view
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared PlanView assembly between Run::plan and Run::inspect_for_dry_run"
+    )]
+    fn build_plan_view(
+        &self,
+        id: ObjectId,
+        row: &ObjectRow,
+        preview_plan: &CleanPlan,
+        sanity: &SanityReport,
+        collected: &[Refusal],
+        gate: &Gate,
+        orphaned: bool,
+        stale_entry: bool,
+        not_evaluated: Vec<NotEvaluated>,
+        check_notes: Vec<String>,
+        ignored_loss: Option<IgnoredLossReport>,
+    ) -> Result<PlanView, BrotError> {
+        let mut view = plan_view::build(&ViewInput {
+            object: id,
+            plan: preview_plan,
+            manifests: &sanity.manifests,
+            collected,
+            gate,
+            orphaned,
+            item: None,
+            effective_policy: self.req.config.clean.policy,
+            stale_entry,
+        });
+        view.ignored_loss = ignored_loss;
+        view.nested_repositories = sanity.nested_repos.clone();
+        view.not_evaluated = not_evaluated;
+        view.notes = check_notes;
+        view.notes.extend(sanity.notes.iter().cloned());
+        view.notes.extend(plan_view::unloaded_project_configs(
+            &sanity.manifests,
+            self.req.config.sources.project.as_deref(),
+        ));
+        if let Some(note) = self.batch_order_note {
+            view.notes.push(note.to_owned());
+        }
+        if !sanity.assumed_batch_borrowers.is_empty() {
+            let borrowers: Vec<String> = sanity
+                .assumed_batch_borrowers
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            view.notes.push(format!(
+                "object store is borrowed by earlier batch worktree(s): {}; in a real run this \
+                 object cleans only after those borrowers are removed",
+                borrowers.join(", ")
+            ));
+        }
+        if row.type_key == "cloud" && !preview_plan.claims() {
+            view.command_source = Some(store::read(self.svc.store, |r| {
+                crate::service::cloud::delete_command_source(r, row)
+            })?);
+        }
+        Ok(view)
     }
 
     /// Stages 1 to 7.
@@ -562,7 +1573,7 @@ impl Run<'_, '_> {
             &row.locator_key,
             &row.locator_json,
         )?;
-        self.resolve(&row, t, &stored)?;
+        let worktree_listed = self.resolve(&row, t, &stored)?;
 
         // Validate the delete mode for this object type before stage 2 so an
         // invalid `--mode` (`BROT201`) or unsupported mode (`BROT203`) fails
@@ -605,6 +1616,7 @@ impl Run<'_, '_> {
             liveness: self.req.liveness,
             config: self.req.config,
             locks: self.ports.locks,
+            worktree_listed,
         };
         let fresh = svc.fresh_status(&row, &deps, self.req.dry_run)?;
         let validation_reason = store::read(svc.store, |r| {
@@ -615,6 +1627,110 @@ impl Run<'_, '_> {
         // Stage 3.
         if let Some(e) = gate_refusal(id, &row, validation_reason, &fresh) {
             return Err(e);
+        }
+
+        // Dedicated `already-gone` convergence path (ADR-0001 §2.2 item 6):
+        // bypasses Stage 4–6 filesystem/git effects, enforces strict 10-min
+        // `UNEVALUATED_FRESH_FOR` on `cloud-gone` blockers, checks Q3/Q1, and
+        // builds an `already-gone` plan for Stage 9 + `stage10_already_gone`.
+        if fresh.already_gone {
+            let stale = stale_unevaluated(&fresh.not_evaluated, svc.clock.now());
+            let collected: Vec<Refusal> = unevaluated_refusal(&stale).into_iter().collect();
+            let gate = overrides::gate(&collected, self.req.overrides);
+            let cleared_unevaluated = if gate.cleared.contains(&RefusalKey::UnevaluatedBlocker) {
+                stale.iter().map(|(b, _)| *b).collect()
+            } else {
+                Vec::new()
+            };
+            if self.req.from_sweep
+                && !crate::service::scope::caller_has_disposal_authority(
+                    svc,
+                    self.caller,
+                    self.req.human_tty_session_target,
+                    id,
+                    self.req.liveness,
+                    self.req.config,
+                )?
+            {
+                return Err(BrotError::new(
+                    ErrorCode::TargetChanged,
+                    format!("{id} is outside caller disposal authority during sweep"),
+                ));
+            }
+            let auto_validated_proof = if fresh.needs_validation {
+                let has_disposal_authority = crate::service::scope::caller_has_disposal_authority(
+                    svc,
+                    self.caller,
+                    self.req.human_tty_session_target,
+                    id,
+                    self.req.liveness,
+                    self.req.config,
+                )?;
+                match eligibility::evaluate(&EligibilityInput {
+                    row: &row,
+                    validation_reason,
+                    is_zero_deletion_reconcile: true,
+                    has_disposal_authority,
+                    proof: None,
+                    all_checks_low_risk: collected.is_empty(),
+                    reversible_effect: true,
+                }) {
+                    EligibilityDecision::Validated => None,
+                    EligibilityDecision::AutoReconcile { proof }
+                    | EligibilityDecision::HookGitAutoEligible { proof } => Some(proof),
+                    EligibilityDecision::Gated { reason } => {
+                        return Err(not_cleanable(format!(
+                            "{id} needs validation ({reason}); run 'brot object validate {id}' first"
+                        )));
+                    }
+                }
+            } else {
+                None
+            };
+            let stage5 = CleanPlan::default();
+            let preview_plan = CleanPlan::default();
+            let mut view = self.already_gone_view(id, &preview_plan, &collected, &gate, &fresh);
+            if let Some(note) = self.batch_order_note {
+                view.notes.push(note.to_owned());
+            }
+            let canonical_target = self.build_canonical_target(
+                &row,
+                Some(&stored),
+                &preview_plan,
+                &[],
+                &collected,
+                &gate,
+                false,
+                true,
+                None,
+                CleanOutcomeKind::AlreadyGone.as_str(),
+                None,
+                Vec::new(),
+            )?;
+            let machine_id = store::read(svc.store, |r| r.machine_id())?;
+            return Ok(Planned {
+                row,
+                stored,
+                stage5,
+                preview_plan,
+                sanity: SanityReport::default(),
+                contained: Contained::default(),
+                gate,
+                view,
+                collected_view: collected,
+                orphaned: fresh.orphaned,
+                stale_entry: false,
+                plan_mode: mode.unwrap_or(DeleteMode::Quarantine),
+                machine_id,
+                cleared_unevaluated,
+                validation_reason,
+                auto_validated_proof,
+                is_zero_deletion: true,
+                already_gone: true,
+                timed_blockers: fresh.timed_blockers,
+                ignored_loss: None,
+                canonical_target,
+            });
         }
 
         // Stage 4.
@@ -664,8 +1780,9 @@ impl Run<'_, '_> {
             let deny = DenyList::build(self.ports.env, self.req.config)?;
             let ctx = SanityContext {
                 registered_peers: self.registered_peers()?,
-                // Non-empty only during `--dry-run` or `confirm-batch` pre-execution
-                // staging; Step 10b (`PipelineHost::verify_at`) ALWAYS uses `Vec::new()`.
+                // Non-empty only during `--dry-run`, `--expect-plan`, or
+                // `confirm-batch` pre-execution staging; Step 10b
+                // (`PipelineHost::verify_at`) ALWAYS uses `Vec::new()`.
                 dry_run_assumed_removed: self.dry_run_assumed_removed.to_vec(),
                 caller_cwd: self.req.caller_cwd.map(Path::to_path_buf),
             };
@@ -690,22 +1807,30 @@ impl Run<'_, '_> {
         collected.extend(unevaluated_refusal(&stale));
         let gate = overrides::gate(&collected, self.req.overrides);
         let stage5 = plan.clone();
-        let approved = plan.approve(&gate.cleared);
-        let cleared_unevaluated = if approved.cleared.contains(&RefusalKey::UnevaluatedBlocker) {
+        let preview_plan = plan.with_cleared_variants(&gate.cleared);
+        let cleared_unevaluated = if gate.cleared.contains(&RefusalKey::UnevaluatedBlocker) {
             stale.iter().map(|(b, _)| *b).collect()
         } else {
             Vec::new()
         };
         let stale_entry = fresh.check.stale_entry;
+        let ignored_loss = (t.key() == "worktree" && !stale_entry).then(|| {
+            collect_worktree_b1_ignored_from_plan(
+                &stored,
+                self.req.config,
+                plan_git,
+                self.ports.at,
+                Some(&stage5),
+                &sanity.stateful_files,
+            )
+        });
         // P36 B1: enforce fail-closed recursive gitignored worktree verification
         // whenever invoked from `brot sweep` OR when auto-qualifying a
         // `needs_validation` worktree (closing TOCTOU windows and matching
         // `status`/`sweep` identically).
-        if t.key() == "worktree"
-            && !stale_entry
+        if let Some(loss) = &ignored_loss
             && (self.req.from_sweep || fresh.needs_validation)
-            && let Err(reason) =
-                verify_worktree_b1_ignored(&stored, self.req.config, self.ports.git, self.ports.at)
+            && let Some(reason) = b1_refusal_reason(&stored, loss)
         {
             return Err(BrotError::new(ErrorCode::SanityRefused, reason));
         }
@@ -751,13 +1876,12 @@ impl Run<'_, '_> {
             }
         }
 
-        let is_zero_deletion = approved
-            .plan
+        let is_zero_deletion = preview_plan
             .effects
             .iter()
             .all(|e| matches!(e, Effect::MarkOnly | Effect::GitTrackingRefPrune { .. }));
         let reversible_effect =
-            is_zero_deletion || !matches!(approved.plan.mode, Some(DeleteMode::Hard));
+            is_zero_deletion || !matches!(preview_plan.mode, Some(DeleteMode::Hard));
         // Shared P36 Q1 auto-eligibility gate for rows that still carry `needs_validation`:
         // enforces all 5 gates (creation-proving hook Git artifact, positive end-of-life proof,
         // disposal authority, low-risk checks with no unknown/overrides, reversible mode) or
@@ -795,51 +1919,43 @@ impl Run<'_, '_> {
         } else {
             None
         };
-        let mut view = plan_view::build(&ViewInput {
-            object: id,
-            plan: &approved.plan,
-            manifests: &sanity.manifests,
-            collected: &collected,
-            gate: &gate,
-            orphaned: fresh.orphaned,
-            item: None,
-            effective_policy: self.req.config.clean.policy,
+        let view = self.build_plan_view(
+            id,
+            &row,
+            &preview_plan,
+            &sanity,
+            &collected,
+            &gate,
+            fresh.orphaned,
             stale_entry,
-        });
-        view.nested_repositories = sanity.nested_repos.clone();
-        view.not_evaluated = fresh.not_evaluated;
-        view.notes = fresh.check.notes;
-        view.notes.extend(sanity.notes.iter().cloned());
-        view.notes.extend(plan_view::unloaded_project_configs(
+            fresh.not_evaluated,
+            fresh.check.notes,
+            ignored_loss.clone(),
+        )?;
+        let outcome_kind = if !preview_plan.claims() {
+            "print"
+        } else {
+            "clean"
+        };
+        let canonical_target = self.build_canonical_target(
+            &row,
+            Some(&stored),
+            &preview_plan,
             &sanity.manifests,
-            self.req.config.sources.project.as_deref(),
-        ));
-        if let Some(note) = self.batch_order_note {
-            view.notes.push(note.to_owned());
-        }
-        if !sanity.assumed_batch_borrowers.is_empty() {
-            let borrowers: Vec<String> = sanity
-                .assumed_batch_borrowers
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect();
-            view.notes.push(format!(
-                "object store is borrowed by earlier batch worktree(s): {}; in a real run this \
-                 object cleans only after those borrowers are removed",
-                borrowers.join(", ")
-            ));
-        }
-        // A cloud object's printed delete command says who set it (design
-        // §11), in a dry run too.
-        if row.type_key == "cloud" && !approved.plan.claims() {
-            view.command_source = Some(store::read(svc.store, |r| {
-                crate::service::cloud::delete_command_source(r, &row)
-            })?);
-        }
+            &collected,
+            &gate,
+            stale_entry,
+            false,
+            effective_proof.as_ref(),
+            outcome_kind,
+            ignored_loss.clone(),
+            Vec::new(),
+        )?;
         Ok(Planned {
             row,
             stored,
-            approved,
+            stage5,
+            preview_plan,
             sanity,
             contained,
             gate,
@@ -847,13 +1963,16 @@ impl Run<'_, '_> {
             collected_view: collected,
             orphaned: fresh.orphaned,
             stale_entry,
-            stage5,
             plan_mode: mode.unwrap_or(DeleteMode::Quarantine),
             machine_id,
             cleared_unevaluated,
             validation_reason,
             auto_validated_proof,
             is_zero_deletion,
+            already_gone: false,
+            timed_blockers: fresh.timed_blockers,
+            ignored_loss,
+            canonical_target,
         })
     }
 
@@ -863,15 +1982,23 @@ impl Run<'_, '_> {
         row: &ObjectRow,
         t: &dyn ObjectType,
         stored: &Locator,
-    ) -> Result<(), BrotError> {
-        stage1(row, t, stored, self.ports.git, self.ports.at)
+    ) -> Result<Option<bool>, BrotError> {
+        stage1_with_listing(row, t, stored, self.ports.git, self.ports.at)
     }
 
-    /// Stage 9 (R8.1, P22): enforce the effective `[clean] policy` for the
-    /// calling trust level and plan risk class; prompt interactively when the
-    /// policy requires it.
-    fn confirm(&self, id: ObjectId, view: &PlanView, batch: bool) -> Result<(), BrotError> {
-        let decision = policy::evaluate(
+    /// Stage 9 (R8.1, P22, `Q3.B`): enforce the effective `[clean] policy` for
+    /// the calling trust level and plan risk class; prompt interactively when
+    /// the policy requires it, returning `(decision, interactive_confirmed)`
+    /// for sealing [`ApprovedPlan`].
+    fn confirm(
+        &self,
+        id: ObjectId,
+        view: &PlanView,
+        batch: bool,
+        plan_bound: bool,
+        plan_fp: Option<&str>,
+    ) -> Result<(PolicyDecision, bool), BrotError> {
+        let decision = policy::evaluate_with_hint(
             id,
             PolicyContext {
                 policy: self.req.config.clean.policy,
@@ -881,11 +2008,13 @@ impl Run<'_, '_> {
                 yes: self.req.yes,
                 no_input: self.req.no_input,
                 stdin_tty: self.req.stdin_tty,
+                plan_bound,
             },
+            plan_fp,
         );
-        match decision {
-            PolicyDecision::Proceed => Ok(()),
-            PolicyDecision::Refuse(e) => Err(e),
+        match &decision {
+            PolicyDecision::Proceed => Ok((decision, false)),
+            PolicyDecision::Refuse(e) => Err(e.clone()),
             PolicyDecision::PromptObject | PolicyDecision::PromptBatch => {
                 let mut text = format!("clean {id}:\n");
                 for l in plan_view::lines(view) {
@@ -894,7 +2023,7 @@ impl Run<'_, '_> {
                 }
                 text.push_str("proceed?");
                 if (self.req.confirm)(&text)? {
-                    Ok(())
+                    Ok((decision, true))
                 } else {
                     Err(BrotError::new(
                         ErrorCode::ConsentUnavailable,
@@ -913,6 +2042,7 @@ impl Run<'_, '_> {
         id: ObjectId,
         t: &dyn ObjectType,
         p: &Planned,
+        approved: &ApprovedPlan,
     ) -> Result<CleanResult, BrotError> {
         let host = PipelineHost::print_only(self);
         let cx = ExecCx {
@@ -925,7 +2055,7 @@ impl Run<'_, '_> {
             brot_version: &self.svc.host.brot_version,
             manifests: &p.sanity.manifests,
         };
-        t.execute(&p.approved, &cx).map_err(|f| f.error)?;
+        t.execute(approved, &cx).map_err(|f| f.error)?;
         Ok(CleanResult::new(
             id,
             "printed",
@@ -936,12 +2066,292 @@ impl Run<'_, '_> {
         ))
     }
 
+    /// Dedicated Stage 10 `already-gone` convergence (ADR-0001 §2.2 item 6):
+    /// acquires `LockName::Object(id)`, re-verifies absence live under the
+    /// lock, checks strict 10-minute `UNEVALUATED_FRESH_FOR` on `cloud-gone`
+    /// blockers, enforces `(object_id, revision)` CAS and live blocker/gate
+    /// invariants, converges `ledger_state = Disposed` (via
+    /// `confirm_pending_close_tx` for pending unverified closes), logs ONE
+    /// `Action::Clean` audit entry with `{"outcome": "already-gone"}`, and
+    /// exits `0`.
+    fn stage10_already_gone(
+        &self,
+        id: ObjectId,
+        t: &dyn ObjectType,
+        p: Planned,
+        approved: &ApprovedPlan,
+        plan_fp: &str,
+    ) -> Result<CleanResult, BrotError> {
+        let ports = self.ports;
+        let _deferral = ports.signals.defer();
+        self.lock_dir_is_resolved(id)?;
+        let lock = match ports
+            .locks
+            .try_lock(LockName::Object(id), LockMode::Exclusive)
+        {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                return Err(claim_refused(format!(
+                    "{id} is locked by another brot process"
+                )));
+            }
+            Err(e) => {
+                return Err(BrotError::new(
+                    ErrorCode::Io,
+                    format!("taking the lock of {id}: {e}"),
+                ));
+            }
+        };
+        ports.checkpoints.reach(Checkpoint::AfterLock);
+        if let Some(code) = ports.signals.pending() {
+            drop(lock);
+            return Err(signal(code, "nothing was written"));
+        }
+
+        // Live re-verification under the advisory lock: absence MUST still be
+        // positively proven; reappearance or Unknown refuses BROT509.
+        let again = t
+            .locate(&p.stored, &self.svc.ports)
+            .unwrap_or_else(|e| Existence::Unknown(e.message));
+        if again != Existence::Gone {
+            drop(lock);
+            return Err(BrotError::new(
+                ErrorCode::TargetChanged,
+                format!(
+                    "{id} changed since it was checked: target is no longer verified absent \
+                     ({again:?}); nothing was written"
+                ),
+            )
+            .with_hint("re-run with --dry-run to inspect the current target state"));
+        }
+        if t.key() == "worktree" {
+            let field = |k: &str| p.stored.fields.get(k).map(Path::new);
+            let (Some(repo), Some(path)) = (field("repo"), field("path")) else {
+                drop(lock);
+                return Err(BrotError::new(
+                    ErrorCode::TargetChanged,
+                    format!("{id} missing worktree repo/path; nothing was written"),
+                ));
+            };
+            match crate::clean::git::worktree_listing(repo, path, ports.git, ports.at) {
+                crate::clean::git::Listing::NotListed => {}
+                crate::clean::git::Listing::Listed => {
+                    drop(lock);
+                    return Err(BrotError::new(
+                        ErrorCode::TargetChanged,
+                        format!(
+                            "{id} is listed by git again (stale worktree entry); nothing was written"
+                        ),
+                    ));
+                }
+                crate::clean::git::Listing::CannotTell(e) => {
+                    drop(lock);
+                    return Err(e);
+                }
+            }
+        }
+
+        // Strict 10-minute `UNEVALUATED_FRESH_FOR` re-check on `cloud-gone`
+        // blockers before mutating the store.
+        let stale = self.unevaluated_now(id, &p)?;
+        if let Some(r) = unevaluated_refusal(&stale) {
+            drop(lock);
+            let mut e = BrotError::new(
+                ErrorCode::TargetChanged,
+                format!(
+                    "{id} changed since it was checked: {}: {}; nothing was written",
+                    r.key, r.message
+                ),
+            );
+            if self.req.overrides.contains(&RefusalKey::UnevaluatedBlocker) {
+                e = e.with_hint(
+                    "run the same command again: the override is recorded when it is needed",
+                );
+            }
+            return Err(e);
+        }
+
+        if p.auto_validated_proof.is_some()
+            && !crate::service::scope::caller_has_disposal_authority(
+                self.svc,
+                self.caller,
+                self.req.human_tty_session_target,
+                id,
+                self.req.liveness,
+                self.req.config,
+            )?
+        {
+            drop(lock);
+            return Err(BrotError::new(
+                ErrorCode::TargetChanged,
+                format!(
+                    "{id} no longer satisfies disposal authority for auto-reconcile; nothing was written"
+                ),
+            ));
+        }
+
+        ports.checkpoints.reach(Checkpoint::BeforeFinish);
+        let now = self.svc.now();
+        let fp_for_log = self.req.sweep_plan_fingerprint.unwrap_or(plan_fp);
+        let write_res = store::write(self.svc.store, |tx| {
+            let cur = require_object(tx, id)?;
+            // `(object_id, revision)` CAS guard.
+            if cur.revision != p.row.revision {
+                return Err(BrotError::new(
+                    ErrorCode::TargetChanged,
+                    format!(
+                        "{id} changed concurrently (revision {} -> {}); nothing was written",
+                        p.row.revision, cur.revision
+                    ),
+                ));
+            }
+            if tx.claim(id)?.is_some() || cur.status == Status::Cleaning {
+                return Err(claim_refused(format!(
+                    "{id} is claimed by another clean; nothing was written"
+                )));
+            }
+            if matches!(
+                cur.status,
+                Status::Keep | Status::Quarantined | Status::Cleaned
+            ) || cur.planes.ledger_state != LedgerState::None
+            {
+                return Err(BrotError::new(
+                    ErrorCode::TargetChanged,
+                    format!(
+                        "{id} changed state to {} ({:?}); nothing was written",
+                        cur.status, cur.planes.ledger_state
+                    ),
+                ));
+            }
+            let actor = self.svc.actor(tx, self.caller, &now)?;
+            if !p.timed_blockers.is_empty() {
+                self.svc
+                    .record_timed_for_clean_target(tx, &actor, &p.timed_blockers, &now)?;
+            }
+            let open = tx
+                .blockers(Some(id))?
+                .iter()
+                .filter(|b| b.state == BlockerState::Open)
+                .count();
+            if open > 0 {
+                return Err(BrotError::new(
+                    ErrorCode::TargetChanged,
+                    format!("{id} now has {open} open blocker(s); nothing was written"),
+                ));
+            }
+            let confirming_pending_close = cur.needs_close_verification();
+            if cur.needs_validation && !confirming_pending_close {
+                if p.auto_validated_proof.is_none() {
+                    return Err(BrotError::new(
+                        ErrorCode::TargetChanged,
+                        format!("{id} now requires validation; nothing was written"),
+                    ));
+                }
+                let import = tx.newest_action(Action::Import)?;
+                let cur_reason =
+                    crate::service::scope::effective_validation_reason(tx, &cur, import.as_ref())?;
+                if cur_reason != Some(ValidationReason::HookCapture)
+                    || cur.provenance.creation_proving != p.row.provenance.creation_proving
+                    || cur.provenance.creation_sha != p.row.provenance.creation_sha
+                {
+                    return Err(BrotError::new(
+                        ErrorCode::TargetChanged,
+                        format!("{id} provenance changed before convergence; nothing was written"),
+                    ));
+                }
+            }
+            if !approved.cleared().is_empty() {
+                let mut d = overrides::detail(
+                    approved,
+                    &self.flags,
+                    actor.session_id().map(|s| s.to_string()),
+                    self.caller.source.as_str(),
+                );
+                if let (false, Some(m)) = (p.cleared_unevaluated.is_empty(), d.as_object_mut()) {
+                    let ids: Vec<String> = p
+                        .cleared_unevaluated
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    m.insert("unevaluated_blockers".to_owned(), json!(ids));
+                }
+                self.svc
+                    .log(tx, &actor, Action::Override, Some(id), &d, &now)?;
+            }
+            let reason = "already gone; confirmed absent by object clean";
+            if confirming_pending_close {
+                Services::confirm_pending_close_tx(tx, &cur, reason, &now)?;
+            } else {
+                if !cur.close.is_empty() {
+                    tx.set_close_metadata(id, &CloseMetadata::NONE)?;
+                }
+                let mut planes = cur.planes.clone();
+                planes.intent = Intent::Ephemeral;
+                planes.observed_state = ObservedState::Absent;
+                planes.observed_confidence = Some(ObservedConfidence::Verified);
+                planes.observed_reason = Some(reason.to_owned());
+                planes.observed_at = Some(now.clone());
+                planes.ledger_state = LedgerState::Disposed;
+                Services::refresh_planes(tx, id, planes, Some(reason), None, true, &now)?;
+            }
+            let mut detail = serde_json::Map::new();
+            detail.insert(
+                "outcome".to_owned(),
+                json!(CleanOutcomeKind::AlreadyGone.as_str()),
+            );
+            detail.insert("mode".to_owned(), Value::Null);
+            detail.insert("policy".to_owned(), json!(self.req.config.clean.policy));
+            detail.insert("risk_class".to_owned(), json!(p.view.risk_class));
+            detail.insert(
+                "caller".to_owned(),
+                json!(policy::audit_caller_label(self.caller.source)),
+            );
+            if let Some(obo) = policy::on_behalf_of_hint(self.caller.source) {
+                detail.insert("on_behalf_of".to_owned(), json!(obo));
+            }
+            detail.insert("plan_fingerprint".to_owned(), json!(fp_for_log));
+            detail.insert("cleared".to_owned(), json!(approved.cleared()));
+            if let Some(proof) = &p.auto_validated_proof {
+                detail.insert("auto_validated_proof".to_owned(), json!(proof));
+            }
+            if confirming_pending_close {
+                detail.insert("confirmed_pending_close".to_owned(), json!(true));
+            }
+            self.svc.log(
+                tx,
+                &actor,
+                Action::Clean,
+                Some(id),
+                &Value::Object(detail),
+                &now,
+            )?;
+            Ok(())
+        });
+        drop(lock);
+        write_res?;
+        ports.checkpoints.reach(Checkpoint::AfterFinish);
+        let exit = ports
+            .signals
+            .pending()
+            .map(|code| signal(code, "the clean had finished"));
+        Ok(CleanResult::new(
+            id,
+            CleanOutcomeKind::AlreadyGone.as_str(),
+            self.req.config.clean.policy,
+            p.view.risk_class,
+            Some(p.view),
+            exit,
+        ))
+    }
+
     /// Stage 10: lock, claim, verify, execute, finish or release, unlock.
     fn stage10(
         &self,
         id: ObjectId,
         t: &dyn ObjectType,
         p: Planned,
+        approved: ApprovedPlan,
+        plan_fp: &str,
     ) -> Result<CleanResult, BrotError> {
         let ports = self.ports;
         // Plan risk 1: from step 10a to step 10e, a signal neither fails a
@@ -969,15 +2379,15 @@ impl Run<'_, '_> {
         if let Some(code) = ports.signals.pending() {
             return Err(signal(code, "nothing was claimed"));
         }
-        let item = self.claim(id, &p)?;
+        let item = self.claim(id, &p, &approved)?;
         ports.checkpoints.reach(Checkpoint::AfterClaim);
-        let result = self.after_claim(id, t, &p, item.as_ref());
+        let result = self.after_claim(id, t, &p, &approved, item.as_ref(), plan_fp);
         // Step 10e.
-        if !p.approved.plan.captures.is_empty() {
+        if !approved.plan().captures.is_empty() {
             // Both areas a capture of this plan may have touched: the
             // central one and the one beside each root (lane B's sweep).
             let mut areas = vec![ports.env.central_area()];
-            for c in &p.approved.plan.captures {
+            for c in &approved.plan().captures {
                 for a in [
                     c.area_dir.clone(),
                     c.root
@@ -1032,9 +2442,10 @@ impl Run<'_, '_> {
         &self,
         id: ObjectId,
         p: &Planned,
+        approved: &ApprovedPlan,
     ) -> Result<Option<(QuarantineItemId, String)>, BrotError> {
         let svc = self.svc;
-        let plan = &p.approved.plan;
+        let plan = approved.plan();
         let now = svc.now();
         let token = (!plan.captures.is_empty()).then(|| self.ports.tokens.token());
         let new_item =
@@ -1052,11 +2463,6 @@ impl Run<'_, '_> {
         let item = store::write(svc.store, |tx| {
             // Item 1: what stages 3 and 6e approved.
             let cur = require_object(tx, id)?;
-            let open = tx
-                .blockers(Some(id))?
-                .iter()
-                .filter(|b| b.state == BlockerState::Open)
-                .count();
             let validation_disallowed = if cur.needs_validation {
                 match &p.auto_validated_proof {
                     None => true,
@@ -1075,11 +2481,25 @@ impl Run<'_, '_> {
             } else {
                 false
             };
-            if cur.status != p.row.status
-                || validation_disallowed
-                || cur.status == Status::Keep
-                || open > 0
-            {
+            if cur.status != p.row.status || validation_disallowed || cur.status == Status::Keep {
+                return Err(claim_refused(format!(
+                    "{id} changed since it was checked (now {}); nothing was claimed",
+                    cur.status
+                )));
+            }
+            let actor = if p.timed_blockers.is_empty() {
+                None
+            } else {
+                let actor = svc.actor(tx, self.caller, &now)?;
+                svc.record_timed(tx, &actor, &p.timed_blockers, &now)?;
+                Some(actor)
+            };
+            let open = tx
+                .blockers(Some(id))?
+                .iter()
+                .filter(|b| b.state == BlockerState::Open)
+                .count();
+            if open > 0 {
                 return Err(claim_refused(format!(
                     "{id} changed since it was checked (now {}, {open} open blockers); \
                      nothing was claimed",
@@ -1113,12 +2533,15 @@ impl Run<'_, '_> {
             }
             if has_roots {
                 contained::recheck(tx, id, plan, &p.contained)?;
-                self.reserved(tx, id, p)?;
+                self.reserved(tx, id, p, approved)?;
             }
-            let actor = svc.actor(tx, self.caller, &now)?;
+            let actor = match actor {
+                Some(a) => a,
+                None => svc.actor(tx, self.caller, &now)?,
+            };
             let detail: Option<Value> = (!p.gate.cleared.is_empty()).then(|| {
                 let mut d = overrides::detail(
-                    &p.approved,
+                    approved,
                     &self.flags,
                     actor.session_id().map(|s| s.to_string()),
                     self.caller.source.as_str(),
@@ -1134,8 +2557,8 @@ impl Run<'_, '_> {
                 }
                 // Which nested repositories `ignored-repository` / `nested-repository`
                 // cleared (P25, owner decision D-G).
-                let cleared_nested = p.approved.cleared.contains(&RefusalKey::IgnoredRepository)
-                    || p.approved.cleared.contains(&RefusalKey::NestedRepository);
+                let cleared_nested = approved.cleared().contains(&RefusalKey::IgnoredRepository)
+                    || approved.cleared().contains(&RefusalKey::NestedRepository);
                 if cleared_nested
                     && !p.sanity.nested_repos.is_empty()
                     && let Some(m) = d.as_object_mut()
@@ -1167,10 +2590,15 @@ impl Run<'_, '_> {
 
     /// Step 10a item 2: no other `cleaning` object overlaps a root, and no
     /// restore in progress puts its item back under one.
-    fn reserved(&self, r: &dyn StoreRead, id: ObjectId, p: &Planned) -> Result<(), BrotError> {
-        let roots: Vec<&Path> = p
-            .approved
-            .plan
+    fn reserved(
+        &self,
+        r: &dyn StoreRead,
+        id: ObjectId,
+        p: &Planned,
+        approved: &ApprovedPlan,
+    ) -> Result<(), BrotError> {
+        let roots: Vec<&Path> = approved
+            .plan()
             .roots
             .iter()
             .map(|r| r.path.as_path())
@@ -1241,7 +2669,9 @@ impl Run<'_, '_> {
         id: ObjectId,
         t: &dyn ObjectType,
         p: &Planned,
+        approved: &ApprovedPlan,
         item: Option<&(QuarantineItemId, String)>,
+        plan_fp: &str,
     ) -> Result<CleanResult, BrotError> {
         let ports = self.ports;
         let view = ObjectView {
@@ -1250,7 +2680,7 @@ impl Run<'_, '_> {
             stored: p.row.status,
             commands: &p.row.commands,
         };
-        let host = PipelineHost::claimed(self, t, view, p, item.map(|i| i.0));
+        let host = PipelineHost::claimed(self, t, view, p, approved, item.map(|i| i.0));
         if let Some(code) = ports.signals.pending() {
             return Err(self.release(id, signal(code, "the claim was released")));
         }
@@ -1299,7 +2729,7 @@ impl Run<'_, '_> {
             brot_version: &self.svc.host.brot_version,
             manifests: &p.sanity.manifests,
         };
-        let outcome = match t.execute(&p.approved, &cx) {
+        let outcome = match t.execute(approved, &cx) {
             Ok(o) => o,
             Err(f) if f.keep_claim => return Err(f.error),
             Err(f) => return Err(self.release(id, f.error)),
@@ -1320,12 +2750,23 @@ impl Run<'_, '_> {
         };
         detail.insert(
             "mode".to_owned(),
-            json!(p.approved.plan.mode.map(DeleteMode::as_str)),
+            json!(approved.plan().mode.map(DeleteMode::as_str)),
         );
         detail.insert("policy".to_owned(), json!(self.req.config.clean.policy));
         detail.insert("risk_class".to_owned(), json!(p.view.risk_class));
-        detail.insert("cleared".to_owned(), json!(p.approved.cleared));
-        if let Some(branch) = &p.approved.plan.lists.preserved_branch {
+        detail.insert(
+            "caller".to_owned(),
+            json!(policy::audit_caller_label(self.caller.source)),
+        );
+        if let Some(obo) = policy::on_behalf_of_hint(self.caller.source) {
+            detail.insert("on_behalf_of".to_owned(), json!(obo));
+        }
+        detail.insert(
+            "plan_fingerprint".to_owned(),
+            json!(self.req.sweep_plan_fingerprint.unwrap_or(plan_fp)),
+        );
+        detail.insert("cleared".to_owned(), json!(approved.cleared()));
+        if let Some(branch) = &approved.plan().lists.preserved_branch {
             detail.insert("preserved_branch".to_owned(), json!(branch));
         }
         if let Some(proof) = &p.auto_validated_proof {
@@ -1333,8 +2774,8 @@ impl Run<'_, '_> {
         }
         detail.entry("backup_refs").or_insert_with(|| {
             json!(
-                p.approved
-                    .plan
+                approved
+                    .plan()
                     .backup_refs
                     .iter()
                     .map(|r| json!({ "name": r.name, "sha": r.target }))
@@ -1344,15 +2785,14 @@ impl Run<'_, '_> {
         let detail = Value::Object(detail);
         ports.checkpoints.reach(Checkpoint::BeforeFinish);
         let now = self.svc.now();
-        let new_backup_refs: Vec<NewBackupRef> = p
-            .approved
-            .plan
+        let new_backup_refs: Vec<NewBackupRef> = approved
+            .plan()
             .git
             .as_ref()
             .map(|g| {
                 let common = g.common_dir.display().to_string();
-                p.approved
-                    .plan
+                approved
+                    .plan()
                     .backup_refs
                     .iter()
                     .map(|r| NewBackupRef {
@@ -1367,12 +2807,12 @@ impl Run<'_, '_> {
             })
             .unwrap_or_default();
         let preserve_unverified_close = end == End::Cleaned
-            && p.approved
-                .plan
+            && approved
+                .plan()
                 .effects
                 .iter()
                 .all(|e| matches!(e, Effect::MarkOnly))
-            && (t.key() == "custom" || !p.approved.cleared.is_empty());
+            && (t.key() == "custom" || !approved.cleared().is_empty());
         store::write(self.svc.store, |tx| {
             let actor = self.svc.actor(tx, self.caller, &now)?;
             self.svc.finish_tx(
@@ -1395,7 +2835,7 @@ impl Run<'_, '_> {
         });
         let mut view = plan_view::build(&ViewInput {
             object: id,
-            plan: &p.approved.plan,
+            plan: approved.plan(),
             manifests: &p.sanity.manifests,
             collected: &p.collected_view,
             gate: &p.gate,
@@ -1404,6 +2844,7 @@ impl Run<'_, '_> {
             effective_policy: self.req.config.clean.policy,
             stale_entry: p.stale_entry,
         });
+        view.ignored_loss.clone_from(&p.view.ignored_loss);
         view.nested_repositories
             .clone_from(&p.view.nested_repositories);
         view.unused_overrides.clone_from(&p.view.unused_overrides);
@@ -1414,14 +2855,16 @@ impl Run<'_, '_> {
             End::Cleaned | End::Purged => "cleaned",
         };
         let risk = view.risk_class;
-        Ok(CleanResult::new(
+        let mut res = CleanResult::new(
             id,
             outcome,
             self.req.config.clean.policy,
             risk,
             Some(view),
             exit,
-        ))
+        );
+        res.ignored_loss.clone_from(&p.ignored_loss);
+        Ok(res)
     }
 
     /// The one release path (design §9.1 "Release"); returns the error the
@@ -1543,6 +2986,65 @@ fn stage4(check: &TypeCheck) -> Result<(), BrotError> {
     ))
 }
 
+/// Collect structured `B1` `.env`/ignored-loss classification for a live
+/// worktree, reusing `plan.lists.ignored` when Stage 5 already ran so we do
+/// not spawn a duplicate `git status --ignored` call.
+fn collect_worktree_b1_ignored_from_plan(
+    stored: &Locator,
+    config: &crate::config::Config,
+    git: &dyn GitRunPort,
+    at: &dyn FsAtPort,
+    plan: Option<&CleanPlan>,
+    extra_stateful: &[String],
+) -> IgnoredLossReport {
+    let Some(path_str) = stored.fields.get("path") else {
+        return IgnoredLossReport::unknown(
+            "missing worktree path for B1 ignored-file verification",
+            extra_stateful,
+        );
+    };
+    let wt_path = Path::new(path_str);
+    let entries_res = match plan {
+        Some(p) => Ok(p.lists.ignored.clone()),
+        None => crate::clean::git::worktree_checks::list_ignored_entries(git, wt_path),
+    };
+    match entries_res {
+        Ok(entries) => {
+            let verdict = crate::clean::ignored::verify_worktree_ignored(
+                wt_path,
+                &entries,
+                &config.sweep.ignored_allowlist,
+                at,
+            );
+            IgnoredLossReport::from_verdict(&entries, &verdict, extra_stateful)
+        }
+        Err(e) => IgnoredLossReport::unknown(
+            format!("could not list gitignored files: {}", e.message),
+            extra_stateful,
+        ),
+    }
+}
+
+/// Convert a non-clean [`IgnoredLossReport`] into the fail-closed `B1`
+/// refusal reason string matching `verify_worktree_b1_ignored`.
+fn b1_refusal_reason(stored: &Locator, report: &IgnoredLossReport) -> Option<String> {
+    let wt_display = stored.fields.get("path").map_or("", String::as_str);
+    if report.status == "clean" {
+        return None;
+    }
+    if let Some(reason) = &report.unknown_reason {
+        return Some(format!(
+            "worktree {wt_display} ignored files could not be verified: {reason}"
+        ));
+    }
+    report.findings.first().map(|first| {
+        format!(
+            "worktree {wt_display} has ignored file(s) at risk: {}",
+            first.describe()
+        )
+    })
+}
+
 /// Fail-closed `B1` gitignored worktree verification shared between Stage 6
 /// (`pipeline.rs`) and Step 10b (`host.rs`) when invoked from `brot sweep` or
 /// when auto-qualifying a `needs_validation` worktree (`P36`).
@@ -1552,28 +3054,10 @@ pub(super) fn verify_worktree_b1_ignored(
     git: &dyn GitRunPort,
     at: &dyn FsAtPort,
 ) -> Result<(), String> {
-    let Some(path_str) = stored.fields.get("path") else {
-        return Err("missing worktree path for B1 ignored-file verification".to_owned());
-    };
-    let wt_path = Path::new(path_str);
-    let entries = crate::clean::git::worktree_checks::list_ignored_entries(git, wt_path)
-        .map_err(|e| format!("could not list gitignored files: {}", e.message))?;
-    match crate::clean::ignored::verify_worktree_ignored(
-        wt_path,
-        &entries,
-        &config.sweep.ignored_allowlist,
-        at,
-    ) {
-        crate::clean::ignored::IgnoredVerdict::Clean { .. } => Ok(()),
-        crate::clean::ignored::IgnoredVerdict::Blocked { findings } => Err(format!(
-            "worktree {} has ignored file(s) at risk: {}",
-            wt_path.display(),
-            findings[0].describe()
-        )),
-        crate::clean::ignored::IgnoredVerdict::Unknown { reason } => Err(format!(
-            "worktree {} ignored files could not be verified: {reason}",
-            wt_path.display()
-        )),
+    let report = collect_worktree_b1_ignored_from_plan(stored, config, git, at, None, &[]);
+    match b1_refusal_reason(stored, &report) {
+        None => Ok(()),
+        Some(reason) => Err(reason),
     }
 }
 

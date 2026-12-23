@@ -57,6 +57,8 @@ pub enum FsOp {
     ReadLinkAt,
     /// [`FsAtPort::read_file_at`].
     ReadFileAt,
+    /// [`FsAtPort::file_digest`].
+    FileDigest,
     /// [`FsMutPort::mkdir_at`].
     MkdirAt,
     /// [`FsMutPort::create_file_at`].
@@ -1043,6 +1045,24 @@ impl FsAtPort for FakeFs {
                 Ok(bytes.clone())
             }
             Kind::File(_) => Err(err(io::ErrorKind::InvalidData, &path, "file too large")),
+            _ => Err(err(io::ErrorKind::InvalidData, &path, "not a regular file")),
+        }
+    }
+
+    fn file_digest(&self, dir: DirId, name: &OsStr) -> io::Result<[u8; 32]> {
+        let path = self.at_path(dir, name)?;
+        self.enter(FsOp::FileDigest, &path, None)?;
+        let t = self.lock();
+        let d = Self::handle(&t, dir)?;
+        Self::searchable(&t, d, &path)?;
+        let (_, ino) = self.lookup(&t, d, name).ok_or_else(|| not_found(&path))?;
+        match &t.node(ino).kind {
+            Kind::File(bytes) => {
+                if !t.allows(ino, 0o400) {
+                    return Err(denied(&path));
+                }
+                Ok(super::clean::fake_digest256(bytes))
+            }
             _ => Err(err(io::ErrorKind::InvalidData, &path, "not a regular file")),
         }
     }

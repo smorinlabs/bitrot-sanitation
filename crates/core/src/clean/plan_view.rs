@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::ignored::IgnoredLossReport;
 use super::model::{CleanPlan, Effect, NestedRepo, Refusal, RefusalKey, RiskClass, WalkManifest};
 use super::overrides::Gate;
 use super::policy;
@@ -67,6 +68,10 @@ pub struct PlanView {
     /// Files git ignores that the removal deletes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ignored: Vec<String>,
+    /// Structured `B1` `.env`/ignored-loss classification for live worktrees
+    /// (L2-CLEAN-PLAN).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignored_loss: Option<IgnoredLossReport>,
     /// Modified and untracked files the removal deletes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dirty: Vec<String>,
@@ -421,6 +426,7 @@ pub fn build(v: &ViewInput<'_>) -> PlanView {
             .map(|r| format!("{} -> {}", r.name, r.target))
             .collect(),
         ignored: lists.ignored.clone(),
+        ignored_loss: None,
         dirty: lists.dirty.clone(),
         staged: lists.staged.clone(),
         submodule_commits: lists.submodule_commits.clone(),
@@ -547,6 +553,24 @@ pub fn lines(p: &PlanView) -> Vec<String> {
     }
     list(&mut out, "backup ref", &p.backup_refs);
     list(&mut out, "ignored, deleted", &p.ignored);
+    if let Some(loss) = &p.ignored_loss {
+        if !loss.stateful_files.is_empty() {
+            list(
+                &mut out,
+                "ignored stateful (.env/db/pem)",
+                &loss.stateful_files,
+            );
+        }
+        if !loss.not_allowlisted.is_empty() {
+            list(&mut out, "ignored not allowlisted", &loss.not_allowlisted);
+        }
+        if !loss.nested_git_repos.is_empty() {
+            list(&mut out, "ignored nested git repo", &loss.nested_git_repos);
+        }
+        if let Some(reason) = &loss.unknown_reason {
+            out.push(format!("  ignored verification unknown: {reason}"));
+        }
+    }
     list(&mut out, "modified or untracked, deleted", &p.dirty);
     list(&mut out, "staged", &p.staged);
     list(&mut out, "submodule commit, deleted", &p.submodule_commits);

@@ -13,7 +13,7 @@ use serde_json::json;
 
 use super::Services;
 use super::cloud::{CLEAN_SKIPS_CHECKS, Checks, CloudChecks};
-use super::evaluate::{Timed, evaluation_candidates, next_state, object_cleaned};
+use super::evaluate::{Timed, evaluation_candidates_for_clean_target, next_state, object_cleaned};
 use crate::clean::TypeCheck;
 use crate::clean::plan_view::NotEvaluated;
 use crate::config::Config;
@@ -44,6 +44,10 @@ pub struct FreshDeps<'a> {
     /// The object locks: a `gone` correction is written only under the
     /// object's lock, after `locate` again (review R2-N7).
     pub locks: &'a dyn LockPort,
+    /// Stage 1's `git worktree list` answer when already queried for a
+    /// `Status::Gone` worktree (`Some(true)` = listed, `Some(false)` = not
+    /// listed, `None` = not yet queried), preventing duplicate git calls.
+    pub worktree_listed: Option<bool>,
 }
 
 /// The fresh facts of one object.
@@ -62,6 +66,17 @@ pub struct Fresh {
     /// The blockers step 2c left out because evaluating them would run a
     /// check command (design §9.3, §11); their stored state stands.
     pub not_evaluated: Vec<crate::clean::plan_view::NotEvaluated>,
+    /// True when the target is positively verified absent with zero remaining
+    /// physical or remote effects and enters the dedicated `already-gone`
+    /// convergence path (ADR-0001 §2.2 item 6).
+    pub already_gone: bool,
+    /// Live open blocker count after Step 2c re-evaluation (carried explicitly
+    /// because `derive_status_only` projects verified-absent `Gone` ahead of
+    /// `Blocked`).
+    pub open_blockers: usize,
+    /// Evaluated Step 2c blockers awaiting atomic persistence in
+    /// `stage10_already_gone` (empty when already written or none existed).
+    pub(super) timed_blockers: Vec<Timed>,
 }
 
 /// The types whose existence cannot be checked locally by their nature:
@@ -73,6 +88,36 @@ pub const UNKNOWN_BY_NATURE: &[&str] = &["custom", "cloud", "pr"];
 const GONE_REASON: &str = "found missing by object clean";
 /// Why a `gone` object found present again becomes `active` (step 2b).
 const BACK_REASON: &str = "found present again by object clean; needs validation";
+/// Reason carried when an absent target enters `already-gone` convergence.
+const ALREADY_GONE_REASON: &str = "already gone; confirmed absent by object clean";
+
+/// Whether an object whose `locate` returned `Existence::Gone` has zero
+/// remaining physical or remote effects (eligible for `already-gone`
+/// convergence rather than stale worktree pruning or cloud check-command flow).
+fn absent_has_no_remaining_effects(
+    row: &ObjectRow,
+    t: &dyn ObjectType,
+    stored: &Locator,
+    deps: &FreshDeps<'_>,
+) -> bool {
+    if super::cloud::has_check(row) {
+        return false;
+    }
+    if t.key() == "worktree" {
+        if let Some(listed) = deps.worktree_listed {
+            return !listed;
+        }
+        let field = |k: &str| stored.fields.get(k).map(Path::new);
+        let (Some(repo), Some(path)) = (field("repo"), field("path")) else {
+            return false;
+        };
+        return matches!(
+            crate::clean::git::worktree_listing(repo, path, deps.check.git, deps.check.at),
+            crate::clean::git::Listing::NotListed
+        );
+    }
+    true
+}
 
 fn stale(message: String) -> BrotError {
     BrotError::new(ErrorCode::StaleStatus, message)
@@ -144,8 +189,8 @@ impl Services<'_> {
                 crate::config::DeleteMode::BackupRef | crate::config::DeleteMode::Hard
             );
         if let Existence::Unknown(why) = &existence
-            && !UNKNOWN_BY_NATURE.contains(&t.key())
-            && !remote_delete_mode
+            && (row.status == Status::Gone
+                || (!UNKNOWN_BY_NATURE.contains(&t.key()) && !remote_delete_mode))
         {
             let e = stale(format!(
                 "{}: its existence cannot be confirmed: {why}; nothing was written",
@@ -168,8 +213,12 @@ impl Services<'_> {
         // evaluated, its state and last result unchanged, and listed in the
         // plan. It is not counted below, so it is not "could not be
         // evaluated" either.
+        //
+        // Uses `evaluation_candidates_for_clean_target` so Stage 1 `Gone`
+        // objects entering `already-gone` explicitly re-evaluate ALL `Open`
+        // and `Satisfied` checked blockers (ADR-0001 §2.2 item 6).
         let mut candidates = store::read(self.store, |r| {
-            evaluation_candidates(r, std::slice::from_ref(row))
+            evaluation_candidates_for_clean_target(r, row.id)
         })?;
         let not_evaluated: Vec<NotEvaluated> = candidates
             .iter()
@@ -224,10 +273,119 @@ impl Services<'_> {
             Ok((open, changed))
         })?;
 
-        // 2b, 2d and 2e.
+        // 2f (computed early so `already-gone` entry paths carry it too).
+        let orphaned = row.orphaned
+            || self
+                .liveness_check(deps.liveness, deps.config.liveness.stale_after.duration)?
+                .orphaned
+                .contains(&row.id);
+
+        // Dedicated `already-gone` Entry Path A (ADR-0001 §2.2 item 6):
+        // stored `Status::Gone` with `Absent(Verified)` + `LedgerState::None`,
+        // positively confirmed absent (`Existence::Gone`), and zero remaining
+        // physical/remote effects (not a stale listed worktree, not cloud with
+        // `--check-command`).
+        if row.status == Status::Gone
+            && existence == Existence::Gone
+            && row.planes.observed_state == ObservedState::Absent
+            && row.planes.observed_confidence == Some(ObservedConfidence::Verified)
+            && row.planes.ledger_state == LedgerState::None
+            && absent_has_no_remaining_effects(row, t, &stored, deps)
+        {
+            if open > 0 {
+                if blockers_changed && !dry_run {
+                    let now = self.now();
+                    store::write(self.store, |tx| {
+                        let actor = self.actor(tx, deps.caller, &now)?;
+                        self.record_timed_for_clean_target(tx, &actor, &timed, &now)
+                            .map(drop)
+                    })?;
+                }
+                return Ok(Fresh {
+                    status: Status::Gone,
+                    reason: row.status_reason.clone(),
+                    needs_validation: row.needs_validation,
+                    check: TypeCheck::pass(),
+                    orphaned,
+                    not_evaluated,
+                    already_gone: false,
+                    open_blockers: open,
+                    timed_blockers: Vec::new(),
+                });
+            }
+            let _guard = self.gone_still(t, &stored, row, deps.locks, dry_run)?;
+            return Ok(Fresh {
+                status: Status::Gone,
+                reason: ALREADY_GONE_REASON.to_owned(),
+                needs_validation: row.needs_validation,
+                check: TypeCheck::pass(),
+                orphaned,
+                not_evaluated,
+                already_gone: true,
+                open_blockers: 0,
+                timed_blockers: timed,
+            });
+        }
+
+        // Dedicated `already-gone` Entry Path B (ADR-0001 §2.2 item 6):
+        // freshly vanished `Active`/`Blocked`/`Ready` target positively
+        // confirmed absent (`Existence::Gone`) with zero remaining physical or
+        // remote effects (replaces `BROT502`; pending unverified closes route
+        // through `confirm_pending_close_tx` in Stage 10).
         let confirming_pending_close = row.needs_close_verification()
             && matches!(existence, Existence::Gone)
             && row.status != Status::Keep;
+        if matches!(row.status, Status::Active | Status::Blocked | Status::Ready)
+            && existence == Existence::Gone
+            && absent_has_no_remaining_effects(row, t, &stored, deps)
+        {
+            let _guard = self.gone_still(t, &stored, row, deps.locks, dry_run)?;
+            if open > 0 {
+                if blockers_changed && !dry_run {
+                    let now = self.now();
+                    store::write(self.store, |tx| {
+                        let actor = self.actor(tx, deps.caller, &now)?;
+                        self.record_timed(tx, &actor, &timed, &now).map(drop)
+                    })?;
+                }
+                return Ok(Fresh {
+                    status: Status::Blocked,
+                    reason: if open == 1 {
+                        "1 open blocker".to_owned()
+                    } else {
+                        format!("{open} open blockers")
+                    },
+                    needs_validation: if confirming_pending_close {
+                        false
+                    } else {
+                        row.needs_validation
+                    },
+                    check: TypeCheck::pass(),
+                    orphaned,
+                    not_evaluated,
+                    already_gone: false,
+                    open_blockers: open,
+                    timed_blockers: Vec::new(),
+                });
+            }
+            return Ok(Fresh {
+                status: row.status,
+                reason: ALREADY_GONE_REASON.to_owned(),
+                needs_validation: if confirming_pending_close {
+                    false
+                } else {
+                    row.needs_validation
+                },
+                check: TypeCheck::pass(),
+                orphaned,
+                not_evaluated,
+                already_gone: true,
+                open_blockers: 0,
+                timed_blockers: timed,
+            });
+        }
+
+        // 2b, 2d and 2e.
         let mut needs_validation = if confirming_pending_close {
             false
         } else {
@@ -263,13 +421,6 @@ impl Services<'_> {
             }
             check
         };
-
-        // 2f.
-        let orphaned = row.orphaned
-            || self
-                .liveness_check(deps.liveness, deps.config.liveness.stale_after.duration)?
-                .orphaned
-                .contains(&row.id);
 
         // 2g.
         let mut candidate_planes = row.planes.clone();
@@ -365,13 +516,25 @@ impl Services<'_> {
                 stale(format!("{what}; corrected, run the clean again"))
             });
         }
-        if blockers_changed && !dry_run {
-            let now = self.now();
-            store::write(self.store, |tx| {
-                let actor = self.actor(tx, deps.caller, &now)?;
-                self.record_timed(tx, &actor, &timed, &now).map(drop)
-            })?;
-        }
+        let timed_blockers = if blockers_changed {
+            if dry_run {
+                timed
+            } else {
+                let now = self.now();
+                store::write(self.store, |tx| {
+                    let actor = self.actor(tx, deps.caller, &now)?;
+                    if row.status == Status::Gone {
+                        self.record_timed_for_clean_target(tx, &actor, &timed, &now)
+                            .map(drop)
+                    } else {
+                        self.record_timed(tx, &actor, &timed, &now).map(drop)
+                    }
+                })?;
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         Ok(Fresh {
             status,
             reason,
@@ -379,6 +542,9 @@ impl Services<'_> {
             check,
             orphaned,
             not_evaluated,
+            already_gone: false,
+            open_blockers: open,
+            timed_blockers,
         })
     }
 
