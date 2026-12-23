@@ -53,6 +53,7 @@ class CleanTargetSpec(unittest.TestCase):
             if not key.startswith(("CARGO_BUILD_", "CARGO_PROFILE_", "CARGO_TARGET_", "GIT_"))
             and key not in ("RUSTUP_TOOLCHAIN", "RUSTFLAGS", "RUSTC_WRAPPER")
         }
+        self.env["CARGO_TERM_COLOR"] = "never"
         cargo_home = self.env.get("CARGO_HOME", str(Path.home() / ".cargo"))
         self.env["PATH"] = f"{cargo_home}/bin:{self.env['PATH']}"
         self.git("init", "--quiet")

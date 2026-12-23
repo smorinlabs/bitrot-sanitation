@@ -213,8 +213,9 @@ jobs:
           git_ref: ${{ github.ref }}
           pr_base: ${{ github.event.pull_request.base.sha }}
           push_before: ${{ github.event.before }}
-      - uses: dtolnay/rust-toolchain@1.96
+      - name: Install Rust 1.96
         if: steps.changes.outputs.code == 'true'
+        run: rustup toolchain install 1.96 --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
         if: steps.changes.outputs.code == 'true'
         with:
