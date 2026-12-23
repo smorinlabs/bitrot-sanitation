@@ -2097,3 +2097,37 @@ just check-tool-drift
 
 ### Manual Verification
 - `flox activate` in a new clone finds all three tools
+
+## [x] Project P45: Pinned Rust, build cleanup commands, and a `profiling` profile (version not assigned)
+**Goal/Requirement**: Keep old build output from piling up in `target/`, and build everywhere with the same Rust.
+- **`rust-toolchain.toml`:** pins Rust 1.100.1 for development and CI. The minimum supported version stays 1.96, and the `msrv-floor` job still checks it.
+- **`just clean` and `just clean-all`:** remove brot's own output, or everything. They wait for a running build, delete only through `cargo clean`, and refuse a folder that Cargo did not make.
+- **`just hooks-install`:** turns on an optional `post-merge` hook that does what `just clean` does after a pull that changes the version. It never waits for a build.
+- **`just doctor`:** reports the Rust version, the hook, the size of `target/debug`, and leftover worktrees. It changes nothing.
+- **`just build <profile>` and the `profiling` profile:** release speed plus file and line numbers, for a profiler.
+
+**Out of Scope**
+- Cleanup after a branch switch: that hook would run the commands of the branch you switch to.
+- Copying build output into a new worktree.
+
+### Tests & Tasks
+- [x] [P45-TS01] `scripts/test_clean_target.py` covers what is kept, a folder that Cargo did not make, a running build, and `just doctor`; it failed before `P45-T02`
+- [x] [P45-TS02] `dev_profile_is_light_and_debugging_profile_is_full` also pins `profiling`
+- [x] [P45-T01] Pin Rust 1.100.1 and use the pin in CI
+- [x] [P45-T02] Add `scripts/clean_target.py`, `scripts/doctor.py`, `lefthook.yml`, and the commands
+- [x] [P45-T03] Add `lefthook` to `mise.toml` and the Flox environment
+- [x] [P45-T04] Document the commands in the README's Development section
+- [x] Regression Test Status
+      2026-12-22, macOS arm64, Rust 1.100.1: `make check`, `just all` (1634 tests), and `just msrv` pass. A clean `just all` leaves 1,982 MiB in `target/debug`, and `just clean` takes that to 433 MiB.
+
+### Deliverable
+```sh
+just doctor
+just clean
+```
+
+### Automated Verification
+- `make check` and `just all` pass
+
+### Manual Verification
+- After `just hooks-install`, a pull that changes the version prints "The project version changed"

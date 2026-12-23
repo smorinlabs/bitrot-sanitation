@@ -5,3 +5,4 @@
 cargo-deny = "0.20.2"
 cargo-nextest = "0.9.146"
 just = "1.59.0"
+lefthook = "2.1.14"

@@ -1,8 +1,12 @@
 # brot task runner. `just all` is the local gate: format, lint, typecheck, test, bans.
 
+# `just doctor` warns when `target/debug` is larger than this. A clean `just all` leaves about
+# 1,980 MiB, so a larger folder holds output from older versions.
+debug_size_limit_mib := "2400"
+
 default: all
 
-all: fmt-check check-tool-drift lint typecheck test deny no-tokio
+all: fmt-check check-tool-drift test-scripts lint typecheck test deny no-tokio
 
 fmt:
     cargo fmt --all
@@ -49,8 +53,11 @@ deny:
 
 # mise.toml, the Flox environment, and the versions pinned in CI must agree.
 check-tool-drift:
-    python3 -B -m unittest discover -s scripts -p 'test_tool_drift.py'
     python3 -B scripts/check_tool_drift.py
+
+# Test the Python scripts in scripts/.
+test-scripts:
+    python3 -B -m unittest discover -s scripts -p 'test_*.py'
 
 # R05: no async executor in the normal dependency tree.
 no-tokio:
@@ -190,7 +197,7 @@ ci-local *args:
     fi
     echo "[ci-local] target_os=${target_os}"
     if [ "$target_os" = "macos" ]; then
-        echo "[ci-local] SKIP (Linux-only): fmt-check, check-tool-drift, deny, msrv (1.96)"
+        echo "[ci-local] SKIP (Linux-only): fmt-check, check-tool-drift, test-scripts, deny, msrv (1.96)"
         steps=(
             "just lint"
             "just no-tokio"
@@ -201,6 +208,7 @@ ci-local *args:
         steps=(
             "just fmt-check"
             "just check-tool-drift"
+            "just test-scripts"
             "just lint"
             "just deny"
             "just no-tokio"
@@ -220,3 +228,25 @@ ci-local *args:
 
 release:
     cargo build --release --locked --bin brot
+
+# Build with a Cargo profile: dev, debugging, profiling, or release (e.g. `just build debugging --bin brot`).
+[positional-arguments]
+build profile="dev" *args:
+    cargo build --locked --profile "$@"
+
+# Remove this workspace's own build output. Compiled third-party packages stay.
+clean:
+    python3 scripts/clean_target.py workspace
+
+# Remove all build output, including compiled third-party packages.
+clean-all:
+    python3 scripts/clean_target.py all
+
+# Turn on the optional Git hooks in lefthook.yml.
+hooks-install:
+    @command -v lefthook >/dev/null 2>&1 || { echo "Missing prerequisite: lefthook 2.1.14 or newer (https://lefthook.dev/install)" >&2; exit 1; }
+    lefthook install
+
+# Report on the Rust version, the hook, the size of target/debug, and leftover worktrees.
+doctor:
+    @python3 scripts/doctor.py {{debug_size_limit_mib}}
