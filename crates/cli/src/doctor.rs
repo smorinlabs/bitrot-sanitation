@@ -207,6 +207,11 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
         crate::render::row!(out, "{line}")?;
     }
     if !d.checked {
+        if d.scope == Some(bitrot_sanitation_core::service::UNRESOLVED_ATTRIBUTION_KIND) {
+            for h in &d.hints {
+                crate::render::row!(out, "{}", h.message)?;
+            }
+        }
         if let Some(h) = &d.hooks {
             hooks_table(h, out)?;
         }

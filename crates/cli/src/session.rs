@@ -1076,6 +1076,15 @@ mod tests {
         let doctor = parse_json(&h.ok(&["brot", "doctor", "-o", "json"]));
         assert_eq!(h.opens.get(), 1, "only blocker evaluate opens writable DB");
 
+        // Missing-DB `brot doctor -o table` must also emit the unresolved-attribution hint.
+        h.schema_behind = Some(0);
+        let doctor_missing_table = h.ok(&["brot", "doctor", "-o", "table"]);
+        assert!(
+            doctor_missing_table.contains("unresolved-attribution"),
+            "missing-DB unattributed doctor table must print unresolved-attribution hint: {doctor_missing_table}"
+        );
+        h.schema_behind = None;
+
         let combined = json!({
             "object_list": obj_list,
             "blocker_list": blk_list,

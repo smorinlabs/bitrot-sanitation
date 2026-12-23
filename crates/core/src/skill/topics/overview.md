@@ -27,10 +27,12 @@ optional pre-tool raw-delete guard (`G*`). This guide is 100% pure static: run
   `brot session current -o json` shows broken hooks, missing DB, or
   unattributed calls, load `brot skill view degraded-modes -o table`.
 - **Follow `[clean] policy` with plan-bound approval:** Policy governs consent
-  only, never the safety ceiling. Under `confirm-batch`, `confirm-each`, or
-  `auto-low-risk` on `soft-risk`, first preview with `--dry-run -o json`
-  (`brot sweep --dry-run -o json` or `brot object clean <obj> --dry-run -o json`),
-  present the plan and `plan_fingerprint`, get explicit user approval, and pass
+  only, never the safety ceiling. Under `confirm-each`, preview and approve one
+  object at a time with `brot object clean <obj> --dry-run -o json` (multi-item
+  `brot sweep` refuses `BROT205`). Under `confirm-batch` or `auto-low-risk` on
+  `soft-risk`, preview with `brot sweep --dry-run -o json` or
+  `brot object clean <obj> --dry-run -o json`, present the plan and
+  `plan_fingerprint`, get explicit user approval, and pass
   `--expect-plan <fp> --yes` (bare `--yes` and `--on-behalf-of user --yes`
   without `--expect-plan <fp>` refuse `BROT205`; drift refuses `BROT509`).
   `--on-behalf-of user` is an audit hint only and never weakens policy.

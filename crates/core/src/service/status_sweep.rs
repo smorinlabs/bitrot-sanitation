@@ -1398,9 +1398,14 @@ impl Services<'_> {
                 };
 
                 let mut live_owned = BTreeSet::new();
-                for (&sid, &live) in &plan.effective_liveness {
+                for s in r.sessions()? {
+                    let live = plan
+                        .effective_liveness
+                        .get(&s.id)
+                        .copied()
+                        .unwrap_or(s.liveness);
                     if live == Liveness::Active {
-                        live_owned.extend(r.related_objects(sid)?.into_iter().map(|o| o.id));
+                        live_owned.extend(r.related_objects(s.id)?.into_iter().map(|o| o.id));
                     }
                 }
                 if !req.context.explicit_session_flag
