@@ -336,6 +336,15 @@ impl World {
     }
 
     fn clean(&self, ids: &[ObjectId], f: &Flags) -> Result<CleanReport, BrotError> {
+        self.clean_with_expect_plan(ids, f, None)
+    }
+
+    fn clean_with_expect_plan(
+        &self,
+        ids: &[ObjectId],
+        f: &Flags,
+        expect_plan: Option<&str>,
+    ) -> Result<CleanReport, BrotError> {
         let ports = self.cw.clean_ports();
         let confirm = |text: &str| -> Result<bool, BrotError> {
             self.prompts.lock().unwrap().push(text.to_owned());
@@ -362,6 +371,7 @@ impl World {
                 overrides: &f.overrides,
                 reason: f.reason,
                 yes: f.yes,
+                expect_plan,
                 fail_fast: false,
                 no_input: f.no_input,
                 stdin_tty: f.tty,
@@ -371,6 +381,8 @@ impl World {
                 liveness: &self.live,
                 caller_cwd: None,
                 from_sweep: false,
+                sweep_plan_fingerprint: None,
+                expected_sweep_target: None,
                 human_tty_session_target: false,
             },
             &ports,
@@ -477,7 +489,6 @@ fn ts04_stages_1_and_3_refuse_and_write_nothing() {
     for (status, want) in [
         (Status::Quarantined, "BROT503"),
         (Status::Cleaned, "BROT503"),
-        (Status::Gone, "BROT503"),
         (Status::Keep, "BROT503"),
         (Status::Cleaning, "BROT508"),
     ] {
@@ -488,6 +499,32 @@ fn ts04_stages_1_and_3_refuse_and_write_nothing() {
         assert_eq!(w.snapshot(), before, "{status}");
         assert!(w.cw.locks.log().is_empty());
     }
+    // `Status::Gone` with `LedgerState::Abandoned` (--assume-lost) refuses BROT503 at Stage 1.
+    let w = World::new();
+    let abandoned = w.scripted(Status::Gone);
+    store::write(&*w.store, |tx| {
+        let o = crate::service::require_object(tx, abandoned)?;
+        let mut planes = o.planes;
+        planes.ledger_state = crate::model::LedgerState::Abandoned;
+        planes.observed_state = crate::model::ObservedState::Unknown;
+        planes.observed_confidence = None;
+        tx.set_status(
+            abandoned,
+            &crate::model::StatusUpdate {
+                status: Status::Gone,
+                reason: "assumed lost".to_owned(),
+                needs_validation: false,
+                checked_at: o.status_checked_at,
+                now: "2026-01-01T00:00:01Z".to_owned(),
+                planes,
+            },
+        )
+    })
+    .unwrap();
+    let before = w.snapshot();
+    assert_eq!(code(w.clean_one(abandoned, &Flags::default())), "BROT503");
+    assert_eq!(w.snapshot(), before);
+    assert!(w.cw.locks.log().is_empty());
     let w = World::new();
     assert_eq!(code(w.clean(&[ObjectId(77)], &Flags::default())), "BROT301");
 
@@ -564,11 +601,29 @@ fn stage3_names_blocker_and_validation_together() {
         )
     })
     .unwrap();
-    let e = w.clean_one(id, &dry()).unwrap_err();
+    // Real run returns single BROT503 naming both blocker and validation.
+    let e = w.clean_one(id, &Flags::default()).unwrap_err();
     assert_eq!(e.code.as_str(), "BROT503");
     assert_eq!(
         e.message,
         "obj_1 has an unresolved blocker; resolve it or wait for it; it also needs validation: run 'brot object validate obj_1'"
+    );
+    // Unified `--dry-run` returns Ok(CleanResult) exposing BOTH pre-gate refusals structurally!
+    let dry_res = w.clean_one(id, &dry()).unwrap();
+    assert_eq!(dry_res.outcome, "refused");
+    assert_eq!(dry_res.code, Some("BROT503"));
+    assert_eq!(dry_res.pre_gate_refusals.len(), 2);
+    assert!(
+        dry_res
+            .pre_gate_refusals
+            .iter()
+            .any(|r| r.message.contains("unresolved blocker"))
+    );
+    assert!(
+        dry_res
+            .pre_gate_refusals
+            .iter()
+            .any(|r| r.message.contains("needs validation"))
     );
 }
 
@@ -1060,8 +1115,8 @@ fn ts20_the_confirmation() {
 fn ts20_a_batch_goes_past_a_failure() {
     let w = World::new();
     let a = w.scripted(Status::Active);
-    let gone = w.insert("scripted", "s2", &[("value", "s2")], Status::Gone);
-    let r = w.clean(&[gone, a], &Flags::default()).unwrap();
+    let kept = w.insert("scripted", "s2", &[("value", "s2")], Status::Keep);
+    let r = w.clean(&[kept, a], &Flags::default()).unwrap();
     assert_eq!(r.objects.len(), 2);
     assert_eq!(r.objects[0].code, Some("BROT503"));
     assert_eq!(r.objects[1].outcome, "cleaned");
@@ -2037,8 +2092,9 @@ impl World {
     }
 }
 
-/// P26 F3: a registered file that vanished is recorded as gone, and the
-/// message does not send the caller to a clean that can only fail.
+/// L2 already-gone (Entry Path B): a registered file that vanished converges
+/// directly to `cleaned` (`outcome: "already-gone"`, exit 0) with one audit
+/// action and zero physical mutations.
 #[test]
 fn vanished_file_message_has_no_rerun_advice() {
     let w = World::new();
@@ -2048,51 +2104,49 @@ fn vanished_file_message_has_no_rerun_advice() {
         yes: true,
         ..Flags::default()
     };
-    let e = w.clean_one(id, &f).unwrap_err();
-    assert_eq!(e.code.as_str(), "BROT502", "{e:?}");
-    assert!(
-        e.message
-            .ends_with("recorded as gone; there is nothing left to clean"),
-        "{e:?}"
+    let r = w.clean_one(id, &f).unwrap();
+    assert_eq!(r.outcome, "already-gone");
+    assert!(r.error.is_none());
+    assert_eq!(w.row(id).status, Status::Cleaned);
+    assert_eq!(
+        w.row(id).planes.ledger_state,
+        crate::model::LedgerState::Disposed
     );
-    assert!(!e.message.contains("run the clean again"), "{e:?}");
-    assert!(e.hint.is_none(), "{e:?}");
-    assert_eq!(w.row(id).status, Status::Gone);
+    let actions = w.actions(id, Action::Clean);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["outcome"], "already-gone");
 }
 
-/// P26 F3: the dry run says what a clean would record and writes nothing.
+/// L2 already-gone: `--dry-run` on a vanished file previews `already-gone`
+/// and writes nothing.
 #[test]
 fn vanished_file_dry_run_writes_nothing() {
     let w = World::new();
     let id = w.insert_canonical("file", "/w/tree/a", Status::Active);
     w.cw.fs.remove("/w/tree/a");
     let before = w.snapshot();
-    let e = w.clean_one(id, &dry()).unwrap_err();
-    assert_eq!(e.code.as_str(), "BROT502", "{e:?}");
-    assert!(
-        e.message
-            .ends_with("a clean would record it as gone; nothing was written"),
-        "{e:?}"
-    );
+    let r = w.clean_one(id, &dry()).unwrap();
+    assert_eq!(r.outcome, "already-gone");
+    assert!(r.error.is_none());
     assert_eq!(w.snapshot(), before);
     assert_eq!(w.row(id).status, Status::Active);
 }
 
-/// P26 F3 (final review W4): a second clean of a file recorded as gone says
-/// what brot recorded, not that the target is absent.
+/// L2 already-gone (Entry Path A & follow-up): a stored `gone` verified-absent
+/// file converges as `already-gone` -> `cleaned`, and a subsequent clean
+/// refuses `BROT503` as `cleaned`.
 #[test]
 fn second_clean_of_gone_file_says_recorded_as_gone() {
     let w = World::new();
-    let id = w.insert_canonical("file", "/w/tree/a", Status::Active);
+    let id = w.insert_canonical("file", "/w/tree/a", Status::Gone);
     w.cw.fs.remove("/w/tree/a");
-    assert_eq!(code(w.clean_one(id, &Flags::default())), "BROT502");
+    let r = w.clean_one(id, &Flags::default()).unwrap();
+    assert_eq!(r.outcome, "already-gone");
+    assert_eq!(w.row(id).status, Status::Cleaned);
+
     let e = w.clean_one(id, &Flags::default()).unwrap_err();
     assert_eq!(e.code.as_str(), "BROT503", "{e:?}");
-    assert_eq!(e.message, "obj_1 is recorded as gone; nothing to clean");
-    assert_eq!(
-        e.hint.as_deref(),
-        Some("if it is back on disk, register it again")
-    );
+    assert_eq!(e.message, "obj_1 is cleaned and cannot be cleaned");
     assert_eq!(e.code.exit().code(), 5);
 }
 
@@ -2202,6 +2256,7 @@ fn p27_ts02_open_pr_refuses_and_shares_one_view_during_plan() {
                 overrides: &[RefusalKey::PrOpen],
                 reason: None,
                 yes: true,
+                expect_plan: None,
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: true,
@@ -2211,6 +2266,8 @@ fn p27_ts02_open_pr_refuses_and_shares_one_view_during_plan() {
                 liveness: &human_world.live,
                 caller_cwd: None,
                 from_sweep: false,
+                sweep_plan_fingerprint: None,
+                expected_sweep_target: None,
                 human_tty_session_target: false,
             },
             &ports,
@@ -2337,6 +2394,7 @@ fn p27_ts02_pr_reopened_before_step_10b_refuses_brot509_and_releases() {
                 overrides: &[],
                 reason: None,
                 yes: false,
+                expect_plan: None,
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: false,
@@ -2346,6 +2404,8 @@ fn p27_ts02_pr_reopened_before_step_10b_refuses_brot509_and_releases() {
                 liveness: &w.live,
                 caller_cwd: None,
                 from_sweep: false,
+                sweep_plan_fingerprint: None,
+                expected_sweep_target: None,
                 human_tty_session_target: false,
             },
             &ports,
@@ -2360,4 +2420,641 @@ fn p27_ts02_pr_reopened_before_step_10b_refuses_brot509_and_releases() {
     assert_eq!(w.row(id).status, Status::Active);
     assert_eq!(*forge.closes.lock().unwrap(), 0);
     assert_eq!(w.claims(), 0, "claim must be released");
+}
+
+/// L2-CLEAN-PLAN (`already-gone` Stage 10 concurrency guard): if an absent
+/// target reappears on disk after the exclusive object lock is acquired
+/// (`Checkpoint::AfterLock`), `stage10_already_gone` refuses `BROT509` and
+/// writes nothing to the store.
+#[test]
+fn l2_already_gone_reappearance_under_lock_refuses_brot509() {
+    let w = World::new();
+    let id = w.insert(
+        "file",
+        "/w/vanished.txt",
+        &[("path", "/w/vanished.txt")],
+        Status::Active,
+    );
+    let snap_before = w.snapshot();
+    let dry_report = w.clean(&[id], &dry()).unwrap();
+    assert_eq!(dry_report.objects[0].outcome, "already-gone");
+    let fp = dry_report.plan_fingerprint.as_deref().unwrap();
+
+    let fs = Arc::clone(&w.cw.fs);
+    w.cw.checkpoints.at(Checkpoint::AfterLock, move || {
+        fs.file("/w/vanished.txt");
+    });
+
+    let flags = Flags {
+        yes: true,
+        ..Flags::default()
+    };
+    let err = w
+        .clean_with_expect_plan(&[id], &flags, Some(fp))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::TargetChanged, "{err:?}");
+    assert!(
+        err.message.contains("no longer verified absent"),
+        "expected reappearance message, got: {}",
+        err.message
+    );
+    assert_eq!(
+        w.snapshot(),
+        snap_before,
+        "nothing may be written on BROT509"
+    );
+}
+
+/// L2-CLEAN-PLAN (`already-gone` Stage 10 `(object_id, revision)` CAS guard):
+/// if another writer bumps the object's `revision` before the final commit
+/// (`Checkpoint::BeforeFinish`), `stage10_already_gone` refuses `BROT509` and
+/// writes nothing.
+#[test]
+fn l2_already_gone_concurrent_revision_bump_refuses_brot509() {
+    let w = World::new();
+    let id = w.insert(
+        "file",
+        "/w/cas.txt",
+        &[("path", "/w/cas.txt")],
+        Status::Active,
+    );
+    let dry_report = w.clean(&[id], &dry()).unwrap();
+    assert_eq!(dry_report.objects[0].outcome, "already-gone");
+    let fp = dry_report.plan_fingerprint.as_deref().unwrap();
+
+    w.at(Checkpoint::BeforeFinish, move |s| {
+        store::write(s, |tx| tx.set_orphaned(id, true, "2026-01-01T00:01:00Z")).unwrap();
+    });
+
+    let flags = Flags {
+        yes: true,
+        ..Flags::default()
+    };
+    let err = w
+        .clean_with_expect_plan(&[id], &flags, Some(fp))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::TargetChanged, "{err:?}");
+    assert!(
+        err.message.contains("revision"),
+        "expected revision CAS message, got: {}",
+        err.message
+    );
+    assert_eq!(w.row(id).status, Status::Active);
+    assert!(w.actions(id, Action::Clean).is_empty());
+}
+
+/// L2-CLEAN-PLAN (`already-gone` Entry Path A strict 10-minute freshness
+/// window on `cloud-gone` blockers): a stored `Satisfied` `cloud-gone` blocker
+/// evaluated 9 minutes ago (< 600s) converges without running `--check-command`;
+/// evaluated 11 minutes ago (> 600s) refuses `BROT504:unevaluated-blocker`
+/// unless overridden.
+#[test]
+fn l2_already_gone_cloud_gone_blocker_strict_10m_freshness() {
+    use crate::model::{
+        BlockerKind, BlockerState::Satisfied, ConditionKind, LedgerState, NewBlocker,
+        ObservedConfidence, ObservedState,
+    };
+
+    let seed_gone_with_cloud_blocker = |age_secs: i64| -> (World, ObjectId) {
+        let w = World::new();
+        let id = w.insert(
+            "file",
+            "/w/gone-fresh.txt",
+            &[("path", "/w/gone-fresh.txt")],
+            Status::Gone,
+        );
+        let at = crate::model::format_ts(
+            crate::ports::Clock::now(&w.cw.clock)
+                .checked_sub(jiff::SignedDuration::from_secs(age_secs))
+                .unwrap(),
+        );
+        store::write(&*w.store, |tx| {
+            let mut planes = crate::model::ObjectPlanes::for_initial_status(
+                Status::Gone,
+                "2026-01-01T00:00:00Z",
+            );
+            planes.observed_state = ObservedState::Absent;
+            planes.observed_confidence = Some(ObservedConfidence::Verified);
+            planes.ledger_state = LedgerState::None;
+            tx.set_status(
+                id,
+                &crate::model::StatusUpdate {
+                    status: Status::Gone,
+                    reason: "verified gone".to_owned(),
+                    needs_validation: false,
+                    checked_at: "2026-01-01T00:00:00Z".to_owned(),
+                    now: "2026-01-01T00:00:00Z".to_owned(),
+                    planes,
+                },
+            )?;
+            let b = tx.insert_blocker(
+                id,
+                &NewBlocker {
+                    kind: BlockerKind::Checked,
+                    condition: Some(ConditionKind::CloudGone),
+                    reference: Some("gcp/p/r/t/api".to_owned()),
+                    text: None,
+                },
+                None,
+                "2026-01-01T00:00:00Z",
+            )?;
+            tx.record_evaluation(b, "true", Satisfied, &at)
+        })
+        .unwrap();
+        (w, id)
+    };
+
+    // 1. 9 minutes old (< 600s): converges cleanly to `already-gone`.
+    let (w_fresh, id_fresh) = seed_gone_with_cloud_blocker(9 * 60);
+    let dry_r = w_fresh.clean(&[id_fresh], &dry()).unwrap();
+    assert_eq!(dry_r.objects[0].outcome, "already-gone");
+    assert!(dry_r.objects[0].error.is_none(), "{:?}", dry_r.objects[0]);
+    let fp = dry_r.plan_fingerprint.as_deref().unwrap();
+    let res = w_fresh
+        .clean_with_expect_plan(
+            &[id_fresh],
+            &Flags {
+                yes: true,
+                ..Flags::default()
+            },
+            Some(fp),
+        )
+        .unwrap();
+    assert_eq!(res.objects[0].outcome, "already-gone");
+    assert_eq!(w_fresh.row(id_fresh).status, Status::Cleaned);
+    assert_eq!(
+        w_fresh.row(id_fresh).planes.ledger_state,
+        LedgerState::Disposed
+    );
+
+    // 2. 11 minutes old (> 600s): refuses `BROT503:unevaluated-blocker`.
+    let (w_stale, id_stale) = seed_gone_with_cloud_blocker(11 * 60);
+    let dry_stale = w_stale.clean(&[id_stale], &dry()).unwrap();
+    let stale_err = dry_stale.objects[0]
+        .error
+        .as_ref()
+        .expect("11-min cloud-gone blocker must refuse");
+    assert_eq!(stale_err.code, ErrorCode::NotCleanable);
+    assert!(
+        stale_err.message.contains("BROT503:unevaluated-blocker"),
+        "{}",
+        stale_err.message
+    );
+    let real_err = w_stale.clean(&[id_stale], &Flags::default()).unwrap_err();
+    assert_eq!(real_err.code, ErrorCode::NotCleanable);
+    assert_eq!(w_stale.row(id_stale).status, Status::Gone);
+}
+
+/// L2-CLEAN-PLAN (`already-gone` Entry Path A explicit blocker re-evaluation):
+/// a stored `Satisfied` `object-cleaned` blocker referencing a dependency whose
+/// close is `Unverified` (`Tri::FalseBecause`) MUST be re-evaluated, reopened,
+/// and refuse convergence (`BROT503`).
+#[test]
+fn l2_already_gone_reopens_satisfied_blocker_with_unverified_close_dependency() {
+    use crate::model::{
+        BlockerKind, BlockerState, CloseMetadata, CloseVerification, ConditionKind, LedgerState,
+        NewBlocker, ObservedConfidence, ObservedState,
+    };
+
+    let w = World::new();
+    let dep = w.insert(
+        "file",
+        "/w/dep.txt",
+        &[("path", "/w/dep.txt")],
+        Status::Cleaned,
+    );
+    let target = w.insert(
+        "file",
+        "/w/target-gone.txt",
+        &[("path", "/w/target-gone.txt")],
+        Status::Gone,
+    );
+    let blocker_id = store::write(&*w.store, |tx| {
+        // Mark `dep` as Disposed with Unverified close (`object_cleaned` -> Tri::FalseBecause).
+        tx.set_close_metadata(
+            dep,
+            &CloseMetadata {
+                verified: Some(CloseVerification::Unverified),
+                rule: Some("X202".to_owned()),
+                prior_status: Some(Status::Active),
+                bypass: false,
+            },
+        )?;
+        let mut target_planes =
+            crate::model::ObjectPlanes::for_initial_status(Status::Gone, "2026-01-01T00:00:00Z");
+        target_planes.observed_state = ObservedState::Absent;
+        target_planes.observed_confidence = Some(ObservedConfidence::Verified);
+        target_planes.ledger_state = LedgerState::None;
+        tx.set_status(
+            target,
+            &crate::model::StatusUpdate {
+                status: Status::Gone,
+                reason: "verified gone".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-01-01T00:00:00Z".to_owned(),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: target_planes,
+            },
+        )?;
+        let b = tx.insert_blocker(
+            target,
+            &NewBlocker {
+                kind: BlockerKind::Checked,
+                condition: Some(ConditionKind::ObjectCleaned),
+                reference: Some(dep.to_string()),
+                text: None,
+            },
+            None,
+            "2026-01-01T00:00:00Z",
+        )?;
+        // Previously stored as `Satisfied`: Entry Path A MUST re-evaluate it!
+        tx.record_evaluation(b, "true", BlockerState::Satisfied, "2026-01-01T00:00:00Z")?;
+        Ok(b)
+    })
+    .unwrap();
+
+    let err = w.clean(&[target], &Flags::default()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotCleanable, "{err:?}");
+    assert!(
+        err.message.contains("unresolved blocker"),
+        "{}",
+        err.message
+    );
+    assert_eq!(w.row(target).status, Status::Gone);
+    let blockers = store::read(&*w.store, |r| r.blockers(Some(target))).unwrap();
+    let b = blockers.into_iter().find(|x| x.id == blocker_id).unwrap();
+    assert_eq!(
+        b.state,
+        BlockerState::Open,
+        "stored Satisfied blocker must be reopened on unverified-close dependency"
+    );
+}
+
+/// L2-CLEAN-PLAN (`already-gone` Entry Path B pending unverified close):
+/// a live `Active` object carrying `Absent(Unverified)` + `LedgerState::None` +
+/// `close.verified = Unverified` + `needs_validation = true` previews
+/// `already-gone` read-only on `--dry-run` and converges via
+/// `confirm_pending_close_tx` on real run, setting `close.verified = Verified`,
+/// `needs_validation = false`, `status = Cleaned`, and logging
+/// `confirmed_pending_close: true` + `plan_fingerprint`.
+#[test]
+fn l2_already_gone_pending_unverified_close_confirms_tx() {
+    use crate::model::{
+        CloseMetadata, CloseVerification, LedgerState, ObservedConfidence, ObservedState,
+    };
+
+    let w = World::new();
+    let id = w.insert(
+        "file",
+        "/w/pending-close.txt",
+        &[("path", "/w/pending-close.txt")],
+        Status::Active,
+    );
+    store::write(&*w.store, |tx| {
+        let mut planes =
+            crate::model::ObjectPlanes::for_initial_status(Status::Active, "2026-01-01T00:00:00Z");
+        planes.observed_state = ObservedState::Absent;
+        planes.observed_confidence = Some(ObservedConfidence::Unverified);
+        planes.ledger_state = LedgerState::None;
+        tx.set_status(
+            id,
+            &crate::model::StatusUpdate {
+                status: Status::Active,
+                reason: "pending unverified hook close".to_owned(),
+                needs_validation: true,
+                checked_at: "2026-01-01T00:00:00Z".to_owned(),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+                planes,
+            },
+        )?;
+        tx.set_close_metadata(
+            id,
+            &CloseMetadata {
+                verified: Some(CloseVerification::Unverified),
+                rule: Some("X202".to_owned()),
+                prior_status: Some(Status::Active),
+                bypass: false,
+            },
+        )
+    })
+    .unwrap();
+    assert!(w.row(id).is_pending_unverified_close());
+
+    let snap_before = w.snapshot();
+    let dry_r = w.clean(&[id], &dry()).unwrap();
+    assert_eq!(dry_r.objects[0].outcome, "already-gone");
+    assert!(dry_r.objects[0].error.is_none(), "{:?}", dry_r.objects[0]);
+    assert_eq!(w.snapshot(), snap_before, "dry-run must be read-only");
+    let fp = dry_r.plan_fingerprint.as_deref().unwrap().to_owned();
+
+    let res = w
+        .clean_with_expect_plan(
+            &[id],
+            &Flags {
+                yes: true,
+                ..Flags::default()
+            },
+            Some(&fp),
+        )
+        .unwrap();
+    assert_eq!(res.objects[0].outcome, "already-gone");
+    let row = w.row(id);
+    assert_eq!(row.status, Status::Cleaned);
+    assert_eq!(row.planes.ledger_state, LedgerState::Disposed);
+    assert_eq!(row.planes.observed_state, ObservedState::Absent);
+    assert_eq!(
+        row.planes.observed_confidence,
+        Some(ObservedConfidence::Verified)
+    );
+    assert_eq!(row.close.verified, Some(CloseVerification::Verified));
+    assert!(!row.needs_validation);
+
+    let actions = w.actions(id, Action::Clean);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["outcome"], "already-gone");
+    assert_eq!(actions[0]["confirmed_pending_close"], true);
+    assert_eq!(actions[0]["plan_fingerprint"], fp);
+    assert_eq!(actions[0]["caller"], "agent");
+}
+
+/// L2-CLEAN-PLAN (`--expect-plan` atomic zero-mutation drift guard): when a
+/// cleanable target drifts into a Stage 2 stale-status condition (`BROT502`,
+/// e.g. a verified `Gone` file reappears on disk) between `--dry-run` and
+/// `--expect-plan <fp> --yes`, staging runs strictly read-only so `BROT509`
+/// fires with ZERO store mutations (not even Stage 2 status correction writes).
+#[test]
+fn l2_expect_plan_drift_on_stage2_stale_status_writes_zero_store_mutations() {
+    use crate::model::{LedgerState, ObservedConfidence, ObservedState};
+
+    let w = World::new();
+    let id = w.insert(
+        "file",
+        "/w/reappear-drift.txt",
+        &[("path", "/w/reappear-drift.txt")],
+        Status::Gone,
+    );
+    store::write(&*w.store, |tx| {
+        let mut planes =
+            crate::model::ObjectPlanes::for_initial_status(Status::Gone, "2026-01-01T00:00:00Z");
+        planes.observed_state = ObservedState::Absent;
+        planes.observed_confidence = Some(ObservedConfidence::Verified);
+        planes.ledger_state = LedgerState::None;
+        tx.set_status(
+            id,
+            &crate::model::StatusUpdate {
+                status: Status::Gone,
+                reason: "verified gone".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-01-01T00:00:00Z".to_owned(),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+                planes,
+            },
+        )
+    })
+    .unwrap();
+    let dry_r = w.clean(&[id], &dry()).unwrap();
+    assert_eq!(dry_r.objects[0].outcome, "already-gone");
+    let fp = dry_r.plan_fingerprint.as_deref().unwrap().to_owned();
+
+    // Target reappears on disk -> Stage 2 would normally write `Gone -> Active` (`BROT502`).
+    w.cw.fs.file("/w/reappear-drift.txt");
+    let snap_before = w.snapshot();
+
+    let err = w
+        .clean_with_expect_plan(
+            &[id],
+            &Flags {
+                yes: true,
+                ..Flags::default()
+            },
+            Some(&fp),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::TargetChanged, "{err:?}");
+    assert_eq!(
+        w.snapshot(),
+        snap_before,
+        "BROT509 drift refusal must perform zero DB mutations"
+    );
+}
+
+/// L2-CLEAN-PLAN (Review R1 Important #1): advancing the wall clock between
+/// `--dry-run` and `--expect-plan <fp> --yes` must NOT cause a false `BROT509`
+/// when `BROT503:unevaluated-blocker` is overridden (normal AND `already-gone`
+/// paths), because `plan_fingerprint` binds stable blocker fields rather than
+/// relative display age (`"11 min ago"` -> `"12 min ago"`).
+#[test]
+fn l2_unevaluated_blocker_fingerprint_stable_across_clock_ticks() {
+    use crate::model::{
+        BlockerKind, BlockerState::Satisfied, ConditionKind, LedgerState, NewBlocker,
+        ObservedConfidence, ObservedState,
+    };
+
+    // 1. Active file with a stale (11-min-old) satisfied `cloud-gone` blocker.
+    let w = World::new();
+    w.cw.fs.write("/w/tick.txt", b"payload\n");
+    let id = w.insert(
+        "file",
+        "/w/tick.txt",
+        &[("path", "/w/tick.txt")],
+        Status::Active,
+    );
+    let evaluated_at = crate::model::format_ts(
+        crate::ports::Clock::now(&w.cw.clock)
+            .checked_sub(jiff::SignedDuration::from_secs(11 * 60))
+            .unwrap(),
+    );
+    store::write(&*w.store, |tx| {
+        let b = tx.insert_blocker(
+            id,
+            &NewBlocker {
+                kind: BlockerKind::Checked,
+                condition: Some(ConditionKind::CloudGone),
+                reference: Some("gcp/p/r/t/api".to_owned()),
+                text: None,
+            },
+            None,
+            "2026-01-01T00:00:00Z",
+        )?;
+        tx.record_evaluation(b, "true", Satisfied, &evaluated_at)
+    })
+    .unwrap();
+
+    let ov = [RefusalKey::UnevaluatedBlocker];
+    let dry_flags = Flags {
+        overrides: ov.to_vec(),
+        dry_run: true,
+        ..Flags::default()
+    };
+    let dry_r = w.clean(&[id], &dry_flags).unwrap();
+    assert_eq!(dry_r.objects[0].outcome, "planned");
+    let fp = dry_r.plan_fingerprint.as_deref().unwrap().to_owned();
+
+    // Advance the clock by 90 seconds so human display shifts "11 min ago" -> "12 min ago".
+    w.cw.clock.advance(jiff::SignedDuration::from_secs(90));
+
+    let exec_flags = Flags {
+        overrides: ov.to_vec(),
+        yes: true,
+        ..Flags::default()
+    };
+    let res = w
+        .clean_with_expect_plan(&[id], &exec_flags, Some(&fp))
+        .unwrap();
+    assert_eq!(res.objects[0].outcome, "quarantined");
+    assert_eq!(res.plan_fingerprint.as_deref(), Some(fp.as_str()));
+
+    // 2. Entry Path A `already-gone` file with stale (11-min-old) satisfied `cloud-gone` blocker.
+    let w2 = World::new();
+    let id2 = w2.insert(
+        "file",
+        "/w/tick-gone.txt",
+        &[("path", "/w/tick-gone.txt")],
+        Status::Gone,
+    );
+    let evaluated_at2 = crate::model::format_ts(
+        crate::ports::Clock::now(&w2.cw.clock)
+            .checked_sub(jiff::SignedDuration::from_secs(11 * 60))
+            .unwrap(),
+    );
+    store::write(&*w2.store, |tx| {
+        let mut planes =
+            crate::model::ObjectPlanes::for_initial_status(Status::Gone, "2026-01-01T00:00:00Z");
+        planes.observed_state = ObservedState::Absent;
+        planes.observed_confidence = Some(ObservedConfidence::Verified);
+        planes.ledger_state = LedgerState::None;
+        tx.set_status(
+            id2,
+            &crate::model::StatusUpdate {
+                status: Status::Gone,
+                reason: "verified gone".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-01-01T00:00:00Z".to_owned(),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+                planes,
+            },
+        )?;
+        let b = tx.insert_blocker(
+            id2,
+            &NewBlocker {
+                kind: BlockerKind::Checked,
+                condition: Some(ConditionKind::CloudGone),
+                reference: Some("gcp/p/r/t/api2".to_owned()),
+                text: None,
+            },
+            None,
+            "2026-01-01T00:00:00Z",
+        )?;
+        tx.record_evaluation(b, "true", Satisfied, &evaluated_at2)
+    })
+    .unwrap();
+
+    let dry_ag = w2.clean(&[id2], &dry_flags).unwrap();
+    assert_eq!(dry_ag.objects[0].outcome, "already-gone");
+    let fp_ag = dry_ag.plan_fingerprint.as_deref().unwrap().to_owned();
+    w2.cw.clock.advance(jiff::SignedDuration::from_secs(90));
+    let res_ag = w2
+        .clean_with_expect_plan(&[id2], &exec_flags, Some(&fp_ag))
+        .unwrap();
+    assert_eq!(res_ag.objects[0].outcome, "already-gone");
+    assert_eq!(w2.row(id2).status, Status::Cleaned);
+}
+
+/// L2-CLEAN-PLAN (Greptile P1 #1): at an interactive TTY under `confirm-batch`,
+/// passing `--expect-plan <fp>` without `--yes` prompts ONCE for the whole
+/// batch (never partially removing object 1 before asking about object 2).
+#[test]
+fn l2_confirm_batch_tty_with_expect_plan_prompts_once_and_declines_atomically() {
+    use crate::config::CleanPolicy;
+
+    let mut w = World::new();
+    w.caller = Caller {
+        session: None,
+        source: Source::Human,
+    };
+    w.config.clean.policy = CleanPolicy::ConfirmBatch;
+    w.cw.fs
+        .write("/w/cb-a.txt", b"aaa\n")
+        .write("/w/cb-b.txt", b"bbb\n");
+    let a = w.insert(
+        "file",
+        "/w/cb-a.txt",
+        &[("path", "/w/cb-a.txt")],
+        Status::Active,
+    );
+    let b = w.insert(
+        "file",
+        "/w/cb-b.txt",
+        &[("path", "/w/cb-b.txt")],
+        Status::Active,
+    );
+
+    let dry_r = w.clean(&[a, b], &dry()).unwrap();
+    let fp = dry_r.plan_fingerprint.as_deref().unwrap().to_owned();
+
+    // 1. Declining the single batch prompt leaves BOTH objects untouched.
+    *w.answer.lock().unwrap() = Some(false);
+    let declined = w
+        .clean_with_expect_plan(&[a, b], &tty(), Some(&fp))
+        .unwrap();
+    assert_eq!(w.prompts.lock().unwrap().len(), 1, "must prompt ONCE");
+    assert_eq!(declined.objects[0].outcome, "refused");
+    assert_eq!(declined.objects[1].outcome, "refused");
+    assert_eq!(w.row(a).status, Status::Active);
+    assert_eq!(w.row(b).status, Status::Active);
+
+    // 2. Approving the single batch prompt cleans BOTH objects with 1 prompt.
+    w.prompts.lock().unwrap().clear();
+    *w.answer.lock().unwrap() = Some(true);
+    let approved = w
+        .clean_with_expect_plan(&[a, b], &tty(), Some(&fp))
+        .unwrap();
+    assert_eq!(w.prompts.lock().unwrap().len(), 1, "must prompt ONCE");
+    assert_eq!(approved.objects[0].outcome, "quarantined");
+    assert_eq!(approved.objects[1].outcome, "quarantined");
+}
+
+/// L2-CLEAN-PLAN (Greptile P1 #2): in a multi-object `--dry-run`, a directory
+/// holding a separately registered child object (`contained::find` returning
+/// `BROT503`) records a `stage-6` pre-gate refusal on that directory and keeps
+/// previewing the remaining targets instead of aborting the entire batch.
+#[test]
+fn l2_dry_run_contained_child_refusal_does_not_abort_batch_preview() {
+    let w = World::new();
+    w.cw.fs.write("/w/independent.txt", b"ok\n");
+    let dir_id = w.insert(
+        "directory",
+        "/w/tree",
+        &[("path", "/w/tree")],
+        Status::Active,
+    );
+    // Register child file inside `/w/tree` as a separate object -> `contained::find` refuses `BROT503`.
+    let _child_id = w.insert(
+        "file",
+        "/w/tree/a",
+        &[("path", "/w/tree/a")],
+        Status::Active,
+    );
+    let other_id = w.insert(
+        "file",
+        "/w/independent.txt",
+        &[("path", "/w/independent.txt")],
+        Status::Active,
+    );
+
+    let rep = w.clean(&[dir_id, other_id], &dry()).unwrap();
+    assert!(rep.plan_fingerprint.is_some());
+    assert_eq!(rep.objects.len(), 2, "{rep:?}");
+    assert_eq!(rep.objects[0].id, dir_id);
+    assert_eq!(rep.objects[0].outcome, "refused");
+    assert!(
+        rep.objects[0]
+            .pre_gate_refusals
+            .iter()
+            .any(|p| p.stage == "stage-6" && p.code == "BROT503"),
+        "{:?}",
+        rep.objects[0]
+    );
+    assert_eq!(rep.objects[1].id, other_id);
+    assert_eq!(rep.objects[1].outcome, "planned");
 }

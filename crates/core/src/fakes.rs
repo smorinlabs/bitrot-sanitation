@@ -14,12 +14,26 @@ mod git_run;
 mod skill;
 
 pub use clean::{
-    FakeCheckpoints, FakeForgeEffects, FakeLocks, FakeSignals, FakeTrash, FixedTokens, HostCall,
-    RecordingHost,
+    FakeCheckpoints, FakeDigest, FakeForgeEffects, FakeLocks, FakeSignals, FakeTrash, FixedTokens,
+    HostCall, RecordingHost,
 };
 pub use fs::{FakeFs, FsCall, FsOp};
 pub use git_run::{FakeGitRun, RecordedCall};
 pub use skill::FakeSkillInstall;
+
+/// Test-only helper for downstream integration tests that invoke
+/// [`ObjectType::execute`](crate::types::ObjectType::execute) directly without
+/// running Stage 9. Production builds (`test-util` disabled) have no public
+/// way to construct an [`ApprovedPlan`](crate::clean::ApprovedPlan).
+#[doc(hidden)]
+#[cfg(feature = "test-util")]
+#[must_use]
+pub fn approve_plan_for_test(
+    plan: crate::clean::CleanPlan,
+    cleared: &[crate::clean::RefusalKey],
+) -> crate::clean::ApprovedPlan {
+    crate::clean::policy::approve_for_test(plan, cleared)
+}
 
 fn not_found(path: &Path) -> io::Error {
     io::Error::new(

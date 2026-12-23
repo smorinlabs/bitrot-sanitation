@@ -300,6 +300,45 @@ impl FsAtPort for SystemFsAt {
         }
         Ok(bytes)
     }
+
+    fn file_digest(&self, dir: DirId, name: &OsStr) -> io::Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+
+        let fd = self.with(dir, |d| {
+            rustix::fs::openat(
+                d,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                if e == Errno::LOOP {
+                    io::Error::new(io::ErrorKind::InvalidData, "not a regular file (a symlink)")
+                } else {
+                    io_err(e)
+                }
+            })
+        })?;
+        if stat_fd(&fd).map_err(io_err)?.kind != FileKind::File {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a regular file",
+            ));
+        }
+        let mut file = std::fs::File::from(fd);
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(hasher.finalize().into())
+    }
 }
 
 impl FsMutPort for SystemFsAt {

@@ -571,6 +571,60 @@ fn p27_ts02_pr_open_gate_merged_closed_and_auto_low_risk() {
         "policy-refused open PR must never call gh pr close"
     );
 
+    // Q3.B: `--on-behalf-of user --yes` without `--expect-plan` is refused BROT205.
+    let open_obo_only_log = logs.join("open-obo-only.log");
+    let open_obo_only = run_with_stub_gh(
+        &lab,
+        &[
+            "object",
+            "clean",
+            &open_id,
+            "--force-agent",
+            "--override",
+            "BROT504:pr-open",
+            "--reason",
+            "user confirmed closing stale draft",
+            "--on-behalf-of",
+            "user",
+            "--yes",
+            "-o",
+            "json",
+        ],
+        "OPEN",
+        "feat/live",
+        &open_obo_only_log,
+    );
+    open_obo_only.assert_code(2, "BROT205");
+    assert_eq!(lab.status(&open_id), "active");
+
+    // Q3.B: preview `--dry-run`, obtain `plan_fingerprint`, then `--expect-plan <fp> --yes` succeeds!
+    let open_dry_log = logs.join("open-dry.log");
+    let open_dry = run_with_stub_gh(
+        &lab,
+        &[
+            "object",
+            "clean",
+            &open_id,
+            "--dry-run",
+            "--force-agent",
+            "--override",
+            "BROT504:pr-open",
+            "--reason",
+            "user confirmed closing stale draft",
+            "-o",
+            "json",
+        ],
+        "OPEN",
+        "feat/live",
+        &open_dry_log,
+    );
+    assert_eq!(open_dry.code, Some(0), "{}", open_dry.text());
+    let fp_open = serde_json::from_str::<serde_json::Value>(&open_dry.stdout).unwrap()["clean"]
+        ["plan_fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
     let open_approved_log = logs.join("open-approved.log");
     let open_approved = run_with_stub_gh(
         &lab,
@@ -585,6 +639,8 @@ fn p27_ts02_pr_open_gate_merged_closed_and_auto_low_risk() {
             "user confirmed closing stale draft",
             "--on-behalf-of",
             "user",
+            "--expect-plan",
+            &fp_open,
             "--yes",
             "-o",
             "json",

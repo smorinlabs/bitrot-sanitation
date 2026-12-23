@@ -8,14 +8,25 @@ use std::time::Duration;
 
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::{
-    Clock, FileId, FileKind, ForgeFailure, ForgePort, FsPort, GitEnd, GitOutput, GitPort,
-    HarnessRecordsPort, LivenessPort, PrState, ProcessInfo, ProcessPort,
+    Clock, DigestPort, FileId, FileKind, ForgeFailure, ForgePort, FsPort, GitEnd, GitOutput,
+    GitPort, HarnessRecordsPort, LivenessPort, PrState, ProcessInfo, ProcessPort,
 };
 use bitrot_sanitation_core::service::HostFacts;
 
 /// The real filesystem.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemFs;
+
+/// Production SHA-256 digest adapter backed by `sha2` (ADR-0001 §3.2 item 4).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemDigest;
+
+impl DigestPort for SystemDigest {
+    fn sha256(&self, bytes: &[u8]) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes).into()
+    }
+}
 
 impl FsPort for SystemFs {
     fn realpath(&self, path: &Path) -> io::Result<PathBuf> {
@@ -1725,6 +1736,47 @@ mod tests {
             HookGit::read_loose_or_packed_ref(&common, &common, "refs/heads/sym"),
             None
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_digest_and_file_digest_match_nist_sha256_vectors() {
+        use bitrot_sanitation_core::ports::{FsAtPort, OpenDir};
+
+        let hex = |bytes: [u8; 32]| -> String {
+            let mut s = String::with_capacity(64);
+            for b in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut s, "{b:02x}");
+            }
+            s
+        };
+        assert_eq!(
+            hex(SystemDigest.sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex(SystemDigest.sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "brot-file-digest-test-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("abc.txt"), b"abc").unwrap();
+        let fs = crate::fs::SystemFsAt::new();
+        let open = OpenDir::open(&fs, &dir).unwrap();
+        let d = fs
+            .file_digest(open.id(), std::ffi::OsStr::new("abc.txt"))
+            .unwrap();
+        assert_eq!(
+            hex(d),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        drop(open);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

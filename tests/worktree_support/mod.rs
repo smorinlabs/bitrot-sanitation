@@ -446,6 +446,7 @@ impl World {
             signals: &self.signals,
             tokens: &self.tokens,
             checkpoints: &self.checkpoints,
+            digest: &bitrot_sanitation::adapters::SystemDigest,
             env: &self.env,
         }
     }
@@ -508,7 +509,7 @@ impl World {
         if let Some(f) = before {
             f();
         }
-        let approved = plan.clone().approve(cleared);
+        let approved = bitrot_sanitation_core::fakes::approve_plan_for_test(plan.clone(), cleared);
         let result = self.execute(&approved, host);
         Cleaned {
             plan,

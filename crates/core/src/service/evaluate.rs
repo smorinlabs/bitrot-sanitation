@@ -76,6 +76,22 @@ pub(super) fn evaluation_candidates(
         .collect())
 }
 
+/// Checked blockers (`Open` or `Satisfied`) on a single `object clean`
+/// target, explicitly including Stage 1 `Status::Gone` targets entering the
+/// dedicated `already-gone` convergence path (ADR-0001 §2.2 item 6).
+pub(super) fn evaluation_candidates_for_clean_target(
+    r: &dyn StoreRead,
+    id: ObjectId,
+) -> Result<Vec<BlockerRow>, BrotError> {
+    Ok(r.blockers(Some(id))?
+        .into_iter()
+        .filter(|b| {
+            matches!(b.state, BlockerState::Open | BlockerState::Satisfied)
+                && b.kind == BlockerKind::Checked
+        })
+        .collect())
+}
+
 /// Open or satisfied `branch-merged` blockers on `objects` whose
 /// reference is the raw `--ref` text v0.2.1 stored (review E5). They can
 /// never be evaluated; `doctor` lists them as a note.
@@ -128,6 +144,7 @@ pub fn blocker_hints(b: &BlockerView) -> Vec<String> {
 }
 
 /// One check's result and the time it ran (review E2).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Timed {
     pub(super) blocker: BlockerRow,
     pub(super) tri: Option<Tri>,
@@ -302,6 +319,30 @@ impl Services<'_> {
         results: &[Timed],
         now: &str,
     ) -> Result<Vec<BlockerEvaluation>, BrotError> {
+        self.record_timed_inner(tx, actor, results, now, false)
+    }
+
+    /// Like [`Self::record_timed`], additionally permitting recording blocker
+    /// evaluations on a Stage 1 `Status::Gone` object during `object clean`
+    /// `already-gone` convergence (ADR-0001 §2.2 item 6).
+    pub(super) fn record_timed_for_clean_target(
+        &self,
+        tx: &mut dyn StoreTx,
+        actor: &Actor,
+        results: &[Timed],
+        now: &str,
+    ) -> Result<Vec<BlockerEvaluation>, BrotError> {
+        self.record_timed_inner(tx, actor, results, now, true)
+    }
+
+    fn record_timed_inner(
+        &self,
+        tx: &mut dyn StoreTx,
+        actor: &Actor,
+        results: &[Timed],
+        now: &str,
+        allow_gone: bool,
+    ) -> Result<Vec<BlockerEvaluation>, BrotError> {
         let mut out = Vec::new();
         for Timed {
             blocker: b,
@@ -314,7 +355,9 @@ impl Services<'_> {
             };
             // Re-check what the read saw: the blocker may have been
             // resolved, or its object claimed or finished, meanwhile.
-            let skipped = tx.object(b.object_id)?.is_none_or(|o| !evaluable(o.status));
+            let skipped = tx
+                .object(b.object_id)?
+                .is_none_or(|o| !(evaluable(o.status) || (allow_gone && o.status == Status::Gone)));
             if current.state == BlockerState::Resolved || skipped {
                 continue;
             }

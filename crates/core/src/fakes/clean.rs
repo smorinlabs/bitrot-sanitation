@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use crate::clean::{Checkpoint, PhaseMarker, TypeCheck};
 use crate::error::{BrotError, ErrorCode};
 use crate::ports::{
-    BranchPrInfo, BranchProtection, CheckpointPort, ForgeEffects, ForgeFailure, LockGuard,
-    LockMode, LockName, LockPort, PrInfo, PrState, RepoPrBatch, SignalDeferral, SignalPort,
-    TokenPort, TrashPort,
+    BranchPrInfo, BranchProtection, CheckpointPort, DigestPort, ForgeEffects, ForgeFailure,
+    LockGuard, LockMode, LockName, LockPort, PrInfo, PrState, RepoPrBatch, SignalDeferral,
+    SignalPort, TokenPort, TrashPort,
 };
 use crate::types::ExecHost;
 
@@ -196,6 +196,63 @@ impl SignalPort for FakeSignals {
     fn defer(&self) -> Box<dyn SignalDeferral> {
         self.deferrals.fetch_add(1, Ordering::SeqCst);
         Box::new(FakeDeferral(Arc::clone(&self.deferrals)))
+    }
+}
+
+/// Deterministic 256-bit test digest shared by [`FakeDigest`] and
+/// [`FakeFs::file_digest`](crate::fakes::FakeFs) inside `crates/core`
+/// without pulling cryptographic dependencies into the core crate.
+///
+/// Production binaries always use `SystemDigest` and `SystemFsAt::file_digest`
+/// backed by `sha2::Sha256`.
+#[must_use]
+pub(crate) fn fake_digest256(bytes: &[u8]) -> [u8; 32] {
+    const SEEDS: [u64; 4] = [
+        0xcbf2_9ce4_8422_2325,
+        0x9e37_79b9_7f4a_7c15,
+        0xbf58_476d_1ce4_e5b9,
+        0x94d0_49bb_1331_11eb,
+    ];
+    let mut lanes = SEEDS;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let idx64 = idx as u64;
+        for (lane_i, state) in lanes.iter_mut().enumerate() {
+            let mix = u64::from(b)
+                .wrapping_add(idx64.wrapping_mul(0x517c_c1b7_2722_0a95))
+                .wrapping_add((lane_i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            *state ^= mix;
+            *state = state.wrapping_mul(0x0000_0100_0000_01b3).rotate_left(13);
+        }
+    }
+    let len = bytes.len() as u64;
+    let mut out = [0u8; 32];
+    for (i, state) in lanes.iter_mut().enumerate() {
+        *state ^= len.wrapping_mul(0x94d0_49bb_1331_11eb ^ (i as u64));
+        *state ^= *state >> 30;
+        *state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        *state ^= *state >> 27;
+        *state = state.wrapping_mul(0x94d0_49bb_1331_11eb);
+        *state ^= *state >> 31;
+        out[i * 8..(i + 1) * 8].copy_from_slice(&state.to_be_bytes());
+    }
+    out
+}
+
+/// Deterministic in-memory [`DigestPort`] fake for unit tests.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FakeDigest;
+
+impl FakeDigest {
+    /// Create a deterministic fake digest port.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl DigestPort for FakeDigest {
+    fn sha256(&self, bytes: &[u8]) -> [u8; 32] {
+        fake_digest256(bytes)
     }
 }
 

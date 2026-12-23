@@ -177,6 +177,7 @@ impl Harness {
             signals: &self.signals,
             tokens: &self.tokens,
             checkpoints: &self.checkpoints,
+            digest: &bitrot_sanitation_core::fakes::FakeDigest,
             env: &self.clean_env,
         };
         let rt = Runtime {
@@ -224,7 +225,9 @@ impl Harness {
     /// Run and require failure, returning the error code.
     pub fn err(&self, args: &[&str]) -> &'static str {
         match self.run_with(args, &INFO).0 {
-            Err(CliError::Failure { error, .. }) => error.code.as_str(),
+            Err(CliError::Failure { error, .. } | CliError::Reported { error, .. }) => {
+                error.code.as_str()
+            }
             other => panic!("{args:?} did not fail: {other:?}"),
         }
     }

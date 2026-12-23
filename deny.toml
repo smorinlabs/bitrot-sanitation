@@ -9,6 +9,8 @@ deny = [
   { crate = "rusqlite", wrappers = ["bitrot-sanitation", "rusqlite_migration"], reason = "persistence adapters live in the facade (design §1.1)" },
   # anyhow is for the binary boundary only (R67).
   { crate = "anyhow", wrappers = ["bitrot-sanitation"], reason = "anyhow only in the binary (R67)" },
+  # SHA-256 hashing lives in the facade (and setup crate in L5); crates/core stays sha2-free (ADR-0001 §3.2).
+  { crate = "sha2", wrappers = ["bitrot-sanitation"], reason = "SHA-256 hashing belongs in the facade, keeping crates/core sha2-free (ADR-0001 §3.2)" },
   # brot is synchronous (R05): no async executor anywhere in the tree.
   { crate = "tokio", reason = "brot is synchronous (R05)" },
   { crate = "async-std", reason = "brot is synchronous (R05)" },

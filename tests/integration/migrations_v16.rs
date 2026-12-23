@@ -966,6 +966,7 @@ fn v16_step3a_post_hold_quarantine_split_deps_purge_and_scope() {
             signals: &signals,
             tokens: &tokens,
             checkpoints: &checkpoints,
+            digest: &bitrot_sanitation_core::fakes::FakeDigest,
             env: &clean_env,
         };
         let human = Caller {

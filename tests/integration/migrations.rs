@@ -3191,10 +3191,11 @@ fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
         signals: &signals,
         tokens: &tokens,
         checkpoints: &checkpoints,
+        digest: &bitrot_sanitation_core::fakes::FakeDigest,
         env: &env_clean,
     };
     let confirm = |_: &str| Ok(true);
-    let err = svc2
+    let report = svc2
         .object_clean(
             &human,
             &bitrot_sanitation_core::service::CleanRequest {
@@ -3206,6 +3207,7 @@ fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
                 overrides: &[],
                 reason: None,
                 yes: true,
+                expect_plan: None,
                 fail_fast: false,
                 no_input: true,
                 stdin_tty: false,
@@ -3215,11 +3217,16 @@ fn v13_protected_collision_without_canonical_sibling_stays_safe_at_runtime() {
                 liveness: &liveness,
                 caller_cwd: None,
                 from_sweep: false,
+                sweep_plan_fingerprint: None,
+                expected_sweep_target: None,
                 human_tty_session_target: false,
             },
             &clean_ports,
         )
-        .expect_err("cleaning already-cleaned PR alias must refuse");
+        .expect("unified dry-run returns Ok(CleanReport)");
+    let err = report
+        .exit_error()
+        .expect("cleaning already-cleaned PR alias must refuse");
     assert_eq!(
         err.code,
         ErrorCode::NotCleanable,
@@ -3714,6 +3721,7 @@ fn v14_b02_terminal_human_evidence_never_clears_live_validation_and_clean_refuse
         signals: &signals,
         tokens: &tokens,
         checkpoints: &checkpoints,
+        digest: &bitrot_sanitation_core::fakes::FakeDigest,
         env: &env,
     };
     let cfg = Config::default();
@@ -3738,6 +3746,7 @@ fn v14_b02_terminal_human_evidence_never_clears_live_validation_and_clean_refuse
                 overrides: &pr_open_override,
                 reason: None,
                 yes: true,
+                expect_plan: None,
                 fail_fast: false,
                 no_input: true,
                 stdin_tty: true,
@@ -3747,6 +3756,8 @@ fn v14_b02_terminal_human_evidence_never_clears_live_validation_and_clean_refuse
                 liveness: &liveness,
                 caller_cwd: None,
                 from_sweep: false,
+                sweep_plan_fingerprint: None,
+                expected_sweep_target: None,
                 human_tty_session_target: false,
             },
             &clean_ports,
@@ -3772,6 +3783,7 @@ fn v14_b02_terminal_human_evidence_never_clears_live_validation_and_clean_refuse
                 overrides: &pr_open_override,
                 reason: None,
                 yes: true,
+                expect_plan: None,
                 fail_fast: false,
                 no_input: true,
                 stdin_tty: true,
@@ -3781,6 +3793,8 @@ fn v14_b02_terminal_human_evidence_never_clears_live_validation_and_clean_refuse
                 liveness: &liveness,
                 caller_cwd: None,
                 from_sweep: false,
+                sweep_plan_fingerprint: None,
+                expected_sweep_target: None,
                 human_tty_session_target: false,
             },
             &clean_ports,
@@ -4131,6 +4145,7 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
         signals: &signals,
         tokens: &tokens,
         checkpoints: &checkpoints,
+        digest: &bitrot_sanitation_core::fakes::FakeDigest,
         env: &env,
     };
     let cfg = Config::default();
@@ -4178,6 +4193,7 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
                 overrides: &[],
                 reason: None,
                 yes: true,
+                expect_plan: None,
                 fail_fast: false,
                 no_input: true,
                 stdin_tty: false,
@@ -4187,6 +4203,8 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
                 liveness: &liveness,
                 caller_cwd: None,
                 from_sweep: false,
+                sweep_plan_fingerprint: None,
+                expected_sweep_target: None,
                 human_tty_session_target: false,
             },
             &clean_ports,
@@ -4371,6 +4389,7 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
                 overrides: &[],
                 reason: None,
                 yes: true,
+                expect_plan: None,
                 fail_fast: false,
                 no_input: true,
                 stdin_tty: false,
@@ -4380,6 +4399,8 @@ fn v14_ma03_mj1_m4_protected_collision_refuses_direct_clean_and_recovers_end_to_
                 liveness: &liveness,
                 caller_cwd: None,
                 from_sweep: false,
+                sweep_plan_fingerprint: None,
+                expected_sweep_target: None,
                 human_tty_session_target: false,
             },
             &clean_ports,

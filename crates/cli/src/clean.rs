@@ -72,6 +72,7 @@ pub(crate) fn run(
             overrides: &a.overrides,
             reason: a.reason.as_deref(),
             yes: a.yes,
+            expect_plan: a.expect_plan.as_deref(),
             fail_fast: a.fail_fast,
             no_input,
             stdin_tty: rt.env.stdin_tty,
@@ -81,6 +82,8 @@ pub(crate) fn run(
             liveness: rt.liveness,
             caller_cwd: rt.env.cwd.as_deref(),
             from_sweep: false,
+            sweep_plan_fingerprint: None,
+            expected_sweep_target: None,
             human_tty_session_target: false,
         },
         rt.clean,
@@ -110,7 +113,37 @@ pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
         } else {
             row!(out, "  policy: {}", o.effective_policy)?;
             row!(out, "  risk: {}", o.risk_class)?;
+            if let Some(loss) = &o.ignored_loss {
+                for path in &loss.stateful_files {
+                    row!(out, "  ignored stateful (.env/db/pem): {path}")?;
+                }
+                for path in &loss.not_allowlisted {
+                    row!(out, "  ignored not allowlisted: {path}")?;
+                }
+                for path in &loss.nested_git_repos {
+                    row!(out, "  ignored nested git repo: {path}")?;
+                }
+                if let Some(reason) = &loss.unknown_reason {
+                    row!(out, "  ignored verification unknown: {reason}")?;
+                }
+            }
         }
+        if o.pre_gate_refusals.len() > 1 {
+            for r in &o.pre_gate_refusals {
+                let key = r.key.map(|k| format!(" ({k})")).unwrap_or_default();
+                row!(
+                    out,
+                    "  pre-gate [{}] {}{key} [{}]: {}",
+                    r.stage,
+                    r.code,
+                    r.risk_class,
+                    r.message
+                )?;
+            }
+        }
+    }
+    if let Some(fp) = &r.plan_fingerprint {
+        row!(out, "plan_fingerprint: {fp}")?;
     }
     Ok(())
 }

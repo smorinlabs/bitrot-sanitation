@@ -60,9 +60,10 @@ fn deliverable_clean_prints_the_delete_command_and_runs_nothing() {
         h.ok(&["brot", "object", "clean", "obj_1"]),
         format!("obj_1 printed\n{plan}")
     );
-    assert_eq!(
-        h.ok(&["brot", "object", "clean", "obj_1", "--dry-run"]),
-        format!("obj_1 planned\n{plan}")
+    let dry_out = h.ok(&["brot", "object", "clean", "obj_1", "--dry-run"]);
+    assert!(
+        dry_out.starts_with(&format!("obj_1 planned\n{plan}plan_fingerprint: sha256:")),
+        "{dry_out}"
     );
     assert_eq!(
         h.ok(&["brot", "object", "clean", "obj_1", "-o", "name"]),

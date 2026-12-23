@@ -83,6 +83,9 @@ pub struct SanityReport {
     /// Informational notes from stage 6 (for example, escaping symlinks inside
     /// gitignored worktree directories whose targets are untouched).
     pub notes: Vec<String>,
+    /// Full sorted untruncated list of gitignored stateful paths found in
+    /// Stage 6 (P41 / L2 `IgnoredLossReport`).
+    pub stateful_files: Vec<String>,
 }
 
 /// One independent Stage 6d denial collected before grouping/formatting.
@@ -693,15 +696,17 @@ fn evaluate_manifests(
         report.refusals.push(r);
     }
     if !stateful.is_empty() {
+        let all_stateful: Vec<String> = stateful.into_iter().collect();
         let mut r = Refusal::new(
             RefusalKey::StatefulFile,
             format!(
                 "{} gitignored stateful file(s) (.env*, *.pem, *.db, *.sqlite*) will be deleted \
                  with the worktree",
-                stateful.len()
+                all_stateful.len()
             ),
         );
-        r.evidence = cap_evidence(stateful.into_iter().collect(), MAX_STATEFUL_EVIDENCE);
+        r.evidence = cap_evidence(all_stateful.clone(), MAX_STATEFUL_EVIDENCE);
+        report.stateful_files = all_stateful;
         report.refusals.push(r);
     }
     report.nested_repos.extend(ignored_repos);

@@ -677,6 +677,9 @@ pub struct SweepArgs {
     /// Skip interactive confirmation prompts when allowed by `[clean] policy`
     #[arg(short = 'y', long)]
     pub yes: bool,
+    /// Require the live sweep plan fingerprint to match this value from `--dry-run` (refuses BROT509 on drift)
+    #[arg(long, value_name = "FINGERPRINT")]
+    pub expect_plan: Option<String>,
     /// Stop immediately on the first mid-execution git/filesystem error
     #[arg(long)]
     pub fail_fast: bool,
@@ -882,6 +885,9 @@ pub struct CleanArgs {
     /// Consent without a prompt
     #[arg(short = 'y', long)]
     pub yes: bool,
+    /// Require the live plan fingerprint to match this value from `--dry-run` (refuses BROT509 on drift)
+    #[arg(long, value_name = "FINGERPRINT")]
+    pub expect_plan: Option<String>,
     /// Stop at the first object that fails
     #[arg(long)]
     pub fail_fast: bool,

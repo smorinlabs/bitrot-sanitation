@@ -219,6 +219,7 @@ impl World {
             liveness: &self.live,
             config: &self.config,
             locks: &self.locks,
+            worktree_listed: None,
         };
         self.svc().fresh_status(&self.row(id), &deps, dry_run)
     }
@@ -269,14 +270,17 @@ fn code(r: Result<Fresh, BrotError>) -> &'static str {
     r.unwrap_err().code.as_str()
 }
 
-/// TS04: "a stale stored status refuses with `BROT502` and is corrected,
-/// with an `update` action whose `detail.source` is `clean-stage-2`".
+/// TS04: a stale stored status on a worktree git still lists refuses with
+/// `BROT502` and is corrected with an `update` action whose `detail.source`
+/// is `clean-stage-2`. A vanished file with zero remaining effects enters
+/// `already_gone` instead without writing in Stage 2.
 #[test]
 fn ts04_a_stale_status_is_corrected_and_refused() {
     let w = World::new();
-    let loc = w.locator("file", &RawLocator::new("/w/f", "/w"));
+    let loc = w.locator("worktree", &RawLocator::new("/r/x-wt", "/w"));
     let id = w.insert(&loc, Status::Active);
-    w.cw.fs.remove("/w/f");
+    w.cw.fs.remove("/r/x-wt");
+    w.list_worktrees(&["/r/x", "/r/x-wt"]);
     assert_eq!(code(w.fresh(id, false)), "BROT502");
     assert_eq!(w.row(id).status, Status::Gone);
     let updates = w.update_actions(id);
@@ -284,20 +288,42 @@ fn ts04_a_stale_status_is_corrected_and_refused() {
     assert_eq!(updates[0]["source"], "clean-stage-2");
     assert_eq!(updates[0]["from"], "active");
     assert_eq!(updates[0]["to"], "gone");
+
+    let floc = w.locator("file", &RawLocator::new("/w/f", "/w"));
+    let fid = w.insert(&floc, Status::Active);
+    w.cw.fs.remove("/w/f");
+    let before = w.snapshot();
+    let fresh = w.fresh(fid, false).unwrap();
+    assert!(fresh.already_gone);
+    assert_eq!(
+        w.snapshot(),
+        before,
+        "stage 2 writes nothing for already-gone"
+    );
 }
 
-/// TS04 and design §9.3: under `--dry-run` the correction is reported and
-/// refused with `BROT502`, and nothing is written.
+/// TS04 and design §9.3: under `--dry-run`, a stale listed worktree reports
+/// the correction and refuses `BROT502` writing nothing, while a vanished file
+/// enters `already_gone` writing nothing.
 #[test]
 fn ts04_a_dry_run_reports_the_correction_and_writes_nothing() {
     let w = World::new();
-    let loc = w.locator("file", &RawLocator::new("/w/f", "/w"));
+    let loc = w.locator("worktree", &RawLocator::new("/r/x-wt", "/w"));
     let id = w.insert(&loc, Status::Active);
-    w.cw.fs.remove("/w/f");
+    w.cw.fs.remove("/r/x-wt");
+    w.list_worktrees(&["/r/x", "/r/x-wt"]);
     let before = w.snapshot();
     let e = w.fresh(id, true).unwrap_err();
     assert_eq!(e.code.as_str(), "BROT502");
     assert!(e.message.contains("nothing was written"), "{e:?}");
+    assert_eq!(w.snapshot(), before);
+
+    let floc = w.locator("file", &RawLocator::new("/w/f", "/w"));
+    let fid = w.insert(&floc, Status::Active);
+    w.cw.fs.remove("/w/f");
+    let before = w.snapshot();
+    let fresh = w.fresh(fid, true).unwrap();
+    assert!(fresh.already_gone);
     assert_eq!(w.snapshot(), before);
 }
 
@@ -715,9 +741,8 @@ fn ts04_an_active_worktree_whose_directory_is_gone_becomes_gone() {
     assert_eq!(w.row(id).status, Status::Gone);
 }
 
-/// P26 U1: a worktree git no longer lists is refused by stage 1 once
-/// `gone`, so the correction says there is nothing left to clean; the dry
-/// run says what a clean would record and writes nothing.
+/// L2 already-gone: a worktree git no longer lists has zero remaining
+/// effects and enters `already_gone` in Stage 2 (writing nothing in Stage 2).
 #[test]
 fn u1_a_worktree_git_no_longer_lists_has_nothing_left() {
     let w = World::new();
@@ -726,24 +751,12 @@ fn u1_a_worktree_git_no_longer_lists_has_nothing_left() {
     w.cw.fs.remove("/r/x-wt");
     w.list_worktrees(&["/r/x"]);
     let before = w.snapshot();
-    let e = w.fresh(id, true).unwrap_err();
-    assert_eq!(e.code.as_str(), "BROT502");
-    assert_eq!(
-        e.message,
-        "obj_1: it is gone (found missing by object clean); a clean would record it as gone; \
-         nothing was written"
-    );
-    assert!(e.hint.is_none(), "{e:?}");
+    let dry = w.fresh(id, true).unwrap();
+    assert!(dry.already_gone);
     assert_eq!(w.snapshot(), before);
-    let e = w.fresh(id, false).unwrap_err();
-    assert_eq!(e.code.as_str(), "BROT502");
-    assert_eq!(
-        e.message,
-        "obj_1: it is gone (found missing by object clean); recorded as gone; there is nothing \
-         left to clean"
-    );
-    assert!(e.hint.is_none(), "{e:?}");
-    assert_eq!(w.row(id).status, Status::Gone);
+    let real = w.fresh(id, false).unwrap();
+    assert!(real.already_gone);
+    assert_eq!(w.snapshot(), before);
 }
 
 /// P26 U1: when git's listing cannot be read, stage 1 cannot say the
@@ -771,8 +784,8 @@ fn u1_a_worktree_whose_listing_cannot_be_read_keeps_rerun_advice() {
     assert_eq!(w.row(id).status, Status::Gone);
 }
 
-/// P26 U1: any type stage 1 refuses once `gone` (here the scripted one,
-/// which stage 1 knows nothing special about) gets the honest text.
+/// L2 already-gone: a vanished non-blocked object of any locally-locatable
+/// type enters `already_gone` in Stage 2 (zero DB writes until Stage 10).
 #[test]
 fn u1_a_vanished_object_of_any_type_has_nothing_left() {
     let w = World::new();
@@ -780,14 +793,10 @@ fn u1_a_vanished_object_of_any_type_has_nothing_left() {
         let loc = w.locator("scripted", &RawLocator::new(status.to_string(), "/w"));
         let id = w.insert(&loc, status);
         w.script.lock().unwrap().existence = Some(Existence::Gone);
-        let e = w.fresh(id, false).unwrap_err();
-        assert!(
-            e.message
-                .ends_with("recorded as gone; there is nothing left to clean"),
-            "{status}: {e:?}"
-        );
-        assert!(e.hint.is_none(), "{e:?}");
-        assert_eq!(w.row(id).status, Status::Gone);
+        let before = w.snapshot();
+        let fresh = w.fresh(id, false).unwrap();
+        assert!(fresh.already_gone, "{status}: {fresh:?}");
+        assert_eq!(w.snapshot(), before, "{status}");
     }
 }
 
@@ -890,14 +899,15 @@ fn ts04_a_gone_correction_is_read_again_under_the_lock() {
         !w.locks.held(crate::ports::LockName::Object(id)),
         "released"
     );
-    // Still gone under the lock: the correction is written.
+    // Still gone under the lock: enters `already_gone` cleanly.
     w.script.lock().unwrap().existence = Some(Existence::Gone);
-    assert_eq!(code(w.fresh(id, false)), "BROT502");
-    assert_eq!(w.row(id).status, Status::Gone);
+    let fresh = w.fresh(id, false).unwrap();
+    assert!(fresh.already_gone);
+    assert!(!w.locks.held(crate::ports::LockName::Object(id)));
 }
 
 /// Review R2-N7: with the lock held by another process, stage 2 refuses
-/// with `BROT508` and writes no `gone`; a dry run asks the same without
+/// with `BROT508` and writes nothing; a dry run asks the same without
 /// taking the lock.
 #[test]
 fn ts04_a_gone_correction_waits_for_a_held_lock() {
@@ -911,23 +921,21 @@ fn ts04_a_gone_correction_waits_for_a_held_lock() {
     assert_eq!(w.snapshot(), before);
     w.locks
         .released_elsewhere(crate::ports::LockName::Object(id));
-    let e = w.fresh(id, true).unwrap_err();
-    assert!(
-        e.message
-            .ends_with("a clean would record it as gone; nothing was written"),
-        "{e:?}"
-    );
+    let fresh = w.fresh(id, true).unwrap();
+    assert!(fresh.already_gone);
     assert!(!w.locks.held(crate::ports::LockName::Object(id)));
 }
 
-/// Review "Tests" item 7: step 2g's re-read. The row the pipeline read is
-/// stale (another writer pinned the object meanwhile): the correction
-/// refuses and writes nothing.
+/// Review "Tests" item 7: step 2g's re-read on a stale listed worktree. The
+/// row the pipeline read is stale (another writer pinned the object meanwhile):
+/// the correction refuses and writes nothing.
 #[test]
 fn ts04_the_correction_rereads_the_row_before_writing() {
     let w = World::new();
-    let id = w.scripted(Status::Active);
-    w.script.lock().unwrap().existence = Some(Existence::Gone);
+    let loc = w.locator("worktree", &RawLocator::new("/r/x-wt", "/w"));
+    let id = w.insert(&loc, Status::Active);
+    w.cw.fs.remove("/r/x-wt");
+    w.list_worktrees(&["/r/x", "/r/x-wt"]);
     let stale_row = w.row(id);
     store::write(&w.store, |tx| {
         Services::refresh(tx, id, Some((Status::Keep, "pinned")), None, true, "t").map(drop)
@@ -941,6 +949,7 @@ fn ts04_the_correction_rereads_the_row_before_writing() {
         liveness: &w.live,
         config: &w.config,
         locks: &w.locks,
+        worktree_listed: None,
     };
     let e = w.svc().fresh_status(&stale_row, &deps, false).unwrap_err();
     assert!(e.message.contains("changed while it was checked"), "{e:?}");
@@ -949,13 +958,16 @@ fn ts04_the_correction_rereads_the_row_before_writing() {
 }
 
 /// Review "Tests" item 5 for stage 2: the object's lock is held over the
-/// write of the `gone` correction, and released before stage 2 returns.
+/// write of the `gone` correction on a stale listed worktree, and released
+/// before stage 2 returns.
 #[test]
 fn ts04_the_gone_correction_is_written_under_the_lock() {
     use crate::service::recover::tests::{CountingLocks, LockChecked};
     let w = World::new();
-    let id = w.scripted(Status::Active);
-    w.script.lock().unwrap().existence = Some(Existence::Gone);
+    let loc = w.locator("worktree", &RawLocator::new("/r/x-wt", "/w"));
+    let id = w.insert(&loc, Status::Active);
+    w.cw.fs.remove("/r/x-wt");
+    w.list_worktrees(&["/r/x", "/r/x-wt"]);
     let locks = CountingLocks::default();
     let checked = LockChecked {
         inner: &w.store,
@@ -973,6 +985,7 @@ fn ts04_the_gone_correction_is_written_under_the_lock() {
         liveness: &w.live,
         config: &w.config,
         locks: &locks,
+        worktree_listed: None,
     };
     let e = svc.fresh_status(&w.row(id), &deps, false).unwrap_err();
     assert_eq!(e.code.as_str(), "BROT502");
@@ -985,8 +998,8 @@ fn ts04_the_gone_correction_is_written_under_the_lock() {
 }
 
 /// Migrated pending unverified close (`Absent / Unverified / None`) verified
-/// absent during stage 2 freshness confirms the close (`Disposed` / `Cleaned`,
-/// `close.verified = Verified`) instead of flipping to `Gone`.
+/// absent during stage 2 enters `already_gone` with `needs_validation = false`
+/// (Stage 10 then confirms via `confirm_pending_close_tx` atomically under lock).
 #[test]
 fn v16_fresh_confirms_pending_unverified_close_instead_of_gone() {
     use crate::model::{
@@ -1030,29 +1043,17 @@ fn v16_fresh_confirms_pending_unverified_close_instead_of_gone() {
     w.script.lock().unwrap().existence = Some(Existence::Gone);
 
     let before = w.snapshot();
-    let dry = w.fresh(id, true).unwrap_err();
-    assert_eq!(dry.code.as_str(), "BROT502");
-    assert!(
-        dry.message.contains("record it as cleaned"),
-        "dry-run should explain pending-close confirmation: {dry:?}"
-    );
+    let dry = w.fresh(id, true).unwrap();
+    assert!(dry.already_gone);
+    assert!(!dry.needs_validation);
     assert_eq!(w.snapshot(), before);
 
-    let real = w.fresh(id, false).unwrap_err();
-    assert_eq!(real.code.as_str(), "BROT502");
-    assert!(
-        real.message.contains("recorded as cleaned"),
-        "real run should confirm pending close: {real:?}"
-    );
-    let after = w.row(id);
-    assert_eq!(after.status, Status::Cleaned);
-    assert_eq!(after.planes.ledger_state, LedgerState::Disposed);
-    assert_eq!(after.planes.observed_state, ObservedState::Absent);
+    let real = w.fresh(id, false).unwrap();
+    assert!(real.already_gone);
+    assert!(!real.needs_validation);
     assert_eq!(
-        after.planes.observed_confidence,
-        Some(ObservedConfidence::Verified)
+        w.snapshot(),
+        before,
+        "Stage 10 confirms pending close atomically"
     );
-    assert_eq!(after.close.verified, Some(CloseVerification::Verified));
-    assert!(!after.needs_validation);
-    assert!(!after.needs_close_verification());
 }

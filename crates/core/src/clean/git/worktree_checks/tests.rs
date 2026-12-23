@@ -713,7 +713,7 @@ fn ts25_the_stale_plan_backs_up_from_the_entry_and_requires_the_path_absent() {
     // A cleared dirty-tree never selects --force on a stale entry.
     let approved = p.approve(&[RefusalKey::DirtyTree]);
     assert!(matches!(
-        approved.plan.effects[1],
+        approved.plan().effects[1],
         Effect::GitWorktreeRemove { force: false, .. }
     ));
 }
@@ -999,10 +999,11 @@ fn ts25_a_stale_entry_whose_path_is_occupied_again_refuses_with_brot509_and_neve
     );
     w.git_run.on(&["worktree", "remove"], GitOutput::ok(""));
     // Absent: removed with the plain command, even with force set.
-    let mut p = removal(true, true).approve(&[]);
-    if let Effect::GitWorktreeRemove { force, .. } = &mut p.plan.effects[0] {
+    let mut raw = removal(true, true);
+    if let Effect::GitWorktreeRemove { force, .. } = &mut raw.effects[0] {
         *force = true;
     }
+    let p = crate::clean::policy::approve_raw_for_test(raw, &[]);
     let host = RecordingHost::new();
     execute(&w, &p, &host).unwrap();
     assert_eq!(remove_calls(&w)[0].args, ["worktree", "remove", WT]);

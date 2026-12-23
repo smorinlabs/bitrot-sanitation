@@ -178,6 +178,7 @@ impl ContractWorld {
             signals: &self.signals,
             tokens: &self.tokens,
             checkpoints: &self.checkpoints,
+            digest: &crate::fakes::FakeDigest,
             env: &self.env,
         }
     }
@@ -472,7 +473,21 @@ fn clean_case(label: &str, t: &dyn ObjectType, case: &CleanCase) {
             .all(|(verb, _)| matches!(verb.as_str(), "view" | "list-branch-prs")),
         "{label}: C5 plan_clean mutated on the forge"
     );
-    let approved = p1.clone().approve(&case.cleared);
+    let gate = crate::clean::overrides::gate(&check.refusals, &case.cleared);
+    let approved = if p1.claims() {
+        crate::clean::policy::approve_claimed(
+            p1.clone(),
+            &check.refusals,
+            &gate,
+            check.stale_entry,
+            &crate::clean::policy::PolicyDecision::Proceed,
+            false,
+        )
+        .expect("contract test plan passes policy seal")
+    } else {
+        crate::clean::policy::approve_print_only(p1.clone(), &gate)
+            .expect("contract test print plan passes policy seal")
+    };
     let host = RecordingHost::new();
     let ports = w.clean_ports();
     let token = "0".repeat(32);

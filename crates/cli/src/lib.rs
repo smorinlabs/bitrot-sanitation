@@ -846,6 +846,12 @@ fn finish(
             format,
             exit: status,
             emit_stderr: matches!(result, render::Rendered::StatusSweep(_))
+                || matches!(
+                    result,
+                    render::Rendered::Clean(c)
+                        if !c.batch
+                            && c.objects.iter().any(|o| !o.pre_gate_refusals.is_empty())
+                )
                 || (format == OutputFormat::Name
                     && matches!(result, render::Rendered::SkillMutation(_))),
         }),

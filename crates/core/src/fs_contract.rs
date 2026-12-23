@@ -64,6 +64,7 @@ pub fn assert_fs_contract(make: impl Fn() -> FsUnderTest) {
     user_flags_block_and_clear(&make());
     directories_flush(&make());
     the_walk_is_stable_and_sees_every_change(&make());
+    file_digest_is_content_bound_and_rejects_non_regular_files(&make());
 }
 
 fn n(s: &str) -> &OsStr {
@@ -354,4 +355,45 @@ fn the_walk_is_stable_and_sees_every_change(w: &FsUnderTest) {
     let single = walk(fs, &open(w, &job), &job.join("a.txt"), &unreadable)
         .expect("a single file needs no mount table");
     assert_eq!(single.entries.len(), 1);
+}
+
+fn file_digest_is_content_bound_and_rejects_non_regular_files(w: &FsUnderTest) {
+    let r = &w.root;
+    w.fixture.file(&r.join("a.txt"), b"alpha");
+    w.fixture.file(&r.join("b.txt"), b"alpha");
+    w.fixture.file(&r.join("c.txt"), b"bravo");
+    w.fixture.dir(&r.join("sub"));
+    w.fixture.symlink(&r.join("link"), &r.join("a.txt"));
+    let d = open(w, r);
+    let fs = w.fs.as_ref();
+    let da = fs.file_digest(d.id(), n("a.txt")).expect("digest a");
+    let db = fs.file_digest(d.id(), n("b.txt")).expect("digest b");
+    let dc = fs.file_digest(d.id(), n("c.txt")).expect("digest c");
+    assert_eq!(da, db, "identical content yields identical digest");
+    assert_ne!(
+        da, dc,
+        "different content of equal length yields distinct digest"
+    );
+    w.fixture.modify(&r.join("a.txt"), b"alphb");
+    let da2 = fs
+        .file_digest(d.id(), n("a.txt"))
+        .expect("digest modified a");
+    assert_ne!(da, da2, "in-place same-length edit changes digest");
+    let e = fs
+        .file_digest(d.id(), n("link"))
+        .expect_err("symlink refused");
+    assert_eq!(kind_of(&e), ErrorKind::InvalidData);
+    let e = fs.file_digest(d.id(), n("sub")).expect_err("dir refused");
+    assert_eq!(kind_of(&e), ErrorKind::InvalidData);
+    let e = fs
+        .file_digest(d.id(), n("missing"))
+        .expect_err("missing refused");
+    assert_eq!(kind_of(&e), ErrorKind::NotFound);
+    w.fixture.file(&r.join("secret.txt"), b"hidden");
+    w.fixture.set_mode(&r.join("secret.txt"), 0o000);
+    let e = fs
+        .file_digest(d.id(), n("secret.txt"))
+        .expect_err("unreadable file refused");
+    assert_eq!(kind_of(&e), ErrorKind::PermissionDenied);
+    w.fixture.set_mode(&r.join("secret.txt"), 0o644);
 }

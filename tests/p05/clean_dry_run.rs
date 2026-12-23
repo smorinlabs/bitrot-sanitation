@@ -127,10 +127,11 @@ fn ts08_a_dry_run_changes_nothing() {
     std::fs::remove_file(&stale).unwrap();
     let (before, saved, log) = (content(&s.db), backups(&s), hook_log(&s));
 
+    // L2 already-gone: a vanished file previews `already-gone` (exit 0) and writes nothing.
     cmd(&s, &["object", "clean", &stale_id, "--dry-run"])
         .assert()
-        .code(5)
-        .stderr(contains("BROT502").and(contains("nothing was written")));
+        .success()
+        .stdout(contains(format!("{stale_id} already-gone")).and(contains("plan_fingerprint:")));
     cmd(
         &s,
         &[

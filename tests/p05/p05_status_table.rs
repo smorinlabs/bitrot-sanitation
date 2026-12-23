@@ -204,11 +204,14 @@ fn ts16_object_clean() {
         ("keep", "keep"),
         ("quarantined", "restore"),
         ("cleaned", "cleaned"),
-        ("gone", "gone"),
     ] {
         let o = refuses(lab, &["object", "clean", s.id(st)], 5, "BROT503");
         assert!(o.stderr.contains(needle), "{st}: {}", o.text());
     }
+    // L2 already-gone (Entry Path A): a verified-absent `gone` object converges to `cleaned`.
+    let o = allowed(lab, &["object", "clean", s.id("gone")]);
+    assert!(o.stdout.contains("already-gone"), "gone\n{}", o.text());
+    assert_eq!(lab.status(s.id("gone")), "cleaned", "gone");
     refuses(lab, &["object", "clean", s.id("cleaning")], 5, "BROT508");
 }
 
@@ -280,41 +283,35 @@ fn stale_gone_worktree_still_prunes() {
     assert!(!listed, "the stale entry is removed");
 }
 
-/// P26 U1: the stale correction of a live object that stage 1 would then
-/// refuse says there is nothing left to clean, with a dry run first that
-/// says what a clean would record and writes nothing; the rerun is the
-/// stage-1 `BROT503` refusal `rerun_needle` names.
-fn vanished_says_nothing_left(lab: &Lab, id: &str, rerun_needle: &str) {
+/// L2 already-gone (Entry Path B): a vanished local branch or unlisted
+/// worktree previews `already-gone` on `--dry-run` (writing nothing), then
+/// converges directly to `cleaned` (`outcome: "already-gone"`, exit 0) on
+/// a real run, and a subsequent clean refuses `BROT503` as `cleaned`.
+fn vanished_says_nothing_left(lab: &Lab, id: &str, _rerun_needle: &str) {
     let before = lab.snapshot();
     let o = lab.run(&["object", "clean", id, "--dry-run"]);
-    o.assert_code(5, "BROT502");
+    assert_eq!(o.code, Some(0), "{}", o.text());
     assert!(
-        o.stderr.contains(&format!(
-            "{id}: it is gone (found missing by object clean); a clean would record it as \
-             gone; nothing was written"
-        )),
+        o.stdout.contains(&format!("{id} already-gone")) && o.stdout.contains("plan_fingerprint:"),
         "{}",
         o.text()
     );
-    assert!(!o.stderr.contains("hint:"), "{}", o.text());
     lab.snapshot().assert_same(&before, "the dry run");
     assert_eq!(lab.status(id), "active");
+
+    let o = lab.run(&["object", "clean", id, "-o", "json"]);
+    assert_eq!(o.code, Some(0), "{}", o.text());
+    let doc: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(doc["clean"]["objects"][0]["outcome"], "already-gone");
+    assert_eq!(lab.status(id), "cleaned");
+
     let o = lab.run(&["object", "clean", id]);
-    o.assert_code(5, "BROT502");
+    o.assert_code(5, "BROT503");
     assert!(
-        o.stderr.contains(&format!(
-            "{id}: it is gone (found missing by object clean); recorded as gone; there is \
-             nothing left to clean"
-        )),
+        o.stderr.contains("is cleaned and cannot be cleaned"),
         "{}",
         o.text()
     );
-    assert!(!o.stderr.contains("run the clean again"), "{}", o.text());
-    assert!(!o.stderr.contains("hint:"), "{}", o.text());
-    assert_eq!(lab.status(id), "gone");
-    let o = lab.run(&["object", "clean", id]);
-    o.assert_code(5, "BROT503");
-    assert!(o.stderr.contains(rerun_needle), "{}", o.text());
 }
 
 /// P26 U1: a worktree removed with `git worktree remove` is no longer

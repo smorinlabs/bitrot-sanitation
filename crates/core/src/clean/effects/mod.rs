@@ -34,7 +34,7 @@ pub enum Step {
 pub fn run(plan: &ApprovedPlan, cx: &ExecCx<'_>) -> Result<CleanOutcome, ExecFailure> {
     let mut details = Vec::new();
     let mut end = None;
-    for effect in &plan.plan.effects {
+    for effect in &plan.plan().effects {
         if let Some(code) = cx.host.interrupted() {
             return Err(ExecFailure::release(crate::BrotError::new(
                 code,

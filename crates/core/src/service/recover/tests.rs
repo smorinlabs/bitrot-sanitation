@@ -137,6 +137,7 @@ impl World {
             signals: &self.signals,
             tokens: &self.tokens,
             checkpoints: &self.checkpoints,
+            digest: &crate::fakes::FakeDigest,
             env: &self.env,
         }
     }
