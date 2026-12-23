@@ -347,7 +347,7 @@ fn removed_cwd_fails_only_relative_resolution() {
         "pr",
     ]);
     // The failed registrations created no object: the first one is obj_1.
-    let list = succeeds(&["object", "list", "--json"]);
+    let list = succeeds(&["object", "list", "--all", "--json"]);
     assert!(
         list.contains("abs.txt") && !list.contains("notes.txt"),
         "{list}"

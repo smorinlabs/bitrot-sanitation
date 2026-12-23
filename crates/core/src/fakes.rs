@@ -786,6 +786,7 @@ impl crate::ports::RefreshPort for FakeRefresh {
 #[derive(Debug, Default)]
 pub struct FakeHarnessConfig {
     configs: Mutex<BTreeMap<&'static str, crate::harness_config::HookConfig>>,
+    calls: Mutex<Vec<crate::model::Harness>>,
 }
 
 impl FakeHarnessConfig {
@@ -807,10 +808,24 @@ impl FakeHarnessConfig {
             .insert(harness.as_str(), config);
         self
     }
+
+    /// Harnesses queried via [`crate::ports::HarnessConfigPort::hook_config`],
+    /// in call order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<crate::model::Harness> {
+        self.calls
+            .lock()
+            .expect("fake harness config calls lock")
+            .clone()
+    }
 }
 
 impl crate::ports::HarnessConfigPort for FakeHarnessConfig {
     fn hook_config(&self, harness: crate::model::Harness) -> crate::harness_config::HookConfig {
+        self.calls
+            .lock()
+            .expect("fake harness config calls lock")
+            .push(harness);
         self.configs
             .lock()
             .expect("fake harness config lock")

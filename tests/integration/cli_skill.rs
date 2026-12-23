@@ -57,7 +57,7 @@ fn bare_brot_skill_exits_2_with_subcommand_help_on_stderr() {
 }
 
 #[test]
-fn skill_view_is_fail_open_sanitizes_broken_config_and_never_creates_db() {
+fn skill_view_is_pure_static_and_session_current_is_fail_open_sanitizing_broken_config() {
     let tmp = crate::support::temp_dir("skill-view");
     let bad_cfg = tmp.join("bad.toml");
     // M1: untrusted value containing newline, Markdown heading, and ANSI escape.
@@ -67,7 +67,9 @@ fn skill_view_is_fail_open_sanitizes_broken_config_and_never_creates_db() {
     )
     .unwrap();
 
-    // JSON output succeeds fail-open with fixed code-only diagnostic (never echoes raw TOML).
+    // `brot skill view` is 100% pure static: pinned `"v": 1`, zero `environment`
+    // probing, identical under broken config & missing DB, never creates brot.db,
+    // and line 1 literally points to `brot session current -o json` & `brot status -o json`.
     let out = brot_in(&tmp, &tmp)
         .args([
             "--config",
@@ -83,19 +85,27 @@ fn skill_view_is_fail_open_sanitizes_broken_config_and_never_creates_db() {
         .stdout
         .clone();
     let doc: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(doc["v"], 1);
     assert_eq!(doc["mode"], "overview");
-    assert_eq!(doc["environment"]["config_status"], "invalid");
-    let warning = doc["environment"]["config_warning"].as_str().unwrap();
-    assert!(warning.contains("BROT203"), "{warning}");
-    assert!(!warning.contains("Injected Heading"), "{warning}");
-    assert!(!warning.contains('\x1b'), "{warning}");
-    assert_eq!(doc["environment"]["db_status"], "missing");
+    assert!(
+        doc.get("environment").is_none(),
+        "pure static skill view must not probe environment: {doc}"
+    );
+    let content = doc["content"].as_str().unwrap();
+    let first_line = content.lines().next().unwrap_or_default();
+    assert!(
+        first_line.contains("brot session current -o json")
+            && first_line.contains("brot status -o json"),
+        "line 1 must point to session current and status: {first_line:?}"
+    );
+    assert!(!content.contains("Injected Heading"));
+    assert!(!content.contains('\x1b'));
     assert!(
         !tmp.join("db/brot.db").exists(),
         "brot skill view must never create brot.db"
     );
 
-    // Table/markdown view also never contains injected headings or ANSI escapes.
+    // Table/markdown view is identical with or without broken config and never probes live state.
     let md = String::from_utf8(
         brot_in(&tmp, &tmp)
             .args([
@@ -113,9 +123,66 @@ fn skill_view_is_fail_open_sanitizes_broken_config_and_never_creates_db() {
             .clone(),
     )
     .unwrap();
-    assert!(!md.contains("Injected Heading"), "{md}");
-    assert!(!md.contains('\x1b'), "{md}");
-    assert!(md.contains("BROT203"), "{md}");
+    let md_clean = String::from_utf8(
+        brot_in(&tmp, &tmp)
+            .args(["skill", "view", "-o", "table"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(md, md_clean, "skill view must be 100% pure static");
+
+    // Live fail-open broken-config sanitization lives on `brot session current`.
+    let cur_out = brot_in(&tmp, &tmp)
+        .args([
+            "--config",
+            bad_cfg.to_str().unwrap(),
+            "session",
+            "current",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let cur: Value = serde_json::from_slice(&cur_out).unwrap();
+    assert_eq!(cur["v"], 1);
+    assert_eq!(cur["config"]["status"], "invalid");
+    let warning = cur["config"]["warning"].as_str().unwrap();
+    assert!(warning.contains("BROT203"), "{warning}");
+    assert!(!warning.contains("Injected Heading"), "{warning}");
+    assert!(!warning.contains('\x1b'), "{warning}");
+    assert_eq!(cur["database"]["status"], "missing");
+    assert!(
+        !tmp.join("db/brot.db").exists(),
+        "brot session current must never create brot.db"
+    );
+
+    let cur_table = String::from_utf8(
+        brot_in(&tmp, &tmp)
+            .args([
+                "--config",
+                bad_cfg.to_str().unwrap(),
+                "session",
+                "current",
+                "-o",
+                "table",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(!cur_table.contains("Injected Heading"), "{cur_table}");
+    assert!(!cur_table.contains('\x1b'), "{cur_table}");
+    assert!(cur_table.contains("BROT203"), "{cur_table}");
 
     // Unknown topic exits 3 (BROT301) with JSON error envelope and suggestion.
     let err_out = brot_in(&tmp, &tmp)
@@ -166,7 +233,7 @@ fn skill_view_is_fail_open_sanitizes_broken_config_and_never_creates_db() {
 }
 
 #[test]
-fn skill_view_is_strictly_read_only_on_wal_db_and_rejects_version_only_db() {
+fn session_current_and_skill_view_are_strictly_read_only_on_wal_db_and_reject_hollow_db() {
     let tmp = crate::support::temp_dir("skill-wal-readonly");
     let db_path = tmp.join("db/brot.db");
     fs::create_dir_all(db_path.parent().unwrap()).unwrap();
@@ -195,10 +262,11 @@ fn skill_view_is_strictly_read_only_on_wal_db_and_rejects_version_only_db() {
     let wal_bytes_before = fs::read(&wal_path).expect("expected non-empty -wal file");
     assert!(
         !wal_bytes_before.is_empty(),
-        "WAL file must hold pending frames before brot skill view"
+        "WAL file must hold pending frames before brot skill view / session current"
     );
 
-    let doc: Value = serde_json::from_slice(
+    // Pure static `skill view` touches neither DB nor WAL.
+    let sv: Value = serde_json::from_slice(
         &brot_in(&tmp, &tmp)
             .args(["skill", "view", "-o", "json"])
             .assert()
@@ -207,18 +275,31 @@ fn skill_view_is_strictly_read_only_on_wal_db_and_rejects_version_only_db() {
             .stdout,
     )
     .unwrap();
-    assert_eq!(doc["environment"]["db_status"], "ready");
+    assert_eq!(sv["v"], 1);
+    assert!(sv.get("environment").is_none());
+
+    // Live read-only `session current` reads WAL DB without checkpointing or mutating.
+    let doc: Value = serde_json::from_slice(
+        &brot_in(&tmp, &tmp)
+            .args(["session", "current", "-o", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(doc["database"]["status"], "ready");
 
     // Main DB bytes and pending WAL frames must remain byte-for-byte identical.
     assert_eq!(
         fs::read(&db_path).unwrap(),
         db_bytes_before,
-        "brot skill view must not checkpoint or mutate brot.db"
+        "brot skill view / session current must not checkpoint or mutate brot.db"
     );
     assert_eq!(
         fs::read(&wal_path).unwrap(),
         wal_bytes_before,
-        "brot skill view must not truncate/checkpoint -wal"
+        "brot skill view / session current must not truncate/checkpoint -wal"
     );
     drop(writer);
 
@@ -232,14 +313,14 @@ fn skill_view_is_strictly_read_only_on_wal_db_and_rejects_version_only_db() {
     let missing_doc: Value = serde_json::from_slice(
         &brot_in(&tmp, &tmp)
             .env("BROT_DB", &missing_table_db)
-            .args(["skill", "view", "-o", "json"])
+            .args(["session", "current", "-o", "json"])
             .assert()
             .success()
             .get_output()
             .stdout,
     )
     .unwrap();
-    assert_eq!(missing_doc["environment"]["db_status"], "unreadable");
+    assert_eq!(missing_doc["database"]["status"], "unreadable");
 
     // Version-only SQLite DB (user_version == latest, zero tables) must NOT report ready (H8).
     let hollow_db = tmp.join("db/hollow.db");
@@ -251,14 +332,14 @@ fn skill_view_is_strictly_read_only_on_wal_db_and_rejects_version_only_db() {
     let hollow_doc: Value = serde_json::from_slice(
         &brot_in(&tmp, &tmp)
             .env("BROT_DB", &hollow_db)
-            .args(["skill", "view", "-o", "json"])
+            .args(["session", "current", "-o", "json"])
             .assert()
             .success()
             .get_output()
             .stdout,
     )
     .unwrap();
-    assert_eq!(hollow_doc["environment"]["db_status"], "unreadable");
+    assert_eq!(hollow_doc["database"]["status"], "unreadable");
 }
 
 #[test]
@@ -1637,7 +1718,7 @@ fn codex_confirm_h1_h2_h3_h7_h10_h11_h12_h13_new_findings_end_to_end() {
     let live_codex: Value = serde_json::from_slice(
         &brot_in(&proj_home, &proj_repo)
             .env("CODEX_THREAD_ID", "thread-1")
-            .args(["skill", "view", "-o", "json"])
+            .args(["session", "current", "-o", "json"])
             .assert()
             .success()
             .get_output()
@@ -1645,12 +1726,12 @@ fn codex_confirm_h1_h2_h3_h7_h10_h11_h12_h13_new_findings_end_to_end() {
     )
     .unwrap();
     assert!(
-        live_codex["environment"]["hooks"]
+        live_codex["integration"]["summary"]
             .as_str()
             .unwrap()
             .starts_with("declared"),
         "expected declared hooks for project Codex install, got {}",
-        live_codex["environment"]["hooks"]
+        live_codex["integration"]
     );
     brot_in(&proj_home, &proj_repo)
         .args(["skill", "install", "--harness", "codex"])
@@ -2062,7 +2143,7 @@ fn codex_final_regressions_cover_panic_precision_ownership_r63_r75_and_pi() {
         );
     }
 
-    // 2. H8: Dropping `backup_refs` table makes live guide report `unreadable`.
+    // 2. H8: Dropping `backup_refs` table makes `session current` report `unreadable`.
     let db_home = tmp.join("db-home");
     fs::create_dir_all(&db_home).unwrap();
     brot_in(&db_home, &db_home)
@@ -2076,14 +2157,14 @@ fn codex_final_regressions_cover_panic_precision_ownership_r63_r75_and_pi() {
     }
     let db_doc: Value = serde_json::from_slice(
         &brot_in(&db_home, &db_home)
-            .args(["skill", "view", "-o", "json"])
+            .args(["session", "current", "-o", "json"])
             .assert()
             .success()
             .get_output()
             .stdout,
     )
     .unwrap();
-    assert_eq!(db_doc["environment"]["db_status"], "unreadable");
+    assert_eq!(db_doc["database"]["status"], "unreadable");
 
     // 3. H7 + H13: Empty ~/.config/muse must NOT let filtered Muse uninstall delete
     // a Codex --skill-only shared stub; and unfiltered uninstall with malformed Codex
@@ -2244,9 +2325,8 @@ fn codex_final_regressions_cover_panic_precision_ownership_r63_r75_and_pi() {
         "Claude project plugin scoped to repo A must not suppress project install in repo B"
     );
 
-    // 7. M1: Backslash-prefixed `\[test\](foo.md)` is escaped so no clickable Markdown link forms.
-    // Use a short root under `std::env::temp_dir()` so long worktree paths do
-    // not push `dir\[test\](foo.md)` past the snapshot detail truncation cap.
+    // 7. M1: Pure static `skill view` never echoes `CLAUDE_CONFIG_DIR` paths at all;
+    // `session current` reports the disabled settings path cleanly without control chars.
     let esc_home = std::env::temp_dir().join(format!(
         "brot-esc-{}-{}",
         std::process::id(),
@@ -2269,11 +2349,28 @@ fn codex_final_regressions_cover_panic_precision_ownership_r63_r75_and_pi() {
     )
     .unwrap();
     assert!(
-        esc_md.contains(r"\\\[test\\\]\(foo.md\)"),
-        "expected double-escaped backslash + delimiters in:\n{esc_md}"
+        !esc_md.contains("foo.md"),
+        "pure static skill view must never echo ambient paths:\n{esc_md}"
+    );
+    let esc_cur: Value = serde_json::from_slice(
+        &brot_in(&esc_home, &esc_home)
+            .env("CLAUDE_CONFIG_DIR", &tricky)
+            .env("CLAUDE_CODE_SESSION_ID", "ses-esc")
+            .args(["session", "current", "-o", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert!(
+        esc_cur["integration"]["hooks_disabled"]
+            .as_str()
+            .is_some_and(|s| s.contains("settings.json")),
+        "session current must report disabled Claude hooks: {esc_cur}"
     );
 
-    // 8. M8: Live guide recommends actual discovered Muse plugin ID (`brother`), not hardcoded `brot`.
+    // 8. M8: `session current` recommends actual discovered Muse plugin ID (`brother`), not hardcoded `brot`.
     let muse_home = tmp.join("muse-home");
     let muse_plug = muse_home.join(".local/share/muse/plugins/brother/.muse-plugin");
     fs::create_dir_all(&muse_plug).unwrap();
@@ -2307,7 +2404,7 @@ fn codex_final_regressions_cover_panic_precision_ownership_r63_r75_and_pi() {
     let muse_live: Value = serde_json::from_slice(
         &brot_in(&muse_home, &muse_home)
             .env("MUSE_SESSION_ID", "muse-ses-1")
-            .args(["skill", "view", "-o", "json"])
+            .args(["session", "current", "-o", "json"])
             .assert()
             .success()
             .get_output()
@@ -2315,12 +2412,12 @@ fn codex_final_regressions_cover_panic_precision_ownership_r63_r75_and_pi() {
     )
     .unwrap();
     assert!(
-        muse_live["environment"]["hooks"]
+        muse_live["integration"]["summary"]
             .as_str()
             .unwrap()
             .contains("muse plugins approve brother"),
-        "expected actual plugin ID 'brother' in live guide: {}",
-        muse_live["environment"]["hooks"]
+        "expected actual plugin ID 'brother' in session current: {}",
+        muse_live["integration"]
     );
 
     // 9. NEW2-M3 (R6.3) + H12: Partial failure under `-o name` emits successful
@@ -2802,7 +2899,7 @@ fn skill_p32_v3_final_polish_regressions() {
         brot_in(&pi_dis_home, &pi_dis_home)
             .env("PI_SESSION_ID", "pi-test-session")
             .env("PI_CODING_AGENT_DIR", pi_dis_home.join(".pi/agent"))
-            .args(["skill", "view", "-o", "table"])
+            .args(["session", "current", "-o", "table"])
             .assert()
             .success()
             .get_output()
@@ -2812,7 +2909,7 @@ fn skill_p32_v3_final_polish_regressions() {
     .unwrap();
     assert!(
         pi_view.contains("disabled in settings.json") && !pi_view.contains("trust project in Pi"),
-        "expected Pi disabled guidance in live view header:\n{pi_view}"
+        "expected Pi disabled guidance in session current table:\n{pi_view}"
     );
 }
 

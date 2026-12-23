@@ -1260,7 +1260,7 @@ fn scope_and_liveness_services(store: &dyn Store) {
         .scope_hints(&caller(Source::Agent, Some("F")), Scope::Caller)
         .expect("hints");
     assert_eq!(hints.len(), 1);
-    assert_eq!((hints[0].session, hints[0].objects), (b, 1));
+    assert_eq!((hints[0].session, hints[0].objects), (Some(b), Some(1)));
     let summaries = svc.session_list().expect("sessions");
     assert_eq!(summaries[1].cleanup, CleanupState::Outstanding);
     assert_eq!(summaries[2].cleanup, CleanupState::Clean);

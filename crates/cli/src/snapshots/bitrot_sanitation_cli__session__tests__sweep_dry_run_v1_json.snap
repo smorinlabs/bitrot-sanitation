@@ -1,0 +1,195 @@
+---
+source: crates/cli/src/session.rs
+expression: doc
+---
+{
+  "command": "sweep",
+  "dry_run": true,
+  "items": [
+    {
+      "bucket": "ready",
+      "checks": [
+        {
+          "code": "K404",
+          "detail": "status 'active' is cleanable",
+          "id": "object.cleanable-status",
+          "state": "pass"
+        },
+        {
+          "code": "K401",
+          "detail": "within agent disposal authority",
+          "id": "session.disposal-authority",
+          "state": "pass"
+        },
+        {
+          "code": "K403",
+          "detail": "no blockers",
+          "id": "object.no-open-blockers",
+          "state": "skip"
+        },
+        {
+          "code": "K306",
+          "detail": "path exists on disk",
+          "id": "fs.target-present",
+          "state": "pass"
+        },
+        {
+          "code": "K305",
+          "detail": "outside caller cwd",
+          "id": "fs.not-caller-cwd",
+          "state": "pass"
+        },
+        {
+          "code": "K304",
+          "detail": "not deny-listed",
+          "id": "fs.not-deny-listed",
+          "state": "pass"
+        },
+        {
+          "code": "K402",
+          "detail": "validated or explicitly registered",
+          "id": "provenance.validated-or-proven",
+          "state": "pass"
+        }
+      ],
+      "deciding_check": {
+        "code": "K306",
+        "detail": "path exists on disk",
+        "id": "fs.target-present",
+        "state": "pass"
+      },
+      "id": "obj_1",
+      "locator": "/Users/s/work/ready.txt",
+      "mode": "quarantine",
+      "needs_validation": false,
+      "planned_action": "clean",
+      "restore_command": "brot object restore obj_1",
+      "status": "active",
+      "type": "file",
+      "verdict": "ready"
+    },
+    {
+      "bucket": "blocked",
+      "checks": [
+        {
+          "code": "K404",
+          "detail": "status 'blocked' is cleanable",
+          "id": "object.cleanable-status",
+          "state": "pass"
+        },
+        {
+          "code": "K401",
+          "detail": "within agent disposal authority",
+          "id": "session.disposal-authority",
+          "state": "pass"
+        },
+        {
+          "code": "K403",
+          "detail": "1 open blocker(s): blk_1: wait for review",
+          "evidence": [
+            "blk_1: wait for review"
+          ],
+          "id": "object.no-open-blockers",
+          "refusal_key": "BROT503",
+          "state": "block"
+        },
+        {
+          "code": "K306",
+          "detail": "path exists on disk",
+          "id": "fs.target-present",
+          "state": "pass"
+        },
+        {
+          "code": "K305",
+          "detail": "outside caller cwd",
+          "id": "fs.not-caller-cwd",
+          "state": "pass"
+        },
+        {
+          "code": "K304",
+          "detail": "not deny-listed",
+          "id": "fs.not-deny-listed",
+          "state": "pass"
+        },
+        {
+          "code": "K402",
+          "detail": "hook-captured file requires manual 'brot object validate obj_2'",
+          "id": "provenance.validated-or-proven",
+          "refusal_key": "BROT503",
+          "state": "block"
+        }
+      ],
+      "deciding_check": {
+        "code": "K403",
+        "detail": "1 open blocker(s): blk_1: wait for review",
+        "id": "object.no-open-blockers",
+        "state": "block"
+      },
+      "id": "obj_2",
+      "locator": "/Users/s/work/blocked.txt",
+      "needs_validation": true,
+      "planned_action": "skip",
+      "status": "blocked",
+      "type": "file",
+      "validation_reason": "hook-capture",
+      "verdict": "skipped"
+    },
+    {
+      "bucket": "quarantined",
+      "checks": [
+        {
+          "code": "K404",
+          "detail": "object is already quarantined",
+          "id": "object.cleanable-status",
+          "refusal_key": "BROT503",
+          "state": "block"
+        }
+      ],
+      "deciding_check": {
+        "code": "K404",
+        "detail": "object is already quarantined",
+        "id": "object.cleanable-status",
+        "state": "block"
+      },
+      "id": "obj_4",
+      "locator": "/Users/s/work/old.log",
+      "needs_validation": false,
+      "planned_action": "skip",
+      "status": "quarantined",
+      "type": "file",
+      "verdict": "skipped"
+    }
+  ],
+  "local_only": false,
+  "next_action": "run 'brot sweep' to clean 1 ready item(s)",
+  "offline": false,
+  "plan_fingerprint": "sha256:2ed3a9d640960c21ba4542468dc321efc546eea86d73ac459188bd32f4d48cd6",
+  "policy": "auto",
+  "rate_limited": false,
+  "registered": true,
+  "scope": {
+    "kind": "session",
+    "outside_repo_count": 0,
+    "same_repo_unowned_count": 0,
+    "target": "ses_1 (claude-code)",
+    "via": "via CLAUDE_CODE_SESSION_ID",
+    "view_only": false
+  },
+  "summary": {
+    "blocked": 1,
+    "data_at_risk": 0,
+    "errors": 0,
+    "evaluated": 3,
+    "needs_review": 0,
+    "not_finished": 0,
+    "other_sessions": 0,
+    "pinned": 0,
+    "quarantined": 1,
+    "raced": 0,
+    "ready": 1,
+    "reconciled": 0,
+    "swept": 0,
+    "unknown": 0
+  },
+  "v": 1
+}

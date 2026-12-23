@@ -70,9 +70,11 @@ brot object register --type file ./scratch/out.json --note "probe output"
 ## Inspecting status
 
 ```sh
-brot status
+brot session current -o json
+brot status -o json
 brot status --details
 brot status --explain <obj>
+brot session report -o json
 brot object list
 brot object list --all -o json
 brot object view <obj>
@@ -81,7 +83,11 @@ brot session view <ses>
 brot config view --show-origin -o json
 ```
 
-Pass `--json` (or `-o json`) whenever reading fields programmatically.
+Pass `--json` (or `-o json`) whenever reading fields programmatically. If a
+non-TTY call has no session attribution, `brot object list`, `brot blocker list`,
+and `brot doctor` return explicit `unresolved-attribution` instead of widening
+to all objects on the machine (pass `--session <id>` or `--all`, or run
+`brot session current -o json` to diagnose attribution).
 
 ## Linking sessions
 

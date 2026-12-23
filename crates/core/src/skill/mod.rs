@@ -11,8 +11,7 @@ pub mod install;
 pub mod json_hooks;
 
 pub use catalog::{
-    ANTIGRAVITY_HOOKS_JSON, CLAUDE_HOOKS_JSON, CODEX_HOOKS_JSON, LiveEnvironmentSummary,
-    OPENCODE_BROT_JS_CLI, OPENCODE_BROT_JS_PLUGIN, OVERVIEW_MD, STUB_VERSION, THIN_STUB_CLI_MD,
-    THIN_STUB_PLUGIN_MD, TOPICS, TopicSpec, TopicSummary, find_topic, render_all_static,
-    render_overview_with_live_header, sanitize_inline_markdown, suggest_topic,
+    ANTIGRAVITY_HOOKS_JSON, CLAUDE_HOOKS_JSON, CODEX_HOOKS_JSON, OPENCODE_BROT_JS_CLI,
+    OPENCODE_BROT_JS_PLUGIN, OVERVIEW_MD, STUB_VERSION, THIN_STUB_CLI_MD, THIN_STUB_PLUGIN_MD,
+    TOPICS, TopicSpec, TopicSummary, find_topic, render_all_static, suggest_topic,
 };

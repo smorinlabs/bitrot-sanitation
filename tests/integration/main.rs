@@ -38,6 +38,8 @@ mod hook_ports;
 #[cfg(unix)]
 mod l1b_lifecycle;
 #[cfg(unix)]
+mod l4_introspect_static;
+#[cfg(unix)]
 mod liveness_adapter;
 mod migrations;
 mod migrations_v16;

@@ -7,13 +7,14 @@
 //! reads; they write nothing, and `--fix` changes nothing in them, because
 //! brot never writes harness configuration (FR-HOOK-17).
 
-use std::path::Path;
-
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
 use crate::error::BrotError;
-use crate::harness_config::{Declaration, HookConfig, HookSource, Trust};
+use crate::harness_config::{
+    Declaration, HOOK_CONTRACT, HookConfig, HookSource, IntegrationReport, KNOWN_HARNESSES, Trust,
+    consent_advice, harness_display_name,
+};
 use crate::model::{Harness, HookOutcome, format_ts};
 use crate::ports::HarnessConfigPort;
 use crate::store::{HookEventStats, RegistrationStats, StoreRead};
@@ -34,24 +35,9 @@ const fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
-/// The harnesses brot has hooks for, in report order.
-const HARNESSES: [Harness; 8] = [
-    Harness::ClaudeCode,
-    Harness::Codex,
-    Harness::Muse,
-    Harness::OpenCode,
-    Harness::Antigravity,
-    Harness::Borg1,
-    Harness::Pi,
-    Harness::DeepSeekHarness,
-];
-
 /// Printed, in both sections, when a scope flag was given.
 pub const MACHINE_WIDE_NOTE: &str =
     "machine-wide: --object, --type, --session and --all do not apply to this section";
-
-/// Where the hook declarations are documented.
-const CONTRACT: &str = "docs/hook-contract.md";
 
 /// The last `hook_events` row of a harness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -186,15 +172,6 @@ pub const UNATTRIBUTED_NOTE: &str =
 /// The possible causes of unattributed registrations, machine-wide.
 pub const UNATTRIBUTED_CAUSES: &str = "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, BORG1_SESSION_ID, PI_SESSION_ID, DSH_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)";
 
-/// What the facade reads for the sections: the harness configuration.
-/// Gathered before any transaction.
-pub(super) fn gather(port: &dyn HarnessConfigPort) -> Vec<(Harness, HookConfig)> {
-    HARNESSES
-        .iter()
-        .map(|&h| (h, port.hook_config(h)))
-        .collect()
-}
-
 fn window_label(d: SignedDuration) -> String {
     let hours = d.as_hours();
     if hours % 24 == 0 && hours >= 48 {
@@ -206,126 +183,6 @@ fn window_label(d: SignedDuration) -> String {
 
 fn since(now: Timestamp, window: SignedDuration) -> String {
     format_ts(now.checked_sub(window).unwrap_or(Timestamp::MIN))
-}
-
-/// The harness as people name it.
-const fn display(h: Harness) -> &'static str {
-    match h {
-        Harness::ClaudeCode => "Claude Code",
-        Harness::Codex => "Codex",
-        Harness::Muse => "Muse",
-        Harness::OpenCode => "OpenCode",
-        Harness::Antigravity => "Antigravity",
-        Harness::Borg1 => "Borg One",
-        Harness::Pi => "Pi",
-        Harness::DeepSeekHarness => "DeepSeek Harness",
-        Harness::Other => "the harness",
-    }
-}
-
-/// How to give consent, per harness. Returns one advice line per distinct
-/// blocked cause so mixed causes (for example, a disabled global Pi extension
-/// alongside an untrusted project Pi extension) all keep actionable advice.
-fn consent_advice(h: Harness, sources: &[HookSource]) -> Vec<String> {
-    let plugin = sources
-        .iter()
-        .find_map(|s| s.plugin.as_deref())
-        .unwrap_or("<plugin>");
-    match h {
-        Harness::ClaudeCode => vec![format!(
-            "enable the plugin in Claude Code: /plugin, then enable {plugin}"
-        )],
-        Harness::Codex => vec!["trust the hook in Codex: run /hooks in a Codex session".to_owned()],
-        Harness::Muse => vec![format!(
-            "approve the plugin's hooks: muse plugins approve {plugin}"
-        )],
-        Harness::Antigravity => vec![match sources.iter().find_map(|s| s.plugin.as_deref()) {
-            Some(p) => format!("enable the plugin in Antigravity: agy plugin enable {p}"),
-            None => format!(
-                "enable the hook in Antigravity's hooks.json (remove \"enabled\": false); see {CONTRACT}"
-            ),
-        }],
-        Harness::OpenCode => vec![match sources.iter().find_map(|s| s.plugin.as_deref()) {
-            Some(p) => format!(
-                "enable the plugin in OpenCode: remove the \"-{p}\" entry from opencode.json / opencode.jsonc"
-            ),
-            None => format!(
-                "enable the plugin in OpenCode: remove its disabled \"-…\" entry from opencode.json / opencode.jsonc; see {CONTRACT}"
-            ),
-        }],
-        Harness::Borg1 => vec![if sources
-            .iter()
-            .any(|s| s.trust_reason.contains("format = \"claude\""))
-        {
-            format!(
-                "set format = \"claude\" on each brot hook in Borg One's config.toml; see {CONTRACT} §2"
-            )
-        } else {
-            format!(
-                "trust the repository in Borg One (~/.borg1/trust.toml) or declare hooks in ~/.borg1/config.toml; see {CONTRACT} §2"
-            )
-        }],
-        Harness::Pi => {
-            let mut lines = Vec::new();
-            let has_disabled = sources
-                .iter()
-                .any(|s| s.trust_reason.starts_with("disabled in "));
-            let has_never_policy = sources.iter().any(|s| {
-                s.trust_reason
-                    .starts_with("defaultProjectTrust is \"never\"")
-            });
-            let has_project_trust = sources.iter().any(|s| {
-                !s.trust_reason.starts_with("disabled in ")
-                    && !s
-                        .trust_reason
-                        .starts_with("defaultProjectTrust is \"never\"")
-            });
-            if has_disabled {
-                lines.push(format!(
-                    "enable the brot extension in Pi's settings.json; see {CONTRACT}"
-                ));
-            }
-            if has_never_policy {
-                lines.push(
-                    "Pi's defaultProjectTrust is \"never\"; change defaultProjectTrust in Pi's settings.json or install the trusted brot companion extension globally under ~/.pi/agent/extensions/ (see docs/setup.md)".to_owned(),
-                );
-            }
-            if has_project_trust || lines.is_empty() {
-                lines.push(
-                    "trust the project in Pi (run pi in the project directory and choose Trust, or install the trusted brot companion extension globally under ~/.pi/agent/extensions/)".to_owned(),
-                );
-            }
-            lines
-        }
-        Harness::DeepSeekHarness => {
-            let mut custom_paths: Vec<&str> = Vec::new();
-            let mut has_default = false;
-            for s in sources {
-                if let Some(path) = s.trust_reason.strip_prefix("disabled in ") {
-                    if Path::new(path).file_name().and_then(|n| n.to_str())
-                        == Some("cordis.patch.yml")
-                    {
-                        has_default = true;
-                    } else if !custom_paths.contains(&path) {
-                        custom_paths.push(path);
-                    }
-                }
-            }
-            let mut lines = Vec::new();
-            for path in custom_paths {
-                lines.push(format!(
-                    "enable the brot plugin in {path} (remove disabled: true); see {CONTRACT}"
-                ));
-            }
-            if has_default || lines.is_empty() {
-                lines.push(format!(
-                    "enable the brot plugin in DeepSeek Harness's cordis.patch.yml (remove disabled: true); see {CONTRACT}"
-                ));
-            }
-            lines
-        }
-        Harness::Other => vec![format!("see {CONTRACT}")],
-    }
 }
 
 /// The advice for a declared harness on a machine with no database: there
@@ -341,17 +198,17 @@ fn advice(
     errors: usize,
     measured: bool,
 ) -> Vec<String> {
-    let name = display(h);
+    let name = harness_display_name(h);
     let mut out = Vec::new();
     match (config.declaration, trust) {
         (Declaration::NotDeclared, _) if events > 0 => out.push(format!(
-            "events arrive, so a brot hook is declared somewhere brot does not read (for example project settings or managed hooks); see {CONTRACT} §8"
+            "events arrive, so a brot hook is declared somewhere brot does not read (for example project settings or managed hooks); see {HOOK_CONTRACT} §8"
         )),
         (Declaration::NotDeclared, _) => out.push(format!(
-            "install the brot plugin for {name}, which declares the hooks ({CONTRACT} §2); brot never writes {name}'s configuration"
+            "install the brot plugin for {name}, which declares the hooks ({HOOK_CONTRACT} §2); brot never writes {name}'s configuration"
         )),
         (Declaration::Unknown, _) => out.push(format!(
-            "check {name}'s configuration by hand against {CONTRACT} §2; brot did not change it"
+            "check {name}'s configuration by hand against {HOOK_CONTRACT} §2; brot did not change it"
         )),
         (Declaration::Declared, _) => {
             if let Some(path) = &config.hooks_disabled {
@@ -404,7 +261,7 @@ fn suspect_meaning(h: Harness) -> String {
         ),
         Harness::Muse => format!("{base}: MUSE_SESSION_ID may not reach the shell"),
         Harness::OpenCode => format!(
-            "{base}: OPENCODE_SESSION_ID may not reach the shell (OpenCode sets it from 2.3.0); otherwise the plugin must prefix each shell command with BROT_SESSION=opencode:<id> (design §10.2, {CONTRACT} §2)"
+            "{base}: OPENCODE_SESSION_ID may not reach the shell (OpenCode sets it from 2.3.0); otherwise the plugin must prefix each shell command with BROT_SESSION=opencode:<id> (design §10.2, {HOOK_CONTRACT} §2)"
         ),
         Harness::Antigravity => {
             format!("{base}: ANTIGRAVITY_CONVERSATION_ID may not reach the shell")
@@ -477,7 +334,8 @@ pub fn hooks_without_store(
     now: Timestamp,
     scoped: bool,
 ) -> HooksSection {
-    hooks_section(&gather(port), &[], now, scoped, Some(NO_EVENTS_YET))
+    let integration = IntegrationReport::new(port);
+    hooks_section(&integration.all(), &[], now, scoped, Some(NO_EVENTS_YET))
 }
 
 /// Why a section built without a store has no event counts.
@@ -507,7 +365,7 @@ pub(super) fn sections(
         note: UNATTRIBUTED_NOTE,
         unattributed_causes: (registrations.unattributed > 0)
             .then(|| UNATTRIBUTED_CAUSES.to_owned()),
-        harnesses: HARNESSES
+        harnesses: KNOWN_HARNESSES
             .iter()
             .map(|&h| attribution_for(h, &weekly, &registrations))
             .collect(),
@@ -603,7 +461,8 @@ mod tests {
         port: &FakeHarnessConfig,
         scoped: bool,
     ) -> (HooksSection, AttributionSection) {
-        read(store, |r| sections(r, &gather(port), now(), scoped)).expect("sections")
+        let configs = IntegrationReport::new(port).all();
+        read(store, |r| sections(r, &configs, now(), scoped)).expect("sections")
     }
 
     fn entry(s: &HooksSection, h: Harness) -> &HarnessHooks {
@@ -679,7 +538,7 @@ mod tests {
                 .iter()
                 .map(|e| e.harness)
                 .collect::<Vec<_>>(),
-            HARNESSES,
+            KNOWN_HARNESSES,
             "fixed order"
         );
 

@@ -383,6 +383,55 @@ pub struct SweepRequest<'a> {
     pub confirm: &'a dyn Fn(&str) -> Result<bool, BrotError>,
 }
 
+/// Single-call read-only end-of-session report built on `brot status` core
+/// (replaces the 6-command `end_report.md` recipe; `L4-INTROSPECT-STATIC`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionReport {
+    /// `false` when the database does not exist or an ambient agent session is
+    /// not yet registered.
+    pub registered: bool,
+    /// Calling session summary with live in-memory liveness applied, when the
+    /// calling session exists in the registry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<super::SessionSummary>,
+    /// Live readiness, scope, and safety check evaluation from PR #86 `brot status` core.
+    pub status: StatusSweepReport,
+    /// Outstanding objects in scope with trust, registration counts, open
+    /// blocker counts, and live in-memory `orphaned` state.
+    pub objects: Vec<super::ObjectSummary>,
+    /// Open blockers on objects in scope, agent blockers first.
+    pub blockers: Vec<super::BlockerView>,
+    /// Objects in scope requiring validation, with origin labels.
+    pub needs_validation: Vec<super::ValidationItem>,
+    /// Orphaned outstanding objects in the current repository or workspace
+    /// (all machine orphans under `--all`), candidates for `brot object adopt`.
+    pub workspace_orphans: Vec<super::ObjectSummary>,
+    /// Held quarantine items and held Git backup refs (recoverable as of this check).
+    pub quarantine: super::QuarantineList,
+}
+
+/// Build an empty read-only [`SessionReport`] when no database file exists yet,
+/// still enforcing explicit scope validation (`BROT201` / `BROT301`).
+///
+/// # Errors
+/// Same as [`preflight_missing_db`].
+pub fn preflight_missing_db_session_report(
+    req: &StatusRequest<'_>,
+    git: &dyn crate::ports::GitPort,
+) -> Result<SessionReport, BrotError> {
+    let status = preflight_missing_db("status", req, git)?;
+    Ok(SessionReport {
+        registered: false,
+        session: None,
+        status,
+        objects: Vec::new(),
+        blockers: Vec::new(),
+        needs_validation: Vec::new(),
+        workspace_orphans: Vec::new(),
+        quarantine: super::QuarantineList::default(),
+    })
+}
+
 /// Authorization and scope pre-flight check that runs BEFORE even touching the
 /// database (so missing DBs still enforce `BROT402`, `BROT201`, and `BROT301`
 /// for explicit `--repo` / `--session`!).
@@ -598,6 +647,8 @@ struct ScopePlan {
     diagnostic: ScopeDiagnostic,
     candidates: Vec<ObjectRow>,
     effective_liveness: BTreeMap<SessionId, Liveness>,
+    /// Objects judged orphaned by live in-memory `liveness_check`.
+    live_orphaned: BTreeSet<ObjectId>,
     /// For agent callers: sessions within disposal authority + own continuation chain.
     agent_authority: Option<(BTreeSet<SessionId>, BTreeSet<SessionId>)>,
     /// For human `--session` targets: own verified continuation chain of the targeted session.
@@ -1201,11 +1252,19 @@ impl Services<'_> {
     pub fn status(&self, req: &StatusRequest<'_>) -> Result<StatusSweepReport, BrotError> {
         validate_scope_flags(req)?;
         let plan = self.build_scope_plan(req, false)?;
+        self.status_from_plan(req, &plan)
+    }
+
+    fn status_from_plan(
+        &self,
+        req: &StatusRequest<'_>,
+        plan: &ScopePlan,
+    ) -> Result<StatusSweepReport, BrotError> {
         if matches!(plan.resolved, ResolvedScope::UnregisteredSession) {
             return Ok(StatusSweepReport {
                 command: "status",
                 registered: false,
-                scope: plan.diagnostic,
+                scope: plan.diagnostic.clone(),
                 policy: req.config.clean.policy,
                 plan_fingerprint: None,
                 dry_run: false,
@@ -1236,19 +1295,171 @@ impl Services<'_> {
             &plan.candidates,
         );
         let deny = DenyList::build(req.clean.env, req.config)?;
-        let items = self.evaluate_candidates(req, &plan, &cache, &deny)?;
+        let items = self.evaluate_candidates(req, plan, &cache, &deny)?;
         Ok(build_report(
             "status",
             req,
             false,
             Vec::new(),
-            plan.diagnostic,
+            plan.diagnostic.clone(),
             items,
             cache.is_rate_limited(),
             cache.is_budget_exceeded(),
             None,
             None,
         ))
+    }
+
+    /// Single-call read-only `brot session report` built directly on
+    /// [`Self::status`] core: evaluates readiness and safety checks (`K101`–
+    /// `K405`), lists scoped objects, open blockers, validation work,
+    /// same-workspace orphaned objects, and held quarantine items/backup refs
+    /// with zero DB writes and zero background worker spawns.
+    ///
+    /// # Errors
+    /// Same as [`Self::status`].
+    pub fn session_report(&self, req: &StatusRequest<'_>) -> Result<SessionReport, BrotError> {
+        validate_scope_flags(req)?;
+        let plan = self.build_scope_plan(req, false)?;
+        let status = self.status_from_plan(req, &plan)?;
+        let now = self.clock.now();
+
+        // Resolve workspace / repository context outside the DB lock so
+        // `workspace_orphans` never runs git subprocesses inside SQLite read tx.
+        let orphan_repo = if req.all {
+            None
+        } else if let Some(repo_arg) = req.repo {
+            self.ports.git.common_dir(repo_arg).ok()
+        } else if let Some(cwd) = req.cwd {
+            self.ports.git.common_dir(cwd).ok()
+        } else {
+            None
+        };
+        let orphan_repo_meta = orphan_repo.as_deref().map(|common| {
+            let slug = repo_origin_github_slug(common, req.clean.git);
+            let wt_roots = repo_worktree_roots(common, req.clean.git);
+            (common.to_path_buf(), slug, wt_roots)
+        });
+        let orphan_cwd_norm = (!req.all && orphan_repo_meta.is_none())
+            .then(|| req.cwd.map(normalize))
+            .flatten();
+        let orphan_cwd_real = orphan_cwd_norm
+            .as_deref()
+            .and_then(|p| self.ports.fs.realpath(p).ok());
+
+        let (session, objects, mut blockers, needs_validation, workspace_orphans, quarantine) =
+            store::read(self.store, |r| {
+                let session = match &req.context.caller.session {
+                    Some(sref) => match Self::find_session_id(r, sref)? {
+                        Some(sid) => r
+                            .session(sid)?
+                            .map(|mut row| {
+                                if let Some(&live) = plan.effective_liveness.get(&row.id) {
+                                    row.liveness = live;
+                                }
+                                super::session_summary(r, row)
+                            })
+                            .transpose()?,
+                        None => None,
+                    },
+                    None => None,
+                };
+
+                let import = plan.newest_import.as_ref();
+                let mut objects = Vec::with_capacity(plan.candidates.len());
+                let mut needs_validation = Vec::new();
+                let mut candidate_ids = BTreeSet::new();
+                for row in &plan.candidates {
+                    candidate_ids.insert(row.id);
+                    let mut sum = super::summary_with(r, row, import)?;
+                    sum.via_inferred_link = plan.inferred_only.get(&row.id).cloned();
+                    if plan.live_orphaned.contains(&row.id) {
+                        sum.orphaned = true;
+                    }
+                    if row.needs_validation && row.status.is_outstanding() {
+                        let mut item = super::scope::validation_item_with(r, row, import)?;
+                        item.object.via_inferred_link = sum.via_inferred_link.clone();
+                        item.object.orphaned = sum.orphaned;
+                        needs_validation.push(item);
+                    }
+                    objects.push(sum);
+                }
+
+                let blockers: Vec<super::BlockerView> = if candidate_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    r.blockers(None)?
+                        .into_iter()
+                        .filter(|b| {
+                            b.state == BlockerState::Open && candidate_ids.contains(&b.object_id)
+                        })
+                        .map(super::BlockerView::from)
+                        .collect()
+                };
+
+                let mut live_owned = BTreeSet::new();
+                for (&sid, &live) in &plan.effective_liveness {
+                    if live == Liveness::Active {
+                        live_owned.extend(r.related_objects(sid)?.into_iter().map(|o| o.id));
+                    }
+                }
+
+                let mut workspace_orphans = Vec::new();
+                for row in r.objects(None)? {
+                    if !row.status.is_outstanding() {
+                        continue;
+                    }
+                    let is_orphaned = !live_owned.contains(&row.id)
+                        && (row.orphaned
+                            || plan.live_orphaned.contains(&row.id)
+                            || !super::scope::object_owners(r, row.id)?.is_empty());
+                    if !is_orphaned {
+                        continue;
+                    }
+                    let matches_workspace = if req.all {
+                        true
+                    } else if let Some((common, slug, wt_roots)) = &orphan_repo_meta {
+                        object_matches_repo(&row, common, slug.as_deref(), wt_roots, self.ports.fs)
+                    } else if let Some(cwd_norm) = &orphan_cwd_norm {
+                        object_path_under_dir(
+                            &row,
+                            cwd_norm,
+                            orphan_cwd_real.as_deref(),
+                            self.ports.fs,
+                        )
+                    } else {
+                        false
+                    };
+                    if matches_workspace {
+                        let mut sum = super::summary_with(r, &row, import)?;
+                        sum.orphaned = true;
+                        workspace_orphans.push(sum);
+                    }
+                }
+                workspace_orphans.sort_by_key(|o| o.id);
+
+                let quarantine = super::quarantine::quarantine_list_in_tx(r, req.clean.env, now)?;
+                Ok((
+                    session,
+                    objects,
+                    blockers,
+                    needs_validation,
+                    workspace_orphans,
+                    quarantine,
+                ))
+            })?;
+
+        blockers.sort_by_key(|b| (b.kind != BlockerKind::Agent, b.id));
+        Ok(SessionReport {
+            registered: status.registered,
+            session,
+            status,
+            objects,
+            blockers,
+            needs_validation,
+            workspace_orphans,
+            quarantine,
+        })
     }
 
     /// Compute the canonical `plan_fingerprint` over all `StatusBucket::Ready`
@@ -2125,6 +2336,10 @@ impl Services<'_> {
         } else {
             Some(self.liveness_check(req.liveness, req.config.liveness.stale_after.duration)?)
         };
+        let live_orphaned: BTreeSet<ObjectId> = live_report
+            .as_ref()
+            .map(|lr| lr.orphaned.iter().copied().collect())
+            .unwrap_or_default();
 
         let (mut plan, fork_hint_session) = store::read(self.store, |r| {
             let newest_import = r.newest_action(Action::Import)?;
@@ -2240,6 +2455,7 @@ impl Services<'_> {
                             },
                             candidates: Vec::new(),
                             effective_liveness,
+                            live_orphaned: live_orphaned.clone(),
                             agent_authority: None,
                             human_target_continuations: BTreeSet::new(),
                             inferred_only: BTreeMap::new(),
@@ -2404,6 +2620,7 @@ impl Services<'_> {
                     diagnostic,
                     candidates,
                     effective_liveness,
+                    live_orphaned: live_orphaned.clone(),
                     agent_authority,
                     human_target_continuations,
                     inferred_only,
@@ -5837,6 +6054,33 @@ fn object_matches_repo(
                     .as_deref()
                     .is_some_and(|rp| fs.realpath(root).ok().is_some_and(|rr| rp.starts_with(&rr)))
         });
+    }
+    false
+}
+
+fn object_path_under_dir(
+    row: &ObjectRow,
+    dir_norm: &Path,
+    dir_real: Option<&Path>,
+    fs: &dyn crate::ports::FsPort,
+) -> bool {
+    if !matches!(row.type_key.as_str(), "file" | "directory" | "worktree") {
+        return false;
+    }
+    let Ok(map) =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&row.locator_json)
+    else {
+        return false;
+    };
+    let Some(p) = map.get("path").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let norm_p = normalize(Path::new(p));
+    if norm_p.starts_with(dir_norm) {
+        return true;
+    }
+    if let (Some(dr), Ok(rp)) = (dir_real, fs.realpath(&norm_p)) {
+        return rp.starts_with(dr);
     }
     false
 }

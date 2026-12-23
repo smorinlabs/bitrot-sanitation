@@ -16,6 +16,7 @@ mod quarantine;
 mod reconcile;
 pub mod render;
 mod rule;
+mod session;
 mod skill;
 mod status_sweep;
 
@@ -515,7 +516,11 @@ where
     }
     let explicit = g.config.as_deref().or(rt.env.brot_config.as_deref());
     if let Command::Skill(s) = &command {
-        let rendered = skill::run(s, rt, &caller, explicit, g.no_input).map_err(fail)?;
+        let rendered = skill::run(s, rt, g.no_input).map_err(fail)?;
+        return finish(&rendered, format, out);
+    }
+    if let Command::Session(commands::SessionCmd::Current) = &command {
+        let rendered = session::run_current(rt, &resolved_ctx, explicit).map_err(fail)?;
         return finish(&rendered, format, out);
     }
     let config = (rt.load_config)(explicit, rt.env.cwd.as_deref()).map_err(fail)?;
@@ -563,12 +568,28 @@ where
         &command,
         Command::Status(_)
             | Command::Sweep(_)
+            | Command::Session(commands::SessionCmd::Report(_))
             | Command::Maintain(_)
             | Command::Object(commands::ObjectCmd::Clean(_) | commands::ObjectCmd::Restore { .. })
             | Command::Quarantine(_)
     );
     if let (true, Some(e)) = (needs_clean, rt.clean_error) {
         return Err(fail(e.clone()));
+    }
+    if let Command::Session(commands::SessionCmd::Report(a)) = &command {
+        // Strictly read-only: built on `brot status` core, never writes or spawns workers.
+        let (rendered, store) = session::run_report(a, rt, &resolved_ctx, &config).map_err(fail)?;
+        return finish_with_maintenance(
+            rendered,
+            store.as_deref(),
+            rt,
+            &config,
+            explicit,
+            format,
+            g.quiet,
+            MaintenancePolicy::READ_NOTIFY_ONLY,
+            out,
+        );
     }
     if let Command::Maintain(a) = &command {
         let rendered = maintain::run(a, rt, &caller, &config, g.no_input).map_err(fail)?;
@@ -652,7 +673,7 @@ where
                 return Err(fail(db_behind(v, (rt.database_facts)().latest)));
             }
             UnmigratedStore::Missing => {
-                let empty = missing_db_read_result(&command, rt).map_err(fail)?;
+                let empty = missing_db_read_result(&command, &caller, rt).map_err(fail)?;
                 return finish(&empty, format, out);
             }
         }
@@ -800,16 +821,38 @@ fn preflight_read_only(command: &Command) -> Result<(), BrotError> {
 /// file (Proposal #5); single-item lookups and raw exports return `BROT301`.
 fn missing_db_read_result(
     command: &Command,
+    caller: &bitrot_sanitation_core::context::Caller,
     rt: &Runtime<'_>,
 ) -> Result<render::Rendered, BrotError> {
+    use bitrot_sanitation_core::service::{Hint, Scope};
     match command {
-        Command::Object(commands::ObjectCmd::List(_)) => Ok(render::Rendered::Objects(Vec::new())),
+        Command::Object(commands::ObjectCmd::List(a)) => {
+            let scope = if a.all { Scope::All } else { Scope::Caller };
+            let hints = if Services::is_unresolved_attribution(caller, scope) {
+                vec![Hint::unresolved_attribution()]
+            } else {
+                Vec::new()
+            };
+            Ok(render::Rendered::with_hints(
+                render::Rendered::Objects(Vec::new()),
+                hints,
+            ))
+        }
         Command::Object(commands::ObjectCmd::View { id }) => Err(BrotError::new(
             ErrorCode::NotFound,
             format!("object {id} not found"),
         )),
-        Command::Blocker(commands::BlockerCmd::List { .. }) => {
-            Ok(render::Rendered::Blockers(Vec::new()))
+        Command::Blocker(commands::BlockerCmd::List { all, .. }) => {
+            let scope = if *all { Scope::All } else { Scope::Caller };
+            let hints = if Services::is_unresolved_attribution(caller, scope) {
+                vec![Hint::unresolved_attribution()]
+            } else {
+                Vec::new()
+            };
+            Ok(render::Rendered::with_hints(
+                render::Rendered::Blockers(Vec::new()),
+                hints,
+            ))
         }
         Command::Session(commands::SessionCmd::List) => Ok(render::Rendered::Sessions(Vec::new())),
         Command::Session(commands::SessionCmd::View { id }) => Err(BrotError::new(

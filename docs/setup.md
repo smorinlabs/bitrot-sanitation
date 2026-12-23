@@ -18,9 +18,11 @@ brot skill uninstall                     # remove CLI-owned stubs and exact CLI-
 Agents with only the CLI installed can read the same progressive-disclosure guide directly:
 
 ```sh
-brot skill view                      # Layer 1 overview + live policy/DB/hook snapshot
+brot skill view                      # 100% pure static Layer 1 overview
 brot skill list                      # list Layer 2 topic slugs
 brot skill view cleanup              # drill into one static topic module
+brot session current -o json         # live read-only whoami: identity, policy, DB, and hook status
+brot session report -o json          # single-call read-only end-of-session report
 ```
 
 ---

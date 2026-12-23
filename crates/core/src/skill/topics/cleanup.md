@@ -56,22 +56,28 @@ Project config (`.brot/brot_config.toml`) may tighten policy but never loosen it
 
 | Policy | Confirmation rule | Command after user approves |
 |---|---|---|
-| `confirm-each` | Every object individually | Show `--dry-run`, get approval per object, run one object per call with `--on-behalf-of user --yes` |
-| `confirm-batch` | Once for the batch | Show `--dry-run` for the batch, get approval, run with `--on-behalf-of user --yes` |
-| `auto-low-risk` | Any `soft-risk` item (`low` items run autonomously) | For `soft-risk`: show `--dry-run`, get approval, run with `--on-behalf-of user --yes` |
+| `confirm-each` | Every object individually | Show `--dry-run -o json` (`plan_fingerprint`), get approval per object, run one object per call with `--expect-plan <fp> --yes` |
+| `confirm-batch` | Once for the batch | Show `--dry-run -o json` (`plan_fingerprint`) for the batch, get approval, run with `--expect-plan <fp> --yes` |
+| `auto-low-risk` | Any `soft-risk` item (`low` items run autonomously) | For `soft-risk`: show `--dry-run -o json` (`plan_fingerprint`), get approval, run with `--expect-plan <fp> --yes` |
 | `auto` (default) | Non-TTY runs proceed when checks pass; explicit `--no-input` without `--yes` fails `BROT205` | Run normally (pass `--yes` when non-interactive/TTY permits); report every clean, mode, restore path, and accepted soft risk |
 | `direct` | Promptless even on a TTY or `--no-input` when checks pass | Run normally; hard stops still apply and are never bypassed |
 
-Never pass `--on-behalf-of user` without explicit user approval in this session.
+`--expect-plan <fp>` binds execution to the exact previewed plan (`BROT509` on
+drift; bare `--yes` or `--on-behalf-of user --yes` without `--expect-plan <fp>`
+is refused `BROT205` under non-TTY confirmation policies). `--on-behalf-of user`
+is an audit hint only and never weakens policy. Never pass `--expect-plan <fp>
+--yes` or `--on-behalf-of user` without explicit user approval in this session.
 
 ### Non-blocking auto-close capture (`[close]`) and `brot reconcile`
 
 - **`[close]` (`auto-close-capture` capability):** Enabled by default
   (user/system-only) on `PostToolUse` independent of `[guard]`. When a
   recognized external delete/close/merge succeeds (`X101`–`X305`, `UX001`–`UX999`),
-  `brot` marks matching tracked objects `cleaned` (`action = clean-hook`,
-  `close.verified = "verified" | "unverified"`, `close.bypass = true` if `keep`
-  or open blockers were bypassed). Audit with `brot object list --bypassed` and
+  verified local closes mark matching tracked objects `cleaned`
+  (`action = clean-hook`, `close.verified = "verified"`), while unverified
+  remote closes record `close.verified = "unverified"` without prematurely
+  marking the object `cleaned` (`close.bypass = true` if `keep` or open blockers
+  were bypassed). Audit with `brot object list --bypassed` and
   `brot object list --unverified-close`.
 - **`brot reconcile` (`reconcile` capability):** Synchronizes registry state to
   reality across three passes: (1) `--verify-only` confirms `unverified` hook
@@ -88,15 +94,17 @@ Never pass `--on-behalf-of user` without explicit user approval in this session.
 
 1. **Plan:** Run `brot object clean <obj> --dry-run -o json` (never omit
    `--dry-run` when previewing; `-o json` only selects format). Read
-   `effective_policy`, `risk_class` (`low`, `soft-risk`, `hard-stop`), `mode`,
-   touched paths/refs, ignored files that will be deleted, `restore_command`,
-   `preserved_branch` (for PRs), and every entry in `refusals[]`.
+   `plan_fingerprint`, `effective_policy`, `risk_class` (`low`, `soft-risk`,
+   `hard-stop`), `mode`, touched paths/refs, `ignored_loss` (structured `.env` /
+   stateful / non-allowlisted ignored files), `restore_command`,
+   `preserved_branch` (for PRs), `pre_gate_refusals[]`, and `refusals[]`.
 2. **Confirm when required:** Under `confirm-each`, `confirm-batch`, or
    `auto-low-risk` on a `soft-risk` item, present the plan and wait for explicit
    user approval.
-3. **Execute:** Run `brot object clean <obj>` (adding `--yes` when policy permits
-   on a TTY or `--no-input`, or `--on-behalf-of user --yes` after approval; one
-   object per command under `confirm-each`).
+3. **Execute:** Run `brot object clean <obj>` (adding `--expect-plan <fp> --yes`
+   after user approval under confirmation policies, or `--yes` when `auto`/
+   `direct` permits; one object per command under `confirm-each`). Positively
+   verified absent targets converge cleanly with `outcome: "already-gone"`.
 4. **Report:** State every cleaned object, `mode`, `effective_policy`, any soft
    risk accepted, `preserved_branch` (for PRs), and the actual `restore_command`
    from `brot` when present (for macOS `trash`, report manual Trash recovery).

@@ -381,6 +381,7 @@ fn l1b_e2e_doctor_discover_recreated_branch_and_worktree_after_quarantine_or_cle
     // 4. `brot doctor --discover` inside the repo discovers BOTH recreated candidates!
     let out = sb
         .cmd_in(Some(&repo.path))
+        .env("CODEX_THREAD_ID", "l1b-test-agent")
         .args(["doctor", "--discover", "-o", "json"])
         .assert()
         .success();

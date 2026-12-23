@@ -183,9 +183,21 @@ pub(crate) fn list_names(v: &CheckListView) -> Vec<String> {
     v.checks.iter().map(|c| c.id.to_owned()).collect()
 }
 
-/// JSON rendering for `brot check list`.
+/// JSON rendering for `brot check list` (pinned schema `"v": 1`).
 pub(crate) fn list_json(v: &CheckListView) -> serde_json::Value {
-    json!(v)
+    let mut doc = json!(v);
+    if let Some(map) = doc.as_object_mut() {
+        map.insert("v".to_owned(), json!(crate::render::JSON_SCHEMA_V1));
+    }
+    doc
+}
+
+/// JSON rendering for `brot check view <id>` (pinned schema `"v": 1`).
+pub(crate) fn detail_json(v: &CheckDetailView) -> serde_json::Value {
+    json!({
+        "v": crate::render::JSON_SCHEMA_V1,
+        "check": v,
+    })
 }
 
 /// JSONL rendering for `brot check list`.

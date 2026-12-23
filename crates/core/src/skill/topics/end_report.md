@@ -1,46 +1,51 @@
 # End-of-session report
 
 When wrapping up a session ("tie this off", "done for today", handoff), gather
-live state first (start with read-only `brot status` and `brot sweep --dry-run`):
+live state in a single read-only call built on `brot status` core:
 
 ```sh
-brot status -o json
-brot sweep --dry-run
-brot object list -o json
-brot object list --all -o json
-brot blocker list -o json
-brot quarantine list -o json
+brot session report -o json
 ```
 
-Note: all read commands above (`status`, `sweep --dry-run`, `object list`,
-`blocker list`, `quarantine list`, `session list`, and report-only `doctor`)
-are 100% read-only—they perform zero database writes and never spawn background
-workers. By default `[delete] auto-purge = "notify"` and `[reconcile] mode = "notify"`;
-when maintenance is due, JSON output includes `"maintenance_due": true` so you
-can offer to run `brot maintain --dry-run` (or `brot maintain --yes` if the
-user approves). Report recoverability as of the check.
+Optional bounds: add `--offline` (zero network), `--local-only` (read PRs, skip
+remote-branch checks), `--repo <path>`, or `--all` (machine-wide). Preview a
+cleanup plan separately with `brot sweep --dry-run -o json` when ready items
+exist.
 
-## What to include
+Note: `brot session report` (along with `session current`, `status`,
+`sweep --dry-run`, `object list`, `blocker list`, `quarantine list`,
+`session list`, and report-only `doctor`) is 100% read-only—it performs zero
+database writes and never spawns background workers. By default
+`[delete] auto-purge = "notify"` and `[reconcile] mode = "notify"`; when
+maintenance is due, JSON output includes `"maintenance_due": true` so you can
+offer to run `brot maintain --dry-run` (or `brot maintain --yes` if the user
+approves). Report recoverability as of the check.
 
-1. **Outstanding objects in session scope.** Inspect creator attribution before
-   claiming this session created every object returned by `brot object list`
-   (which includes continued and spawned sessions). For each object, report:
+## What to include from `brot session report -o json`
+
+1. **Outstanding objects and readiness (`status.items[]` and `objects[]`).**
+   Inspect creator attribution before claiming this session created every object
+   in scope (which includes continued and spawned sessions). For each object,
+   report:
    - its object ID (`obj_<n>`), type, and locator;
-   - its lifecycle status (`active`, `blocked`, `keep`, etc.) and any separate
+   - its readiness bucket (`ready`, `not-finished`, `data-at-risk`,
+     `needs-review`, `blocked`, `other-sessions`, `unknown`, `pinned`,
+     `quarantined`), lifecycle status (`active`, `blocked`, `keep`, etc.), and
      boolean flags (`needs_validation`, `orphaned`, `overridden`); note that a
      `keep` object stays `keep` even when open blockers exist;
-   - every open blocker (agent blockers first, then checked blockers);
-   - the exact `brot object clean <obj>` command that will clean it once
-     unblocked.
-2. **Orphaned objects in the current directory/workspace.** Filter the
-   `brot object list --all -o json` output by workspace path and `orphaned: true`
-   so unrelated orphans in the same workspace are not missed. Offer to adopt
-   them (`brot object adopt <obj>` or `brot session adopt <ses>`). Never clean
-   an orphaned object this session has not adopted.
-3. **Held quarantine items and backup refs.** Mention how many items/archives
-   and Git backup refs are held (`brot quarantine list`), noting that held items
-   stay recoverable as of the check until automatic retention/size-cap eviction
-   or an explicit human `brot quarantine purge`.
+   - every open blocker from `blockers[]` (agent blockers first, then checked
+     blockers) and validation items from `needs_validation[]`;
+   - the exact `brot sweep` or `brot object clean <obj>` command that will clean
+     it once unblocked.
+2. **Orphaned objects in the current workspace (`workspace_orphans[]`).**
+   Report unrelated orphaned objects in the current repository or workspace and
+   offer to adopt them (`brot object adopt <obj>` or `brot session adopt <ses>`).
+   Never clean an orphaned object this session has not adopted.
+3. **Held quarantine items and backup refs (`quarantine.held[]` and
+   `quarantine.backup_refs[]`).** Mention how many items/archives and Git backup
+   refs are held, noting that held items stay recoverable as of the check until
+   retention/size-cap maintenance (`brot maintain`) or an explicit human
+   `brot quarantine purge`.
 
 ## Scope boundary
 

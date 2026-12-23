@@ -1,0 +1,45 @@
+---
+source: crates/cli/src/session.rs
+expression: doc
+---
+{
+  "clean": {
+    "effective_policy": "auto",
+    "objects": [
+      {
+        "effective_policy": "auto",
+        "id": "obj_1",
+        "outcome": "planned",
+        "plan": {
+          "captures": [
+            {
+              "area": "central",
+              "item_path": "/Users/s/.local/share/brot/quarantine/00000000-0000-4000-8000-000000000000/1/<n>/item/ready.txt",
+              "root": "/Users/s/work/ready.txt"
+            }
+          ],
+          "effective_policy": "auto",
+          "effects": [
+            {
+              "effect": "Quarantine",
+              "root": "/Users/s/work/ready.txt"
+            }
+          ],
+          "mode": "quarantine",
+          "orphaned": false,
+          "paths": [
+            "/Users/s/work/ready.txt"
+          ],
+          "restore_command": "brot object restore obj_1",
+          "risk_class": "low",
+          "roots": [
+            "/Users/s/work/ready.txt"
+          ]
+        },
+        "risk_class": "low"
+      }
+    ],
+    "plan_fingerprint": "sha256:efec68211202ab610a70ba5bf6bf843cb78610a76348cb7d4d6c7e96817f8674"
+  },
+  "v": 1
+}

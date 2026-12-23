@@ -1,19 +1,16 @@
 //! `brot skill view|list|status|install|uninstall` front end.
 //!
-//! Dispatched before opening SQLite read-write (and with fail-open config
-//! loading on `view`) so reading or installing the built-in agent guide never
-//! creates, migrates, or checkpoints `brot.db` and keeps working even if a
-//! user's config is broken.
+//! - `brot skill view` and `brot skill list` are 100% pure static: they never
+//!   read config files, never open SQLite, and never scan harness config files.
+//! - `brot skill status|install|uninstall` share the lazy [`IntegrationReport`]
+//!   cache with `doctor` and `session current`.
 
 use std::io::{self, Write};
 
-use bitrot_sanitation_core::config::Config;
-use bitrot_sanitation_core::context::{Caller, SessionRef};
-use bitrot_sanitation_core::harness_config::{Declaration, Trust};
+use bitrot_sanitation_core::harness_config::IntegrationReport;
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::skill::catalog::{
-    LiveEnvironmentSummary, OVERVIEW_MD, STUB_VERSION, TOPICS, TopicSummary, find_topic,
-    render_all_static, render_overview_with_live_header, suggest_topic,
+    OVERVIEW_MD, STUB_VERSION, TOPICS, TopicSummary, find_topic, render_all_static, suggest_topic,
 };
 use bitrot_sanitation_core::skill::install::{
     ActionOutcome, ConsentItem, ExitDecision, HarnessSkillStatus, InstallOptions, ItemStatus,
@@ -24,13 +21,16 @@ use bitrot_sanitation_core::{BrotError, ErrorCode};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::Runtime;
 use crate::commands::{SkillCmd, SkillHarnessArg};
-use crate::render::{Rendered, ReportedExit, json_line, row, safe_text};
-use crate::{Runtime, UnmigratedStore};
+use crate::render::{JSON_SCHEMA_V1, Rendered, ReportedExit, json_line, row, safe_text};
 
-/// Rendered payload for `brot skill view [<topic>] [--all] [--static]`.
+/// Rendered payload for `brot skill view [<topic>] [--all] [--static]`
+/// (100% pure static; pinned JSON schema `"v": 1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SkillViewPayload {
+    /// JSON contract schema version (`1`).
+    pub v: u8,
     /// Installed `brot` version.
     pub version: String,
     /// Ownership stub version stamped into thin `SKILL.md` stubs.
@@ -42,12 +42,9 @@ pub struct SkillViewPayload {
     /// Selected topic slug when `mode == "topic"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topic: Option<&'static str>,
-    /// Live environment snapshot (present on overview unless `--static`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub environment: Option<LiveEnvironmentSummary>,
     /// Available Layer 2 topics in canonical order.
     pub topics: Vec<TopicSummary>,
-    /// Markdown guide content for agents and humans.
+    /// Pure static markdown guide content for agents and humans.
     pub content: String,
 }
 
@@ -60,34 +57,22 @@ pub struct SkillListPayload {
     pub topics: Vec<TopicSummary>,
 }
 
-/// Execute `brot skill …` before read-write SQLite open or fatal config load.
-pub(crate) fn run(
-    cmd: &SkillCmd,
-    rt: &Runtime<'_>,
-    caller: &Caller,
-    explicit_config: Option<&std::path::Path>,
-    no_input: bool,
-) -> Result<Rendered, BrotError> {
+/// Execute `brot skill …` before config load or database open.
+pub(crate) fn run(cmd: &SkillCmd, rt: &Runtime<'_>, no_input: bool) -> Result<Rendered, BrotError> {
     match cmd {
         SkillCmd::View {
             topic,
             all,
-            static_only,
-        } => run_view(
-            topic.as_deref(),
-            *all,
-            *static_only,
-            rt,
-            caller,
-            explicit_config,
-        ),
+            static_only: _,
+        } => run_view(topic.as_deref(), *all, rt),
         SkillCmd::List => Ok(Rendered::SkillList(SkillListPayload {
             version: rt.info.version.to_owned(),
             topics: TOPICS.iter().map(TopicSummary::from).collect(),
         })),
         SkillCmd::Status { harness, project } => {
             let filter = map_harnesses(harness);
-            let report = run_status(rt.skill_install, rt.harness_config, &filter, *project);
+            let integration = IntegrationReport::new(rt.harness_config);
+            let report = run_status(rt.skill_install, &integration, &filter, *project);
             Ok(Rendered::SkillStatus(report))
         }
         SkillCmd::Install {
@@ -105,7 +90,8 @@ pub(crate) fn run(
                 dry_run: *dry_run,
                 force: *force,
             };
-            let plan = plan_install(rt.skill_install, rt.harness_config, &opts);
+            let integration = IntegrationReport::new(rt.harness_config);
+            let plan = plan_install(rt.skill_install, &integration, &opts);
             if *dry_run {
                 return finish_mutation_report(plan.into_dry_run_report());
             }
@@ -137,7 +123,8 @@ pub(crate) fn run(
                 skill_only: *skill_only,
                 dry_run: *dry_run,
             };
-            let plan = plan_uninstall(rt.skill_install, rt.harness_config, &opts);
+            let integration = IntegrationReport::new(rt.harness_config);
+            let plan = plan_uninstall(rt.skill_install, &integration, &opts);
             if *dry_run {
                 return finish_mutation_report(plan.into_dry_run_report());
             }
@@ -172,14 +159,7 @@ pub(crate) fn run(
     }
 }
 
-fn run_view(
-    topic: Option<&str>,
-    all: bool,
-    static_only: bool,
-    rt: &Runtime<'_>,
-    caller: &Caller,
-    explicit_config: Option<&std::path::Path>,
-) -> Result<Rendered, BrotError> {
+fn run_view(topic: Option<&str>, all: bool, rt: &Runtime<'_>) -> Result<Rendered, BrotError> {
     let topics: Vec<TopicSummary> = TOPICS.iter().map(TopicSummary::from).collect();
     let capabilities = rt.info.capabilities.to_vec();
     let version = rt.info.version.to_owned();
@@ -198,57 +178,39 @@ fn run_view(
             return Err(err);
         };
         return Ok(Rendered::SkillView(Box::new(SkillViewPayload {
+            v: JSON_SCHEMA_V1,
             version,
             stub_version: STUB_VERSION,
             capabilities,
             mode: "topic",
             topic: Some(spec.slug),
-            environment: None,
             topics,
             content: spec.body.to_owned(),
         })));
     }
 
-    let environment = (!static_only).then(|| probe_environment(rt, caller, explicit_config));
-
     if all {
-        let content = match &environment {
-            Some(env) => {
-                let mut full = render_overview_with_live_header(env).trim_end().to_owned();
-                for spec in TOPICS {
-                    full.push_str("\n\n---\n\n");
-                    full.push_str(spec.body.trim_end());
-                }
-                full.push('\n');
-                full
-            }
-            None => render_all_static(),
-        };
         return Ok(Rendered::SkillView(Box::new(SkillViewPayload {
+            v: JSON_SCHEMA_V1,
             version,
             stub_version: STUB_VERSION,
             capabilities,
             mode: "all",
             topic: None,
-            environment,
             topics,
-            content,
+            content: render_all_static(),
         })));
     }
 
-    let content = match &environment {
-        Some(env) => render_overview_with_live_header(env),
-        None => OVERVIEW_MD.to_owned(),
-    };
     Ok(Rendered::SkillView(Box::new(SkillViewPayload {
+        v: JSON_SCHEMA_V1,
         version,
         stub_version: STUB_VERSION,
         capabilities,
         mode: "overview",
         topic: None,
-        environment,
         topics,
-        content,
+        content: OVERVIEW_MD.to_owned(),
     })))
 }
 
@@ -301,222 +263,6 @@ fn map_harnesses(args: &[SkillHarnessArg]) -> Vec<Harness> {
         .copied()
         .map(SkillHarnessArg::into_harness)
         .collect()
-}
-
-fn probe_environment(
-    rt: &Runtime<'_>,
-    caller: &Caller,
-    explicit_config: Option<&std::path::Path>,
-) -> LiveEnvironmentSummary {
-    let cfg_res = (rt.load_config)(explicit_config, rt.env.cwd.as_deref());
-    let (config_status, config_warning, clean_policy, delete_mode, delete_mode_by_type, guard_mode) =
-        match cfg_res {
-            Ok(cfg) => extract_config_fields(&cfg),
-            Err(err) => (
-                "invalid".to_owned(),
-                // M1: fixed code-only diagnostic; never echo untrusted raw TOML values.
-                Some(format!("{} — run 'brot config validate'", err.code)),
-                None,
-                None,
-                Vec::new(),
-                None,
-            ),
-        };
-
-    // H8: strictly read-only probe (`open_read_only`), never checkpoints WAL or
-    // writes to SQLite, and verifies all canonical tables exist via a single
-    // O(1) `sqlite_master` metadata query (zero history table scans).
-    let facts = (rt.database_facts)();
-    let (db_status, db_note) = match (rt.open_read_only)() {
-        Ok(UnmigratedStore::Current(store)) => {
-            match bitrot_sanitation_core::store::read(&*store, |tx| {
-                tx.verify_schema_tables()?;
-                tx.machine_id()?;
-                Ok(())
-            }) {
-                Ok(()) => ("ready".to_owned(), None),
-                Err(err) => (
-                    "unreadable".to_owned(),
-                    Some(format!(
-                        "{} — database schema incomplete; run 'brot doctor'",
-                        err.code
-                    )),
-                ),
-            }
-        }
-        Ok(UnmigratedStore::Missing) => (
-            "missing".to_owned(),
-            Some(
-                "run 'brot doctor --fix' to initialize; hooks record nothing until then".to_owned(),
-            ),
-        ),
-        Ok(UnmigratedStore::Behind(v)) => (
-            "behind".to_owned(),
-            Some(format!(
-                "schema v{v} < v{}; run 'brot doctor' then 'brot doctor --fix' to migrate",
-                facts.latest
-            )),
-        ),
-        Err(err) => (
-            "unreadable".to_owned(),
-            Some(format!("{} — run 'brot doctor'", err.code)),
-        ),
-    };
-
-    let current_harness = detect_current_harness(rt, caller);
-    let (harness, hooks) = match current_harness {
-        Some(h) => {
-            let hc = rt.harness_config.hook_config(h);
-            let summary = summarize_harness_hooks(h, &hc);
-            (Some(h.as_str().to_owned()), Some(summary))
-        }
-        None => (None, None),
-    };
-
-    LiveEnvironmentSummary {
-        version: rt.info.version.to_owned(),
-        capabilities: rt
-            .info
-            .capabilities
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect(),
-        config_status,
-        config_warning,
-        clean_policy,
-        delete_mode,
-        delete_mode_by_type,
-        guard_mode,
-        db_status,
-        db_note,
-        harness,
-        hooks,
-    }
-}
-
-type ExtractedConfig = (
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Vec<(String, String)>,
-    Option<String>,
-);
-
-fn extract_config_fields(cfg: &Config) -> ExtractedConfig {
-    let guard = if !cfg.guard.enabled {
-        "disabled".to_owned()
-    } else {
-        cfg.guard.mode.as_str().to_owned()
-    };
-    let mut mode_by_type: Vec<(String, String)> = cfg
-        .delete
-        .mode_by_type
-        .iter()
-        .map(|(k, v)| (k.clone(), v.as_str().to_owned()))
-        .collect();
-    mode_by_type.sort_by(|a, b| a.0.cmp(&b.0));
-    (
-        "ok".to_owned(),
-        None,
-        Some(cfg.clean.policy.as_str().to_owned()),
-        Some(cfg.delete.mode.as_str().to_owned()),
-        mode_by_type,
-        Some(guard),
-    )
-}
-
-fn detect_current_harness(rt: &Runtime<'_>, caller: &Caller) -> Option<Harness> {
-    if let Some(SessionRef::Harness(harness, _)) = &caller.session
-        && *harness != Harness::Other
-    {
-        return Some(*harness);
-    }
-    if rt.env.claude_code_session_id.is_some() {
-        Some(Harness::ClaudeCode)
-    } else if rt.env.codex_thread_id.is_some() {
-        Some(Harness::Codex)
-    } else if rt.env.muse_session_id.is_some() {
-        Some(Harness::Muse)
-    } else if rt.env.opencode_session_id.is_some() {
-        Some(Harness::OpenCode)
-    } else if rt.env.antigravity_conversation_id.is_some() {
-        Some(Harness::Antigravity)
-    } else if rt.env.borg1_session_id.is_some() {
-        Some(Harness::Borg1)
-    } else if rt.env.pi_session_id.is_some() {
-        Some(Harness::Pi)
-    } else if rt.env.dsh_session_id.is_some() {
-        Some(Harness::DeepSeekHarness)
-    } else {
-        None
-    }
-}
-
-fn summarize_harness_hooks(
-    harness: Harness,
-    hc: &bitrot_sanitation_core::harness_config::HookConfig,
-) -> String {
-    if let Some(disabled) = &hc.hooks_disabled {
-        return format!("disabled in {disabled}");
-    }
-    match hc.declaration {
-        Declaration::Declared => match hc.trust() {
-            // M5: config/trust state alone cannot prove live hook events fired.
-            Some(Trust::Trusted | Trust::NotApplicable) => {
-                "declared (configured; verify live events via 'brot doctor')".to_owned()
-            }
-            Some(Trust::NotTrusted | Trust::PartlyTrusted) => match harness {
-                Harness::Codex => "declared (not trusted — open /hooks in Codex)".to_owned(),
-                Harness::Muse => {
-                    // M8: use the actual discovered plugin ID rather than hardcoding `brot`.
-                    let raw_id = hc
-                        .sources
-                        .iter()
-                        .find_map(|s| s.plugin.as_deref())
-                        .unwrap_or("brot");
-                    let pid = raw_id.split('@').next().unwrap_or(raw_id);
-                    format!("declared (not approved — run 'muse plugins approve {pid}')")
-                }
-                Harness::Borg1 => "declared (untrusted repo — run 'borg1 trust allow')".to_owned(),
-                Harness::Pi => {
-                    let disabled_in_cfg = hc.sources.iter().any(|s| {
-                        s.trust == Trust::NotTrusted && s.trust_reason.starts_with("disabled in ")
-                    });
-                    if disabled_in_cfg {
-                        "declared (disabled in settings.json — re-enable brot extension)".to_owned()
-                    } else {
-                        "declared (project untrusted — trust project in Pi)".to_owned()
-                    }
-                }
-                Harness::DeepSeekHarness => {
-                    "declared (disabled in cordis.patch.yml — remove disabled: true)".to_owned()
-                }
-                _ => "declared (not trusted — run 'brot doctor')".to_owned(),
-            },
-            Some(Trust::Mixed) => "declared (mixed trust — run 'brot doctor')".to_owned(),
-            Some(Trust::Unknown) | None => {
-                "declared (trust/activity unverified — run 'brot doctor')".to_owned()
-            }
-        },
-        Declaration::NotDeclared => match harness {
-            Harness::Muse => "not declared (install brot Muse plugin)".to_owned(),
-            Harness::Borg1 => {
-                "not declared (merge hooks/borg1-hooks.toml into ~/.borg1/config.toml)".to_owned()
-            }
-            Harness::Pi => {
-                "not declared (install brot Pi extension via 'pi install' or ~/.pi/agent/extensions/brot.ts)".to_owned()
-            }
-            Harness::DeepSeekHarness => {
-                "not declared (install brot Cordis plugin via 'dsh plugin' or ~/.dsh/cordis.patch.yml)".to_owned()
-            }
-            _ => format!(
-                "not declared (run 'brot skill install --harness {}')",
-                harness.as_str()
-            ),
-        },
-        Declaration::Unknown => "unknown (run 'brot doctor')".to_owned(),
-    }
 }
 
 /// Exit error for multi-target `brot skill install` / `uninstall` batches after
@@ -742,8 +488,7 @@ pub(crate) fn list_json(v: &SkillListPayload) -> Value {
 #[cfg(test)]
 mod tests {
     use bitrot_sanitation_core::skill::catalog::{
-        MAX_LIVE_OVERVIEW_LINES, MAX_OVERVIEW_LINES, OVERVIEW_MD, THIN_STUB_CLI_MD,
-        THIN_STUB_PLUGIN_MD, TOPICS,
+        MAX_OVERVIEW_LINES, OVERVIEW_MD, THIN_STUB_CLI_MD, THIN_STUB_PLUGIN_MD, TOPICS,
     };
     use clap::Parser;
 
@@ -887,6 +632,8 @@ mod tests {
                 "<key>" => "BROT504:dirty-tree".to_owned(),
                 "<dur>" => "14d".to_owned(),
                 "<name>" => "setup-probe-1".to_owned(),
+                "<fp>" => "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    .to_owned(),
                 other => other.to_owned(),
             })
             .collect()
@@ -922,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn skill_view_live_static_topic_all_and_unknown_suggestion() {
+    fn skill_view_is_pure_static_and_points_to_session_current_and_status() {
         use bitrot_sanitation_core::config::{CleanPolicy, DeleteMode};
 
         let mut h = crate::tests_support::Harness::new();
@@ -933,60 +680,76 @@ mod tests {
             .insert("file".to_owned(), DeleteMode::Trash);
         h.env.claude_code_session_id = Some("sess-1".to_owned());
 
-        // Live overview uses read-only open (never migrating open) and stays within budget (`H8`, `L1`).
-        let live = h.ok(&["brot", "skill", "view"]);
-        assert!(live.contains("## Environment snapshot"));
-        assert!(live.contains("policy = confirm-batch"));
-        assert!(live.contains("per-type: file=trash"));
-        assert!(live.contains("claude-code"));
-        assert!(live.contains("brot skill view cleanup"));
-        assert!(live.lines().count() <= MAX_LIVE_OVERVIEW_LINES);
+        // Overview is 100% pure static: zero DB opens, zero harness probes, line 1 points to
+        // `brot session current -o json` and `brot status -o json`.
+        let overview = h.ok(&["brot", "skill", "view"]);
+        let first_line = overview.lines().next().unwrap_or_default();
+        assert!(
+            first_line.contains("brot session current -o json")
+                && first_line.contains("brot status -o json"),
+            "line 1 must point to session current & status, got: {first_line}"
+        );
+        assert!(!overview.contains("## Environment snapshot"));
+        assert!(overview.contains("brot skill view cleanup"));
+        assert!(overview.lines().count() <= MAX_OVERVIEW_LINES);
+        assert_eq!(h.opens.get(), 0, "skill view must never open store");
         assert_eq!(
-            h.opens.get(),
+            h.read_only_opens.get(),
             0,
-            "skill view must never open migrating store"
+            "static skill view must never open read-only store"
         );
-        assert_eq!(
-            h.read_only_opens.get(),
-            1,
-            "live skill view must probe via open_read_only"
+        assert!(
+            h.harness_config.calls().is_empty(),
+            "static skill view must never probe harness configs"
         );
 
-        // Static overview omits Environment snapshot and does not open DB at all.
+        // `--static` is a backward-compatible no-op yielding identical bytes.
         let stat = h.ok(&["brot", "skill", "view", "--static"]);
-        assert!(!stat.contains("## Environment snapshot"));
-        assert!(stat.lines().count() <= MAX_OVERVIEW_LINES);
-        assert_eq!(
-            h.read_only_opens.get(),
-            1,
-            "static skill view must not probe DB"
-        );
+        assert_eq!(overview, stat);
 
-        // JSON output separates environment from content and omits it under --static.
-        let live_json: serde_json::Value =
+        // JSON output pins `"v": 1` and carries no live `environment` block.
+        let view_json: serde_json::Value =
             serde_json::from_str(&h.ok(&["brot", "skill", "view", "-o", "json"])).unwrap();
-        assert_eq!(live_json["mode"], "overview");
-        assert_eq!(live_json["environment"]["clean_policy"], "confirm-batch");
-        assert_eq!(live_json["environment"]["harness"], "claude-code");
+        assert_eq!(view_json["v"], 1);
+        assert_eq!(view_json["mode"], "overview");
+        assert!(view_json.get("environment").is_none());
 
         let stat_json: serde_json::Value =
             serde_json::from_str(&h.ok(&["brot", "skill", "view", "--static", "-o", "json"]))
                 .unwrap();
-        assert!(stat_json.get("environment").is_none());
+        assert_eq!(view_json, stat_json);
 
-        // Single topic view is always static.
+        // Single topic view is static and pins `"v": 1`.
         let topic_json: serde_json::Value =
             serde_json::from_str(&h.ok(&["brot", "skill", "view", "cleanup", "-o", "json"]))
                 .unwrap();
+        assert_eq!(topic_json["v"], 1);
         assert_eq!(topic_json["mode"], "topic");
         assert_eq!(topic_json["topic"], "cleanup");
         assert!(topic_json.get("environment").is_none());
 
-        // --all concatenates overview and every topic.
-        let all = h.ok(&["brot", "skill", "view", "--all", "--static"]);
+        // --all concatenates overview and every topic with zero DB/hook reads.
+        let all = h.ok(&["brot", "skill", "view", "--all"]);
         for t in TOPICS {
             assert!(all.contains(t.title), "missing topic title '{}'", t.title);
         }
+        assert_eq!(h.read_only_opens.get(), 0);
+        assert!(h.harness_config.calls().is_empty());
+
+        // `skill status --harness codex` uses lazy IntegrationReport: probes ONLY Codex.
+        let _ = h.ok(&[
+            "brot",
+            "skill",
+            "status",
+            "--harness",
+            "codex",
+            "-o",
+            "json",
+        ]);
+        assert_eq!(
+            h.harness_config.calls(),
+            vec![bitrot_sanitation_core::model::Harness::Codex]
+        );
 
         // Unknown topic fails with BROT301 and nearest suggestion.
         let (res, out) = h.run_with(
