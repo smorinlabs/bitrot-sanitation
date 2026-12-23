@@ -15,6 +15,9 @@ cargo-nextest.version = "0.9.146"
 just.pkg-path = "just"
 just.pkg-group = "just"
 just.version = "1.59.0"
+lefthook.pkg-path = "lefthook"
+lefthook.pkg-group = "lefthook"
+lefthook.version = "2.1.14"
 
 [options]
 systems = ["aarch64-darwin", "aarch64-linux", "x86_64-linux"]

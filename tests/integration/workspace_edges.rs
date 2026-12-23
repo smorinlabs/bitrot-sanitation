@@ -191,4 +191,14 @@ fn dev_profile_is_light_and_debugging_profile_is_full() {
             "#
         )
     );
+    assert_eq!(
+        profile("profiling"),
+        expected(
+            r#"
+            inherits = "release"
+            debug = "line-tables-only"
+            split-debuginfo = "packed"
+            "#
+        )
+    );
 }

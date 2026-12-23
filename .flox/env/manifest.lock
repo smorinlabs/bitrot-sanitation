@@ -17,6 +17,11 @@
         "pkg-path": "just",
         "pkg-group": "just",
         "version": "1.59.0"
+      },
+      "lefthook": {
+        "pkg-path": "lefthook",
+        "pkg-group": "lefthook",
+        "version": "2.1.14"
       }
     },
     "options": {
@@ -302,6 +307,93 @@
       },
       "system": "x86_64-linux",
       "group": "just",
+      "priority": 5
+    },
+    {
+      "attr_path": "lefthook",
+      "broken": false,
+      "derivation": "/nix/store/yr9qdqm9b4fxcsn0mk9b3yizkdf2l7b4-lefthook-2.1.14.drv",
+      "description": "Fast and powerful Git hooks manager for any type of projects",
+      "install_id": "lefthook",
+      "license": "MIT",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=b4fd65b198c599cbe814fcb9f42d25d021595ec9",
+      "name": "lefthook-2.1.14",
+      "pname": "lefthook",
+      "rev": "b4fd65b198c599cbe814fcb9f42d25d021595ec9",
+      "rev_count": 1082427,
+      "rev_date": "2026-09-29T13:38:46Z",
+      "scrape_date": "2026-10-01T05:03:51.226532Z",
+      "stabilities": [
+        "unstable"
+      ],
+      "unfree": false,
+      "version": "2.1.14",
+      "outputs_to_install": [
+        "out"
+      ],
+      "outputs": {
+        "out": "/nix/store/y07vc45v4ysyzwk5001lvl031hsq55yb-lefthook-2.1.14"
+      },
+      "system": "aarch64-darwin",
+      "group": "lefthook",
+      "priority": 5
+    },
+    {
+      "attr_path": "lefthook",
+      "broken": false,
+      "derivation": "/nix/store/kc3jl7a04ki8110wzlwv34dr5bwbakq8-lefthook-2.1.14.drv",
+      "description": "Fast and powerful Git hooks manager for any type of projects",
+      "install_id": "lefthook",
+      "license": "MIT",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=b4fd65b198c599cbe814fcb9f42d25d021595ec9",
+      "name": "lefthook-2.1.14",
+      "pname": "lefthook",
+      "rev": "b4fd65b198c599cbe814fcb9f42d25d021595ec9",
+      "rev_count": 1082427,
+      "rev_date": "2026-09-29T13:38:46Z",
+      "scrape_date": "2026-10-01T05:39:00.800085Z",
+      "stabilities": [
+        "unstable"
+      ],
+      "unfree": false,
+      "version": "2.1.14",
+      "outputs_to_install": [
+        "out"
+      ],
+      "outputs": {
+        "out": "/nix/store/70pih9397hr42n0c25m2vi8mqfvcw1cm-lefthook-2.1.14"
+      },
+      "system": "aarch64-linux",
+      "group": "lefthook",
+      "priority": 5
+    },
+    {
+      "attr_path": "lefthook",
+      "broken": false,
+      "derivation": "/nix/store/1y4j4f47nwc1bsl5vv1dfdkal5czbsps-lefthook-2.1.14.drv",
+      "description": "Fast and powerful Git hooks manager for any type of projects",
+      "install_id": "lefthook",
+      "license": "MIT",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=b4fd65b198c599cbe814fcb9f42d25d021595ec9",
+      "name": "lefthook-2.1.14",
+      "pname": "lefthook",
+      "rev": "b4fd65b198c599cbe814fcb9f42d25d021595ec9",
+      "rev_count": 1082427,
+      "rev_date": "2026-09-29T13:38:46Z",
+      "scrape_date": "2026-10-01T06:17:31.922198Z",
+      "stabilities": [
+        "unstable"
+      ],
+      "unfree": false,
+      "version": "2.1.14",
+      "outputs_to_install": [
+        "out"
+      ],
+      "outputs": {
+        "out": "/nix/store/g2q29pj2mwdp2lflh69n8payv6xrn2ab-lefthook-2.1.14"
+      },
+      "system": "x86_64-linux",
+      "group": "lefthook",
       "priority": 5
     }
   ]

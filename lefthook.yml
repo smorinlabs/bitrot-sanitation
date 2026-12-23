@@ -1,0 +1,10 @@
+# Optional Git hooks. Turn them on with `just hooks-install`.
+min_version: 2.1.14
+
+# When a pull changes the project version, remove this workspace's old build output. Don't do this
+# after a checkout too: that hook runs the commands of the branch you switch to, so looking at an
+# untrusted branch would run its code.
+post-merge:
+  jobs:
+    - name: clean-old-version
+      run: python3 scripts/clean_target.py version ORIG_HEAD HEAD

@@ -72,8 +72,9 @@ jobs:
           git_ref: ${{ github.ref }}
           pr_base: ${{ github.event.pull_request.base.sha }}
           push_before: ${{ github.event.before }}
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the Rust version in rust-toolchain.toml
         if: steps.changes.outputs.code == 'true'
+        run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
         if: steps.changes.outputs.code == 'true'
         with:
@@ -126,8 +127,9 @@ jobs:
           git_ref: ${{ github.ref }}
           pr_base: ${{ github.event.pull_request.base.sha }}
           push_before: ${{ github.event.before }}
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the Rust version in rust-toolchain.toml
         if: steps.changes.outputs.code == 'true'
+        run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
         if: steps.changes.outputs.code == 'true'
         with:
@@ -177,10 +179,9 @@ jobs:
           git_ref: ${{ github.ref }}
           pr_base: ${{ github.event.pull_request.base.sha }}
           push_before: ${{ github.event.before }}
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the Rust version in rust-toolchain.toml
         if: steps.changes.outputs.code == 'true'
-        with:
-          components: ${{ matrix.os == 'ubuntu-latest' && 'rustfmt, clippy' || 'clippy' }}
+        run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
         if: steps.changes.outputs.code == 'true'
         with:
@@ -191,7 +192,7 @@ jobs:
           tool: ${{ matrix.os == 'ubuntu-latest' && 'just,cargo-deny@0.20.2' || 'just' }}
       - name: lints (Linux)
         if: steps.changes.outputs.code == 'true' && runner.os == 'Linux'
-        run: just fmt-check check-tool-drift lint deny no-tokio
+        run: just fmt-check check-tool-drift test-scripts lint deny no-tokio
       - name: lints (macOS)
         if: steps.changes.outputs.code == 'true' && runner.os == 'macOS'
         run: just lint no-tokio
@@ -212,8 +213,9 @@ jobs:
           git_ref: ${{ github.ref }}
           pr_base: ${{ github.event.pull_request.base.sha }}
           push_before: ${{ github.event.before }}
-      - uses: dtolnay/rust-toolchain@1.96
+      - name: Install Rust 1.96
         if: steps.changes.outputs.code == 'true'
+        run: rustup toolchain install 1.96 --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@v2
         if: steps.changes.outputs.code == 'true'
         with:
@@ -238,7 +240,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the Rust version in rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ startsWith(github.ref, 'refs/tags/v') }}

@@ -106,6 +106,12 @@ split-debuginfo = "packed"
 [profile.debugging.package."*"]
 debug = false
 
+# Release speed with file and line numbers, for a profiler: `cargo build --profile profiling`.
+[profile.profiling]
+inherits = "release"
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
