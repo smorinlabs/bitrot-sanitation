@@ -260,9 +260,9 @@ impl SkillHarnessArg {
 /// harness setup.
 #[derive(Debug, Subcommand)]
 pub enum SkillCmd {
-    /// Print the agent workflow overview or one focused topic module
+    /// Print the pure static agent workflow overview or one focused topic module
     #[command(
-        after_help = "Examples:\n  brot skill view -o table\n  brot skill view cleanup -o table\n  brot skill view --static -o json"
+        after_help = "Examples:\n  brot skill view -o table\n  brot skill view cleanup -o table\n  brot skill view -o json"
     )]
     View {
         /// Topic slug to view (see `brot skill list`); omit for the Layer 1 overview
@@ -271,7 +271,7 @@ pub enum SkillCmd {
         /// Print the overview followed by every topic module in canonical order
         #[arg(long)]
         all: bool,
-        /// Omit the live local config/DB/hook snapshot and print the static guide only
+        /// Compatibility no-op: `brot skill view` is always pure static (use `brot session current -o json` for live state)
         #[arg(long = "static")]
         static_only: bool,
     },
@@ -1188,6 +1188,13 @@ pub enum BlockerCmd {
 /// `brot session …`.
 #[derive(Debug, Subcommand)]
 pub enum SessionCmd {
+    /// Show resolved caller identity, attribution, config, DB, and current harness integration (fast, zero-probe, strictly read-only)
+    #[command(
+        after_help = "Examples:\n  brot session current\n  brot session current -o json\n  brot session current --session ses_1 -o json"
+    )]
+    Current,
+    /// Single-call read-only end-of-session report (status, blockers, validation, orphans, quarantine)
+    Report(SessionReportArgs),
     /// List sessions with live liveness status (strictly read-only)
     List,
     /// Show one session (ses_<n> or <harness>:<id>)
@@ -1202,6 +1209,29 @@ pub enum SessionCmd {
     },
     /// Link two sessions (human only, from a terminal)
     Link(LinkArgs),
+}
+
+/// `brot session report` arguments (single-call read-only end-of-session report).
+#[derive(Debug, Args)]
+#[command(
+    after_help = "Examples:\n  brot session report\n  brot session report -o json\n  brot session report --offline -o json\n  brot session report --all -o json"
+)]
+pub struct SessionReportArgs {
+    /// Inspect tracked objects for this Git repository (defaults to cwd for humans)
+    #[arg(long, value_name = "PATH", conflicts_with = "all")]
+    pub repo: Option<PathBuf>,
+    /// Inspect tracked objects across all repositories on this machine
+    #[arg(long, conflicts_with = "repo")]
+    pub all: bool,
+    /// Make zero network calls (marks network-dependent checks unknown / fail-closed)
+    #[arg(long)]
+    pub offline: bool,
+    /// Read GitHub PR state when online, but mark live remote-branch deletions skipped
+    #[arg(long)]
+    pub local_only: bool,
+    /// Expand every individual safety check (K101–K405) for each object
+    #[arg(long)]
+    pub details: bool,
 }
 
 /// `brot session link` arguments.
@@ -1457,22 +1487,29 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 TriggerArg::OnDemand => call.checks(),
                 TriggerArg::SessionStart => Checks::Skip(REFRESH_SKIPS_CHECKS),
             };
-            let (done, left) = svc.blocker_refresh(
-                caller,
-                if all { Scope::All } else { Scope::Caller },
-                call.forge,
-                checks,
-            )?;
+            let scope = if all { Scope::All } else { Scope::Caller };
+            let (done, left) = svc.blocker_refresh(caller, scope, call.forge, checks)?;
             if left > 0 {
                 (call.warn)(&format!(
                     "background refresh deadline: {} checked, {left} left for the next refresh",
                     done.len()
                 ));
             }
-            Rendered::Evaluations(done, left)
+            let hints = if Services::is_unresolved_attribution(caller, scope) {
+                vec![bitrot_sanitation_core::service::Hint::unresolved_attribution()]
+            } else {
+                Vec::new()
+            };
+            Rendered::with_hints(Rendered::Evaluations(done, left), hints)
         }
         Command::Blocker(BlockerCmd::Resolve { id, note }) => {
             Rendered::Blocker(svc.blocker_resolve(caller, id, note.as_deref())?)
+        }
+        Command::Session(SessionCmd::Current | SessionCmd::Report(_)) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Unexpected,
+                "session current/report is dispatched before the store is opened",
+            ));
         }
         Command::Session(SessionCmd::List) => Rendered::Sessions(
             svc.session_list_checked(call.liveness, call.config.liveness.stale_after.duration)?,

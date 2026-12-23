@@ -340,7 +340,7 @@ fn a_read_only_database_is_still_listed() {
     assert_eq!(mode(&s.db), 0o600);
     std::fs::set_permissions(&s.db, std::fs::Permissions::from_mode(0o400)).unwrap();
     let out = s
-        .cmd(&["object", "list"])
+        .cmd(&["object", "list", "--all"])
         .assert()
         .success()
         .get_output()

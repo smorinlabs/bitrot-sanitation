@@ -1,0 +1,56 @@
+---
+source: crates/cli/src/session.rs
+expression: combined
+---
+{
+  "blocker_evaluate": {
+    "evaluations": [],
+    "hints": [
+      {
+        "kind": "unresolved-attribution",
+        "message": "unresolved-attribution: no calling session and no terminal; pass --session <id> or --all to inspect objects across the machine (run 'brot session current -o json' to check attribution)"
+      }
+    ],
+    "scope": "unresolved-attribution"
+  },
+  "blocker_list": {
+    "blockers": [],
+    "hints": [
+      {
+        "kind": "unresolved-attribution",
+        "message": "unresolved-attribution: no calling session and no terminal; pass --session <id> or --all to inspect objects across the machine (run 'brot session current -o json' to check attribution)"
+      }
+    ],
+    "scope": "unresolved-attribution"
+  },
+  "doctor_scope": {
+    "hints": [
+      {
+        "kind": "unresolved-attribution",
+        "message": "unresolved-attribution: no calling session and no terminal; pass --session <id> or --all to inspect objects across the machine (run 'brot session current -o json' to check attribution)"
+      }
+    ],
+    "objects": [],
+    "scope": "unresolved-attribution"
+  },
+  "object_list": {
+    "hints": [
+      {
+        "kind": "unresolved-attribution",
+        "message": "unresolved-attribution: no calling session and no terminal; pass --session <id> or --all to inspect objects across the machine (run 'brot session current -o json' to check attribution)"
+      }
+    ],
+    "objects": [],
+    "scope": "unresolved-attribution"
+  },
+  "reconcile_dry_run": {
+    "hints": [
+      {
+        "kind": "unresolved-attribution",
+        "message": "unresolved-attribution: no calling session and no terminal; pass --session <id> or --all to inspect objects across the machine (run 'brot session current -o json' to check attribution)"
+      }
+    ],
+    "scope": "unresolved-attribution",
+    "verify_checked": 0
+  }
+}

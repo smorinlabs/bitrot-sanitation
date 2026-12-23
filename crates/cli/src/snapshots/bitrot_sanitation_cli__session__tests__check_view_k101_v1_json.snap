@@ -1,0 +1,40 @@
+---
+source: crates/cli/src/session.rs
+expression: view_doc
+---
+{
+  "check": {
+    "applies_to": [
+      "worktree"
+    ],
+    "block_mapping_rules": [
+      {
+        "key": "BROT504:dirty-tree",
+        "never_overridable": false
+      },
+      {
+        "key": "BROT504:hidden-changes",
+        "never_overridable": true
+      }
+    ],
+    "block_maps_to": [
+      "BROT504:dirty-tree",
+      "BROT504:hidden-changes"
+    ],
+    "category": "git",
+    "code": "K101",
+    "configurable": false,
+    "id": "git.worktree-clean",
+    "mixed_overridability": true,
+    "never_overridable": false,
+    "since": "0.12.0",
+    "states": {
+      "block": "Modified, staged, untracked, or hidden index entries exist and would be lost on removal.",
+      "pass": "Working tree and index have no tracked edits, untracked files, or assume-unchanged/skip-worktree entries.",
+      "skip": "Object is not a live worktree (or worktree path is already absent/stale).",
+      "unknown": "Git status or index inspection failed or timed out; fails closed."
+    },
+    "summary": "Worktree has no modified, staged, untracked, or hidden index changes"
+  },
+  "v": 1
+}

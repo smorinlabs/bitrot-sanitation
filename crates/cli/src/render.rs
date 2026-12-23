@@ -14,6 +14,11 @@ use serde_json::json;
 
 use crate::OutputFormat;
 
+/// Pinned schema version stamped as `"v": 1` on agent-facing `-o json`
+/// contracts (`status`, `sweep`, `check`, `session current|report`,
+/// `object clean`, `skill view`; `L4-INTROSPECT-STATIC`).
+pub const JSON_SCHEMA_V1: u8 = 1;
+
 /// A command result, before rendering.
 #[derive(Debug)]
 pub enum Rendered {
@@ -35,6 +40,10 @@ pub enum Rendered {
     Sessions(Vec<SessionSummary>),
     /// `session view`.
     SessionDetail(Box<SessionDetail>),
+    /// `session current` (rendered by `crate::session`).
+    SessionCurrent(Box<crate::session::SessionCurrentPayload>),
+    /// `session report` (rendered by `crate::session`).
+    SessionReport(Box<crate::session::SessionReportPayload>),
     /// `blocker evaluate`: the results, and how many candidates the
     /// session-start refresh's deadline left unchecked.
     Evaluations(Vec<BlockerEvaluation>, usize),
@@ -251,7 +260,7 @@ fn hhmm(ts: &str) -> &str {
     ts.get(11..16).unwrap_or(ts)
 }
 
-fn object_line(o: &ObjectSummary, fresh: bool) -> String {
+pub(crate) fn object_line(o: &ObjectSummary, fresh: bool) -> String {
     let status = if fresh {
         format!("{} · as of {}Z", o.status, hhmm(&o.status_checked_at))
     } else {
@@ -300,7 +309,7 @@ fn evaluation_line(e: &BlockerEvaluation) -> String {
     line
 }
 
-fn blocker_line(b: &BlockerView) -> String {
+pub(crate) fn blocker_line(b: &BlockerView) -> String {
     let what = match (&b.condition, &b.text) {
         (Some(c), _) => format!("{c} {}", b.reference.as_deref().unwrap_or("")),
         (None, Some(t)) => match &b.reference {
@@ -470,6 +479,8 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             }
             Ok(())
         }
+        Rendered::SessionCurrent(p) => crate::session::current_table(p, out),
+        Rendered::SessionReport(p) => crate::session::report_table(p, out),
         Rendered::DbInit(_)
         | Rendered::Export(_)
         | Rendered::Exported(_)
@@ -505,7 +516,19 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
                 .try_for_each(|v| row!(out, "  {}  {}", object_line(&v.object, true), v.label))
         }
         Rendered::Hinted(inner, hints) => {
-            table(inner, out)?;
+            let unresolved = hints
+                .iter()
+                .any(|h| h.kind == bitrot_sanitation_core::service::UNRESOLVED_ATTRIBUTION_KIND);
+            let is_empty_scoped = match inner.as_ref() {
+                Rendered::Objects(v) => v.is_empty(),
+                Rendered::Blockers(v) => v.is_empty(),
+                Rendered::Evaluations(v, 0) => v.is_empty(),
+                Rendered::Reconcile(_) => true,
+                _ => false,
+            };
+            if !(unresolved && is_empty_scoped) {
+                table(inner, out)?;
+            }
             hints.iter().try_for_each(|h| row!(out, "{}", h.message))
         }
         Rendered::WithMaintenanceDue(inner) => table(inner, out),
@@ -523,6 +546,8 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Blockers(v) => v.iter().map(|b| b.id.to_string()).collect(),
         Rendered::Sessions(v) => v.iter().map(|s| s.id.to_string()).collect(),
         Rendered::SessionDetail(d) => vec![d.summary.id.to_string()],
+        Rendered::SessionCurrent(p) => crate::session::current_names(p),
+        Rendered::SessionReport(p) => crate::session::report_names(p),
         Rendered::Evaluations(v, _) => v.iter().map(|e| e.blocker.id.to_string()).collect(),
         Rendered::DbInit(_)
         | Rendered::Export(_)
@@ -607,6 +632,8 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Blockers(v) => json!({ "blockers": v }),
         Rendered::Sessions(v) => json!({ "sessions": v }),
         Rendered::SessionDetail(d) => json!({ "session": d }),
+        Rendered::SessionCurrent(p) => crate::session::current_json(p),
+        Rendered::SessionReport(p) => crate::session::report_json(p),
         Rendered::Evaluations(v, 0) => json!({ "evaluations": v }),
         Rendered::Evaluations(v, left) => json!({ "evaluations": v, "left": left }),
         Rendered::DbInit(i) => json!({ "init": i }),
@@ -627,7 +654,7 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::RuleDetail(v) => json!({ "rule": v }),
         Rendered::RuleExplain(v) => json!({ "explain": v }),
         Rendered::CheckList(v) => crate::check::list_json(v),
-        Rendered::CheckDetail(v) => json!({ "check": v }),
+        Rendered::CheckDetail(v) => crate::check::detail_json(v),
         Rendered::StatusSweep(v) => crate::status_sweep::json_doc(v),
         Rendered::SkillView(v) => crate::skill::view_json(v),
         Rendered::SkillList(v) => crate::skill::list_json(v),
@@ -643,6 +670,15 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Hinted(inner, hints) => {
             let mut doc = json_document(inner);
             if let Some(map) = doc.as_object_mut() {
+                if hints
+                    .iter()
+                    .any(|h| h.kind == bitrot_sanitation_core::service::UNRESOLVED_ATTRIBUTION_KIND)
+                {
+                    map.insert(
+                        "scope".to_owned(),
+                        json!(bitrot_sanitation_core::service::UNRESOLVED_ATTRIBUTION_KIND),
+                    );
+                }
                 map.insert("hints".to_owned(), json!(hints));
             }
             doc
@@ -673,6 +709,7 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::Objects(v) => v.iter().try_for_each(|o| json_line(out, o)),
             Rendered::Blockers(v) => v.iter().try_for_each(|b| json_line(out, b)),
             Rendered::Sessions(v) => v.iter().try_for_each(|s| json_line(out, s)),
+            Rendered::SessionReport(p) => crate::session::report_jsonl(p, out),
             Rendered::Evaluations(v, _) => v.iter().try_for_each(|e| json_line(out, e)),
             Rendered::Doctor(d) => crate::doctor::jsonl(d, out),
             Rendered::Reconcile(r) => crate::reconcile::jsonl(r, out),

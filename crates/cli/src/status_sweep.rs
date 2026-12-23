@@ -558,9 +558,13 @@ pub(crate) fn names(r: &StatusSweepReport) -> Vec<String> {
     r.items.iter().map(|i| i.id.to_string()).collect()
 }
 
-/// JSON document for `-o json` / `--json`.
+/// JSON document for `-o json` / `--json` (pinned schema `"v": 1`).
 pub(crate) fn json_doc(r: &StatusSweepReport) -> serde_json::Value {
-    json!(r)
+    let mut doc = json!(r);
+    if let Some(map) = doc.as_object_mut() {
+        map.insert("v".to_owned(), json!(crate::render::JSON_SCHEMA_V1));
+    }
+    doc
 }
 
 /// JSONL stream for `-o jsonl`: one item JSON object per line.

@@ -149,9 +149,12 @@ pub(crate) fn names(r: &CleanReport) -> Vec<String> {
     r.objects.iter().map(|o| o.id.to_string()).collect()
 }
 
-/// The `-o json` document.
+/// The `-o json` document (pinned schema `"v": 1`).
 pub(crate) fn json(r: &CleanReport) -> serde_json::Value {
-    serde_json::json!({ "clean": r })
+    serde_json::json!({
+        "v": crate::render::JSON_SCHEMA_V1,
+        "clean": r,
+    })
 }
 
 /// One line per object, for `-o jsonl`.

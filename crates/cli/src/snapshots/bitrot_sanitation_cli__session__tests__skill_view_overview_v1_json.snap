@@ -1,0 +1,70 @@
+---
+source: crates/cli/src/session.rs
+expression: doc
+---
+{
+  "capabilities": [
+    "post-compact-context",
+    "cleanup-policy",
+    "soft-delete-modes",
+    "pre-tool-guard",
+    "rule-registry",
+    "custom-rules",
+    "auto-close-capture",
+    "reconcile",
+    "ignored-nested-repositories",
+    "cli-skill-guide",
+    "skill-setup",
+    "status-sweep",
+    "check-registry"
+  ],
+  "content": "# brot — live state: `brot session current -o json` and `brot status -o json`\n\n`brot` is a per-machine registry of objects coding agents create, paired with a\nsafe cleanup pipeline. Harness hooks (`brot hook <harness> <event>` across\nClaude Code, Codex, Muse, OpenCode, Antigravity, Borg One, Pi, and DeepSeek\nHarness) auto-capture supported creations (`C*`), auto-close tracked objects on\nexternal deletes (`X*`), preserve session/post-compact context, and run the\noptional pre-tool raw-delete guard (`G*`). This guide is 100% pure static: run\n`brot session current -o json` for live identity, config, DB, and hook status,\n`brot status -o json` for tracked objects and safety checks (`K101`–`K405`), and\n`brot sweep` for zero-override safe cleanup.\n\n> **NEVER RAW-DELETE A TRACKED OBJECT.** Use `brot sweep` for safe batch\n> cleanup or `brot object clean` for targeted items (for cloud objects, run\n> only the user-approved printed delete command, then `brot object mark-cleaned`).\n> Register untracked items first.\n\n## Core rules\n\n- **Introspect first (zero writes, zero probes):** Run\n  `brot session current -o json` to confirm caller attribution, session\n  registration (`session.start_hook_verified`), effective `[clean] policy`,\n  database readiness, and current harness hook configuration in one call. Run\n  `brot status -o json` (100% read-only; add `--details` or `--explain <obj>`)\n  to inspect tracked objects and safety checks (`K101`–`K405`), and\n  `brot session report -o json` for a single-call end-of-session report. If\n  `brot session current -o json` shows broken hooks, missing DB, or\n  unattributed calls, load `brot skill view degraded-modes -o table`.\n- **Follow `[clean] policy` with plan-bound approval:** Policy governs consent\n  only, never the safety ceiling. Under `confirm-each`, preview and approve one\n  object at a time with `brot object clean <obj> --dry-run -o json` (multi-item\n  `brot sweep` refuses `BROT205`). Under `confirm-batch` or `auto-low-risk` on\n  `soft-risk`, preview with `brot sweep --dry-run -o json` or\n  `brot object clean <obj> --dry-run -o json`, present the plan and\n  `plan_fingerprint`, get explicit user approval, and pass\n  `--expect-plan <fp> --yes` (bare `--yes` and `--on-behalf-of user --yes`\n  without `--expect-plan <fp>` refuse `BROT205`; drift refuses `BROT509`).\n  `--on-behalf-of user` is an audit hint only and never weakens policy.\n- **Respect refusals and read-only checks:** Inspect check definitions with\n  `brot check list` and `brot check view <id>`. Never bypass `hard-stop` or\n  deny-list (`BROT505`). Never pass `--force-agent` unasked — only on explicit\n  user request with `--reason` via `brot object clean`.\n- **Never purge unprompted or fabricate a registry:** Never run\n  `brot quarantine purge` or `brot maintain` unasked, and never clean an\n  unadopted orphan. If `brot` is missing or broken, report it; do not keep a\n  substitute registry in notes.\n\n## Topic routing (progressive disclosure)\n\n| When you need to… | Run |\n|---|---|\n| Register missed objects, validate captures, inspect `brot status`, or link sessions | `brot skill view registration -o table` |\n| Add, evaluate, list, or resolve checked and free-text blockers | `brot skill view blockers -o table` |\n| Run `brot sweep`, `brot check list`, `brot object clean`, `[clean] policy`, `reconcile`, restore, purge | `brot skill view cleanup -o table` |\n| Diagnose missing `brot`, uninitialized DB, broken hooks, or attribution gaps | `brot skill view degraded-modes -o table` |\n| Wrap up (\"tie this off\", \"done for today\") with `brot session report -o json` | `brot skill view end-report -o table` |\n| Inspect or explain built-in and custom capture/close/guard hook rules | `brot skill view rules -o table` |\n| Track, check, print-clean, or mark-cleaned cloud resources | `brot skill view cloud -o table` |\n\nFor exact flags and live state, query the CLI directly: `brot --help`,\n`brot session current -o json`, `brot status -o json`, `brot check list`,\n`brot config view --show-origin -o json`, `brot rule list`, and `brot skill list`.\n\n## Red flags\n\n| Thought | Reality |\n|---|---|\n| \"It's just a scratch file, `rm` is fine\" | Raw `rm` skips safety checks, trips `[guard]`, and logs a bypass or stale state. Use `brot sweep` or `brot object clean`. |\n| \"The branch is pushed, so it's safe to delete\" | Pushed != Done. Open PRs (`K201`) and unmerged tips (`K104`/`K202`) stay in `Not finished`; run `brot status` first. |\n| \"Dry run looks fine, pass `--yes` or `--on-behalf-of user`\" | Check `effective_policy` and `risk_class`. Only explicit user confirmation authorizes `--expect-plan <fp> --yes`; `--on-behalf-of user` never loosens policy. |\n| \"A hard stop, I'll pass `--force-agent`\" | Hard stops cannot be bypassed; `brot sweep` forbids override flags, and `object clean --force-agent` needs explicit user `--reason`. |\n| \"This orphaned worktree is dead, clean it\" | Agents never sweep others' orphans. Ask first and adopt (`brot object adopt <obj>`) or let a human run `brot sweep` at a TTY. |\n",
+  "mode": "overview",
+  "stub_version": "1",
+  "topics": [
+    {
+      "slug": "registration",
+      "summary": "Manual object registration, needs_validation, status queries, and session linking",
+      "title": "Registration and status",
+      "when_to_read": "Registering objects hooks missed, checking needs_validation, inspecting status, or linking sessions"
+    },
+    {
+      "slug": "blockers",
+      "summary": "Checked blockers, free-text agent blockers, evaluation, and resolution",
+      "title": "Blockers",
+      "when_to_read": "Recording what must happen before cleanup, evaluating checked blockers, or resolving agent blockers"
+    },
+    {
+      "slug": "cleanup",
+      "summary": "Front-door brot status/sweep/check, dry-run plans, [clean] policy, [close] auto-close, brot reconcile, delete modes, refusals (BROT502-BROT505), restore, adopt, and purge",
+      "title": "Cleanup, policy, auto-close, reconcile, refusals, and restore",
+      "when_to_read": "Running brot status or brot sweep, inspecting brot check list, planning or running brot object clean, applying [clean] policy, reconciling auto-closes, handling refusals, restoring, adopting orphans, or purging"
+    },
+    {
+      "slug": "degraded-modes",
+      "summary": "Zero-probe whoami (brot session current), missing brot, uninitialized DB, hook failures, and unresolved-attribution",
+      "title": "Degraded modes and hook diagnostics",
+      "when_to_read": "Checking attribution or hook status via brot session current, or diagnosing missing brot, uninitialized/outdated DB, or non-firing hooks"
+    },
+    {
+      "slug": "end-report",
+      "summary": "Single-call brot session report checklist for outstanding objects, blockers, orphans, and held quarantine items",
+      "title": "End-of-session report",
+      "when_to_read": "Wrapping up a session, writing a handoff, or running brot session report for outstanding tracked objects"
+    },
+    {
+      "slug": "rules",
+      "summary": "Inspecting and explaining built-in and custom capture, close, and guard hook rules",
+      "title": "Hook capture, close, guard, and parse rules",
+      "when_to_read": "Checking why a command was auto-captured, auto-closed, or blocked by [guard], or inspecting custom rules"
+    },
+    {
+      "slug": "cloud",
+      "summary": "Registering, print-cleaning, checking, and marking cleaned cloud resources",
+      "title": "Cloud resources",
+      "when_to_read": "Tracking cloud resources with --delete-command, --check-command, or brot object mark-cleaned"
+    }
+  ],
+  "v": 1,
+  "version": "0.2.0"
+}

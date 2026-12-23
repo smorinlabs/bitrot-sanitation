@@ -1,0 +1,395 @@
+---
+source: crates/cli/src/session.rs
+expression: list_doc
+---
+{
+  "checks": [
+    {
+      "applies_to": [
+        "worktree"
+      ],
+      "block_maps_to": [
+        "BROT504:dirty-tree",
+        "BROT504:hidden-changes"
+      ],
+      "category": "git",
+      "code": "K101",
+      "id": "git.worktree-clean",
+      "never_overridable": false,
+      "summary": "Worktree has no modified, staged, untracked, or hidden index changes"
+    },
+    {
+      "applies_to": [
+        "worktree"
+      ],
+      "block_maps_to": [
+        "BROT504:locked",
+        "BROT504:unborn-head",
+        "BROT504:operation-in-progress",
+        "BROT504:submodules",
+        "BROT504:submodule-unpushed-commits",
+        "BROT504:partial-clone"
+      ],
+      "category": "git",
+      "code": "K102",
+      "id": "git.worktree-unblocked",
+      "never_overridable": true,
+      "summary": "Worktree is unlocked with no in-progress operation, unborn HEAD, or risky submodule state"
+    },
+    {
+      "applies_to": [
+        "branch"
+      ],
+      "block_maps_to": [
+        "BROT504:checked-out",
+        "BROT504:symbolic-ref"
+      ],
+      "category": "git",
+      "code": "K103",
+      "id": "git.branch-not-checked-out",
+      "never_overridable": true,
+      "summary": "Local branch is not a symbolic ref and is not checked out in any worktree"
+    },
+    {
+      "applies_to": [
+        "worktree",
+        "branch"
+      ],
+      "block_maps_to": [
+        "BROT504:unmerged",
+        "BROT504:unpushed-commits"
+      ],
+      "category": "git",
+      "code": "K104",
+      "id": "git.branch-merged",
+      "never_overridable": false,
+      "summary": "Branch or worktree HEAD has verified end-of-life proof (merged PR or verified local merge)"
+    },
+    {
+      "applies_to": [
+        "worktree"
+      ],
+      "block_maps_to": [
+        "BROT504:unmerged"
+      ],
+      "category": "git",
+      "code": "K105",
+      "id": "git.attached-branch",
+      "never_overridable": false,
+      "summary": "Worktree HEAD is attached to a named branch (detached HEAD fails safe to review)"
+    },
+    {
+      "applies_to": [
+        "branch",
+        "remote-branch"
+      ],
+      "block_maps_to": [
+        "BROT504:default-branch"
+      ],
+      "category": "git",
+      "code": "K106",
+      "id": "git.not-default-branch",
+      "never_overridable": true,
+      "summary": "Branch is not the repository's local or remote default branch"
+    },
+    {
+      "applies_to": [
+        "remote-branch"
+      ],
+      "block_maps_to": [
+        "BROT504:default-branch"
+      ],
+      "category": "git",
+      "code": "K107",
+      "id": "git.not-protected-branch",
+      "never_overridable": true,
+      "summary": "Remote branch does not match any configured protected-branch name glob"
+    },
+    {
+      "applies_to": [
+        "remote-branch"
+      ],
+      "block_maps_to": [
+        "BROT504:partial-clone",
+        "BROT507"
+      ],
+      "category": "git",
+      "code": "K108",
+      "id": "git.remote-url-matches",
+      "never_overridable": true,
+      "summary": "Git remote has a single pushurl matching the tracked remote-branch locator and complete history"
+    },
+    {
+      "applies_to": [
+        "worktree",
+        "branch",
+        "remote-branch"
+      ],
+      "block_maps_to": [
+        "BROT504:pr-open"
+      ],
+      "category": "github",
+      "code": "K201",
+      "id": "github.no-open-pr",
+      "never_overridable": false,
+      "summary": "No open pull request exists on GitHub for this branch"
+    },
+    {
+      "applies_to": [
+        "worktree",
+        "branch",
+        "remote-branch"
+      ],
+      "block_maps_to": [
+        "BROT504:pr-closed-unmerged",
+        "BROT504:unmerged"
+      ],
+      "category": "github",
+      "code": "K202",
+      "id": "github.pr-merged-at-tip",
+      "never_overridable": false,
+      "summary": "A same-repository merged pull request matches the exact branch tip SHA"
+    },
+    {
+      "applies_to": [
+        "pr"
+      ],
+      "block_maps_to": [
+        "BROT504:pr-open"
+      ],
+      "category": "github",
+      "code": "K203",
+      "id": "github.pr-terminal",
+      "never_overridable": false,
+      "summary": "Tracked pull request is in a terminal state (MERGED or CLOSED)"
+    },
+    {
+      "applies_to": [
+        "remote-branch"
+      ],
+      "block_maps_to": [
+        "BROT504:pr-open"
+      ],
+      "category": "github",
+      "code": "K204",
+      "id": "github.no-stacked-prs",
+      "never_overridable": true,
+      "summary": "No open pull requests target this remote branch as their base branch"
+    },
+    {
+      "applies_to": [
+        "remote-branch"
+      ],
+      "block_maps_to": [
+        "BROT504:unmerged"
+      ],
+      "category": "github",
+      "code": "K205",
+      "id": "github.single-use-branch",
+      "never_overridable": true,
+      "summary": "Remote branch name has been merged in at most one same-repository PR (not a reused long-lived branch)"
+    },
+    {
+      "applies_to": [
+        "remote-branch"
+      ],
+      "block_maps_to": [
+        "BROT504:default-branch"
+      ],
+      "category": "github",
+      "code": "K206",
+      "id": "github.branch-unprotected",
+      "never_overridable": true,
+      "summary": "Remote branch has no GitHub branch protection or active repository rulesets"
+    },
+    {
+      "applies_to": [
+        "worktree"
+      ],
+      "block_maps_to": [
+        "BROT506:stateful-file",
+        "BROT506"
+      ],
+      "category": "fs",
+      "code": "K301",
+      "id": "fs.ignored-files-safe",
+      "never_overridable": false,
+      "summary": "Every gitignored file in a worktree is inside the verified build-cache allow-list with no stateful files"
+    },
+    {
+      "applies_to": [
+        "worktree",
+        "directory"
+      ],
+      "block_maps_to": [
+        "BROT506:ignored-repository",
+        "BROT506:nested-repository",
+        "BROT505"
+      ],
+      "category": "fs",
+      "code": "K302",
+      "id": "fs.no-nested-repos",
+      "never_overridable": false,
+      "summary": "Worktree or directory contains no nested Git repositories"
+    },
+    {
+      "applies_to": [
+        "worktree",
+        "directory"
+      ],
+      "block_maps_to": [
+        "BROT506:escaping-symlink"
+      ],
+      "category": "fs",
+      "code": "K303",
+      "id": "fs.no-escaping-symlinks",
+      "never_overridable": false,
+      "summary": "Directory or worktree contains no symlinks pointing outside its root"
+    },
+    {
+      "applies_to": [
+        "file",
+        "directory",
+        "worktree"
+      ],
+      "block_maps_to": [
+        "BROT505"
+      ],
+      "category": "fs",
+      "code": "K304",
+      "id": "fs.not-deny-listed",
+      "never_overridable": true,
+      "summary": "Target path is outside built-in and configured deny-listed paths, mount points, and brot state"
+    },
+    {
+      "applies_to": [
+        "file",
+        "directory",
+        "worktree"
+      ],
+      "block_maps_to": [
+        "BROT505"
+      ],
+      "category": "fs",
+      "code": "K305",
+      "id": "fs.not-caller-cwd",
+      "never_overridable": true,
+      "summary": "Target path does not contain or equal the caller's current working directory"
+    },
+    {
+      "applies_to": [
+        "file",
+        "directory",
+        "worktree",
+        "branch",
+        "remote-branch",
+        "cloud",
+        "custom"
+      ],
+      "block_maps_to": [
+        "BROT509"
+      ],
+      "category": "fs",
+      "code": "K306",
+      "id": "fs.target-present",
+      "never_overridable": false,
+      "summary": "Target artifact state matches its tracked locator (absent items auto-reconcile cleanly)"
+    },
+    {
+      "applies_to": [
+        "file",
+        "directory",
+        "worktree",
+        "branch",
+        "remote-branch",
+        "pr",
+        "cloud",
+        "custom"
+      ],
+      "block_maps_to": [
+        "BROT402"
+      ],
+      "category": "session",
+      "code": "K401",
+      "id": "session.disposal-authority",
+      "never_overridable": true,
+      "summary": "Caller has disposal authority and no other live session owns this object"
+    },
+    {
+      "applies_to": [
+        "file",
+        "directory",
+        "worktree",
+        "branch",
+        "remote-branch",
+        "pr",
+        "cloud",
+        "custom"
+      ],
+      "block_maps_to": [
+        "BROT503"
+      ],
+      "category": "session",
+      "code": "K402",
+      "id": "provenance.validated-or-proven",
+      "never_overridable": true,
+      "summary": "Object is validated/explicitly registered, zero-deletion auto-reconcilable, or a 5-gate creation-proving hook Git artifact"
+    },
+    {
+      "applies_to": [
+        "file",
+        "directory",
+        "worktree",
+        "branch",
+        "remote-branch",
+        "pr",
+        "cloud",
+        "custom"
+      ],
+      "block_maps_to": [
+        "BROT503:unevaluated-blocker",
+        "BROT503"
+      ],
+      "category": "session",
+      "code": "K403",
+      "id": "object.no-open-blockers",
+      "never_overridable": false,
+      "summary": "Object has no open, unsatisfied, or unevaluated blockers"
+    },
+    {
+      "applies_to": [
+        "file",
+        "directory",
+        "worktree",
+        "branch",
+        "remote-branch",
+        "pr",
+        "cloud",
+        "custom"
+      ],
+      "block_maps_to": [
+        "BROT503"
+      ],
+      "category": "session",
+      "code": "K404",
+      "id": "object.cleanable-status",
+      "never_overridable": true,
+      "summary": "Object status is cleanable (not keep, already cleaned/quarantined, or claimed by another clean)"
+    },
+    {
+      "applies_to": [
+        "remote-branch"
+      ],
+      "block_maps_to": [
+        "BROT503"
+      ],
+      "category": "session",
+      "code": "K405",
+      "id": "remote.sweep-enabled",
+      "never_overridable": true,
+      "summary": "Live remote-branch deletion is enabled by flags, config, and reversible backup-ref mode"
+    }
+  ],
+  "configurable": false,
+  "v": 1
+}

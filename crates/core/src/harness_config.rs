@@ -7,10 +7,57 @@
 //! the matcher, so every harness uses one rule.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::Serialize;
 
 use crate::model::Harness;
+use crate::ports::HarnessConfigPort;
+
+/// The harnesses brot has hook integrations for, in canonical report order.
+pub const KNOWN_HARNESSES: [Harness; 8] = [
+    Harness::ClaudeCode,
+    Harness::Codex,
+    Harness::Muse,
+    Harness::OpenCode,
+    Harness::Antigravity,
+    Harness::Borg1,
+    Harness::Pi,
+    Harness::DeepSeekHarness,
+];
+
+/// Where the hook declarations are documented.
+pub const HOOK_CONTRACT: &str = "docs/hook-contract.md";
+
+/// The harness as people name it.
+#[must_use]
+pub const fn harness_display_name(h: Harness) -> &'static str {
+    match h {
+        Harness::ClaudeCode => "Claude Code",
+        Harness::Codex => "Codex",
+        Harness::Muse => "Muse",
+        Harness::OpenCode => "OpenCode",
+        Harness::Antigravity => "Antigravity",
+        Harness::Borg1 => "Borg One",
+        Harness::Pi => "Pi",
+        Harness::DeepSeekHarness => "DeepSeek Harness",
+        Harness::Other => "the harness",
+    }
+}
+
+const fn harness_slot(h: Harness) -> usize {
+    match h {
+        Harness::ClaudeCode => 0,
+        Harness::Codex => 1,
+        Harness::Muse => 2,
+        Harness::OpenCode => 3,
+        Harness::Antigravity => 4,
+        Harness::Borg1 => 5,
+        Harness::Pi => 6,
+        Harness::DeepSeekHarness => 7,
+        Harness::Other => 8,
+    }
+}
 
 /// Whether a discovered hook source lives at user scope or workspace scope
 /// (`NEW-H2`, `H10`).
@@ -199,6 +246,306 @@ impl HookConfig {
         } else {
             Trust::Mixed
         })
+    }
+}
+
+/// How to give consent or re-enable hooks for a harness. Returns one advice
+/// line per distinct blocked cause so mixed causes (for example, a disabled
+/// global Pi extension alongside an untrusted project Pi extension) all keep
+/// actionable advice.
+#[must_use]
+pub fn consent_advice(h: Harness, sources: &[HookSource]) -> Vec<String> {
+    let plugin = sources
+        .iter()
+        .find_map(|s| s.plugin.as_deref())
+        .unwrap_or("<plugin>");
+    match h {
+        Harness::ClaudeCode => vec![format!(
+            "enable the plugin in Claude Code: /plugin, then enable {plugin}"
+        )],
+        Harness::Codex => vec!["trust the hook in Codex: run /hooks in a Codex session".to_owned()],
+        Harness::Muse => vec![format!(
+            "approve the plugin's hooks: muse plugins approve {plugin}"
+        )],
+        Harness::Antigravity => vec![match sources.iter().find_map(|s| s.plugin.as_deref()) {
+            Some(p) => format!("enable the plugin in Antigravity: agy plugin enable {p}"),
+            None => format!(
+                "enable the hook in Antigravity's hooks.json (remove \"enabled\": false); see {HOOK_CONTRACT}"
+            ),
+        }],
+        Harness::OpenCode => vec![match sources.iter().find_map(|s| s.plugin.as_deref()) {
+            Some(p) => format!(
+                "enable the plugin in OpenCode: remove the \"-{p}\" entry from opencode.json / opencode.jsonc"
+            ),
+            None => format!(
+                "enable the plugin in OpenCode: remove its disabled \"-…\" entry from opencode.json / opencode.jsonc; see {HOOK_CONTRACT}"
+            ),
+        }],
+        Harness::Borg1 => vec![if sources
+            .iter()
+            .any(|s| s.trust_reason.contains("format = \"claude\""))
+        {
+            format!(
+                "set format = \"claude\" on each brot hook in Borg One's config.toml; see {HOOK_CONTRACT} §2"
+            )
+        } else {
+            format!(
+                "trust the repository in Borg One (~/.borg1/trust.toml) or declare hooks in ~/.borg1/config.toml; see {HOOK_CONTRACT} §2"
+            )
+        }],
+        Harness::Pi => {
+            let mut lines = Vec::new();
+            let has_disabled = sources
+                .iter()
+                .any(|s| s.trust_reason.starts_with("disabled in "));
+            let has_never_policy = sources.iter().any(|s| {
+                s.trust_reason
+                    .starts_with("defaultProjectTrust is \"never\"")
+            });
+            let has_project_trust = sources.iter().any(|s| {
+                !s.trust_reason.starts_with("disabled in ")
+                    && !s
+                        .trust_reason
+                        .starts_with("defaultProjectTrust is \"never\"")
+            });
+            if has_disabled {
+                lines.push(format!(
+                    "enable the brot extension in Pi's settings.json; see {HOOK_CONTRACT}"
+                ));
+            }
+            if has_never_policy {
+                lines.push(
+                    "Pi's defaultProjectTrust is \"never\"; change defaultProjectTrust in Pi's settings.json or install the trusted brot companion extension globally under ~/.pi/agent/extensions/ (see docs/setup.md)".to_owned(),
+                );
+            }
+            if has_project_trust || lines.is_empty() {
+                lines.push(
+                    "trust the project in Pi (run pi in the project directory and choose Trust, or install the trusted brot companion extension globally under ~/.pi/agent/extensions/)".to_owned(),
+                );
+            }
+            lines
+        }
+        Harness::DeepSeekHarness => {
+            let mut custom_paths: Vec<&str> = Vec::new();
+            let mut has_default = false;
+            for s in sources {
+                if let Some(path) = s.trust_reason.strip_prefix("disabled in ") {
+                    if Path::new(path).file_name().and_then(|n| n.to_str())
+                        == Some("cordis.patch.yml")
+                    {
+                        has_default = true;
+                    } else if !custom_paths.contains(&path) {
+                        custom_paths.push(path);
+                    }
+                }
+            }
+            let mut lines = Vec::new();
+            for path in custom_paths {
+                lines.push(format!(
+                    "enable the brot plugin in {path} (remove disabled: true); see {HOOK_CONTRACT}"
+                ));
+            }
+            if has_default || lines.is_empty() {
+                lines.push(format!(
+                    "enable the brot plugin in DeepSeek Harness's cordis.patch.yml (remove disabled: true); see {HOOK_CONTRACT}"
+                ));
+            }
+            lines
+        }
+        Harness::Other => vec![format!("see {HOOK_CONTRACT}")],
+    }
+}
+
+/// Concise single-line hook summary for one harness (never claims live events
+/// fired from configuration alone).
+#[must_use]
+pub fn summarize_hook_status(harness: Harness, hc: &HookConfig) -> String {
+    if let Some(disabled) = &hc.hooks_disabled {
+        return format!("disabled in {disabled}");
+    }
+    match hc.declaration {
+        Declaration::Declared => match hc.trust() {
+            Some(Trust::Trusted | Trust::NotApplicable) => {
+                "declared (configured; verify live events via 'brot doctor')".to_owned()
+            }
+            Some(Trust::NotTrusted | Trust::PartlyTrusted) => match harness {
+                Harness::Codex => "declared (not trusted — open /hooks in Codex)".to_owned(),
+                Harness::Muse => {
+                    let raw_id = hc
+                        .sources
+                        .iter()
+                        .find_map(|s| s.plugin.as_deref())
+                        .unwrap_or("brot");
+                    let pid = raw_id.split('@').next().unwrap_or(raw_id);
+                    format!("declared (not approved — run 'muse plugins approve {pid}')")
+                }
+                Harness::Borg1 => "declared (untrusted repo — run 'borg1 trust allow')".to_owned(),
+                Harness::Pi => {
+                    let disabled_in_cfg = hc.sources.iter().any(|s| {
+                        s.trust == Trust::NotTrusted && s.trust_reason.starts_with("disabled in ")
+                    });
+                    if disabled_in_cfg {
+                        "declared (disabled in settings.json — re-enable brot extension)".to_owned()
+                    } else {
+                        "declared (project untrusted — trust project in Pi)".to_owned()
+                    }
+                }
+                Harness::DeepSeekHarness => {
+                    "declared (disabled in cordis.patch.yml — remove disabled: true)".to_owned()
+                }
+                _ => "declared (not trusted — run 'brot doctor')".to_owned(),
+            },
+            Some(Trust::Mixed) => "declared (mixed trust — run 'brot doctor')".to_owned(),
+            Some(Trust::Unknown) | None => {
+                "declared (trust/activity unverified — run 'brot doctor')".to_owned()
+            }
+        },
+        Declaration::NotDeclared => match harness {
+            Harness::Muse => "not declared (install brot Muse plugin)".to_owned(),
+            Harness::Borg1 => {
+                "not declared (merge hooks/borg1-hooks.toml into ~/.borg1/config.toml)".to_owned()
+            }
+            Harness::Pi => {
+                "not declared (install brot Pi extension via 'pi install' or ~/.pi/agent/extensions/brot.ts)".to_owned()
+            }
+            Harness::DeepSeekHarness => {
+                "not declared (install brot Cordis plugin via 'dsh plugin' or ~/.dsh/cordis.patch.yml)".to_owned()
+            }
+            _ => format!(
+                "not declared (run 'brot skill install --harness {}')",
+                harness.as_str()
+            ),
+        },
+        Declaration::Unknown => "unknown (run 'brot doctor')".to_owned(),
+    }
+}
+
+/// Concise read-only hook/config summary for one harness produced by
+/// [`IntegrationReport::summary`], shared across `session current` and
+/// diagnostics without exposing raw configuration file contents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HarnessIntegrationSummary {
+    /// The harness.
+    pub harness: Harness,
+    /// Human-readable harness name.
+    pub display_name: &'static str,
+    /// Whether a brot hook is declared in the files brot reads.
+    pub declaration: Declaration,
+    /// Fixed explanation when `declaration != Declared`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declaration_reason: Option<String>,
+    /// Harness-level consent across declarations; absent when none is declared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust: Option<Trust>,
+    /// Settings file turning all hooks off, when one does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hooks_disabled: Option<String>,
+    /// Number of discovered hook declaration sources.
+    pub sources: usize,
+    /// Single-line status summary.
+    pub summary: String,
+    /// Actionable next steps when hooks are missing, disabled, or untrusted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advice: Vec<String>,
+}
+
+/// Lazy, read-only, per-harness hook configuration cache shared across
+/// `doctor`, `skill status`, and `session current`.
+///
+/// Construction performs zero filesystem reads. Each harness is probed at most
+/// once on first demand via [`Self::hook_config`], [`Self::summary`],
+/// [`Self::for_harnesses`], or [`Self::all`], and the report itself implements
+/// [`HarnessConfigPort`] so downstream inspectors share its cache transparently.
+pub struct IntegrationReport<'a> {
+    port: &'a dyn HarnessConfigPort,
+    cache: [OnceLock<HookConfig>; 9],
+}
+
+impl<'a> IntegrationReport<'a> {
+    /// Create a lazy report backed by `port`. Performs zero I/O until queried.
+    #[must_use]
+    pub fn new(port: &'a dyn HarnessConfigPort) -> Self {
+        Self {
+            port,
+            cache: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+
+    /// Lazily inspect and cache `harness`'s hook configuration.
+    #[must_use]
+    pub fn hook_config(&self, harness: Harness) -> &HookConfig {
+        self.cache[harness_slot(harness)].get_or_init(|| self.port.hook_config(harness))
+    }
+
+    /// Lazily inspect only the requested `harnesses` in caller order.
+    #[must_use]
+    pub fn for_harnesses(&self, harnesses: &[Harness]) -> Vec<(Harness, HookConfig)> {
+        harnesses
+            .iter()
+            .map(|&h| (h, self.hook_config(h).clone()))
+            .collect()
+    }
+
+    /// Lazily inspect all [`KNOWN_HARNESSES`] in canonical report order.
+    #[must_use]
+    pub fn all(&self) -> Vec<(Harness, HookConfig)> {
+        self.for_harnesses(&KNOWN_HARNESSES)
+    }
+
+    /// Build a concise read-only [`HarnessIntegrationSummary`] for `harness`,
+    /// probing only `harness`.
+    #[must_use]
+    pub fn summary(&self, harness: Harness) -> HarnessIntegrationSummary {
+        let hc = self.hook_config(harness);
+        let trust = hc.trust();
+        let mut advice = Vec::new();
+        match hc.declaration {
+            Declaration::NotDeclared => {
+                let name = harness_display_name(harness);
+                advice.push(format!(
+                    "install the brot plugin for {name}, which declares the hooks ({HOOK_CONTRACT} §2); brot never writes {name}'s configuration"
+                ));
+            }
+            Declaration::Unknown => {
+                let name = harness_display_name(harness);
+                advice.push(format!(
+                    "check {name}'s configuration by hand against {HOOK_CONTRACT} §2; brot did not change it"
+                ));
+            }
+            Declaration::Declared => {
+                if let Some(path) = &hc.hooks_disabled {
+                    advice.push(format!(
+                        "disableAllHooks is true in {path}, so no brot hook runs; remove that setting to let them run"
+                    ));
+                }
+                let blocked: Vec<HookSource> = hc
+                    .sources
+                    .iter()
+                    .filter(|s| matches!(s.trust, Trust::NotTrusted | Trust::PartlyTrusted))
+                    .cloned()
+                    .collect();
+                if !blocked.is_empty() {
+                    advice.extend(consent_advice(harness, &blocked));
+                }
+            }
+        }
+        HarnessIntegrationSummary {
+            harness,
+            display_name: harness_display_name(harness),
+            declaration: hc.declaration,
+            declaration_reason: hc.reason.clone(),
+            trust,
+            hooks_disabled: hc.hooks_disabled.clone(),
+            sources: hc.sources.len(),
+            summary: summarize_hook_status(harness, hc),
+            advice,
+        }
+    }
+}
+
+impl HarnessConfigPort for IntegrationReport<'_> {
+    fn hook_config(&self, harness: Harness) -> HookConfig {
+        IntegrationReport::hook_config(self, harness).clone()
     }
 }
 
@@ -1184,5 +1531,46 @@ mod tests {
         );
         assert_eq!(opencode_plugin_id("export default { id: SOME_VAR }"), None);
         assert_eq!(opencode_plugin_id("const s = 'unclosed"), None);
+    }
+
+    #[test]
+    fn integration_report_is_lazy_and_memoizes_per_harness() {
+        let port = crate::fakes::FakeHarnessConfig::new();
+        port.set(
+            Harness::ClaudeCode,
+            HookConfig {
+                declaration: Declaration::Declared,
+                reason: None,
+                sources: vec![source(Trust::Trusted)],
+                read: vec!["/c/settings.json".to_owned()],
+                plugin_files_read: 0,
+                hooks_disabled: None,
+            },
+        );
+        let report = IntegrationReport::new(&port);
+        assert!(
+            port.calls().is_empty(),
+            "constructing IntegrationReport must perform zero probes"
+        );
+
+        let first = report.summary(Harness::ClaudeCode);
+        assert_eq!(first.declaration, Declaration::Declared);
+        assert_eq!(first.trust, Some(Trust::Trusted));
+        assert_eq!(first.sources, 1);
+        assert_eq!(port.calls(), vec![Harness::ClaudeCode]);
+
+        // Second lookup via both inherent method and HarnessConfigPort trait hits cache.
+        let _ = report.hook_config(Harness::ClaudeCode);
+        let _ = HarnessConfigPort::hook_config(&report, Harness::ClaudeCode);
+        assert_eq!(
+            port.calls(),
+            vec![Harness::ClaudeCode],
+            "repeated queries for the same harness must not re-probe"
+        );
+
+        // `all()` probes only the remaining 7 harnesses once each.
+        let all = report.all();
+        assert_eq!(all.len(), KNOWN_HARNESSES.len());
+        assert_eq!(port.calls().len(), KNOWN_HARNESSES.len());
     }
 }

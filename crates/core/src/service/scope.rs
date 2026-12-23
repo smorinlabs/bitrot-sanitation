@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::Serialize;
 
-use super::{Scope, Services};
+use super::{CallerScope, Scope, Services};
 use crate::context::Caller;
 use crate::error::BrotError;
 use crate::model::{
@@ -28,17 +28,40 @@ pub(crate) const OWNERSHIP_ACTIONS: &[Action] = &[Action::Register, Action::Adop
 /// The link kinds the walk follows.
 const FOLLOWED: [&str; 2] = ["continues", "spawned"];
 
+/// Hint kind emitted when an unattributed caller runs a scoped read command
+/// without `--session` or `--all` (refuses silent global widening).
+pub const UNRESOLVED_ATTRIBUTION_KIND: &str = "unresolved-attribution";
+
+/// Human-readable message paired with [`UNRESOLVED_ATTRIBUTION_KIND`].
+pub const UNRESOLVED_ATTRIBUTION_MESSAGE: &str = "unresolved-attribution: no calling session and no terminal; pass --session <id> or --all to inspect objects across the machine (run 'brot session current -o json' to check attribution)";
+
 /// A line printed after a listing, and a `hints[]` entry in JSON.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hint {
-    /// What the hint is about: `fork-parent`.
+    /// What the hint is about: `fork-parent` or `unresolved-attribution`.
     pub kind: &'static str,
     /// The line as printed.
     pub message: String,
-    /// The session the hint points to.
-    pub session: SessionId,
-    /// How many objects it counts.
-    pub objects: usize,
+    /// The session the hint points to (present on `fork-parent` hints).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    /// How many objects it counts (present on `fork-parent` hints).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objects: Option<usize>,
+}
+
+impl Hint {
+    /// Build the explicit `unresolved-attribution` hint for unattributed
+    /// callers that omitted `--session` and `--all`.
+    #[must_use]
+    pub fn unresolved_attribution() -> Self {
+        Self {
+            kind: UNRESOLVED_ATTRIBUTION_KIND,
+            message: UNRESOLVED_ATTRIBUTION_MESSAGE.to_owned(),
+            session: None,
+            objects: None,
+        }
+    }
 }
 
 /// The label validation work carries (FR-OBJ-5c; design §10).
@@ -508,6 +531,37 @@ fn short(id: &str) -> String {
     }
 }
 
+/// Build one [`ValidationItem`] for an outstanding object with
+/// `needs_validation == true` inside an existing read transaction (shared by
+/// `validation_work` and `session_report`).
+pub(super) fn validation_item_with(
+    r: &dyn StoreRead,
+    o: &ObjectRow,
+    import: Option<&ActionRow>,
+) -> Result<ValidationItem, BrotError> {
+    let regs = r.registrations(o.id)?;
+    let (local, imported) = super::cloud::registration_provenance(r, o.id, &regs, import)?;
+    // Trust is the historical maximum, so a human object revived by a hook
+    // still says `human`; the newest low-trust registration says why it needs
+    // validation. Only a registration that came in with an import may say
+    // `imported`.
+    let label = match local
+        .iter()
+        .rev()
+        .find(|s| matches!(s, Source::Hook | Source::Unattributed))
+    {
+        Some(Source::Hook) => VALIDATION_LABEL,
+        Some(_) => UNATTRIBUTED_LABEL,
+        None if imported.is_some() => IMPORTED_LABEL,
+        None => RECHECK_LABEL,
+    };
+    Ok(ValidationItem {
+        kind: "needs-validation",
+        object: super::summary_with(r, o, import)?,
+        label,
+    })
+}
+
 impl Services<'_> {
     /// Validation work in scope (FR-OBJ-5c): objects with `needs_validation`
     /// set, except `cleaned` and `gone` ones, ordered by ID.
@@ -524,46 +578,27 @@ impl Services<'_> {
             Self::scoped_objects(r, caller, scope)?
                 .iter()
                 .filter(|o| o.needs_validation && o.status.is_outstanding())
-                .map(|o| {
-                    let regs = r.registrations(o.id)?;
-                    let (local, imported) =
-                        super::cloud::registration_provenance(r, o.id, &regs, import.as_ref())?;
-                    // Trust is the historical maximum, so a human object
-                    // revived by a hook still says `human`; the newest
-                    // low-trust registration says why it needs validation.
-                    // Only a registration that came in with an import may
-                    // say `imported`.
-                    let label = match local
-                        .iter()
-                        .rev()
-                        .find(|s| matches!(s, Source::Hook | Source::Unattributed))
-                    {
-                        Some(Source::Hook) => VALIDATION_LABEL,
-                        Some(_) => UNATTRIBUTED_LABEL,
-                        None if imported.is_some() => IMPORTED_LABEL,
-                        None => RECHECK_LABEL,
-                    };
-                    Ok(ValidationItem {
-                        kind: "needs-validation",
-                        object: super::summary_with(r, o, import.as_ref())?,
-                        label,
-                    })
-                })
+                .map(|o| validation_item_with(r, o, import.as_ref()))
                 .collect()
         })
     }
 
-    /// The fork hint (design §7): for each `forked_from` parent of the
-    /// scoping session, one hint counting the outstanding objects in the
-    /// parent's scope that are not in the session's own. Empty for `--all`,
-    /// for no calling session, and for an unknown one.
+    /// Scope hints for listings:
+    /// - `unresolved-attribution` when an unattributed caller omits `--all`
+    ///   and `--session` (never silently widens globally), or
+    /// - one `fork-parent` hint per `forked_from` parent of the scoping session
+    ///   counting outstanding objects in the parent's scope not in its own.
     ///
     /// # Errors
     /// Storage failure.
     pub fn scope_hints(&self, caller: &Caller, scope: Scope) -> Result<Vec<Hint>, BrotError> {
         store::read(self.store, |r| {
-            let Some(Some(session)) = Self::scope_session(r, caller, scope)? else {
-                return Ok(Vec::new());
+            let session = match Self::resolve_scope(r, caller, scope)? {
+                CallerScope::UnresolvedAttribution => {
+                    return Ok(vec![Hint::unresolved_attribution()]);
+                }
+                CallerScope::Session(s) => s,
+                CallerScope::All | CallerScope::UnknownSession => return Ok(Vec::new()),
             };
             let own: BTreeSet<ObjectId> =
                 r.related_objects(session)?.iter().map(|o| o.id).collect();
@@ -604,8 +639,8 @@ impl Services<'_> {
                         l.dst,
                         l.dst
                     ),
-                    session: l.dst,
-                    objects: n,
+                    session: Some(l.dst),
+                    objects: Some(n),
                 });
             }
             Ok(hints)
@@ -764,8 +799,8 @@ mod tests {
                 message:
                     "2 objects in parent session ses_2 (claude-code B-7f…); use --session ses_2"
                         .to_owned(),
-                session: b,
-                objects: 2,
+                session: Some(b),
+                objects: Some(2),
             }]
         );
         for s in ["A", "B-7f3e9a", "S"] {
@@ -795,14 +830,14 @@ mod tests {
         w.link(g, f, "continues", "hook", "payload.source=clear");
         let hints = w.svc().scope_hints(&agent("G"), Scope::Caller).unwrap();
         assert_eq!(hints.len(), 1, "{hints:?}");
-        assert_eq!((hints[0].session, hints[0].objects), (b, 2));
+        assert_eq!((hints[0].session, hints[0].objects), (Some(b), Some(2)));
         // G also forked from B directly, and adopted obj_2: one hint, one
         // object left to count.
         w.link(g, b, "forked_from", "hook", "payload.parent_session_id");
         w.svc().object_adopt(&agent("G"), o2).unwrap();
         let hints = w.svc().scope_hints(&agent("G"), Scope::Caller).unwrap();
         assert_eq!(hints.len(), 1, "{hints:?}");
-        assert_eq!((hints[0].session, hints[0].objects), (b, 1));
+        assert_eq!((hints[0].session, hints[0].objects), (Some(b), Some(1)));
     }
 
     /// `blocker list --mine` uses the same walk.

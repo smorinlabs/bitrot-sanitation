@@ -66,29 +66,29 @@ fn blocker_evaluate_uses_gh_from_path_and_records_the_result() {
     .success();
 
     // No gh at all: unknown, exit 0, nothing satisfied.
-    run(&empty, &["blocker", "evaluate"])
+    run(&empty, &["blocker", "evaluate", "--all"])
         .success()
         .stdout(contains("blk_1  obj_1  pr-merged-or-closed").and(contains("unknown (")));
-    run(&empty, &["blocker", "list"])
+    run(&empty, &["blocker", "list", "--all"])
         .success()
         .stdout(contains("checked  open · last check unknown at"));
 
     stub_gh(&bin, "OPEN");
-    run(&bin, &["blocker", "evaluate"])
+    run(&bin, &["blocker", "evaluate", "--all"])
         .success()
         .stdout(format!("blk_1  obj_1  pr-merged-or-closed {pr}  false\n"));
 
     stub_gh(&bin, "MERGED");
-    run(&bin, &["blocker", "evaluate"])
+    run(&bin, &["blocker", "evaluate", "--all"])
         .success()
         .stdout(format!(
             "blk_1  obj_1  pr-merged-or-closed {pr}  true · satisfied\n"
         ));
-    run(&bin, &["object", "list"])
+    run(&bin, &["object", "list", "--all"])
         .success()
         .stdout(contains("active"));
     // The unattributed registration still shows as validation work.
-    run(&bin, &["blocker", "list"]).success().stdout(
+    run(&bin, &["blocker", "list", "--all"]).success().stdout(
         predicates::str::starts_with(
             "no unresolved blockers in scope\nneeds validation (1):\n  obj_1  file",
         )
@@ -175,9 +175,11 @@ fn blocker_add_on_a_branch_already_in_its_base_warns_on_stderr() {
          refs/heads/main; work fast-forwarded into the base does not count: resolve it by \
          hand, or use a pr-merged-or-closed blocker\n",
     );
-    run(&["blocker", "evaluate"]).success().stdout(contains(
-        "false (refs/heads/feat: no commits of its own were merged into refs/heads/main)",
-    ));
+    run(&["blocker", "evaluate", "--all"])
+        .success()
+        .stdout(contains(
+            "false (refs/heads/feat: no commits of its own were merged into refs/heads/main)",
+        ));
 }
 
 /// Review E3 through the binary: SIGTERM during `blocker evaluate` stops
@@ -239,7 +241,8 @@ fn sigterm_stops_blocker_evaluate_promptly() {
     }
     let start = Instant::now();
     let mut child = brot()
-        .args(["blocker", "evaluate"])
+        .args(["blocker", "evaluate", "--all"])
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -255,8 +258,10 @@ fn sigterm_stops_blocker_evaluate_promptly() {
     assert_eq!(status.code(), Some(143), "{status:?}");
     assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
     let listed: serde_json::Value =
-        serde_json::from_str(&ok(&["blocker", "list", "--json"])).unwrap();
-    for b in listed["blockers"].as_array().unwrap() {
+        serde_json::from_str(&ok(&["blocker", "list", "--all", "--json"])).unwrap();
+    let blockers = listed["blockers"].as_array().unwrap();
+    assert_eq!(blockers.len(), 3, "{listed}");
+    for b in blockers {
         assert!(b["last_result"].is_null(), "nothing written: {b}");
     }
 }

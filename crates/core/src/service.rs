@@ -73,13 +73,13 @@ pub use reconcile::{
 };
 pub use recover::Recovered;
 pub use scope::{
-    CleanupState, Hint, IMPORTED_LABEL, RECHECK_LABEL, UNATTRIBUTED_LABEL, VALIDATION_LABEL,
-    ValidationItem,
+    CleanupState, Hint, IMPORTED_LABEL, RECHECK_LABEL, UNATTRIBUTED_LABEL,
+    UNRESOLVED_ATTRIBUTION_KIND, UNRESOLVED_ATTRIBUTION_MESSAGE, VALIDATION_LABEL, ValidationItem,
 };
 pub use status_sweep::{
-    DecidingCheck, PlannedAction, ScopeDiagnostic, StatusBucket, StatusRequest, StatusSweepItem,
-    StatusSweepReport, StatusSweepSummary, SweepRequest, SweepVerdict, enforce_sweep_auth,
-    preflight_missing_db,
+    DecidingCheck, PlannedAction, ScopeDiagnostic, SessionReport, StatusBucket, StatusRequest,
+    StatusSweepItem, StatusSweepReport, StatusSweepSummary, SweepRequest, SweepVerdict,
+    enforce_sweep_auth, preflight_missing_db, preflight_missing_db_session_report,
 };
 
 /// Facts about this machine and binary, recorded on every action
@@ -154,11 +154,27 @@ pub struct RegisterRequest {
 /// Which objects a listing covers (FR-OBJ-13, 13a; D-7 base in P02).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Scope {
-    /// The calling session's objects, or all objects with no calling session.
+    /// The calling session's objects, or all objects for a human at a plain
+    /// terminal (`FR-OBJ-13a`). Unattributed callers without `--all` do not
+    /// widen globally and receive explicit `unresolved-attribution`.
     #[default]
     Caller,
     /// Every object on the machine.
     All,
+}
+
+/// Resolved caller scope (`L4-INTROSPECT-STATIC`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallerScope {
+    /// Explicit `--all`, or a human at a plain terminal (`FR-OBJ-13a`).
+    All,
+    /// Calling session found in the store; walk its D-21 related objects.
+    Session(SessionId),
+    /// Calling session was named (`--session` / env var), but has no row yet.
+    UnknownSession,
+    /// Missing attribution (no calling session and no TTY) under `Scope::Caller`:
+    /// refuses silent global widening and reports `unresolved-attribution`.
+    UnresolvedAttribution,
 }
 
 /// `object list --sort-by`.
@@ -2032,34 +2048,48 @@ impl Services<'_> {
         })
     }
 
-    fn scope_session(
+    /// Whether `(caller, scope)` lacks attribution (no calling session and not
+    /// a human at a plain terminal, without `--all`).
+    #[must_use]
+    pub const fn is_unresolved_attribution(caller: &Caller, scope: Scope) -> bool {
+        matches!(scope, Scope::Caller)
+            && caller.session.is_none()
+            && !matches!(caller.source, Source::Human)
+    }
+
+    pub(crate) fn resolve_scope(
         r: &dyn StoreRead,
         caller: &Caller,
         scope: Scope,
-    ) -> Result<Option<Option<SessionId>>, BrotError> {
+    ) -> Result<CallerScope, BrotError> {
         if scope == Scope::All {
-            return Ok(None);
+            return Ok(CallerScope::All);
         }
-        Ok(match &caller.session {
-            None => None,
-            Some(SessionRef::Id(id)) => Some(r.session(*id)?.map(|s| s.id)),
-            Some(SessionRef::Harness(h, hid)) => {
-                Some(r.session_by_harness(&h.slug(), hid)?.map(|s| s.id))
-            }
-        })
+        match &caller.session {
+            Some(SessionRef::Id(id)) => Ok(r
+                .session(*id)?
+                .map_or(CallerScope::UnknownSession, |s| CallerScope::Session(s.id))),
+            Some(SessionRef::Harness(h, hid)) => Ok(r
+                .session_by_harness(&h.slug(), hid)?
+                .map_or(CallerScope::UnknownSession, |s| CallerScope::Session(s.id))),
+            None if caller.source == Source::Human => Ok(CallerScope::All),
+            None => Ok(CallerScope::UnresolvedAttribution),
+        }
     }
 
-    /// Objects in scope: all with no calling session or `Scope::All`;
-    /// none for an unknown session; else the D-21 walk (design §7).
+    /// Objects in scope: all for `Scope::All` or a human at a plain terminal
+    /// (`FR-OBJ-13a`); none for an unknown session or `UnresolvedAttribution`
+    /// (never widens globally on missing attribution); else the D-21 walk
+    /// (design §7).
     fn scoped_objects(
         r: &dyn StoreRead,
         caller: &Caller,
         scope: Scope,
     ) -> Result<Vec<ObjectRow>, BrotError> {
-        match Self::scope_session(r, caller, scope)? {
-            None => r.objects(None),
-            Some(None) => Ok(Vec::new()),
-            Some(Some(s)) => r.related_objects(s),
+        match Self::resolve_scope(r, caller, scope)? {
+            CallerScope::All => r.objects(None),
+            CallerScope::Session(s) => r.related_objects(s),
+            CallerScope::UnknownSession | CallerScope::UnresolvedAttribution => Ok(Vec::new()),
         }
     }
 
@@ -2077,8 +2107,8 @@ impl Services<'_> {
         let rec_cfg = q.reconcile_config.as_ref().unwrap_or(&default_rec_cfg);
         let mut rows = store::read(self.store, |r| {
             let import = r.newest_action(Action::Import)?;
-            let marks = match Self::scope_session(r, caller, q.scope)? {
-                Some(Some(s)) => scope::inferred_only(r, s)?,
+            let marks = match Self::resolve_scope(r, caller, q.scope)? {
+                CallerScope::Session(s) => scope::inferred_only(r, s)?,
                 _ => std::collections::BTreeMap::new(),
             };
             Self::scoped_objects(r, caller, q.scope)?

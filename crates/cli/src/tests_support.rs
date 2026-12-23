@@ -1219,15 +1219,22 @@ fn blocker_list_shows_validation_work() {
     h.fs.remove("/Users/s/tmp/gone.csv");
     h.ok(&["brot", "object", "mark-cleaned", "obj_2"]);
 
+    // Unattributed callers without `--all` do not silently widen globally.
+    assert!(
+        h.ok(&["brot", "blocker", "list", "--mine"])
+            .contains("unresolved-attribution"),
+        "unattributed blocker list --mine must report unresolved-attribution"
+    );
+
     assert_eq!(
-        h.ok(&["brot", "blocker", "list", "--mine"]),
+        h.ok(&["brot", "blocker", "list", "--all"]),
         "blk_1  obj_1  agent  open  \"wait for the demo\"\n\
          needs validation (1):\n  \
          obj_1  file  /Users/s/tmp/out.csv  blocked · as of 09:00Z  \
          (unattributed, needs validation)  \
          registered outside any session; verify before cleanup\n"
     );
-    let v = json(&h.ok(&["brot", "blocker", "list", "--json"]));
+    let v = json(&h.ok(&["brot", "blocker", "list", "--all", "--json"]));
     assert_eq!(v["blockers"].as_array().unwrap().len(), 1);
     let nv = v["needs_validation"].as_array().unwrap();
     assert_eq!(nv.len(), 1, "cleaned objects are hidden");
@@ -1237,12 +1244,15 @@ fn blocker_list_shows_validation_work() {
         nv[0]["label"],
         "registered outside any session; verify before cleanup"
     );
-    let lines = h.ok(&["brot", "blocker", "list", "-o", "jsonl"]);
+    let lines = h.ok(&["brot", "blocker", "list", "--all", "-o", "jsonl"]);
     let lines: Vec<_> = lines.lines().map(json).collect();
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0]["kind"], "agent");
     assert_eq!(lines[1]["kind"], "needs-validation");
-    assert_eq!(h.ok(&["brot", "blocker", "list", "-o", "name"]), "blk_1\n");
+    assert_eq!(
+        h.ok(&["brot", "blocker", "list", "--all", "-o", "name"]),
+        "blk_1\n"
+    );
 
     h.env.stdin_tty = true;
     h.ok(&["brot", "object", "validate", "obj_1"]);

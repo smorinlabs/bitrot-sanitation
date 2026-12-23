@@ -545,6 +545,21 @@ pub(super) fn areas_of(row: &QuarantineRow, env: &crate::clean::CleanEnv) -> Vec
     v
 }
 
+/// Read held quarantine items and held Git backup refs inside an existing
+/// read-only transaction (shared by `quarantine_list` and `session_report`).
+pub(super) fn quarantine_list_in_tx(
+    r: &dyn crate::store::StoreRead,
+    env: &crate::clean::CleanEnv,
+    now: jiff::Timestamp,
+) -> Result<QuarantineList, BrotError> {
+    let rows = r.quarantine_items(&[QuarantineState::Held])?;
+    let brefs = r.backup_refs(&[BackupRefState::Held])?;
+    Ok(QuarantineList {
+        held: rows.iter().map(|row| held_item(row, env)).collect(),
+        backup_refs: brefs.iter().map(|b| held_backup_ref(b, now)).collect(),
+    })
+}
+
 impl Services<'_> {
     /// Every `held` quarantine row and every `held` Git backup ref (P28).
     ///
@@ -552,16 +567,7 @@ impl Services<'_> {
     /// Storage failure.
     pub fn quarantine_list(&self, ports: &CleanPorts<'_>) -> Result<QuarantineList, BrotError> {
         let now = self.clock.now();
-        let (rows, brefs) = store::read(self.store, |r| {
-            Ok((
-                r.quarantine_items(&[QuarantineState::Held])?,
-                r.backup_refs(&[BackupRefState::Held])?,
-            ))
-        })?;
-        Ok(QuarantineList {
-            held: rows.iter().map(|r| held_item(r, ports.env)).collect(),
-            backup_refs: brefs.iter().map(|b| held_backup_ref(b, now)).collect(),
-        })
+        store::read(self.store, |r| quarantine_list_in_tx(r, ports.env, now))
     }
 
     fn sweep_after(&self, row: &QuarantineRow, ports: &CleanPorts<'_>) -> Vec<PathBuf> {

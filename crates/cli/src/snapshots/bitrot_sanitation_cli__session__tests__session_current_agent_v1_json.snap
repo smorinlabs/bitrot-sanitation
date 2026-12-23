@@ -1,0 +1,61 @@
+---
+source: crates/cli/src/session.rs
+expression: doc
+---
+{
+  "caller": {
+    "attributed": true,
+    "source": "agent",
+    "stdin_tty": false,
+    "via": "CLAUDE_CODE_SESSION_ID"
+  },
+  "capabilities": [
+    "post-compact-context",
+    "cleanup-policy",
+    "soft-delete-modes",
+    "pre-tool-guard",
+    "rule-registry",
+    "custom-rules",
+    "auto-close-capture",
+    "reconcile",
+    "ignored-nested-repositories",
+    "cli-skill-guide",
+    "skill-setup",
+    "status-sweep",
+    "check-registry"
+  ],
+  "config": {
+    "auto_purge": "notify",
+    "clean_policy": "auto",
+    "delete_mode": "quarantine",
+    "guard_mode": "off",
+    "reconcile_mode": "notify",
+    "status": "ok"
+  },
+  "database": {
+    "path": "/Users/s/.local/share/brot/brot.db",
+    "schema_version": 16,
+    "status": "ready"
+  },
+  "integration": {
+    "declaration": "declared",
+    "display_name": "Claude Code",
+    "harness": "claude-code",
+    "sources": 1,
+    "summary": "declared (configured; verify live events via 'brot doctor')",
+    "trust": "trusted"
+  },
+  "schema_version": 16,
+  "session": {
+    "harness": "claude-code",
+    "harness_session_id": "cc-session-1",
+    "id": "ses_1",
+    "liveness": "active",
+    "registered": true,
+    "start_hook_verified": true,
+    "start_source": "startup",
+    "started_at": "2026-11-12T08:55:00.000Z"
+  },
+  "v": 1,
+  "version": "0.2.0"
+}

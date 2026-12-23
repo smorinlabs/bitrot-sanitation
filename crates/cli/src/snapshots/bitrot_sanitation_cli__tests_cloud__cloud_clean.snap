@@ -48,5 +48,6 @@ expression: doc
         "risk_class": "low"
       }
     ]
-  }
+  },
+  "v": 1
 }

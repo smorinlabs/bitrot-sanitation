@@ -79,7 +79,10 @@ pub(crate) fn run(
             rt.clock.now(),
             session_flag || a.all || a.object.is_some() || !a.type_.is_empty(),
         );
-        let report = DoctorReport::unchecked_with_hooks(database, hooks);
+        let scope = if a.all { Scope::All } else { Scope::Caller };
+        let unresolved = a.object.is_none() && Services::is_unresolved_attribution(caller, scope);
+        let report = DoctorReport::unchecked_with_hooks(database, hooks)
+            .with_unresolved_attribution(unresolved);
         return Ok((Rendered::Doctor(Box::new(report)), None));
     };
     let svc = Services {
@@ -204,6 +207,11 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
         crate::render::row!(out, "{line}")?;
     }
     if !d.checked {
+        if d.scope == Some(bitrot_sanitation_core::service::UNRESOLVED_ATTRIBUTION_KIND) {
+            for h in &d.hints {
+                crate::render::row!(out, "{}", h.message)?;
+            }
+        }
         if let Some(h) = &d.hooks {
             hooks_table(h, out)?;
         }
@@ -212,7 +220,11 @@ fn table_raw(d: &DoctorReport, out: &mut dyn Write) -> io::Result<()> {
     if let Some(why) = &d.evaluation.skipped {
         crate::render::row!(out, "blocker evaluation skipped: {why}")?;
     }
-    if d.objects.is_empty() {
+    if d.scope == Some(bitrot_sanitation_core::service::UNRESOLVED_ATTRIBUTION_KIND) {
+        for h in &d.hints {
+            crate::render::row!(out, "{}", h.message)?;
+        }
+    } else if d.objects.is_empty() {
         crate::render::row!(out, "no objects in scope")?;
     }
     for o in &d.objects {

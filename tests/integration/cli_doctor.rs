@@ -416,7 +416,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
         "no migration lock taken"
     );
 
-    e.run(&["doctor", "--fix"])
+    e.run(&["doctor", "--fix", "--all"])
         .success()
         .stdout(contains("schema migrated (v1 → v16)\n").and(contains("no objects in scope")));
     assert_eq!(user_version(&e.db), 16);
@@ -458,7 +458,7 @@ fn report_only_writes_nothing_and_fix_writes_the_corrections() {
     std::fs::remove_file(&gone).unwrap();
 
     let before = e.export_tables();
-    e.run(&["doctor"]).success().stdout(
+    e.run(&["doctor", "--all"]).success().stdout(
         predicates::str::starts_with(
             "obj_1  stored=active  computed=active  ok\n\
              obj_2  stored=active  computed=gone  (found missing by doctor)  fix recommended\n\
@@ -474,13 +474,15 @@ fn report_only_writes_nothing_and_fix_writes_the_corrections() {
         "report-only doctor must write zero rows (including action_log)"
     );
 
-    e.run(&["doctor", "--fix"]).success().stdout(contains(
-        "obj_2  stored=active  computed=gone  (found missing by doctor)  fixed\n",
-    ));
-    e.run(&["object", "list", "--status", "gone", "-o", "name"])
+    e.run(&["doctor", "--fix", "--all"])
+        .success()
+        .stdout(contains(
+            "obj_2  stored=active  computed=gone  (found missing by doctor)  fixed\n",
+        ));
+    e.run(&["object", "list", "--all", "--status", "gone", "-o", "name"])
         .success()
         .stdout("obj_2\n");
-    e.run(&["doctor"])
+    e.run(&["doctor", "--all"])
         .success()
         .stdout(contains("no changes\n"));
 }

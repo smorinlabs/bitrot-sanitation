@@ -19,7 +19,10 @@ use super::doctor_hooks::{AttributionSection, HooksSection};
 use super::evaluate::{
     Timed, evaluation_candidates, legacy_branch_blockers, next_state, object_cleaned,
 };
-use super::{Actor, Scope, Services, SessionLiveness, not_found, require_object};
+use super::{
+    Actor, CallerScope, Hint, Scope, Services, SessionLiveness, UNRESOLVED_ATTRIBUTION_KIND,
+    not_found, require_object,
+};
 use crate::context::{Caller, SessionRef};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
@@ -335,6 +338,14 @@ const NO_RECOVERY: &str =
 pub struct DoctorReport {
     /// Whether this run wrote corrections (`--fix`).
     pub fix: bool,
+    /// Explicit scope indicator when missing attribution prevented default
+    /// session scoping (`unresolved-attribution`); omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<&'static str>,
+    /// Actionable scope hints (for example `unresolved-attribution`); absent
+    /// when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<Hint>,
     /// The database section.
     pub database: DatabaseCheck,
     /// Whether objects were checked: `false` when the schema is behind or
@@ -384,6 +395,8 @@ impl DoctorReport {
     pub fn unchecked(database: DatabaseCheck) -> Self {
         Self {
             fix: false,
+            scope: None,
+            hints: Vec::new(),
             database,
             checked: false,
             evaluation: EvaluationCheck {
@@ -419,6 +432,17 @@ impl DoctorReport {
             hooks: Some(hooks),
             ..Self::unchecked(database)
         }
+    }
+
+    /// Record explicit `unresolved-attribution` on an unchecked report when an
+    /// unattributed caller omitted `--all` and `--object`.
+    #[must_use]
+    pub fn with_unresolved_attribution(mut self, unresolved: bool) -> Self {
+        if unresolved {
+            self.scope = Some(UNRESOLVED_ATTRIBUTION_KIND);
+            self.hints = vec![Hint::unresolved_attribution()];
+        }
+        self
     }
 }
 
@@ -619,11 +643,15 @@ impl Services<'_> {
                 "--assume-lost needs --fix",
             ));
         }
-        let (rows, blockers, whole_machine, legacy) = store::read(self.store, |r| {
+        let (rows, blockers, resolved_scope, legacy) = store::read(self.store, |r| {
             if let Some(SessionRef::Id(id)) = &caller.session {
                 r.session(*id)?
                     .ok_or_else(|| not_found(format!("session {id}")))?;
             }
+            let resolved_scope = match req.object {
+                Some(_) => None,
+                None => Some(Self::resolve_scope(r, caller, req.scope)?),
+            };
             let rows: Vec<ObjectRow> = match req.object {
                 Some(id) => vec![require_object(r, id)?],
                 None => Self::scoped_objects(r, caller, req.scope)?,
@@ -637,11 +665,11 @@ impl Services<'_> {
                 .into_iter()
                 .filter(|b| ids.contains(&b.object_id))
                 .collect();
-            let whole =
-                req.object.is_none() && Self::scope_session(r, caller, req.scope)?.is_none();
             let legacy = legacy_rows(legacy_branch_blockers(r, &rows)?);
-            Ok((rows, blockers, whole, legacy))
+            Ok((rows, blockers, resolved_scope, legacy))
         })?;
+        let whole_machine = resolved_scope == Some(CallerScope::All);
+        let unresolved_attribution = resolved_scope == Some(CallerScope::UnresolvedAttribution);
 
         // Check commands run only with `--fix`, and only when on-demand
         // evaluation is configured: they are network checks (design §11).
@@ -801,7 +829,8 @@ impl Services<'_> {
         } else {
             None
         };
-        let configs = super::doctor_hooks::gather(req.harness_config);
+        let integration = crate::harness_config::IntegrationReport::new(req.harness_config);
+        let configs = integration.all();
         let default_reconcile = crate::config::ReconcileConfig::default();
         let reconcile_cfg = req.reconcile.unwrap_or(&default_reconcile);
         let (hooks, attribution, reconcile) = store::read(self.store, |r| {
@@ -824,6 +853,12 @@ impl Services<'_> {
             + recovery_changes;
         let mut report = DoctorReport {
             fix: req.fix,
+            scope: unresolved_attribution.then_some(UNRESOLVED_ATTRIBUTION_KIND),
+            hints: if unresolved_attribution {
+                vec![Hint::unresolved_attribution()]
+            } else {
+                Vec::new()
+            },
             database: req.database.clone(),
             checked: true,
             evaluation,
@@ -842,10 +877,11 @@ impl Services<'_> {
         let detail = |report: &DoctorReport| {
             json!({
                 "fix": report.fix,
-                "scope": match (req.object, req.scope) {
+                "scope": match (req.object, resolved_scope) {
                     (Some(_), _) => "object",
-                    (None, Scope::All) => "all",
-                    (None, Scope::Caller) => "caller",
+                    (None, Some(CallerScope::All)) => "all",
+                    (None, Some(CallerScope::UnresolvedAttribution)) => UNRESOLVED_ATTRIBUTION_KIND,
+                    (None, _) => "caller",
                 },
                 "objects": report.objects.len(),
                 "changes": report.changes,
