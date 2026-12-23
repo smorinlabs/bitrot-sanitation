@@ -511,6 +511,424 @@ fn l6_e2e_v2_envelope_multi_instance_lineage_shutdown_and_delivery_key() {
 }
 
 #[test]
+fn l6_r1_reopened_predecessor_stays_ambiguous_and_incomplete_shutdown_never_widens() {
+    let sb = Sandbox::new("l6-r1-regressions");
+    sb.cmd(&["db", "init"]).assert().success();
+    let repo_a = sb.dir.join("repo-a");
+    let repo_b = sb.dir.join("repo-b");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    let repo_a_str = repo_a.to_str().unwrap();
+    let repo_b_str = repo_b.to_str().unwrap();
+
+    // Finding 1 regression: reopened predecessor alongside successor MUST remain ambiguous.
+    send_hook(
+        &sb,
+        "opencode",
+        "session-created",
+        &json!({
+            "v": 2,
+            "session": "r1-oc-1",
+            "instance_id": "inst-R1",
+            "cwd": repo_a_str,
+            "event": "session-created",
+            "evidence": { "source": "startup" },
+            "harness_fields": {}
+        }),
+    );
+    // `/new` creates r1-oc-2 -> links r1-oc-2 continues r1-oc-1 and ends r1-oc-1.
+    send_hook(
+        &sb,
+        "opencode",
+        "session-created",
+        &json!({
+            "v": 2,
+            "session": "r1-oc-2",
+            "instance_id": "inst-R1",
+            "cwd": repo_a_str,
+            "event": "session-created",
+            "evidence": { "source": "startup" },
+            "harness_fields": {}
+        }),
+    );
+    // User switches back to r1-oc-1; a tool event reopens it so BOTH r1-oc-1 and r1-oc-2 are active.
+    send_hook(
+        &sb,
+        "opencode",
+        "tool-after",
+        &json!({
+            "v": 2,
+            "session": "r1-oc-1",
+            "instance_id": "inst-R1",
+            "call_id": "call-reopen",
+            "cwd": repo_a_str,
+            "event": "tool-after",
+            "evidence": { "kind": "shell", "command": "ls", "exit_code": 0 },
+            "harness_fields": {}
+        }),
+    );
+    // `/new` creates r1-oc-3 -> MUST stay ambiguous (no continues link, r1-oc-2 stays active!).
+    send_hook(
+        &sb,
+        "opencode",
+        "session-created",
+        &json!({
+            "v": 2,
+            "session": "r1-oc-3",
+            "instance_id": "inst-R1",
+            "cwd": repo_a_str,
+            "event": "session-created",
+            "evidence": { "source": "startup" },
+            "harness_fields": {}
+        }),
+    );
+
+    // Also start a session in repo-b under the same instance to verify shutdown never widens.
+    send_hook(
+        &sb,
+        "opencode",
+        "session-created",
+        &json!({
+            "v": 2,
+            "session": "r1-oc-b",
+            "instance_id": "inst-R1",
+            "cwd": repo_b_str,
+            "event": "session-created",
+            "evidence": { "source": "startup" },
+            "harness_fields": {}
+        }),
+    );
+
+    // Finding 2 regression: missing `session` on `session-deleted`, missing `scope` on
+    // `session-end` / `location-shutdown`, and relative `cwd` on directory shutdown MUST
+    // fail closed (BROT201 -> outcome='error') and leave ALL active sessions untouched.
+    for (harness, ev, payload) in [
+        (
+            "opencode",
+            "session-deleted",
+            json!({
+                "v": 2,
+                "instance_id": "inst-R1",
+                "event": "session-deleted",
+                "evidence": { "scope": "instance" }
+            }),
+        ),
+        (
+            "pi",
+            "session-end",
+            json!({
+                "v": 2,
+                "instance_id": "inst-R1",
+                "event": "session-end",
+                "evidence": {}
+            }),
+        ),
+        (
+            "opencode",
+            "location-shutdown",
+            json!({
+                "v": 2,
+                "instance_id": "inst-R1",
+                "cwd": "relative/path",
+                "event": "location-shutdown",
+                "evidence": { "scope": "directory" }
+            }),
+        ),
+        (
+            "opencode",
+            "location-shutdown",
+            json!({
+                "v": 2,
+                "instance_id": "inst-R1",
+                "cwd": repo_a_str,
+                "event": "location-shutdown",
+                "evidence": {}
+            }),
+        ),
+    ] {
+        send_hook(&sb, harness, ev, &payload);
+    }
+
+    let conn = Connection::open(&sb.db).unwrap();
+    let liveness = |hid: &str| -> String {
+        conn.query_row(
+            "SELECT liveness FROM sessions WHERE harness = 'opencode' AND harness_session_id = ?1",
+            [hid],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(liveness("r1-oc-1"), "active");
+    assert_eq!(liveness("r1-oc-2"), "active", "r1-oc-2 must NOT be ended");
+    assert_eq!(liveness("r1-oc-3"), "active");
+    assert_eq!(
+        liveness("r1-oc-b"),
+        "active",
+        "repo-b must NOT be widened into shutdown"
+    );
+
+    // Only the initial r1-oc-2 -> r1-oc-1 link may exist; r1-oc-3 must NOT link to r1-oc-2.
+    let links: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT s1.harness_session_id, s2.harness_session_id \
+             FROM session_links l \
+             JOIN sessions s1 ON s1.id = l.src \
+             JOIN sessions s2 ON s2.id = l.dst \
+             WHERE l.kind = 'continues' ORDER BY l.src",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(links, vec![("r1-oc-2".to_owned(), "r1-oc-1".to_owned())]);
+
+    // All 4 malformed shutdown payloads must have recorded outcome='error'.
+    let err_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM hook_events WHERE outcome = 'error'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(err_count, 4);
+
+    // Finding 3 regression (OpenCode no-PID restart): after server crash/restart with a new
+    // instance_id, an acting tool event transfers `instance_id` so subsequent shutdown succeeds.
+    send_hook(
+        &sb,
+        "opencode",
+        "tool-after",
+        &json!({
+            "v": 2,
+            "session": "r1-oc-b",
+            "instance_id": "inst-R1-restarted",
+            "call_id": "call-after-restart",
+            "cwd": repo_b_str,
+            "event": "tool-after",
+            "evidence": { "kind": "shell", "command": "ls", "exit_code": 0 },
+            "harness_fields": {}
+        }),
+    );
+    let transferred_inst: Option<String> = conn
+        .query_row(
+            "SELECT instance_id FROM sessions WHERE harness = 'opencode' AND harness_session_id = 'r1-oc-b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(transferred_inst.as_deref(), Some("inst-R1-restarted"));
+
+    // Explicit instance shutdown from the restarted instance now cleanly ends `r1-oc-b`
+    // while leaving `inst-R1` sessions untouched.
+    send_hook(
+        &sb,
+        "opencode",
+        "location-shutdown",
+        &json!({
+            "v": 2,
+            "instance_id": "inst-R1-restarted",
+            "event": "location-shutdown",
+            "evidence": { "scope": "instance", "reason": "shutdown" }
+        }),
+    );
+    assert_eq!(liveness("r1-oc-b"), "ended");
+    assert_eq!(liveness("r1-oc-2"), "active");
+}
+
+#[test]
+fn l6_r1_pi_crash_restart_takes_over_dead_or_reused_pid_while_live_owner_still_dedups() {
+    let store = InMemoryStore::new();
+    let fs = FakeFs::new();
+    let git = FakeGit::new();
+    let clock = FixedClock::default_start();
+    let host = HostFacts {
+        hostname: "h".to_owned(),
+        os_user: "u".to_owned(),
+        brot_version: "0.12.0".to_owned(),
+    };
+    let types = builtin_registry();
+    let records = FakeHarnessRecords::new();
+    let cfg = bitrot_sanitation_core::config::Config::default();
+    let rec_cfg = cfg.recognize.clone();
+    let recognize = |_: Option<&Path>| Ok(rec_cfg.clone());
+    let guard_config = |_: Option<&Path>| Ok(cfg.clone());
+    let clean_env = || None;
+    let refresh = FakeRefresh::new();
+
+    let run = |procs: &FakeProcesses, live: &FakeLiveness, event: &str, payload: &Value| {
+        let handler = HookHandler {
+            svc: Services {
+                store: &store,
+                types: &types,
+                ports: Ports { fs: &fs, git: &git },
+                clock: &clock,
+                host: &host,
+            },
+            ports: HookPorts {
+                processes: procs,
+                liveness: live,
+                records: &records,
+            },
+            event_name: event,
+            home: Some(Path::new("/home/u")),
+            git_env: false,
+            recognize: &recognize,
+            guard_config: &guard_config,
+            clean_env: &clean_env,
+            session_start_trigger: &|_| false,
+            refresh: &refresh,
+        };
+        handle(
+            Some(&store as &dyn Store),
+            &handler,
+            &HookRequest {
+                harness: Harness::Pi,
+                event,
+                payload: payload.to_string().as_bytes(),
+                env: &HookEnv::default(),
+                plugin_version: None,
+                received_at: "2026-12-23T00:00:00.000Z".to_owned(),
+            },
+        )
+    };
+
+    // 1. Original Pi process (PID 1001, inst-1) starts `pi-1`.
+    let procs1 = FakeProcesses::new();
+    procs1.parent(1001).process(1001, 1, "pi");
+    let live1 = FakeLiveness::new();
+    live1.process(1001, "T1");
+    let r1 = run(
+        &procs1,
+        &live1,
+        "session-start",
+        &json!({
+            "v": 2,
+            "session": "pi-1",
+            "instance_id": "inst-1",
+            "cwd": "/work/repo",
+            "pid": 1001,
+            "event": "session-start",
+            "evidence": { "source": "startup" }
+        }),
+    );
+    assert_eq!(r1.outcome, HookOutcome::Ok);
+
+    // 2. While PID 1001 is STILL LIVE, another instance sending `startup` is suppressed.
+    let procs_dup = FakeProcesses::new();
+    procs_dup
+        .parent(1002)
+        .process(1002, 1, "pi")
+        .process(1001, 1, "pi");
+    let live_dup = FakeLiveness::new();
+    live_dup.process(1001, "T1");
+    live_dup.process(1002, "T2");
+    let r_dup = run(
+        &procs_dup,
+        &live_dup,
+        "session-start",
+        &json!({
+            "v": 2,
+            "session": "pi-1",
+            "instance_id": "inst-dup",
+            "cwd": "/work/repo",
+            "pid": 1002,
+            "event": "session-start",
+            "evidence": { "source": "startup" }
+        }),
+    );
+    assert_eq!(r_dup.outcome, HookOutcome::Ignored);
+    let s_live = read(&store, |r| {
+        r.session_by_harness(&Harness::Pi.slug(), "pi-1")
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(s_live.instance_id.as_deref(), Some("inst-1"));
+    assert_eq!(s_live.harness_pid, Some(1001));
+
+    // 3. PID 1001 crashes (gone from process table). User runs `pi --continue` (PID 2002, inst-2).
+    //    Takeover MUST succeed, updating `instance_id` and `harness_pid`.
+    let procs2 = FakeProcesses::new();
+    procs2.parent(2002).process(2002, 1, "pi");
+    let live2 = FakeLiveness::new();
+    live2.process(2002, "T3");
+    let r2 = run(
+        &procs2,
+        &live2,
+        "session-start",
+        &json!({
+            "v": 2,
+            "session": "pi-1",
+            "instance_id": "inst-2",
+            "cwd": "/work/repo",
+            "pid": 2002,
+            "event": "session-start",
+            "evidence": { "source": "startup" }
+        }),
+    );
+    assert_eq!(r2.outcome, HookOutcome::Ok);
+    let s_dead = read(&store, |r| {
+        r.session_by_harness(&Harness::Pi.slug(), "pi-1")
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(s_dead.instance_id.as_deref(), Some("inst-2"));
+    assert_eq!(s_dead.harness_pid, Some(2002));
+    assert_eq!(s_dead.harness_pid_started.as_deref(), Some("T3"));
+
+    // 4. PID 2002 dies and OS reuses PID 2002 with a DIFFERENT start time (`T4`).
+    //    `pi --continue` (PID 3003, inst-3) MUST also detect reuse and take over.
+    let procs3 = FakeProcesses::new();
+    procs3.parent(3003).process(3003, 1, "pi");
+    let live3 = FakeLiveness::new();
+    live3.process(2002, "T4-reused");
+    live3.process(3003, "T5");
+    let r3 = run(
+        &procs3,
+        &live3,
+        "session-start",
+        &json!({
+            "v": 2,
+            "session": "pi-1",
+            "instance_id": "inst-3",
+            "cwd": "/work/repo",
+            "pid": 3003,
+            "event": "session-start",
+            "evidence": { "source": "startup" }
+        }),
+    );
+    assert_eq!(r3.outcome, HookOutcome::Ok);
+    let s_reused = read(&store, |r| {
+        r.session_by_harness(&Harness::Pi.slug(), "pi-1")
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(s_reused.instance_id.as_deref(), Some("inst-3"));
+    assert_eq!(s_reused.harness_pid, Some(3003));
+    assert_eq!(s_reused.harness_pid_started.as_deref(), Some("T5"));
+
+    // Explicit instance shutdown from `inst-3` cleanly ends `pi-1`.
+    let r_end = run(
+        &procs3,
+        &live3,
+        "session-end",
+        &json!({
+            "v": 2,
+            "instance_id": "inst-3",
+            "event": "session-end",
+            "evidence": { "scope": "instance", "reason": "shutdown" }
+        }),
+    );
+    assert_eq!(r_end.outcome, HookOutcome::Ok);
+    let s_ended = read(&store, |r| {
+        r.session_by_harness(&Harness::Pi.slug(), "pi-1")
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(s_ended.liveness, Liveness::Ended);
+}
+
+#[test]
 fn l6_v2_pid_fallback_validates_harness_binary_without_polluting_shared_servers() {
     let store = InMemoryStore::new();
     let fs = FakeFs::new();

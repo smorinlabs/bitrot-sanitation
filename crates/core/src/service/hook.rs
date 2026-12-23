@@ -157,6 +157,11 @@ pub enum HookFacts {
         forked_from: Option<String>,
         /// Whether `session-start` is in `evaluate.triggers`.
         refresh_enabled: bool,
+        /// When a conflicting active `instance_id` owner already had a
+        /// recorded `harness_pid` that was verified gone or reused in
+        /// `gather`, records `(pid, started)` so `apply` can verify the row
+        /// did not change and allow restart takeover without I/O inside `tx`.
+        dead_owner_process: Option<(i64, Option<String>)>,
     },
     /// A tool use: the creation candidates to register and/or close targets to record.
     Tool {
@@ -958,7 +963,9 @@ impl HookHandler<'_> {
     }
 
     /// Backfill `instance_id` on `row` when the event carries one and the row
-    /// has no active owner yet (or was just reopened from `ended`/`presumed-dead`).
+    /// has no active owner yet, was just reopened from `ended`/`presumed-dead`,
+    /// or belongs to a no-PID shared-server harness whose acting event arrived
+    /// from a restarted instance (#9).
     fn backfill_instance_id(
         tx: &mut dyn StoreTx,
         row: &SessionRow,
@@ -966,7 +973,9 @@ impl HookHandler<'_> {
         instance_id: Option<&str>,
     ) -> StoreResult<()> {
         if let Some(inst) = instance_id
-            && (row.instance_id.is_none() || was_inactive)
+            && (row.instance_id.is_none()
+                || was_inactive
+                || (row.harness_pid.is_none() && row.instance_id.as_deref() != Some(inst)))
         {
             tx.set_session_instance_id(row.id, Some(inst))?;
         }
@@ -1169,19 +1178,24 @@ impl HookHandler<'_> {
         now: &str,
     ) -> StoreResult<bool> {
         let filter = effective_cwd.map_or(InstanceCwdFilter::Missing, InstanceCwdFilter::Exact);
-        let mut earlier = Vec::new();
+        // Count ALL active non-subagent, non-spawned peers BEFORE checking
+        // whether any peer was already continued so a reopened predecessor
+        // alongside its successor stays ambiguous instead of silently linking
+        // and ending the wrong live root.
+        let mut active_roots = Vec::new();
         for s in tx.active_sessions_by_instance(&row.harness, instance_id, filter)? {
             if s.id == row.id || s.start_source == Some(StartSource::Subagent) {
                 continue;
             }
             let links = tx.session_links(s.id)?;
             let is_spawned_child = links.iter().any(|l| l.kind == "spawned" && l.dst == s.id);
-            let already_continued = links.iter().any(|l| l.kind == "continues" && l.dst == s.id);
-            if !is_spawned_child && !already_continued {
-                earlier.push(s.id);
+            if !is_spawned_child {
+                let already_continued =
+                    links.iter().any(|l| l.kind == "continues" && l.dst == s.id);
+                active_roots.push((s.id, already_continued));
             }
         }
-        if let [dst] = earlier.as_slice() {
+        if let [(dst, false)] = active_roots.as_slice() {
             tx.insert_session_link(
                 &SessionLinkRow {
                     src: row.id,
@@ -1213,13 +1227,18 @@ impl HookHandler<'_> {
         facts: &HookFacts,
         now: &str,
     ) -> StoreResult<SessionStartOutcome> {
-        let (process, forked_from) = match facts {
+        let (process, forked_from, dead_owner_process) = match facts {
             HookFacts::Start {
                 process,
                 forked_from,
+                dead_owner_process,
                 ..
-            } => (process.as_ref(), forked_from.as_deref()),
-            _ => (None, None),
+            } => (
+                process.as_ref(),
+                forked_from.as_deref(),
+                dead_owner_process.as_ref(),
+            ),
+            _ => (None, None, None),
         };
         let h = event.harness;
         let slug = h.slug();
@@ -1228,12 +1247,19 @@ impl HookHandler<'_> {
             Some(child) => tx.session_by_harness(&slug, child)?,
             None => tx.session_by_harness(&slug, &event.session)?,
         };
-        // Multi-instance dedup: if another live plugin instance already owns
-        // this active root session, suppress duplicate `startup` start events
-        // without stealing `instance_id`, emitting duplicate FYI, or inferring
-        // `/clear` across instances (#9).
+        let owner_dead = existing_before.as_ref().is_some_and(|existing| {
+            dead_owner_process.is_some_and(|(checked_pid, checked_started)| {
+                existing.harness_pid == Some(*checked_pid)
+                    && existing.harness_pid_started == *checked_started
+            })
+        });
+        // Multi-instance dedup: if another plugin instance whose process is not
+        // known to be dead already owns this active root session, suppress
+        // duplicate `startup` start events without stealing `instance_id`,
+        // emitting duplicate FYI, or inferring `/clear` across instances (#9).
         if subagent.is_none()
             && source == StartSource::Startup
+            && !owner_dead
             && let (Some(inst), Some(existing)) =
                 (event.instance_id.as_deref(), existing_before.as_ref())
             && existing.liveness == Liveness::Active
@@ -1272,6 +1298,7 @@ impl HookHandler<'_> {
         if let Some(inst) = event.instance_id.as_deref()
             && (row.instance_id.is_none()
                 || was_inactive
+                || owner_dead
                 || effective_source == StartSource::Resume)
         {
             tx.set_session_instance_id(row.id, Some(inst))?;
@@ -1480,26 +1507,58 @@ impl HookDispatcher for HookHandler<'_> {
                 source,
                 forked_from,
                 ..
-            } => HookFacts::Start {
-                process: harness_process_for_event(event, &self.ports),
-                // A parent the payload names is used as is (`hook`); the
-                // harness's records are read only without one.
-                forked_from: if forked_from.is_some() || event.subagent.is_some() {
-                    None
-                } else if *source == StartSource::Fork {
-                    self.ports
-                        .records
-                        .forked_from(event.harness, &event.session)
-                        .ok()
-                        .flatten()
+            } => {
+                // When a different `instance_id` sends `startup` for a session
+                // already owned by an active row with a recorded PID, probe that
+                // PID outside the write transaction so a crash-then-restart
+                // (e.g. `pi --continue` after `SIGKILL`) can take over ownership.
+                let dead_owner_process = if *source == StartSource::Startup
+                    && event.subagent.is_none()
+                    && let Some(inst) = event.instance_id.as_deref()
+                    && let Ok(Some(existing)) = crate::store::read(self.svc.store, |r| {
+                        r.session_by_harness(&event.harness.slug(), &event.session)
+                    })
+                    && existing.liveness == Liveness::Active
+                    && existing
+                        .instance_id
+                        .as_deref()
+                        .is_some_and(|owner| owner != inst)
+                    && let Some(pid) = existing.harness_pid
+                {
+                    let dead = match self.ports.liveness.process_started(pid) {
+                        Ok(None) => true,
+                        Ok(Some(started)) => existing
+                            .harness_pid_started
+                            .as_deref()
+                            .is_some_and(|rec| rec != started),
+                        Err(_) => false,
+                    };
+                    dead.then_some((pid, existing.harness_pid_started))
                 } else {
                     None
-                },
-                // Compaction re-injects stored state only and never reads
-                // `evaluate.triggers` or starts a background refresh (NFR-2).
-                refresh_enabled: *source != StartSource::Compact
-                    && (self.session_start_trigger)(event.cwd.as_deref()),
-            },
+                };
+                HookFacts::Start {
+                    process: harness_process_for_event(event, &self.ports),
+                    // A parent the payload names is used as is (`hook`); the
+                    // harness's records are read only without one.
+                    forked_from: if forked_from.is_some() || event.subagent.is_some() {
+                        None
+                    } else if *source == StartSource::Fork {
+                        self.ports
+                            .records
+                            .forked_from(event.harness, &event.session)
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    },
+                    // Compaction re-injects stored state only and never reads
+                    // `evaluate.triggers` or starts a background refresh (NFR-2).
+                    refresh_enabled: *source != StartSource::Compact
+                        && (self.session_start_trigger)(event.cwd.as_deref()),
+                    dead_owner_process,
+                }
+            }
             EventKind::ToolUsed { tool } => self.tool_facts(event, tool),
             EventKind::PreToolUse { command, cwd } => {
                 self.pre_tool_facts(event, command, cwd.as_deref())

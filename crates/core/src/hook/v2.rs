@@ -107,6 +107,8 @@ pub(super) fn parse(
                 let raw_source = str_at(&ev_val, "/source");
                 let source = if matches!(cli_event, "session-forked" | "session-fork") {
                     StartSource::Fork
+                } else if is_subagent {
+                    StartSource::Subagent
                 } else if let Some(s) = raw_source {
                     let parsed = json::start_source(Some(s));
                     if parsed == StartSource::Startup && forked_from.is_some() {
@@ -114,8 +116,6 @@ pub(super) fn parse(
                     } else {
                         parsed
                     }
-                } else if is_subagent {
-                    StartSource::Subagent
                 } else if forked_from.is_some() {
                     StartSource::Fork
                 } else if cleared_from.is_some() {
@@ -155,7 +155,7 @@ pub(super) fn parse(
             };
             let reason = json::reason(str_at(&ev_val, "/reason").or(Some(default_reason)));
             let scope = str_at(&ev_val, "/scope");
-            if opt_session.is_none() {
+            if cli_event != "session-deleted" && opt_session.is_none() {
                 if instance_id.is_none() {
                     return Err(json::bad(
                         "payload has no session (and no instance_id for instance shutdown)",
@@ -175,11 +175,9 @@ pub(super) fn parse(
                         return Err(json::bad("payload evidence.scope is not supported"));
                     }
                     None => {
-                        if cli_event == "location-shutdown" {
-                            cwd.clone()
-                        } else {
-                            None
-                        }
+                        return Err(json::bad(
+                            "payload instance shutdown requires explicit evidence.scope",
+                        ));
                     }
                 };
                 (
@@ -456,10 +454,15 @@ fn parse_tool_used(
                     }
                 },
             };
-            let failed = if pending || event_failed {
+            let failed = if event_failed {
                 true
             } else if let Some(f) = explicit_failed {
                 f || exit_code.is_some_and(|c| c != 0)
+            } else if pending {
+                // Fail closed when `pending: true` omits an explicit `failed`
+                // flag (DeepSeek background/promoted), while honoring explicit
+                // `failed: false` (Muse `background_running`).
+                true
             } else if let Some(code) = exit_code {
                 code != 0
             } else {
@@ -922,6 +925,141 @@ mod tests {
                 harness: Harness::ClaudeCode,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn v2_shutdown_never_widens_silently_and_parentless_subagent_and_pending_match_v1() {
+        // `session-deleted` without `session` MUST fail closed (even with instance_id + scope).
+        let del_missing = parse_hook(
+            Harness::OpenCode,
+            "session-deleted",
+            br#"{
+                "v": 2,
+                "instance_id": "inst-9",
+                "event": "session-deleted",
+                "evidence": { "scope": "instance" }
+            }"#,
+            &HookEnv::default(),
+        )
+        .unwrap_err();
+        assert_eq!(del_missing.code, crate::ErrorCode::Usage);
+
+        // `session-end` without `session` and without explicit `scope` MUST fail closed.
+        let end_missing_scope = parse_hook(
+            Harness::Pi,
+            "session-end",
+            br#"{
+                "v": 2,
+                "instance_id": "inst-9",
+                "event": "session-end",
+                "evidence": {}
+            }"#,
+            &HookEnv::default(),
+        )
+        .unwrap_err();
+        assert_eq!(end_missing_scope.code, crate::ErrorCode::Usage);
+
+        // `location-shutdown` without explicit `scope` or with relative `cwd` MUST fail closed.
+        for bad in [
+            br#"{"v":2,"instance_id":"inst-9","cwd":"/work/repo","event":"location-shutdown","evidence":{}}"#.as_slice(),
+            br#"{"v":2,"instance_id":"inst-9","cwd":"relative/dir","event":"location-shutdown","evidence":{"scope":"directory"}}"#.as_slice(),
+            br#"{"v":2,"instance_id":"inst-9","event":"location-shutdown","evidence":{"scope":"directory"}}"#.as_slice(),
+        ] {
+            let err = parse_hook(Harness::OpenCode, "location-shutdown", bad, &HookEnv::default())
+                .unwrap_err();
+            assert_eq!(err.code, crate::ErrorCode::Usage);
+        }
+
+        // Parentless subagent start with `is_subagent: true` + `source: "startup"` stays Subagent.
+        let Parsed::Event(sub_ev) = parse_hook(
+            Harness::Borg1,
+            "session-start",
+            br#"{
+                "v": 2,
+                "session": "sub-orphan",
+                "instance_id": "inst-1",
+                "event": "session-start",
+                "evidence": { "is_subagent": true, "source": "startup" }
+            }"#,
+            &HookEnv::default(),
+        )
+        .unwrap() else {
+            panic!("expected subagent start");
+        };
+        assert_eq!(
+            sub_ev.kind,
+            EventKind::SessionStart {
+                source: StartSource::Subagent,
+                forked_from: None,
+                cleared_from: None,
+                synthetic: false,
+            }
+        );
+
+        // `pending: true` honors explicit `failed: false` (Muse background_running)
+        // while still failing closed when `failed` is omitted (DeepSeek).
+        let Parsed::Event(muse_bg) = parse_hook(
+            Harness::Muse,
+            "post-tool-use",
+            br#"{
+                "v": 2,
+                "session": "m-1",
+                "call_id": "call-bg",
+                "event": "post-tool-use",
+                "evidence": {
+                    "kind": "shell",
+                    "command": "git worktree add ../wt -b feat",
+                    "pending": true,
+                    "failed": false
+                }
+            }"#,
+            &HookEnv::default(),
+        )
+        .unwrap() else {
+            panic!("expected muse pending shell");
+        };
+        assert!(matches!(
+            muse_bg.kind,
+            EventKind::ToolUsed {
+                tool: ToolUse::Shell {
+                    failed: false,
+                    exit_known: false,
+                    pending: true,
+                    ..
+                }
+            }
+        ));
+
+        let Parsed::Event(dsh_bg) = parse_hook(
+            Harness::DeepSeekHarness,
+            "tool-after",
+            br#"{
+                "v": 2,
+                "session": "d-1",
+                "call_id": "call-bg",
+                "event": "tool-after",
+                "evidence": {
+                    "kind": "shell",
+                    "command": "git branch feat",
+                    "pending": true
+                }
+            }"#,
+            &HookEnv::default(),
+        )
+        .unwrap() else {
+            panic!("expected deepseek pending shell");
+        };
+        assert!(matches!(
+            dsh_bg.kind,
+            EventKind::ToolUsed {
+                tool: ToolUse::Shell {
+                    failed: true,
+                    exit_known: false,
+                    pending: true,
+                    ..
+                }
+            }
         ));
     }
 }
