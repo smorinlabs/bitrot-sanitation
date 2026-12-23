@@ -1836,7 +1836,7 @@ As built (P24): `[guard] mode` (`off`, `warn`, `block`; default `off`) is parsed
 
 As built (P30): `[clean] check-pr-merge` (`auto`, `never`; default `auto`) is parsed in `crates/core/src/config.rs` with strict ordering `never < auto` against project-layer loosening (`BROT203`), exposed in `brot config view [--show-origin]` (`clean.check-pr-merge`), and wired into `CheckPorts` alongside optional `ForgeEffects` so local-branch checks run deterministic GitHub PR merge verification only when local git checks report unmerged and a GitHub remote resolves.
 
-As built (P29): `delete.auto-purge` (`background` default, `notify`, `off`), `delete.quarantine-max-size` (`10GiB` default; parses `B`, `KiB`/`KB`, `MiB`/`MB`, `GiB`/`GB`, `TiB`/`TB`, decimals, `0`, and `unlimited`), and `delete.notify-when-non-tty` (`false` default) are parsed in `crates/core/src/config.rs`, forbidden in project `.brot/brot_config.toml` with `BROT203`, and exposed in `brot config view [--show-origin]`.
+As built (P29; amended by ADR-0001 Q5.A): `delete.auto-purge` (`notify` default, `on-write` with `background` alias, `off`), `delete.quarantine-max-size` (`10GiB` default; parses `B`, `KiB`/`KB`, `MiB`/`MB`, `GiB`/`GB`, `TiB`/`TB`, decimals, `0`, and `unlimited`), and `delete.notify-when-non-tty` (`false` default) are parsed in `crates/core/src/config.rs`, forbidden in project `.brot/brot_config.toml` with `BROT203`, and exposed in `brot config view [--show-origin]`. Read-only commands never spawn background workers; `brot maintain` runs explicit foreground reconcile and quarantine purge, and `brot db init` explicitly initializes or migrates the database.
 
 As built (P36):
 - **Migration 15** (`src/migrations/015_status_sweep_provenance.sql`) adds `validation_reason`, `creation_sha`, `repo_common_dir`, and `creation_proving` to `objects` (strictly additive, default `NULL`/`0`).
@@ -1860,7 +1860,7 @@ mode = "off"                        # off | warn | block (project config may tig
 mode = "quarantine"                 # quarantine | trash | hard (file/directory default)
 quarantine-retention = "14d"        # user/system config only
 quarantine-max-size = "10GiB"       # user/system config only; 0 or unlimited disables size eviction
-auto-purge = "background"           # user/system config only: background | notify | off
+auto-purge = "notify"               # user/system config only: notify | on-write (alias: background) | off
 notify-when-non-tty = false         # user/system config only; emit notify stderr line when non-TTY
 [delete.mode-by-type]               # e.g. directory = "trash", worktree = "archive", branch = "backup-ref", remote-branch = "backup-ref", pr = "close"
 [deny]

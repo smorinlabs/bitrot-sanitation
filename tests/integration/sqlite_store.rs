@@ -98,12 +98,7 @@ fn live_objects_uses_objects_live_status_partial_index() {
             .collect()
     };
 
-    let all_live_plan = explain(
-        "SELECT id FROM objects INDEXED BY objects_live_status \
-         WHERE status NOT IN ('cleaned', 'gone', 'quarantined') \
-         ORDER BY id",
-        &[],
-    );
+    let all_live_plan = explain(&SqliteStore::live_objects_sql(false), &[]);
     assert!(
         all_live_plan
             .iter()
@@ -112,11 +107,7 @@ fn live_objects_uses_objects_live_status_partial_index() {
     );
 
     let typed_live_plan = explain(
-        "SELECT id FROM objects INDEXED BY objects_live_status \
-         WHERE status NOT IN ('cleaned', 'gone', 'quarantined') \
-           AND status IN ('active', 'blocked', 'cleaning', 'keep') \
-           AND type IN (SELECT value FROM json_each(?1)) \
-         ORDER BY id",
+        &SqliteStore::live_objects_sql(true),
         &[&r#"["file","directory","worktree"]"#],
     );
     assert!(

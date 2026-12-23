@@ -71,18 +71,15 @@ pub(crate) fn run(
     };
     let database = DatabaseCheck::new(facts.path, facts.filesystem, schema).with_created(created);
     let Some(store) = store else {
-        // The harness configuration needs no store, so a machine with no
-        // database yet still gets its hook report (and no database).
-        let report = if database.schema.state == SchemaState::Missing {
-            let hooks = hooks_without_store(
-                rt.harness_config,
-                rt.clock.now(),
-                session_flag || a.all || a.object.is_some() || !a.type_.is_empty(),
-            );
-            DoctorReport::unchecked_with_hooks(database, hooks)
-        } else {
-            DoctorReport::unchecked(database)
-        };
+        // Only `SchemaState::Missing` reaches here (`Behind` returns `BROT501`
+        // above); the harness configuration needs no store, so a machine with
+        // no database yet still gets its hook report (and no database).
+        let hooks = hooks_without_store(
+            rt.harness_config,
+            rt.clock.now(),
+            session_flag || a.all || a.object.is_some() || !a.type_.is_empty(),
+        );
+        let report = DoctorReport::unchecked_with_hooks(database, hooks);
         return Ok((Rendered::Doctor(Box::new(report)), None));
     };
     let svc = Services {

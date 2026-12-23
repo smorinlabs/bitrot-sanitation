@@ -2222,3 +2222,78 @@ fn object_validate_accepts_multiple_ids_atomically() {
     assert_eq!(single["object"]["needs_validation"], false);
     assert_eq!(single["object"]["status"], "keep");
 }
+
+#[test]
+fn maintain_declined_tty_prompt_does_not_mutate_reconcile() {
+    use bitrot_sanitation_core::model::{ObjectId, Status};
+    use bitrot_sanitation_core::store;
+
+    let mut h = Harness::new();
+    h.env.stdin_tty = true;
+    h.fs.file("/Users/s/.local/share/brot/brot.db");
+    h.fs.file("/Users/s/tmp/exp.bin");
+    h.fs.file("/Users/s/tmp/stale.txt");
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/exp.bin",
+        "--type",
+        "file",
+    ]);
+    h.ok(&["brot", "object", "clean", "obj_1", "--yes"]);
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/stale.txt",
+        "--type",
+        "file",
+    ]);
+    h.fs.remove("/Users/s/tmp/stale.txt");
+
+    // Declining the TTY prompt must abort with BROT205 BEFORE reconcile mutates obj_2.
+    h.answers.borrow_mut().push(false);
+    assert_eq!(
+        h.err(&["brot", "maintain", "--local-only", "--older-than", "0s"]),
+        "BROT205"
+    );
+    assert_eq!(h.prompts.borrow().len(), 1);
+    let obj2 = store::read(h.store.as_ref(), |r| r.object(ObjectId(2)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        obj2.status,
+        Status::Active,
+        "declining maintain purge prompt must not commit reconcile changes"
+    );
+
+    // Accepting the TTY prompt prompts once, reconciles obj_2, and purges obj_1.
+    h.prompts.borrow_mut().clear();
+    h.answers.borrow_mut().push(true);
+    let out = json(&h.ok(&[
+        "brot",
+        "maintain",
+        "--local-only",
+        "--older-than",
+        "0s",
+        "-o",
+        "json",
+    ]));
+    assert_eq!(h.prompts.borrow().len(), 1, "must prompt only once");
+    assert_eq!(
+        out["maintain"]["reconcile"]["reconciled_open"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        out["maintain"]["purge"]["purged"].as_array().unwrap().len(),
+        1
+    );
+    let obj2_after = store::read(h.store.as_ref(), |r| r.object(ObjectId(2)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(obj2_after.status, Status::Gone);
+}

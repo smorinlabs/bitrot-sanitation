@@ -94,9 +94,11 @@ pub(crate) fn run(
         host: rt.host,
     };
 
-    // Fail closed BEFORE mutating reconcile state if `--no-input` without `--yes`
-    // would refuse the purge phase on eligible items.
-    if !a.dry_run && !a.skip_purge && !a.yes && no_input {
+    // Obtain purge consent BEFORE mutating reconcile state so `--no-input`
+    // refusals and declined interactive TTY prompts never commit partial
+    // reconcile updates only to discard the report with `BROT205`.
+    let mut purge_confirmed = a.yes;
+    if !a.dry_run && !a.skip_purge && !a.yes && (no_input || rt.env.stdin_tty) {
         let preview = svc.quarantine_purge(
             caller,
             &PurgeRequest {
@@ -112,12 +114,33 @@ pub(crate) fn run(
             },
             rt.clean,
         )?;
-        if !preview.purged.is_empty() || !preview.purged_backup_refs.is_empty() {
-            return Err(BrotError::new(
-                ErrorCode::ConsentUnavailable,
-                "--no-input without --yes: purging needs consent",
-            )
-            .with_hint("pass --yes to confirm quarantine purge, or --dry-run to preview"));
+        let total = preview.purged.len() + preview.purged_backup_refs.len();
+        if total > 0 {
+            if no_input {
+                return Err(BrotError::new(
+                    ErrorCode::ConsentUnavailable,
+                    "--no-input without --yes: purging needs consent",
+                )
+                .with_hint("pass --yes to confirm quarantine purge, or --dry-run to preview"));
+            }
+            let mut lines: Vec<String> = preview
+                .purged
+                .iter()
+                .map(|r| format!("  {} {}", r.object, r.quarantine_path))
+                .collect();
+            for b in &preview.purged_backup_refs {
+                lines.push(format!("  {} {} ({})", b.object, b.ref_name, b.sha));
+            }
+            if !(rt.prompt)(&format!(
+                "purge {total} quarantined item(s)/backup ref(s)?\n{}",
+                lines.join("\n")
+            ))? {
+                return Err(BrotError::new(
+                    ErrorCode::ConsentUnavailable,
+                    "purge declined",
+                ));
+            }
+            purge_confirmed = true;
         }
     }
 
@@ -151,7 +174,7 @@ pub(crate) fn run(
             &PurgeRequest {
                 older_than,
                 dry_run: a.dry_run,
-                yes: a.yes,
+                yes: purge_confirmed,
                 no_input,
                 stdin_tty: rt.env.stdin_tty,
                 ids: &[],

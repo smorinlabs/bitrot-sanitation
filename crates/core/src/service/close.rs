@@ -58,16 +58,39 @@ pub struct PreparedClosePath {
     pub rule_id: String,
 }
 
+/// Result of verifying linked-worktree absence against Git outside any write tx.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeGitVerification {
+    /// No affirmative Git listing confirmed removal; `apply_closes` fails closed.
+    Unverified,
+    /// Confirmed absent by the hook `cwd` repository (covers matching rows at `forms`).
+    VerifiedCwd,
+    /// Confirmed absent per tracked worktree row against its own stored owning
+    /// repository when `cwd` was absent or unresolvable.
+    VerifiedObjects(std::collections::BTreeSet<ObjectId>),
+}
+
+impl WorktreeGitVerification {
+    /// Whether `object_id` was affirmatively confirmed absent in Git.
+    #[must_use]
+    pub fn covers(&self, object_id: ObjectId) -> bool {
+        match self {
+            Self::Unverified => false,
+            Self::VerifiedCwd => true,
+            Self::VerifiedObjects(ids) => ids.contains(&object_id),
+        }
+    }
+}
+
 /// A resolved worktree target (`git worktree remove`, `ExitWorktree(remove)`, or custom).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedCloseWorktree {
     /// Normalized written and parent-canonicalized path forms.
     pub forms: Vec<PathBuf>,
-    /// True when `prepare_with_store` received an affirmative `linked_worktrees`
-    /// listing excluding this worktree (either from `cwd` or from the tracked
-    /// worktree's stored owning repo outside any write transaction); false
-    /// fails closed in `apply_closes` with zero git calls inside the write tx.
-    pub git_verified: bool,
+    /// Git verification scope established outside any write transaction;
+    /// [`WorktreeGitVerification::Unverified`] fails closed in `apply_closes`
+    /// with zero git calls inside the write tx.
+    pub verification: WorktreeGitVerification,
     /// Permanent fixed code (`X101`, `X106`, `UX001`..`UX999`).
     pub rule_code: String,
     /// Full rule ID (`close.git-worktree-remove`, `close.harness-worktree-remove`, ...).
@@ -350,23 +373,46 @@ pub fn prepare_with_store(
         Vec::new()
     };
 
-    let verify_worktree_absent = |cwd: Option<&Path>, forms: &[PathBuf]| -> Option<bool> {
-        if let Some(res) = cwd.and_then(|d| worktree_absent_in_git(d, forms, ports)) {
-            return Some(res);
-        }
-        // Fallback when `cwd` is absent or was the deleted worktree itself:
-        // verify against the tracked worktree's stored owning repository here,
-        // OUTSIDE any SQLite `BEGIN IMMEDIATE` write transaction (#2).
-        let stored_repo = live_worktrees.iter().find_map(|o| {
-            let obj_path = Path::new(stored_object_path(o)?);
-            forms
-                .iter()
-                .any(|f| f == obj_path)
-                .then(|| stored_worktree_repo(o))
-                .flatten()
-        })?;
-        worktree_absent_in_git(Path::new(stored_repo), forms, ports)
-    };
+    let verify_worktree_absent =
+        |cwd: Option<&Path>, forms: &[PathBuf]| -> Option<WorktreeGitVerification> {
+            if let Some(res) = cwd.and_then(|d| worktree_absent_in_git(d, forms, ports)) {
+                return res.then_some(WorktreeGitVerification::VerifiedCwd);
+            }
+            // Fallback when `cwd` is absent or was the deleted worktree itself:
+            // verify each matching live worktree row against its own stored owning
+            // repository here, OUTSIDE any SQLite `BEGIN IMMEDIATE` write tx (#2).
+            let mut repo_cache: BTreeMap<&str, Option<bool>> = BTreeMap::new();
+            let mut verified_ids = std::collections::BTreeSet::new();
+            let mut any_still_linked = false;
+            for o in &live_worktrees {
+                let Some(obj_path) = stored_object_path(o).map(Path::new) else {
+                    continue;
+                };
+                if !forms.iter().any(|f| f == obj_path) {
+                    continue;
+                }
+                let Some(stored_repo) = stored_worktree_repo(o) else {
+                    continue;
+                };
+                let absent = *repo_cache.entry(stored_repo).or_insert_with(|| {
+                    worktree_absent_in_git(Path::new(stored_repo), forms, ports)
+                });
+                match absent {
+                    Some(true) => {
+                        verified_ids.insert(o.id);
+                    }
+                    Some(false) => any_still_linked = true,
+                    None => {}
+                }
+            }
+            if !verified_ids.is_empty() {
+                Some(WorktreeGitVerification::VerifiedObjects(verified_ids))
+            } else if any_still_linked {
+                None
+            } else {
+                Some(WorktreeGitVerification::Unverified)
+            }
+        };
 
     // Pending background runs (Muse `background_running`) have not exited yet:
     // skip unverified remote/custom closes while still letting verified local
@@ -434,15 +480,14 @@ pub fn prepare_with_store(
                     continue;
                 }
                 // Affirmatively check `linked_worktrees` outside any SQLite
-                // write transaction (via `cwd`, falling back to the tracked
-                // worktree's stored owning repo when `cwd` is absent/deleted).
-                let git_check = verify_worktree_absent(cwd.as_deref(), &forms);
-                if git_check == Some(false) {
+                // write transaction (via `cwd`, falling back per matching row
+                // to its stored owning repo when `cwd` is absent/deleted).
+                let Some(verification) = verify_worktree_absent(cwd.as_deref(), &forms) else {
                     continue;
-                }
+                };
                 out.worktrees.push(PreparedCloseWorktree {
                     forms,
-                    git_verified: git_check == Some(true),
+                    verification,
                     rule_code: rule.close_code().to_owned(),
                     rule_id: rule.close_rule_id().to_owned(),
                 });
@@ -679,13 +724,13 @@ pub fn prepare_with_store(
                             continue;
                         }
                         if object_type == "worktree" {
-                            let git_check = verify_worktree_absent(cwd.as_deref(), &forms);
-                            if git_check == Some(false) {
+                            let Some(verification) = verify_worktree_absent(cwd.as_deref(), &forms)
+                            else {
                                 continue;
-                            }
+                            };
                             out.worktrees.push(PreparedCloseWorktree {
                                 forms,
-                                git_verified: git_check == Some(true),
+                                verification,
                                 rule_code: rule_code.clone(),
                                 rule_id: rule_id.clone(),
                             });
@@ -888,11 +933,9 @@ pub(super) fn apply_closes(
                     .observed_worktrees
                     .as_ref()
                     .is_none_or(|obs| obs.get(&obj.id) == Some(&obj.revision));
-                if let Some(w) = prepared
-                    .worktrees
-                    .iter()
-                    .find(|w| w.git_verified && w.forms.iter().any(|f| f == obj_path))
-                    && wt_revision_ok
+                if let Some(w) = prepared.worktrees.iter().find(|w| {
+                    w.verification.covers(obj.id) && w.forms.iter().any(|f| f == obj_path)
+                }) && wt_revision_ok
                     && matches!(svc.ports.fs.lstat(obj_path), Ok(None))
                 {
                     matched.push(MatchSpec {
@@ -1666,7 +1709,7 @@ mod tests {
             Some(&store),
         )
         .unwrap();
-        assert!(prep_wt_verified.worktrees[0].git_verified);
+        assert!(prep_wt_verified.worktrees[0].verification.covers(wt_id));
         let closed_with_git = store::write(&store, |tx| {
             apply_closes(&svc, tx, &actor, &prep_wt_verified, "post-tool-use", now)
         })
@@ -2830,9 +2873,24 @@ mod tests {
             brot_version: "0.12.0".into(),
         };
         let now = "2026-12-20T00:00:00.000Z";
-        let (wt_id, sid) = store::write(&store, |tx| {
+        let (missing_repo_wt_id, wt_id, sid) = store::write(&store, |tx| {
             let sid =
                 tx.insert_session(&Harness::ClaudeCode.slug(), "s1", StartSource::Startup, now)?;
+            // Row 1 shares the same path with an unresolvable/missing repo so
+            // fallback verification MUST still check Row 2's repo AND only
+            // close Row 2 (never Row 1).
+            let missing_repo_wt_id = tx.insert_object(&NewObject {
+                type_key: "worktree".to_owned(),
+                subtype: None,
+                locator_key: "worktree:/wt/removed?repo=/missing-repo/.git".to_owned(),
+                locator_json: json!({ "path": "/wt/removed", "repo": "/missing-repo/.git" })
+                    .to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "test".to_owned(),
+                now: now.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
+            })?;
             let wt_id = tx.insert_object(&NewObject {
                 type_key: "worktree".to_owned(),
                 subtype: None,
@@ -2844,7 +2902,7 @@ mod tests {
                 now: now.to_owned(),
                 planes: ObjectPlanes::ephemeral_unknown(),
             })?;
-            Ok((wt_id, sid))
+            Ok((missing_repo_wt_id, wt_id, sid))
         })
         .unwrap();
 
@@ -2867,7 +2925,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prep.worktrees.len(), 1);
-        assert!(prep.worktrees[0].git_verified);
+        assert!(prep.worktrees[0].verification.covers(wt_id));
+        assert!(!prep.worktrees[0].verification.covers(missing_repo_wt_id));
 
         let actor = Actor {
             session: Some((sid, Harness::ClaudeCode.slug())),
@@ -2890,13 +2949,21 @@ mod tests {
         .unwrap();
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].id, wt_id);
+        let row1 = store::read(&store, |r| r.object(missing_repo_wt_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row1.status,
+            Status::Active,
+            "row belonging to unverified repo must stay Active"
+        );
 
         // Even if someone passes an unverified `PreparedCloseWorktree`, `apply_closes`
         // fails closed without calling git inside the write tx.
         let unverified = PreparedClose {
             worktrees: vec![PreparedCloseWorktree {
                 forms: vec![PathBuf::from("/wt/removed")],
-                git_verified: false,
+                verification: WorktreeGitVerification::Unverified,
                 rule_code: "X101".to_owned(),
                 rule_id: "close.git-worktree-remove".to_owned(),
             }],

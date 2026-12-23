@@ -374,14 +374,13 @@ pub enum Unmigrated {
 }
 
 impl SqliteStore {
-    /// Open an existing database without creating, converting, or
-    /// migrating anything: the report-only `doctor` path (FR-STAT-9,
-    /// design §4). No directory is created, the journal mode is left as it
-    /// is, and `migrate.lock` is never taken. The connection is read-write,
-    /// because report-only `doctor` still appends its one `doctor` entry; a
-    /// schema behind this binary is returned as [`Unmigrated::Behind`] and
-    /// the connection is closed at once, so nothing reads it with newer
-    /// code.
+    /// Open an existing database read-write without creating, converting, or
+    /// migrating anything: used by `brot maintain`, `brot sweep`, and detached
+    /// background workers (never by read-only commands, which use
+    /// [`Self::open_read_only`]). No directory is created, the journal mode is
+    /// left as it is, and `migrate.lock` is never taken. A schema behind this
+    /// binary is returned as [`Unmigrated::Behind`] and the connection is
+    /// closed at once, so nothing reads it with newer code.
     ///
     /// Side files: SQLite may create `<db>-wal` and `<db>-shm` while a WAL
     /// database is open; when none existed beforehand they are removed again
@@ -394,8 +393,8 @@ impl SqliteStore {
     /// without a checkpoint, so frames another process left in the WAL stay
     /// there and the file's bytes do not change. (With no side files
     /// beforehand the WAL is empty, so the close writes nothing either.) A
-    /// current schema is closed normally: that store appends the `doctor`
-    /// entry, and the close checkpoints the WAL into the file.
+    /// current schema is closed normally so the close checkpoints the WAL into
+    /// the file after writes.
     ///
     /// # Errors
     /// `BROT501` for a newer schema; `BROT101` for database failures.
@@ -460,9 +459,8 @@ impl SqliteStore {
         if found < latest {
             return Ok(Unmigrated::Behind(found));
         }
-        // A current schema gets the normal close: this store appends the
-        // `doctor` entry, so it writes anyway, and a checkpoint on close
-        // keeps the WAL from growing.
+        // A current schema gets the normal close so a checkpoint keeps the WAL
+        // from growing after writes on `maintain`, `sweep`, or background runs.
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
             .map_err(|e| db_error_at("no_ckpt_on_close", &e))?;
         conn.pragma_update(None, "foreign_keys", "ON")
@@ -482,8 +480,30 @@ impl SqliteStore {
     /// write fails. A schema behind this binary is [`Unmigrated::Behind`]
     /// (the caller reports `BROT501`), no file is [`Unmigrated::Missing`].
     /// SQLite may create `<db>-wal` and `<db>-shm` beside a WAL database;
-    /// they hold no registry content (§9.3). Lane D owns it after the
-    /// foundation.
+    /// Exact SQL used by [`StoreRead::live_objects`] so query-plan integration
+    /// tests verify the production query directly against `objects_live_status`.
+    #[must_use]
+    pub fn live_objects_sql(typed: bool) -> String {
+        if typed {
+            format!(
+                "SELECT {OBJECT_COLS} FROM objects INDEXED BY objects_live_status \
+                 WHERE status NOT IN ('cleaned', 'gone', 'quarantined') \
+                   AND status IN ('active', 'blocked', 'cleaning', 'keep') \
+                   AND type IN (SELECT value FROM json_each(?1)) \
+                 ORDER BY id"
+            )
+        } else {
+            format!(
+                "SELECT {OBJECT_COLS} FROM objects INDEXED BY objects_live_status \
+                 WHERE status NOT IN ('cleaned', 'gone', 'quarantined') \
+                 ORDER BY id"
+            )
+        }
+    }
+
+    /// Open an existing database strictly read-only (`SQLITE_OPEN_READ_ONLY`):
+    /// no create, no WAL conversion, no migration, and SQLite rejects any
+    /// write statement (ADR-0001 §3.2 / Q5.A).
     ///
     /// # Errors
     /// `BROT501` for a newer schema; `BROT101` for database failures.
@@ -896,29 +916,11 @@ impl StoreRead for Db<'_> {
 
     fn live_objects(&self, types: &[&str]) -> StoreResult<Vec<ObjectRow>> {
         if types.is_empty() {
-            return self.all(
-                &format!(
-                    "SELECT {OBJECT_COLS} FROM objects INDEXED BY objects_live_status \
-                     WHERE status NOT IN ('cleaned', 'gone', 'quarantined') \
-                     ORDER BY id"
-                ),
-                [],
-                object_row,
-            );
+            return self.all(&SqliteStore::live_objects_sql(false), [], object_row);
         }
         let wanted = serde_json::to_string(types)
             .map_err(|e| BrotError::new(ErrorCode::Unexpected, e.to_string()))?;
-        self.all(
-            &format!(
-                "SELECT {OBJECT_COLS} FROM objects INDEXED BY objects_live_status \
-                 WHERE status NOT IN ('cleaned', 'gone', 'quarantined') \
-                   AND status IN ('active', 'blocked', 'cleaning', 'keep') \
-                   AND type IN (SELECT value FROM json_each(?1)) \
-                 ORDER BY id"
-            ),
-            [wanted],
-            object_row,
-        )
+        self.all(&SqliteStore::live_objects_sql(true), [wanted], object_row)
     }
 
     fn registrations(&self, object: ObjectId) -> StoreResult<Vec<RegistrationRow>> {

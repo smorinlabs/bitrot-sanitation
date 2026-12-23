@@ -245,8 +245,8 @@ pub struct Runtime<'a> {
     pub dump_files: &'a dyn bitrot_sanitation_core::ports::DumpFiles,
     /// Session liveness facts (design §10.4).
     pub liveness: &'a dyn LivenessPort,
-    /// Opens the store for a report-only `doctor`: no create, no WAL
-    /// conversion, no migration (FR-STAT-9, design §4).
+    /// Opens an existing store read-write without creating or migrating: used
+    /// by `maintain`, `sweep`, and background workers (design §4).
     pub open_unmigrated: &'a dyn Fn() -> Result<UnmigratedStore, BrotError>,
     /// Where the database is and its filesystem.
     pub database_facts: &'a dyn Fn() -> DatabaseFacts,
@@ -260,8 +260,9 @@ pub struct Runtime<'a> {
     /// (stage 9, `quarantine purge`); `Ok(false)` for a declined or empty
     /// answer.
     pub prompt: &'a dyn Fn(&str) -> Result<bool, BrotError>,
-    /// Opens the store read-only for `object clean --dry-run`: no create,
-    /// no conversion, no migration (design §9.3).
+    /// Opens the store strictly read-only for all read commands (including
+    /// report-only `doctor`, lists, views, `status`, and `--dry-run` previews):
+    /// no create, no conversion, no migration, zero writes (ADR-0001 §3.2 / Q5.A).
     pub open_read_only: &'a dyn Fn() -> Result<UnmigratedStore, BrotError>,
     /// Why the clean environment could not be resolved (`<db-dir>`, design
     /// §9 "Identifiers"); `clean` is then unusable, and every P05 command

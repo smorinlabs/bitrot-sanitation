@@ -433,7 +433,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
 }
 
 #[test]
-fn report_only_appends_one_action_and_fix_writes_the_corrections() {
+fn report_only_writes_nothing_and_fix_writes_the_corrections() {
     let e = Env::new("doctor-fix");
     let kept = e.dir.join("kept.txt");
     let gone = e.dir.join("gone.txt");

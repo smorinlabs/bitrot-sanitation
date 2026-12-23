@@ -164,11 +164,12 @@ brot object clean <obj> --force-agent --override BROT504:dirty-tree --reason "us
   **not** run `brot object mark-cleaned` (it clears hook close/bypass metadata);
   use `brot reconcile --verify-only` instead. Only when still outstanding after
   manual removal, run `brot object mark-cleaned <obj> --note "removed manually"`.
-- **Purging:** Never run `brot quarantine purge` unless the user asks. Inspect
-  held items and backup refs with `brot quarantine list`. By default
-  `[delete] auto-purge = "background"` evicts expired (`14d`) or over-cap
-  (`10GiB`) items on eligible CLI commands, so report recoverability as of the
-  check (set `"notify"` or `"off"` in user config to disable automatic purging).
+- **Purging:** Never run `brot quarantine purge` or `brot maintain` unless the
+  user asks. Inspect held items and backup refs with `brot quarantine list`.
+  By default `[delete] auto-purge = "notify"` (read commands never spawn
+  background writers); JSON output emits `"maintenance_due": true` when expired
+  (`14d`) or over-cap (`10GiB`) items are ready for `brot maintain` (users can
+  opt into `"on-write"` / `"background"` on write commands, or `"off"`).
 
 ## See also
 
