@@ -20,7 +20,9 @@ use std::sync::Arc;
 use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::context::{ResolvedContext, SessionRef};
 use bitrot_sanitation_core::harness_config::{HarnessIntegrationSummary, IntegrationReport};
-use bitrot_sanitation_core::model::{Harness, Liveness, SessionId, Source, StartSource};
+use bitrot_sanitation_core::model::{
+    Harness, HookOutcome, Liveness, SessionId, Source, StartSource,
+};
 use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::service::{
     Services, SessionReport, StatusRequest, preflight_missing_db_session_report,
@@ -201,7 +203,10 @@ pub(crate) fn run_current(
         },
     };
 
-    let facts = (rt.database_facts)();
+    // Never call `rt.database_facts()` here: on macOS it invokes `/sbin/mount`
+    // for filesystem detection, which `session current` never reports.
+    let db_path = rt.clean.env.db_file.display().to_string();
+    let latest_schema = i64::try_from(rt.info.schema_version).unwrap_or(i64::MAX);
     let mut session = resolved
         .caller
         .session
@@ -219,14 +224,38 @@ pub(crate) fn run_current(
                     Some(SessionRef::Harness(h, hid)) => r.session_by_harness(&h.slug(), hid)?,
                     None => None,
                 };
-                Ok(row)
+                let start_hook_verified = match row.as_ref() {
+                    Some(s) => match s.start_source {
+                        Some(
+                            StartSource::Startup
+                            | StartSource::Resume
+                            | StartSource::Clear
+                            | StartSource::Compact
+                            | StartSource::Fork,
+                        ) => true,
+                        // `StartSource::Subagent` can also be written by non-start hooks
+                        // via `touch_actor -> spawned`; verify a real start hook fired.
+                        Some(StartSource::Subagent) => r.hook_events()?.iter().any(|ev| {
+                            ev.session_id == Some(s.id)
+                                && ev.outcome == HookOutcome::Ok
+                                && matches!(
+                                    ev.event.as_str(),
+                                    "session-start"
+                                        | "session-created"
+                                        | "session-fork"
+                                        | "session-forked"
+                                )
+                        }),
+                        Some(StartSource::Unknown) | None => false,
+                    },
+                    None => false,
+                };
+                Ok((row, start_hook_verified))
             });
             match probe {
-                Ok(row) => {
+                Ok((row, start_hook_verified)) => {
                     if let Some(row) = row {
                         resolved_db_harness = row.harness.as_str().parse::<Harness>().ok();
-                        let start_hook_verified =
-                            matches!(row.start_source, Some(s) if s != StartSource::Unknown);
                         session = Some(CurrentSessionInfo {
                             id: Some(row.id),
                             harness: Some(row.harness.to_string()),
@@ -241,14 +270,14 @@ pub(crate) fn run_current(
                         });
                     }
                     CurrentDatabaseInfo {
-                        path: facts.path,
+                        path: db_path,
                         status: "ready",
-                        schema_version: Some(facts.latest),
+                        schema_version: Some(latest_schema),
                         note: None,
                     }
                 }
                 Err(err) => CurrentDatabaseInfo {
-                    path: facts.path,
+                    path: db_path,
                     status: "unreadable",
                     schema_version: None,
                     note: Some(format!(
@@ -259,7 +288,7 @@ pub(crate) fn run_current(
             }
         }
         Ok(UnmigratedStore::Missing) => CurrentDatabaseInfo {
-            path: facts.path,
+            path: db_path,
             status: "missing",
             schema_version: None,
             note: Some(
@@ -268,13 +297,13 @@ pub(crate) fn run_current(
             ),
         },
         Ok(UnmigratedStore::Behind(v)) => {
-            return Err(crate::db_behind(v, facts.latest));
+            return Err(crate::db_behind(v, latest_schema));
         }
         Err(err) if err.code == ErrorCode::SchemaTooNew => {
             return Err(err);
         }
         Err(err) => CurrentDatabaseInfo {
-            path: facts.path,
+            path: db_path,
             status: "unreadable",
             schema_version: None,
             note: Some(format!("{} — run 'brot doctor'", err.code)),
@@ -436,7 +465,8 @@ pub(crate) fn run_report(
             ));
         }
         UnmigratedStore::Behind(v) => {
-            return Err(crate::db_behind(v, (rt.database_facts)().latest));
+            let latest = i64::try_from(rt.info.schema_version).unwrap_or(i64::MAX);
+            return Err(crate::db_behind(v, latest));
         }
         UnmigratedStore::Current(s) => s,
     };
@@ -1177,5 +1207,67 @@ mod tests {
         assert_eq!(report["blockers"], json!([]));
         assert_eq!(report["workspace_orphans"], json!([]));
         assert_eq!(h_missing.opens.get(), 0);
+    }
+
+    #[test]
+    fn subagent_start_hook_verified_requires_real_start_event_and_unregistered_all_report_is_false()
+    {
+        use bitrot_sanitation_core::model::{HookEventRow, HookOutcome};
+
+        let mut h = seed_agent_workspace();
+
+        // 1. Subagent created by a non-start hook (no SessionStart hook_events row)
+        //    must report `start_hook_verified: false`.
+        let sub_id = write(h.store.as_ref(), |tx| {
+            tx.insert_session(
+                &Harness::ClaudeCode.slug(),
+                "cc-subagent-1",
+                StartSource::Subagent,
+                "2026-11-12T09:01:00.000Z",
+            )
+        })
+        .unwrap();
+        h.env.claude_code_session_id = Some("cc-subagent-1".to_owned());
+        let before = parse_json(&h.ok(&["brot", "session", "current", "-o", "json"]));
+        assert_eq!(before["session"]["registered"], true);
+        assert_eq!(before["session"]["start_source"], "subagent");
+        assert_eq!(
+            before["session"]["start_hook_verified"], false,
+            "subagent without session-start event must not verify start hook: {before}"
+        );
+
+        // Once a real non-error `session-start` hook event is recorded for the subagent,
+        // `start_hook_verified` flips to `true`.
+        write(h.store.as_ref(), |tx| {
+            tx.insert_hook_event(&HookEventRow {
+                id: None,
+                session_id: Some(sub_id),
+                harness: Harness::ClaudeCode.slug(),
+                event: "session-start".to_owned(),
+                outcome: HookOutcome::Ok,
+                plugin_version: None,
+                received_at: "2026-11-12T09:01:01.000Z".to_owned(),
+                delivery_key: None,
+            })
+        })
+        .unwrap();
+        let after = parse_json(&h.ok(&["brot", "session", "current", "-o", "json"]));
+        assert_eq!(
+            after["session"]["start_hook_verified"], true,
+            "subagent with session-start event must verify start hook: {after}"
+        );
+
+        // 2. Fresh unregistered harness session calling `session report --all`
+        //    on an initialized DB must report top-level `registered: false`
+        //    (agreeing with `session current`).
+        h.env.claude_code_session_id = Some("cc-never-registered".to_owned());
+        let cur = parse_json(&h.ok(&["brot", "session", "current", "-o", "json"]));
+        assert_eq!(cur["session"]["registered"], false);
+        let rep_all = parse_json(&h.ok(&["brot", "session", "report", "--all", "-o", "json"]));
+        assert_eq!(
+            rep_all["registered"], false,
+            "session report --all for unregistered ambient session must report registered=false: {rep_all}"
+        );
+        assert!(rep_all.get("session").is_none());
     }
 }

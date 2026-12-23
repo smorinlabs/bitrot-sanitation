@@ -1455,8 +1455,10 @@ impl Services<'_> {
             })?;
 
         blockers.sort_by_key(|b| (b.kind != BlockerKind::Agent, b.id));
+        let registered =
+            status.registered && (req.context.caller.session.is_none() || session.is_some());
         Ok(SessionReport {
-            registered: status.registered,
+            registered,
             session,
             status,
             objects,

@@ -422,6 +422,19 @@ fn l4_e2e_session_report_single_call_readonly_and_wal_invariance() {
     );
     drop(writer);
 
+    // Unregistered ambient session with `--all` must report top-level `registered: false`.
+    let unreg_all = parse_json(
+        &sb.cmd_in(Some(&repo.path))
+            .env("CLAUDE_CODE_SESSION_ID", "cc-unregistered-fresh")
+            .args(["session", "report", "--all", "--offline", "-o", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(unreg_all["registered"], false, "{unreg_all}");
+    assert!(unreg_all.get("session").is_none());
+
     // 3. Behind-schema DB fails closed with BROT501 (exit 5).
     let v1_db = sb.dir.join("v1/brot.db");
     create_v1_db(&v1_db);

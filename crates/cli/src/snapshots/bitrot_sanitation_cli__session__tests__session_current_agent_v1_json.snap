@@ -34,7 +34,7 @@ expression: doc
   },
   "database": {
     "path": "/Users/s/.local/share/brot/brot.db",
-    "schema_version": 2,
+    "schema_version": 16,
     "status": "ready"
   },
   "integration": {
