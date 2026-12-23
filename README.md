@@ -306,7 +306,7 @@ To undo the cleanup before the archive is purged, restore the worktree.
 brot object restore "$worktree_id"
 ```
 
-You can also list held quarantine items (with recorded payload sizes) and Git backup refs (`refs/brot/backup/…`), and preview which ones are past retention (`14d` default) or over the `10GiB` oldest-first size cap. By default (`delete.auto-purge = "notify"`), `brot` never spawns hidden background writers on read commands—it emits `"maintenance_due": true` in JSON output and a concise `stderr` reminder on TTYs pointing to `brot maintain` (set `delete.auto-purge = "on-write"`—or legacy alias `"background"`—for opt-in detached background purging on write commands, or `"off"` to disable reminders). Purging a worktree archive also deletes its linked backup ref(s) without running `git gc`.
+You can also list held quarantine items (with recorded payload sizes) and Git backup refs (`refs/brot/backup/…`), and preview which ones are past retention (`14d` default) or over the `10GiB` oldest-first size cap. By default (`delete.auto-purge = "notify"`), `brot` never spawns hidden background writers on read commands—it emits `"maintenance_due": true` in JSON output and a concise `stderr` reminder on TTYs (`brot quarantine purge --dry-run`; run `brot maintain` for combined reconcile + purge, or set `delete.auto-purge = "on-write"`—legacy alias `"background"`—for opt-in detached purging on write commands, or `"off"` to disable reminders). Purging a worktree archive also deletes its linked backup ref(s) without running `git gc`.
 
 ```sh
 brot quarantine list

@@ -7,13 +7,13 @@
 
 use std::io::{self, Write};
 
+use bitrot_sanitation_core::BrotError;
 use bitrot_sanitation_core::config::{Config, DurationValue};
 use bitrot_sanitation_core::context::Caller;
 use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::service::{
     PurgeReport, PurgeRequest, ReconcileReport, ReconcileRequest, Scope, Services,
 };
-use bitrot_sanitation_core::{BrotError, ErrorCode};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -26,12 +26,16 @@ use crate::{Runtime, UnmigratedStore, db_behind};
 pub struct MaintainReport {
     /// Whether `--dry-run` was set.
     pub dry_run: bool,
-    /// Reconcile phase report (`None` when `--skip-reconcile`).
+    /// Reconcile phase report (`None` when `--skip-reconcile` or reconcile failed after purge).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reconcile: Option<ReconcileReport>,
     /// Quarantine purge phase report (`None` when `--skip-purge`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purge: Option<PurgeReport>,
+    /// Non-serialized reconcile failure preserved when purge already mutated
+    /// state so stdout still reports purged items before exiting non-zero (R6.3).
+    #[serde(skip)]
+    pub reconcile_error: Option<BrotError>,
 }
 
 /// Execute `brot maintain`.
@@ -79,6 +83,7 @@ pub(crate) fn run(
                     dry_run: a.dry_run,
                     ..PurgeReport::default()
                 }),
+                reconcile_error: None,
             })));
         }
     };
@@ -94,18 +99,20 @@ pub(crate) fn run(
         host: rt.host,
     };
 
-    // Obtain purge consent BEFORE mutating reconcile state so `--no-input`
-    // refusals and declined interactive TTY prompts never commit partial
-    // reconcile updates only to discard the report with `BROT205`.
-    let mut purge_confirmed = a.yes;
-    if !a.dry_run && !a.skip_purge && !a.yes && (no_input || rt.env.stdin_tty) {
-        let preview = svc.quarantine_purge(
+    // Run `quarantine_purge` BEFORE `reconcile`: its built-in consent gate
+    // handles `--no-input` and interactive TTY confirmation atomically against
+    // the exact rows it will purge (zero TOCTOU re-selection), and fails
+    // closed with `BROT205` before reconcile mutates any object state.
+    let purge = if a.skip_purge {
+        None
+    } else {
+        Some(svc.quarantine_purge(
             caller,
             &PurgeRequest {
                 older_than,
-                dry_run: true,
-                yes: false,
-                no_input: true,
+                dry_run: a.dry_run,
+                yes: a.yes,
+                no_input,
                 stdin_tty: rt.env.stdin_tty,
                 ids: &[],
                 retention: config.delete.quarantine_retention.duration,
@@ -113,41 +120,13 @@ pub(crate) fn run(
                 confirm: rt.prompt,
             },
             rt.clean,
-        )?;
-        let total = preview.purged.len() + preview.purged_backup_refs.len();
-        if total > 0 {
-            if no_input {
-                return Err(BrotError::new(
-                    ErrorCode::ConsentUnavailable,
-                    "--no-input without --yes: purging needs consent",
-                )
-                .with_hint("pass --yes to confirm quarantine purge, or --dry-run to preview"));
-            }
-            let mut lines: Vec<String> = preview
-                .purged
-                .iter()
-                .map(|r| format!("  {} {}", r.object, r.quarantine_path))
-                .collect();
-            for b in &preview.purged_backup_refs {
-                lines.push(format!("  {} {} ({})", b.object, b.ref_name, b.sha));
-            }
-            if !(rt.prompt)(&format!(
-                "purge {total} quarantined item(s)/backup ref(s)?\n{}",
-                lines.join("\n")
-            ))? {
-                return Err(BrotError::new(
-                    ErrorCode::ConsentUnavailable,
-                    "purge declined",
-                ));
-            }
-            purge_confirmed = true;
-        }
-    }
+        )?)
+    };
 
-    let reconcile = if a.skip_reconcile {
-        None
+    let (reconcile, reconcile_error) = if a.skip_reconcile {
+        (None, None)
     } else {
-        Some(svc.reconcile(
+        match svc.reconcile(
             caller,
             &ReconcileRequest {
                 scope: Scope::All,
@@ -163,33 +142,29 @@ pub(crate) fn run(
                 git_run: Some(rt.clean.git),
                 locks: rt.clean_error.is_none().then_some(rt.clean.locks),
             },
-        )?)
-    };
-
-    let purge = if a.skip_purge {
-        None
-    } else {
-        Some(svc.quarantine_purge(
-            caller,
-            &PurgeRequest {
-                older_than,
-                dry_run: a.dry_run,
-                yes: purge_confirmed,
-                no_input,
-                stdin_tty: rt.env.stdin_tty,
-                ids: &[],
-                retention: config.delete.quarantine_retention.duration,
-                max_size_bytes: config.delete.quarantine_max_size.bytes,
-                confirm: rt.prompt,
-            },
-            rt.clean,
-        )?)
+        ) {
+            Ok(report) => (Some(report), None),
+            Err(err) => {
+                let purge_acted = !a.dry_run
+                    && purge.as_ref().is_some_and(|p| {
+                        !p.purged.is_empty()
+                            || !p.purged_backup_refs.is_empty()
+                            || !p.skipped.is_empty()
+                    });
+                if purge_acted {
+                    (None, Some(err))
+                } else {
+                    return Err(err);
+                }
+            }
+        }
     };
 
     Ok(Rendered::Maintain(Box::new(MaintainReport {
         dry_run: a.dry_run,
         reconcile,
         purge,
+        reconcile_error,
     })))
 }
 
@@ -274,7 +249,13 @@ pub(crate) fn names(r: &MaintainReport) -> Vec<String> {
     out
 }
 
-/// Propagate R6.3 exit failure if any purge row was skipped.
+/// Propagate R6.3 exit failure if reconcile failed after purge or any purge row was skipped.
 pub(crate) fn exit_error(r: &MaintainReport) -> Option<ReportedExit> {
+    if let Some(err) = &r.reconcile_error {
+        return Some(ReportedExit {
+            error: err.clone(),
+            status: None,
+        });
+    }
     r.purge.as_ref().and_then(crate::quarantine::exit_error)
 }

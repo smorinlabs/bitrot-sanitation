@@ -375,8 +375,8 @@ pub enum Unmigrated {
 
 impl SqliteStore {
     /// Open an existing database read-write without creating, converting, or
-    /// migrating anything: used by `brot maintain`, `brot sweep`, and detached
-    /// background workers (never by read-only commands, which use
+    /// migrating anything: used by `brot hook`, `brot maintain`, `brot sweep`,
+    /// and detached background workers (never by read-only commands, which use
     /// [`Self::open_read_only`]). No directory is created, the journal mode is
     /// left as it is, and `migrate.lock` is never taken. A schema behind this
     /// binary is returned as [`Unmigrated::Behind`] and the connection is
@@ -475,35 +475,14 @@ impl SqliteStore {
 }
 
 impl SqliteStore {
-    /// Open an existing database read-only, for `object clean --dry-run`
-    /// (design §9.3): nothing is created, converted or migrated, and every
-    /// write fails. A schema behind this binary is [`Unmigrated::Behind`]
-    /// (the caller reports `BROT501`), no file is [`Unmigrated::Missing`].
-    /// SQLite may create `<db>-wal` and `<db>-shm` beside a WAL database;
-    /// Exact SQL used by [`StoreRead::live_objects`] so query-plan integration
-    /// tests verify the production query directly against `objects_live_status`.
-    #[must_use]
-    pub fn live_objects_sql(typed: bool) -> String {
-        if typed {
-            format!(
-                "SELECT {OBJECT_COLS} FROM objects INDEXED BY objects_live_status \
-                 WHERE status NOT IN ('cleaned', 'gone', 'quarantined') \
-                   AND status IN ('active', 'blocked', 'cleaning', 'keep') \
-                   AND type IN (SELECT value FROM json_each(?1)) \
-                 ORDER BY id"
-            )
-        } else {
-            format!(
-                "SELECT {OBJECT_COLS} FROM objects INDEXED BY objects_live_status \
-                 WHERE status NOT IN ('cleaned', 'gone', 'quarantined') \
-                 ORDER BY id"
-            )
-        }
-    }
-
-    /// Open an existing database strictly read-only (`SQLITE_OPEN_READ_ONLY`):
-    /// no create, no WAL conversion, no migration, and SQLite rejects any
-    /// write statement (ADR-0001 §3.2 / Q5.A).
+    /// Open an existing database strictly read-only (`SQLITE_OPEN_READ_ONLY`),
+    /// used by all read commands (including report-only `brot doctor`, lists,
+    /// views, `status`, and `--dry-run` previews; ADR-0001 §3.2 / Q5.A):
+    /// nothing is created, converted, or migrated, and SQLite rejects every
+    /// write statement. A schema behind this binary is [`Unmigrated::Behind`]
+    /// (the caller fails closed with `BROT501`), and a missing file is
+    /// [`Unmigrated::Missing`]. SQLite may create `<db>-wal` and `<db>-shm`
+    /// beside a WAL database; they hold no registry content (§9.3).
     ///
     /// # Errors
     /// `BROT501` for a newer schema; `BROT101` for database failures.
@@ -543,6 +522,27 @@ impl SqliteStore {
         Ok(Unmigrated::Current(Self {
             conn: Mutex::new(conn),
         }))
+    }
+
+    /// Exact SQL used by [`StoreRead::live_objects`] so query-plan integration
+    /// tests verify the production query directly against `objects_live_status`.
+    #[must_use]
+    pub fn live_objects_sql(typed: bool) -> String {
+        if typed {
+            format!(
+                "SELECT {OBJECT_COLS} FROM objects INDEXED BY objects_live_status \
+                 WHERE status NOT IN ('cleaned', 'gone', 'quarantined') \
+                   AND status IN ('active', 'blocked', 'cleaning', 'keep') \
+                   AND type IN (SELECT value FROM json_each(?1)) \
+                 ORDER BY id"
+            )
+        } else {
+            format!(
+                "SELECT {OBJECT_COLS} FROM objects INDEXED BY objects_live_status \
+                 WHERE status NOT IN ('cleaned', 'gone', 'quarantined') \
+                 ORDER BY id"
+            )
+        }
     }
 }
 

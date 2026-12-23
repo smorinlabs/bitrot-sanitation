@@ -1055,6 +1055,10 @@ fn finish(
                         if !c.batch
                             && c.objects.iter().any(|o| !o.pre_gate_refusals.is_empty())
                 )
+                || matches!(
+                    result.inner(),
+                    render::Rendered::Maintain(m) if m.reconcile_error.is_some()
+                )
                 || (format == OutputFormat::Name
                     && matches!(result.inner(), render::Rendered::SkillMutation(_))),
         }),

@@ -119,6 +119,24 @@ impl Harness {
     }
 
     pub fn run_with(&self, args: &[&str], info: &BuildInfo) -> (Result<(), CliError>, String) {
+        let prompt = |q: &str| {
+            self.prompts.borrow_mut().push(q.to_owned());
+            let mut answers = self.answers.borrow_mut();
+            Ok(if answers.is_empty() {
+                false
+            } else {
+                answers.remove(0)
+            })
+        };
+        self.run_with_prompt(args, info, &prompt)
+    }
+
+    pub fn run_with_prompt(
+        &self,
+        args: &[&str],
+        info: &BuildInfo,
+        prompt: &dyn Fn(&str) -> Result<bool, bitrot_sanitation_core::BrotError>,
+    ) -> (Result<(), CliError>, String) {
         let store = Arc::clone(&self.store);
         let opens = &self.opens;
         let open = move || {
@@ -155,15 +173,6 @@ impl Harness {
                 }
                 Some(0) => crate::UnmigratedStore::Missing,
                 Some(v) => crate::UnmigratedStore::Behind(v),
-            })
-        };
-        let prompt = |q: &str| {
-            self.prompts.borrow_mut().push(q.to_owned());
-            let mut answers = self.answers.borrow_mut();
-            Ok(if answers.is_empty() {
-                false
-            } else {
-                answers.remove(0)
             })
         };
         let clean = bitrot_sanitation_core::ports::CleanPorts {
@@ -204,7 +213,7 @@ impl Harness {
             harness_config: &self.harness_config,
             skill_install: &self.skill_install,
             clean: &clean,
-            prompt: &prompt,
+            prompt,
             open_read_only: &open_read_only,
             clean_error: self.clean_error.as_ref(),
         };
@@ -2296,4 +2305,97 @@ fn maintain_declined_tty_prompt_does_not_mutate_reconcile() {
         .unwrap()
         .unwrap();
     assert_eq!(obj2_after.status, Status::Gone);
+}
+
+#[test]
+fn maintain_tty_prompt_only_purges_listed_items_when_another_arrives_during_prompt() {
+    use bitrot_sanitation_core::model::{ObjectId, QuarantineState, Status};
+    use bitrot_sanitation_core::store;
+
+    let mut h = Harness::new();
+    h.env.stdin_tty = true;
+    h.fs.file("/Users/s/.local/share/brot/brot.db");
+    h.fs.file("/Users/s/tmp/first.bin");
+    h.fs.file("/Users/s/tmp/concurrent.bin");
+    h.fs.file("/Users/s/tmp/stale.txt");
+
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/first.bin",
+        "--type",
+        "file",
+    ]);
+    h.ok(&["brot", "object", "clean", "obj_1", "--yes"]);
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/concurrent.bin",
+        "--type",
+        "file",
+    ]);
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/stale.txt",
+        "--type",
+        "file",
+    ]);
+    h.fs.remove("/Users/s/tmp/stale.txt");
+
+    // While the interactive maintain prompt is waiting for confirmation on
+    // `obj_1`, another agent cleans `obj_2` into quarantine. Accepting `y`
+    // must purge ONLY `obj_1` (shown in the prompt) and leave `obj_2` held.
+    let prompt_cb = |q: &str| {
+        assert!(q.contains("obj_1"), "prompt must list obj_1: {q}");
+        assert!(!q.contains("obj_2"), "prompt must not list obj_2 yet: {q}");
+        h.ok(&["brot", "object", "clean", "obj_2", "--yes"]);
+        Ok(true)
+    };
+    let (res, out_str) = h.run_with_prompt(
+        &[
+            "brot",
+            "maintain",
+            "--local-only",
+            "--older-than",
+            "0s",
+            "-o",
+            "json",
+        ],
+        &INFO,
+        &prompt_cb,
+    );
+    res.expect("maintain should succeed");
+    let out = json(&out_str);
+    let purged: Vec<&str> = out["maintain"]["purge"]["purged"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["object"].as_str().unwrap())
+        .collect();
+    assert_eq!(purged, ["obj_1"], "must purge ONLY the listed item: {out}");
+    assert_eq!(
+        out["maintain"]["reconcile"]["reconciled_open"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let held = store::read(h.store.as_ref(), |r| {
+        r.quarantine_items(&[QuarantineState::Held])
+    })
+    .unwrap();
+    assert_eq!(
+        held.iter().map(|i| i.object_id).collect::<Vec<_>>(),
+        vec![ObjectId(2)],
+        "concurrently quarantined obj_2 must remain held"
+    );
+    let obj3 = store::read(h.store.as_ref(), |r| r.object(ObjectId(3)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(obj3.status, Status::Gone);
 }
