@@ -729,6 +729,21 @@ fn self_contained_ignored_linked_worktrees_real_git_e2e() {
         serde_json::json!(["target/sandbox/linked"])
     );
 
+    // 1b. A real clean refuses too, and its message alone tells the person what
+    //     would go: the repository, its linked worktrees, and that nothing
+    //     looked for unsaved work in them or can bring it back.
+    let (c, _, err) = brot(&["object", "clean", "obj_1", "--yes"]);
+    assert_eq!(c, 5, "{err}");
+    for part in [
+        "target/sandbox/repo",
+        "worktrees: target/sandbox/linked",
+        "uncommitted or unpushed work",
+        "cannot be restored",
+    ] {
+        assert!(err.contains(part), "missing {part:?}: {err}");
+    }
+    assert!(inner_wt.is_dir(), "nothing was removed");
+
     // 2. Dry-run with `--override BROT506:ignored-repository` -> exit 0!
     let (c, out, err) = brot(&[
         "object",

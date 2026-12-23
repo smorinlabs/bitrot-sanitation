@@ -63,6 +63,10 @@ const MAX_ESCAPING_EVIDENCE: usize = 10;
 /// before appending `(+ N more)`; the message carries the full count (P41).
 const MAX_STATEFUL_EVIDENCE: usize = 20;
 
+/// Maximum number of nested repositories named in the message of
+/// `BROT506:ignored-repository`; the evidence always lists all of them.
+const MAX_NESTED_IN_MESSAGE: usize = 10;
+
 /// What steps 6a–6d found for one plan.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SanityReport {
@@ -663,14 +667,18 @@ fn evaluate_manifests(
     ignored_repos.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.path.cmp(&b.path)));
     dir_nested_repos.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.path.cmp(&b.path)));
     if !ignored_repos.is_empty() {
+        let found: Vec<String> = ignored_repos.iter().map(NestedRepo::summary).collect();
         let mut r = Refusal::new(
             RefusalKey::IgnoredRepository,
             format!(
-                "{} gitignored nested repository/repositories will be removed with the worktree",
-                ignored_repos.len()
+                "{} gitignored nested repository/repositories will be deleted with the worktree: \
+                 {}. They were not checked for uncommitted or unpushed work, which cannot be \
+                 restored",
+                found.len(),
+                cap_evidence(found.clone(), MAX_NESTED_IN_MESSAGE).join("; ")
             ),
         );
-        r.evidence = ignored_repos.iter().map(NestedRepo::summary).collect();
+        r.evidence = found;
         report.refusals.push(r);
     }
     if !dir_nested_repos.is_empty() {
