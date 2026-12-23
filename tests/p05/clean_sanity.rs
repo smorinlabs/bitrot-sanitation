@@ -924,7 +924,9 @@ fn self_contained_ignored_linked_worktrees_real_git_e2e() {
     );
     std::fs::remove_dir_all(&stale_wt).unwrap();
     assert_hard_505("stale-worktree");
-    git(&inner_repo, &["worktree", "prune"]);
+    // Not `git worktree prune`: before Git 2.48 it would also drop `linked-rel`,
+    // whose relative path it cannot resolve.
+    std::fs::remove_dir_all(inner_repo.join(".git/worktrees/stale-wt")).unwrap();
 
     // 10. Linked worktree inside `target/` pointing to an external repo -> BROT505.
     let ext_repo = sb.dir.join("ext-repo");
