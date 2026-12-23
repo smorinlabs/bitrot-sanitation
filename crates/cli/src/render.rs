@@ -523,6 +523,7 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
                 Rendered::Objects(v) => v.is_empty(),
                 Rendered::Blockers(v) => v.is_empty(),
                 Rendered::Evaluations(v, 0) => v.is_empty(),
+                Rendered::Reconcile(_) => true,
                 _ => false,
             };
             if !(unresolved && is_empty_scoped) {

@@ -654,12 +654,21 @@ fn with_kind(kind: &str, v: &impl Serialize) -> Value {
     v
 }
 
+fn blocker_jsonl(b: &bitrot_sanitation_core::service::BlockerView) -> Value {
+    let mut v = json!(b);
+    if let Some(map) = v.as_object_mut() {
+        map.insert("blocker_kind".to_owned(), json!(b.kind));
+        map.insert("kind".to_owned(), json!("blocker"));
+    }
+    v
+}
+
 pub(crate) fn report_jsonl(p: &SessionReportPayload, out: &mut dyn Write) -> io::Result<()> {
     for item in &p.report.status.items {
         json_line(out, &with_kind("item", item))?;
     }
     for b in &p.report.blockers {
-        json_line(out, &with_kind("blocker", b))?;
+        json_line(out, &blocker_jsonl(b))?;
     }
     for v in &p.report.needs_validation {
         json_line(out, v)?;
@@ -995,8 +1004,31 @@ mod tests {
     }
 
     #[test]
-    fn json_contract_unresolved_attribution_across_list_blocker_evaluate_and_doctor() {
+    fn json_contract_unresolved_attribution_across_list_blocker_evaluate_reconcile_and_doctor() {
         let mut h = seed_agent_workspace();
+        // Seed a pending unverified close on obj_1 so unattributed `reconcile --dry-run`
+        // proves it refuses global widening AND explicitly signals unresolved-attribution
+        // instead of printing false zeros.
+        write(h.store.as_ref(), |tx| {
+            let mut planes =
+                ObjectPlanes::for_initial_status(Status::Active, "2026-11-12T09:00:05.000Z");
+            planes.observed_state = bitrot_sanitation_core::model::ObservedState::Absent;
+            planes.observed_confidence =
+                Some(bitrot_sanitation_core::model::ObservedConfidence::Unverified);
+            tx.set_status(
+                ObjectId(1),
+                &StatusUpdate {
+                    status: Status::Active,
+                    reason: "closed by hook (unverified)".to_owned(),
+                    needs_validation: false,
+                    checked_at: "2026-11-12T09:00:05.000Z".to_owned(),
+                    now: "2026-11-12T09:00:05.000Z".to_owned(),
+                    planes,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap();
         h.env.claude_code_session_id = None;
         h.env.stdin_tty = false;
         h.opens.set(0);
@@ -1004,6 +1036,13 @@ mod tests {
         let obj_list = parse_json(&h.ok(&["brot", "object", "list", "-o", "json"]));
         let blk_list = parse_json(&h.ok(&["brot", "blocker", "list", "-o", "json"]));
         let blk_eval = parse_json(&h.ok(&["brot", "blocker", "evaluate", "-o", "json"]));
+        let reconcile = parse_json(&h.ok(&["brot", "reconcile", "--dry-run", "-o", "json"]));
+        let reconcile_table = h.ok(&["brot", "reconcile", "--dry-run", "-o", "table"]);
+        assert!(
+            reconcile_table.contains("unresolved-attribution")
+                && !reconcile_table.contains("unverified closes remaining: 0"),
+            "unattributed reconcile table must surface unresolved-attribution, not false zeros: {reconcile_table}"
+        );
         let doctor = parse_json(&h.ok(&["brot", "doctor", "-o", "json"]));
         assert_eq!(h.opens.get(), 1, "only blocker evaluate opens writable DB");
 
@@ -1011,6 +1050,11 @@ mod tests {
             "object_list": obj_list,
             "blocker_list": blk_list,
             "blocker_evaluate": blk_eval,
+            "reconcile_dry_run": {
+                "scope": reconcile["scope"],
+                "hints": reconcile["hints"],
+                "verify_checked": reconcile["reconcile"]["verify_checked"],
+            },
             "doctor_scope": {
                 "scope": doctor["doctor"]["scope"],
                 "hints": doctor["doctor"]["hints"],
@@ -1018,6 +1062,66 @@ mod tests {
             }
         });
         insta::assert_json_snapshot!("unresolved_attribution_contracts_json", combined);
+    }
+
+    #[test]
+    fn session_report_jsonl_preserves_blocker_kind_and_ambient_ended_caller_is_not_self_orphaned() {
+        let mut h = seed_agent_workspace();
+
+        // 1. JSONL preserves `blocker_kind` (`"agent"`) alongside record discriminator `"kind": "blocker"`.
+        let lines: Vec<Value> = h
+            .ok(&["brot", "session", "report", "-o", "jsonl"])
+            .lines()
+            .map(parse_json)
+            .collect();
+        let blk = lines
+            .iter()
+            .find(|l| l["kind"] == "blocker")
+            .expect("blocker JSONL record present");
+        assert_eq!(blk["id"], "blk_1");
+        assert_eq!(blk["blocker_kind"], "agent", "{blk}");
+
+        // 2. If the ambient calling session's stored row is still `ended` (e.g.
+        //    resumed without firing start hook yet), its own objects must NOT
+        //    appear in `workspace_orphans[]`, while explicit `--session ses_1`
+        //    inspection from outside still treats an ended session's objects as orphaned.
+        write(h.store.as_ref(), |tx| {
+            tx.set_session_liveness(SessionId(1), Liveness::Ended, "2026-11-12T09:05:00.000Z")
+        })
+        .unwrap();
+        let ambient = parse_json(&h.ok(&["brot", "session", "report", "-o", "json"]));
+        let ambient_orphan_ids: Vec<&str> = ambient["workspace_orphans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["id"].as_str())
+            .collect();
+        assert_eq!(
+            ambient_orphan_ids,
+            vec!["obj_3"],
+            "ambient ended caller's own objects must not be flagged as self-orphans: {ambient}"
+        );
+
+        h.env.claude_code_session_id = None;
+        let explicit = parse_json(&h.ok(&[
+            "brot",
+            "--session",
+            "ses_1",
+            "session",
+            "report",
+            "-o",
+            "json",
+        ]));
+        let explicit_orphan_ids: Vec<&str> = explicit["workspace_orphans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["id"].as_str())
+            .collect();
+        assert!(
+            explicit_orphan_ids.contains(&"obj_1") && explicit_orphan_ids.contains(&"obj_3"),
+            "explicit --session inspection of ended session keeps orphan status: {explicit_orphan_ids:?}"
+        );
     }
 
     #[test]

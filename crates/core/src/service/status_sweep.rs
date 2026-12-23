@@ -1403,6 +1403,11 @@ impl Services<'_> {
                         live_owned.extend(r.related_objects(sid)?.into_iter().map(|o| o.id));
                     }
                 }
+                if !req.context.explicit_session_flag
+                    && let Some(ref s) = session
+                {
+                    live_owned.extend(r.related_objects(s.id)?.into_iter().map(|o| o.id));
+                }
 
                 let mut workspace_orphans = Vec::new();
                 for row in r.objects(None)? {

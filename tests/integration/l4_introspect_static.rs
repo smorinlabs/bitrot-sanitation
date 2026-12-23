@@ -526,6 +526,31 @@ fn l4_e2e_missing_attribution_blocks_global_widening_and_returns_explicit_scope(
     assert_eq!(eval_doc["scope"], "unresolved-attribution");
     assert_eq!(eval_doc["hints"][0]["kind"], "unresolved-attribution");
 
+    let rec_doc = parse_json(
+        &sb.cmd(&["reconcile", "--dry-run", "-o", "json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    );
+    assert_eq!(rec_doc["reconcile"]["open_checked"], 0);
+    assert_eq!(rec_doc["scope"], "unresolved-attribution");
+    assert_eq!(rec_doc["hints"][0]["kind"], "unresolved-attribution");
+    let rec_table = String::from_utf8(
+        sb.cmd(&["reconcile", "--dry-run", "-o", "table"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        rec_table.contains("unresolved-attribution")
+            && !rec_table.contains("unverified closes remaining: 0"),
+        "{rec_table}"
+    );
+
     let doc_ro = parse_json(
         &sb.cmd(&["doctor", "-o", "json"])
             .assert()

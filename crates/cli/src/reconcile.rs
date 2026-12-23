@@ -6,7 +6,7 @@ use bitrot_sanitation_core::BrotError;
 use bitrot_sanitation_core::config::{Config, DurationValue};
 use bitrot_sanitation_core::context::Caller;
 use bitrot_sanitation_core::ports::Ports;
-use bitrot_sanitation_core::service::{ReconcileReport, ReconcileRequest, Scope, Services};
+use bitrot_sanitation_core::service::{Hint, ReconcileReport, ReconcileRequest, Scope, Services};
 use serde_json::{Value, json};
 
 use crate::commands::ReconcileArgs;
@@ -68,6 +68,15 @@ pub(crate) fn run(
     } else {
         Scope::Caller
     };
+    let unresolved = Services::is_unresolved_attribution(caller, scope);
+    let wrap = |report: ReconcileReport| {
+        let hints = if unresolved {
+            vec![Hint::unresolved_attribution()]
+        } else {
+            Vec::new()
+        };
+        Rendered::with_hints(Rendered::Reconcile(Box::new(report)), hints)
+    };
     let store = if args.dry_run {
         match (rt.open_read_only)()? {
             UnmigratedStore::Current(s) => s,
@@ -75,10 +84,7 @@ pub(crate) fn run(
                 return Err(crate::db_behind(v, (rt.database_facts)().latest));
             }
             UnmigratedStore::Missing => {
-                return Ok(Rendered::Reconcile(Box::new(empty_report(
-                    true,
-                    network_enabled,
-                ))));
+                return Ok(wrap(empty_report(true, network_enabled)));
             }
         }
     } else {
@@ -111,7 +117,7 @@ pub(crate) fn run(
             locks: rt.clean_error.is_none().then_some(rt.clean.locks),
         },
     )?;
-    Ok(Rendered::Reconcile(Box::new(report)))
+    Ok(wrap(report))
 }
 
 fn format_age(seconds: i64) -> String {

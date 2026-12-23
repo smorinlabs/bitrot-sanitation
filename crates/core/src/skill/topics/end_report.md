@@ -10,7 +10,10 @@ brot session report -o json
 Optional bounds: add `--offline` (zero network), `--local-only` (read PRs, skip
 remote-branch checks), `--repo <path>`, or `--all` (machine-wide). Preview a
 cleanup plan separately with `brot sweep --dry-run -o json` when ready items
-exist.
+exist. When called unattributed (`caller.attributed == false`), `session report`
+inherits `brot status`'s read-only `view_only: true` fallback (current repo
+inside Git, or machine-wide outside Git)—check `brot session current -o json`
+first if attribution looks unexpected.
 
 Note: `brot session report` (along with `session current`, `status`,
 `sweep --dry-run`, `object list`, `blocker list`, `quarantine list`,
