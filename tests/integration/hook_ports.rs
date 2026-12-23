@@ -119,7 +119,7 @@ fn hook_git_answers_as_git_cli_does() {
         root.join("x-fix/sub"),
         repo.join(".git"),
         root.join("bare.git"),
-        root.clone(),
+        root.to_path_buf(),
     ] {
         // Twice, so the second answer comes from the cache.
         for _ in 0..2 {

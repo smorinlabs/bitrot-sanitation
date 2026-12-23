@@ -12,7 +12,7 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use serde_json::Value;
 
 struct Sandbox {
-    root: PathBuf,
+    root: support::TempDirGuard,
 }
 
 impl Sandbox {

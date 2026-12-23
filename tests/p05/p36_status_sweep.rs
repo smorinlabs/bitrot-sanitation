@@ -16,7 +16,7 @@ use crate::support;
 use crate::support::repo::{Repo, git};
 
 struct GhRemoteFixture {
-    _root: PathBuf,
+    _root: support::TempDirGuard,
     bare: PathBuf,
     repo: Repo,
 }

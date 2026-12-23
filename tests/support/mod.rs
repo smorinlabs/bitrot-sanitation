@@ -5,13 +5,14 @@ pub mod brot;
 pub mod repo;
 pub mod volumes;
 
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A fresh, empty, `realpath`-resolved directory under Cargo's per-target
-/// temp dir. `realpath` matters on macOS, where `/var` and `/tmp` resolve
-/// through `/private`.
-pub fn temp_dir(label: &str) -> PathBuf {
+/// temp dir, wrapped in a [`TempDirGuard`] that removes it on drop. `realpath`
+/// matters on macOS, where `/var` and `/tmp` resolve through `/private`.
+pub fn temp_dir(label: &str) -> TempDirGuard {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let dir = sandbox().join(format!(
@@ -20,7 +21,7 @@ pub fn temp_dir(label: &str) -> PathBuf {
         jiff::Timestamp::now().as_nanosecond()
     ));
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    std::fs::canonicalize(&dir).expect("canonicalize temp dir")
+    TempDirGuard::new(std::fs::canonicalize(&dir).expect("canonicalize temp dir"))
 }
 
 /// Make any read-only directories under `dir` writable (without following
@@ -60,8 +61,9 @@ pub fn cleanup_temp_dir(dir: &std::path::Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Shared RAII guard that removes `dir` when the last owner drops (preserving
-/// it when the current thread is panicking).
+/// RAII guard that removes `dir` when dropped (preserving it when the current
+/// thread is panicking so failed tests remain inspectable on disk).
+#[must_use = "dropping a TempDirGuard immediately removes the directory"]
 #[derive(Debug)]
 pub struct TempDirGuard(PathBuf);
 
@@ -69,6 +71,44 @@ impl TempDirGuard {
     /// Wrap a temporary directory root for RAII cleanup.
     pub fn new(dir: PathBuf) -> Self {
         Self(dir)
+    }
+
+    /// The directory path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Alias for [`Self::path`], matching [`PathBuf::as_path`].
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    /// An owned copy of the directory path.
+    #[must_use]
+    pub fn to_path_buf(&self) -> PathBuf {
+        self.0.clone()
+    }
+}
+
+impl Deref for TempDirGuard {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDirGuard {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempDirGuard {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
     }
 }
 
@@ -78,9 +118,54 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// A database path inside a fresh temp dir.
-pub fn fresh_db(label: &str) -> PathBuf {
-    temp_dir(label).join("brot.db")
+/// RAII handle to a database file inside a fresh temporary directory; dropping
+/// it removes the enclosing directory (unless the current thread is panicking).
+#[must_use = "dropping a TempDb immediately removes its enclosing directory"]
+#[derive(Debug)]
+pub struct TempDb {
+    _dir: TempDirGuard,
+    path: PathBuf,
+}
+
+impl TempDb {
+    /// The database file path (`<dir>/brot.db`).
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The enclosing temporary directory.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        self._dir.path()
+    }
+}
+
+impl Deref for TempDb {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempDb {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempDb {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.path.as_os_str()
+    }
+}
+
+/// A database path inside a fresh temp dir, cleaned up on drop.
+pub fn fresh_db(label: &str) -> TempDb {
+    let dir = temp_dir(label);
+    let path = dir.join("brot.db");
+    TempDb { _dir: dir, path }
 }
 
 /// Recursively copy `src` into `dst` (which must not yet exist), preserving
@@ -625,7 +710,7 @@ pub fn copy_migrated_db_to(dst: &std::path::Path) {
 
 /// A fresh pre-migrated database file inside a fresh temp dir (skips repeating
 /// full schema migrations in high-iteration store/proptest cases).
-pub fn fresh_migrated_db(label: &str) -> PathBuf {
+pub fn fresh_migrated_db(label: &str) -> TempDb {
     let db = fresh_db(label);
     copy_migrated_db_to(&db);
     db

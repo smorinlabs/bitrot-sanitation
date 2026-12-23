@@ -16,12 +16,32 @@ use p05::{Lab, Out, StubCall};
 use support::repo::{Repo, git};
 
 struct Logs {
+    _dir: support::TempDirGuard,
     git: PathBuf,
     gh: PathBuf,
 }
 
+struct GhLog {
+    _dir: support::TempDirGuard,
+    path: PathBuf,
+}
+
+impl std::ops::Deref for GhLog {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for GhLog {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
 struct GhRemoteFixture {
-    _root: PathBuf,
+    _root: support::TempDirGuard,
     bare: PathBuf,
     repo: Repo,
     ssh_script: PathBuf,
@@ -168,7 +188,7 @@ fn run_with_gh_stub(
     args: &[&str],
     extra_env: &[(&str, &str)],
     cwd: Option<&Path>,
-) -> (Out, PathBuf) {
+) -> (Out, GhLog) {
     let dir = support::temp_dir("p31-gh-log");
     let gh_log = dir.join("gh.log");
     let path = p05::path_with(&p05::gh_stub_bin());
@@ -188,7 +208,13 @@ fn run_with_gh_stub(
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     };
-    (out, gh_log)
+    (
+        out,
+        GhLog {
+            _dir: dir,
+            path: gh_log,
+        },
+    )
 }
 
 fn run_with_stubs(
@@ -201,6 +227,7 @@ fn run_with_stubs(
     let logs = Logs {
         git: dir.join("git.log"),
         gh: dir.join("gh.log"),
+        _dir: dir,
     };
     let path = p05::path_with(&p05::stub_bin());
     let real_git = p05::real_git();

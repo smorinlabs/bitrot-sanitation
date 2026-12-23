@@ -323,8 +323,8 @@ fn is_beside_area(name: &[u8]) -> bool {
 pub enum GitFile {
     /// `D/.git` is not a file or a symlink.
     NotAGitFile,
-    /// (a) A linked worktree.
-    LinkedWorktree,
+    /// (a) A linked worktree, with its administrative git directory.
+    LinkedWorktree(PathBuf),
     /// (b) A submodule checkout, with its git directory.
     Submodule(PathBuf),
     /// (c) The work tree of a repository of its own, with its git
@@ -359,7 +359,7 @@ pub fn classify_git_file(ports: &Ports<'_>, dir: &Path) -> Result<GitFile, BrotE
     match ports.fs.lstat(&target.join("commondir")) {
         Ok(None) => {}
         // Present, or unreadable: not proven otherwise.
-        Ok(Some(_)) => return Ok(GitFile::LinkedWorktree),
+        Ok(Some(_)) => return Ok(GitFile::LinkedWorktree(target)),
         Err(_) => return Ok(GitFile::Unconfirmed),
     }
     for a in target.ancestors().skip(1) {
@@ -385,7 +385,7 @@ pub fn classify_git_file(ports: &Ports<'_>, dir: &Path) -> Result<GitFile, BrotE
 pub fn is_linked_worktree(ports: &Ports<'_>, dir: &Path) -> Result<bool, BrotError> {
     Ok(matches!(
         classify_git_file(ports, dir)?,
-        GitFile::LinkedWorktree | GitFile::Unconfirmed
+        GitFile::LinkedWorktree(_) | GitFile::Unconfirmed
     ))
 }
 
@@ -1174,8 +1174,14 @@ pub(crate) mod tests {
         });
         let ports = Ports { fs: &fs, git: &git };
         let class = |d: &str| classify_git_file(&ports, Path::new(d)).unwrap();
-        assert_eq!(class("/wt"), GitFile::LinkedWorktree);
-        assert_eq!(class("/swt"), GitFile::LinkedWorktree);
+        assert_eq!(
+            class("/wt"),
+            GitFile::LinkedWorktree(PathBuf::from("/r/.git/worktrees/wt"))
+        );
+        assert_eq!(
+            class("/swt"),
+            GitFile::LinkedWorktree(PathBuf::from("/r/.git/modules/sub/worktrees/swt"))
+        );
         for (d, target) in [
             ("/r/sub", "/r/.git/modules/sub"),
             ("/r/sub/inner", "/r/.git/modules/sub/modules/inner"),

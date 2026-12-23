@@ -14,16 +14,19 @@ pub struct Sandbox {
     pub dir: PathBuf,
     /// `BROT_DB`.
     pub db: PathBuf,
+    _guard: super::TempDirGuard,
 }
 
 impl Sandbox {
     /// A fresh sandbox under the test temp directory.
     #[must_use]
     pub fn new(label: &str) -> Self {
-        let dir = super::temp_dir(label);
+        let guard = super::temp_dir(label);
+        let dir = guard.to_path_buf();
         Self {
             db: dir.join("data").join("brot.db"),
             dir,
+            _guard: guard,
         }
     }
 
@@ -61,11 +64,5 @@ impl Sandbox {
         let mut c = self.cmd_in(None);
         c.args(args);
         c
-    }
-}
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        super::cleanup_temp_dir(&self.dir);
     }
 }

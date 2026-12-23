@@ -21,8 +21,9 @@ use super::deny::{
     Denial, DenialKind, DenyList, GitFile, Resolved, classify_git_file, is_git_dir, normalize,
 };
 use super::git::nested::{
-    ProviderTarget, RegisteredPeer, check_external_borrowers, check_repo_hazards,
-    enclosing_ignored_dir,
+    AccountedWorktree, DeferredLinkedWorktree, ProviderTarget, RegisteredPeer,
+    check_external_borrowers, check_repo_hazards, enclosing_ignored_dir,
+    resolve_deferred_linked_worktree,
 };
 use super::git::worktree_checks::dir_identity;
 use super::ignored::stateful_prefix;
@@ -61,6 +62,10 @@ const MAX_ESCAPING_EVIDENCE: usize = 10;
 /// Maximum number of paths kept in `BROT506:stateful-file` refusal evidence
 /// before appending `(+ N more)`; the message carries the full count (P41).
 const MAX_STATEFUL_EVIDENCE: usize = 20;
+
+/// Maximum number of nested repositories named in the message of
+/// `BROT506:ignored-repository`; the evidence always lists all of them.
+const MAX_NESTED_IN_MESSAGE: usize = 10;
 
 /// What steps 6a–6d found for one plan.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -484,8 +489,34 @@ struct CandidateRepo {
     git_dir: PathBuf,
     kind: NestedRepoKind,
     id: FileId,
+    git_dir_id: Option<FileId>,
     ignored_dir: Option<String>,
     refusal_key: RefusalKey,
+}
+
+fn push_linked_worktree_denial(
+    denials: &mut Vec<FoundDenial>,
+    root_path: &Path,
+    is_root: bool,
+    dir: &Path,
+) {
+    push_unique_denial(
+        denials,
+        FoundDenial {
+            path: root_path.to_path_buf(),
+            kind: DenialKind::LinkedWorktree {
+                is_root,
+                worktree: dir.to_path_buf(),
+            },
+            why: if is_root {
+                "it is a linked worktree; a linked worktree is cleaned only as a worktree object"
+                    .to_owned()
+            } else {
+                format!("a linked worktree lies inside it ({})", dir.display())
+            },
+            hint_context: RepoHintContext::Generic,
+        },
+    );
 }
 
 fn evaluate_manifests(
@@ -636,14 +667,18 @@ fn evaluate_manifests(
     ignored_repos.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.path.cmp(&b.path)));
     dir_nested_repos.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.path.cmp(&b.path)));
     if !ignored_repos.is_empty() {
+        let found: Vec<String> = ignored_repos.iter().map(NestedRepo::summary).collect();
         let mut r = Refusal::new(
             RefusalKey::IgnoredRepository,
             format!(
-                "{} gitignored nested repository/repositories will be removed with the worktree",
-                ignored_repos.len()
+                "{} gitignored nested repository/repositories will be deleted with the worktree: \
+                 {}. They were not checked for uncommitted or unpushed work, which cannot be \
+                 restored",
+                found.len(),
+                cap_evidence(found.clone(), MAX_NESTED_IN_MESSAGE).join("; ")
             ),
         );
-        r.evidence = ignored_repos.iter().map(NestedRepo::summary).collect();
+        r.evidence = found;
         report.refusals.push(r);
     }
     if !dir_nested_repos.is_empty() {
@@ -877,8 +912,11 @@ fn check_entries(
 
     // 2. `.git` file/symlink entries (ASCII case-insensitive, matching `deny.rs`).
     //    Collect submodule checkouts so nested submodules inside candidate nested
-    //    repositories can be accounted for and hazard-checked.
+    //    repositories can be accounted for and hazard-checked, and defer linked
+    //    worktrees strictly inside gitignored directories of a live worktree
+    //    plan for mutual verification against their owning candidate repo.
     let mut discovered_submodules: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut deferred_worktrees: Vec<DeferredLinkedWorktree> = Vec::new();
     for e in &manifest.entries {
         let is_git_file = e
             .rel
@@ -896,23 +934,25 @@ fn check_entries(
             continue;
         }
         match classify_git_file(&ports.local, &dir)? {
-            GitFile::LinkedWorktree => {
-                push_unique_denial(
-                    denials,
-                    FoundDenial {
-                        path: root.path.clone(),
-                        kind: DenialKind::LinkedWorktree {
-                            is_root,
-                            worktree: dir.clone(),
-                        },
-                        why: if is_root {
-                            "it is a linked worktree; a linked worktree is cleaned only as a worktree object".to_owned()
-                        } else {
-                            format!("a linked worktree lies inside it ({})", dir.display())
-                        },
-                        hint_context: RepoHintContext::Generic,
-                    },
-                );
+            GitFile::LinkedWorktree(classified_target) => {
+                if let RootEligibility::LiveWorktree { ignored_exact, .. } = eligibility
+                    && !is_root
+                    && exact_name
+                    && e.stat.kind == FileKind::File
+                    && let Some(ig_w) = enclosing_ignored_dir(rel_dir, ignored_exact)
+                    && let Some(deferred) = resolve_deferred_linked_worktree(
+                        ports.at,
+                        fs,
+                        rel_dir,
+                        &dir,
+                        &classified_target,
+                        ig_w,
+                    )
+                {
+                    deferred_worktrees.push(deferred);
+                } else {
+                    push_linked_worktree_denial(denials, &root.path, is_root, &dir);
+                }
             }
             GitFile::Unconfirmed | GitFile::NotAGitFile => {
                 push_unique_denial(
@@ -1042,6 +1082,7 @@ fn check_entries(
                                     git_dir: dir.join(".git"),
                                     kind: NestedRepoKind::Checkout,
                                     id: e.stat.id,
+                                    git_dir_id: None,
                                     ignored_dir: Some(ig),
                                     refusal_key: RefusalKey::IgnoredRepository,
                                 });
@@ -1064,6 +1105,7 @@ fn check_entries(
                                 git_dir: dir.join(".git"),
                                 kind: NestedRepoKind::Checkout,
                                 id: e.stat.id,
+                                git_dir_id: None,
                                 ignored_dir: None,
                                 refusal_key: RefusalKey::NestedRepository,
                             });
@@ -1123,6 +1165,7 @@ fn check_entries(
                             git_dir: dir,
                             kind: NestedRepoKind::Bare,
                             id: e.stat.id,
+                            git_dir_id: None,
                             ignored_dir: Some(ig),
                             refusal_key: RefusalKey::IgnoredRepository,
                         });
@@ -1145,6 +1188,7 @@ fn check_entries(
                         git_dir: dir,
                         kind: NestedRepoKind::Bare,
                         id: e.stat.id,
+                        git_dir_id: None,
                         ignored_dir: None,
                         refusal_key: RefusalKey::NestedRepository,
                     });
@@ -1164,17 +1208,42 @@ fn check_entries(
         }
     }
 
+    // Resolve each candidate's git_dir identity and match deferred self-contained
+    // linked worktrees by BOTH `git_dir_id == Some(common_id)` AND identical
+    // `enclosing_ignored_dir`. Unmatched deferred linked worktrees MUST emit
+    // `DenialKind::LinkedWorktree` (`BROT505`), including when `candidates` is empty.
+    for cand in &mut candidates {
+        cand.git_dir_id = dir_identity(ports.at, &cand.git_dir).ok().flatten();
+    }
+    let mut cand_worktrees: Vec<Vec<AccountedWorktree>> = vec![Vec::new(); candidates.len()];
+    for dw in deferred_worktrees {
+        let matched_idx = candidates.iter().position(|c| {
+            c.git_dir_id == Some(dw.common_id)
+                && c.ignored_dir.as_deref() == Some(dw.ignored_dir.as_str())
+        });
+        if let Some(idx) = matched_idx {
+            cand_worktrees[idx].push(AccountedWorktree {
+                rel: dw.rel,
+                abs: dw.abs,
+                wt_id: dw.wt_id,
+                entry_id: dw.entry_id,
+            });
+        } else {
+            push_linked_worktree_denial(denials, &root.path, false, &dw.abs);
+        }
+    }
+
     if candidates.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
 
-    // 4. Inspect eligible candidate nested repositories: attach nested submodules,
-    //    run structural/reftable hazard checks, and scan sibling worktrees for
-    //    `objects/info/alternates` borrowers.
+    // 4. Inspect eligible candidate nested repositories: attach nested submodules
+    //    and self-contained linked worktrees, run structural/reftable hazard
+    //    checks, and scan sibling worktrees for `objects/info/alternates` borrowers.
     let mut providers: Vec<ProviderTarget> = Vec::with_capacity(candidates.len());
     let mut nested_out: Vec<(RefusalKey, NestedRepo)> = Vec::with_capacity(candidates.len());
 
-    for cand in &candidates {
+    for (cand, cand_wts) in candidates.iter().zip(cand_worktrees.iter()) {
         let modules_root = normalize(&cand.git_dir.join("modules"));
         let modules_real = fs.realpath(&modules_root).ok();
         let mut accounted_ids: Vec<FileId> = Vec::new();
@@ -1215,7 +1284,18 @@ fn check_entries(
         sub_names.sort();
         sub_git_dirs.sort();
 
-        for hazard in check_repo_hazards(ports, &cand.git_dir, &accounted_ids, &sub_git_dirs)? {
+        let allowed_wts: &[AccountedWorktree] = match eligibility {
+            RootEligibility::LiveWorktree { .. } => cand_wts.as_slice(),
+            RootEligibility::ReversibleDirectory | RootEligibility::None => &[],
+        };
+        let repo_hazards = check_repo_hazards(
+            ports,
+            &cand.git_dir,
+            &accounted_ids,
+            &sub_git_dirs,
+            allowed_wts,
+        )?;
+        for hazard in repo_hazards.hazards {
             push_unique_denial(
                 denials,
                 FoundDenial {
@@ -1229,6 +1309,32 @@ fn check_entries(
                 },
             );
         }
+        // Reverse check: every deferred worktree matched to `cand` MUST be
+        // mutually validated under `<cand.git_dir>/worktrees/` by `(wt_id, entry_id)`.
+        for aw in cand_wts {
+            let validated = repo_hazards
+                .matched_worktrees
+                .iter()
+                .any(|m| m.wt_id == aw.wt_id && m.entry_id == aw.entry_id);
+            if !validated {
+                push_linked_worktree_denial(denials, &root.path, false, &aw.abs);
+            }
+        }
+
+        let mut wt_names: Vec<String> = repo_hazards
+            .verified_worktrees
+            .iter()
+            .map(|w| w.rel.display().to_string())
+            .collect();
+        wt_names.sort();
+        wt_names.dedup();
+        let mut wt_ids: Vec<FileId> = Vec::with_capacity(repo_hazards.verified_worktrees.len() * 2);
+        for w in &repo_hazards.verified_worktrees {
+            wt_ids.push(w.wt_id);
+            wt_ids.push(w.entry_id);
+        }
+        wt_ids.sort_by_key(|id| (id.dev, id.ino));
+        wt_ids.dedup();
 
         providers.push(ProviderTarget::new(
             cand.abs.clone(),
@@ -1237,7 +1343,6 @@ fn check_entries(
             fs,
             ports.at,
         ));
-        let git_dir_id = dir_identity(ports.at, &cand.git_dir).ok().flatten();
         nested_out.push((
             cand.refusal_key,
             NestedRepo {
@@ -1246,8 +1351,10 @@ fn check_entries(
                 kind: cand.kind,
                 ignored_dir: cand.ignored_dir.clone(),
                 submodules: sub_names,
+                worktrees: wt_names,
                 id: Some(cand.id),
-                git_dir_id,
+                git_dir_id: cand.git_dir_id,
+                worktree_ids: wt_ids,
             },
         ));
     }
@@ -2636,5 +2743,415 @@ mod tests {
         let r3 = w.run(&p2).unwrap();
         assert_eq!(r3.refusals[0].evidence.len(), MAX_ESCAPING_EVIDENCE + 1);
         assert_eq!(r3.refusals[0].evidence.last().unwrap(), "(+ 4 more)");
+    }
+
+    /// Helper: build a live worktree `/Users/s/tmp/wt1` with a self-contained
+    /// gitignored repository and linked worktree under `target/sandbox/`.
+    fn self_contained_worktree_world(relative_paths: bool, siblings: &[&str]) -> World {
+        let repo_root = "/Users/s/tmp/wt1/target/sandbox/repo";
+        let wt_root = "/Users/s/tmp/wt1/target/sandbox/linked";
+        let repo_git = format!("{repo_root}/.git");
+        let entry = format!("{repo_git}/worktrees/linked");
+        let w = swiftpm_world(
+            siblings,
+            &[FakeRepo {
+                common_dir: PathBuf::from(&repo_git),
+                worktrees: vec![PathBuf::from(repo_root), PathBuf::from(wt_root)],
+                ..FakeRepo::default()
+            }],
+        );
+        let wt_gitfile = if relative_paths {
+            "gitdir: ../repo/.git/worktrees/linked\n".to_owned()
+        } else {
+            format!("gitdir: {entry}\n")
+        };
+        let entry_gitdir = if relative_paths {
+            "../../../../linked/.git\n".to_owned()
+        } else {
+            format!("{wt_root}/.git\n")
+        };
+        w.fs.write(format!("{repo_git}/HEAD"), b"ref: refs/heads/main\n")
+            .dir(format!("{repo_git}/objects"))
+            .dir(format!("{repo_git}/refs"))
+            .write(format!("{entry}/HEAD"), b"ref: refs/heads/feat\n")
+            .write(format!("{entry}/commondir"), b"../..\n")
+            .write(format!("{entry}/gitdir"), entry_gitdir.as_bytes())
+            .write(format!("{wt_root}/.git"), wt_gitfile.as_bytes());
+        w
+    }
+
+    #[test]
+    fn self_contained_ignored_linked_worktree_raises_ignored_repository() {
+        for relative in [false, true] {
+            let w = self_contained_worktree_world(relative, &[]);
+            let p = ignored_worktree_plan("/Users/s/tmp/wt1", &[b"target/"]);
+            let r = w.run(&p).unwrap();
+            assert_eq!(r.refusals.len(), 1, "relative={relative}: {r:?}");
+            assert_eq!(r.refusals[0].key, RefusalKey::IgnoredRepository);
+            assert_eq!(r.nested_repos.len(), 1);
+            assert_eq!(r.nested_repos[0].rel_path, "target/sandbox/repo");
+            assert_eq!(r.nested_repos[0].worktrees, vec!["target/sandbox/linked"]);
+            assert_eq!(r.nested_repos[0].worktree_ids.len(), 2);
+            assert!(
+                r.nested_repos[0]
+                    .summary()
+                    .contains("worktrees: target/sandbox/linked"),
+                "{}",
+                r.nested_repos[0].summary()
+            );
+            assert!(
+                r.refusals[0]
+                    .evidence
+                    .iter()
+                    .any(|e| e.contains("worktrees: target/sandbox/linked")),
+                "{:?}",
+                r.refusals[0].evidence
+            );
+        }
+
+        // Bare repo + self-contained linked worktree in the same ignored dir also passes.
+        let bare = "/Users/s/tmp/wt1/target/sandbox/repo.git";
+        let wt = "/Users/s/tmp/wt1/target/sandbox/linked";
+        let entry = format!("{bare}/worktrees/linked");
+        let w = swiftpm_world(
+            &[],
+            &[FakeRepo {
+                common_dir: PathBuf::from(bare),
+                worktrees: vec![PathBuf::from(bare), PathBuf::from(wt)],
+                ..FakeRepo::default()
+            }],
+        );
+        w.fs.write(format!("{bare}/HEAD"), b"ref: refs/heads/main\n")
+            .dir(format!("{bare}/objects"))
+            .dir(format!("{bare}/refs"))
+            .write(format!("{entry}/HEAD"), b"ref: refs/heads/feat\n")
+            .write(format!("{entry}/commondir"), b"../..\n")
+            .write(format!("{entry}/gitdir"), format!("{wt}/.git\n").as_bytes())
+            .write(
+                format!("{wt}/.git"),
+                format!("gitdir: {entry}\n").as_bytes(),
+            );
+        let r = w
+            .run(&ignored_worktree_plan("/Users/s/tmp/wt1", &[b"target/"]))
+            .unwrap();
+        assert_eq!(r.refusals[0].key, RefusalKey::IgnoredRepository);
+        assert_eq!(r.nested_repos[0].kind, NestedRepoKind::Bare);
+        assert_eq!(r.nested_repos[0].worktrees, vec!["target/sandbox/linked"]);
+    }
+
+    #[test]
+    fn self_contained_linked_worktree_external_outer_or_different_ignored_dir_stays_brot505() {
+        // 1. Linked worktree in target/ pointing to an external repo (candidates empty!).
+        let w = swiftpm_world(
+            &[],
+            &[FakeRepo {
+                common_dir: PathBuf::from("/Users/s/ext/.git"),
+                worktrees: vec![
+                    PathBuf::from("/Users/s/ext"),
+                    PathBuf::from("/Users/s/tmp/wt1/target/ext-wt"),
+                ],
+                ..FakeRepo::default()
+            }],
+        );
+        w.fs.write("/Users/s/ext/.git/HEAD", b"ref: refs/heads/main\n")
+            .dir("/Users/s/ext/.git/objects")
+            .dir("/Users/s/ext/.git/refs")
+            .write("/Users/s/ext/.git/worktrees/ext-wt/commondir", b"../..\n")
+            .write(
+                "/Users/s/ext/.git/worktrees/ext-wt/gitdir",
+                b"/Users/s/tmp/wt1/target/ext-wt/.git\n",
+            )
+            .write(
+                "/Users/s/tmp/wt1/target/ext-wt/.git",
+                b"gitdir: /Users/s/ext/.git/worktrees/ext-wt\n",
+            );
+        let e = w
+            .run(&ignored_worktree_plan("/Users/s/tmp/wt1", &[b"target/"]))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList, "{e:?}");
+        assert!(
+            e.details
+                .as_ref()
+                .unwrap()
+                .reasons
+                .contains(&"linked-worktree".to_owned()),
+            "{e:?}"
+        );
+
+        // 2. Linked worktree in target/ pointing to the outer repo -> BROT505.
+        let w = swiftpm_world(&["/Users/s/tmp/wt1/target/outer-wt"], &[]);
+        w.fs.write(
+            "/Users/s/c/app/.git/worktrees/outer-wt/commondir",
+            b"../..\n",
+        )
+        .write(
+            "/Users/s/c/app/.git/worktrees/outer-wt/gitdir",
+            b"/Users/s/tmp/wt1/target/outer-wt/.git\n",
+        )
+        .write(
+            "/Users/s/tmp/wt1/target/outer-wt/.git",
+            b"gitdir: /Users/s/c/app/.git/worktrees/outer-wt\n",
+        );
+        let e = w
+            .run(&ignored_worktree_plan("/Users/s/tmp/wt1", &[b"target/"]))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList, "{e:?}");
+        assert!(
+            e.details
+                .as_ref()
+                .unwrap()
+                .reasons
+                .contains(&"linked-worktree".to_owned()),
+            "{e:?}"
+        );
+
+        // 3. Repo and linked worktree in DIFFERENT ignored directories -> BROT505.
+        let w = self_contained_worktree_world(false, &[]);
+        let e = w
+            .run(&ignored_worktree_plan(
+                "/Users/s/tmp/wt1",
+                &[b"target/sandbox/repo/", b"target/sandbox/linked/"],
+            ))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList, "{e:?}");
+        assert!(
+            e.details
+                .as_ref()
+                .unwrap()
+                .reasons
+                .contains(&"linked-worktree".to_owned()),
+            "{e:?}"
+        );
+
+        // 4. Ignored repo with one internal + one external worktree -> BROT505 hazard.
+        let w = self_contained_worktree_world(false, &[]);
+        w.fs.dir("/Users/s/outside-wt")
+            .write(
+                "/Users/s/outside-wt/.git",
+                b"gitdir: /Users/s/tmp/wt1/target/sandbox/repo/.git/worktrees/outside-wt\n",
+            )
+            .write(
+                "/Users/s/tmp/wt1/target/sandbox/repo/.git/worktrees/outside-wt/commondir",
+                b"../..\n",
+            )
+            .write(
+                "/Users/s/tmp/wt1/target/sandbox/repo/.git/worktrees/outside-wt/gitdir",
+                b"/Users/s/outside-wt/.git\n",
+            );
+        let e = w
+            .run(&ignored_worktree_plan("/Users/s/tmp/wt1", &[b"target/"]))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList, "{e:?}");
+        assert!(
+            e.details
+                .as_ref()
+                .unwrap()
+                .reasons
+                .contains(&"repository-hazard".to_owned()),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn self_contained_linked_worktree_hazards_and_escapes_stay_brot505() {
+        let p = ignored_worktree_plan("/Users/s/tmp/wt1", &[b"target/"]);
+        let entry = "/Users/s/tmp/wt1/target/sandbox/repo/.git/worktrees/linked";
+
+        // 1. Locked worktree -> BROT505.
+        let w = self_contained_worktree_world(false, &[]);
+        w.fs.write(format!("{entry}/locked"), b"hold\n");
+        let e = w.run(&p).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(e.message.contains("locked"), "{}", e.message);
+
+        // 2. Stale/missing worktree entry -> BROT505.
+        let w = self_contained_worktree_world(false, &[]);
+        w.fs.write(
+            "/Users/s/tmp/wt1/target/sandbox/repo/.git/worktrees/stale/commondir",
+            b"../..\n",
+        )
+        .write(
+            "/Users/s/tmp/wt1/target/sandbox/repo/.git/worktrees/stale/gitdir",
+            b"/Users/s/tmp/wt1/target/sandbox/deleted-wt/.git\n",
+        );
+        let e = w.run(&p).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(
+            e.details
+                .as_ref()
+                .unwrap()
+                .reasons
+                .contains(&"repository-hazard".to_owned())
+        );
+
+        // 3. Paused rebase in linked worktree entry -> BROT505.
+        let w = self_contained_worktree_world(false, &[]);
+        w.fs.dir(format!("{entry}/rebase-merge"));
+        let e = w.run(&p).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(e.message.contains("rebase"), "{}", e.message);
+
+        // 4. Paused reftable pseudo-ref in linked worktree entry -> BROT505.
+        let w = self_contained_worktree_world(false, &[]);
+        w.fs.dir(format!("{entry}/reftable"));
+        w.run.on(
+            &["show-ref", "--exists", "CHERRY_PICK_HEAD"],
+            crate::ports::GitOutput::ok(""),
+        );
+        w.run.on(
+            &["show-ref", "--exists"],
+            crate::ports::GitOutput {
+                end: crate::ports::GitEnd::Exit(2),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+        );
+        let e = w.run(&p).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(e.message.contains("CHERRY_PICK_HEAD"), "{}", e.message);
+
+        // 5. Unaccounted `modules/` in linked worktree entry -> BROT505.
+        let w = self_contained_worktree_world(false, &[]);
+        w.fs.write(format!("{entry}/modules/sub/HEAD"), b"ref\n");
+        let e = w.run(&p).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(e.message.contains("modules/"), "{}", e.message);
+
+        // 6. Symlinked `.git` file on linked worktree -> BROT505.
+        let w = self_contained_worktree_world(false, &[]);
+        w.fs.write(
+            "/Users/s/tmp/wt1/target/sandbox/real-gitfile",
+            format!("gitdir: {entry}\n").as_bytes(),
+        )
+        .remove("/Users/s/tmp/wt1/target/sandbox/linked/.git")
+        .symlink(
+            "/Users/s/tmp/wt1/target/sandbox/linked/.git",
+            "../real-gitfile",
+        );
+        let e = w.run(&p).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(
+            e.details
+                .as_ref()
+                .unwrap()
+                .reasons
+                .contains(&"linked-worktree".to_owned()),
+            "{e:?}"
+        );
+
+        // 7. Symlinked `commondir` file -> BROT505.
+        let w = self_contained_worktree_world(false, &[]);
+        w.fs.write("/Users/s/tmp/wt1/target/sandbox/real-commondir", b"../..\n")
+            .remove(format!("{entry}/commondir"))
+            .symlink(
+                format!("{entry}/commondir"),
+                "/Users/s/tmp/wt1/target/sandbox/real-commondir",
+            );
+        let e = w.run(&p).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(
+            e.details
+                .as_ref()
+                .unwrap()
+                .reasons
+                .contains(&"linked-worktree".to_owned()),
+            "{e:?}"
+        );
+
+        // 8. Symlink-escaped `commondir` path -> BROT505.
+        let w = self_contained_worktree_world(false, &[]);
+        w.fs.write("/Users/s/ext/.git/HEAD", b"ref\n")
+            .dir("/Users/s/ext/.git/objects")
+            .dir("/Users/s/ext/.git/refs")
+            .symlink(format!("{entry}/escape"), "/Users/s/ext")
+            .write(format!("{entry}/commondir"), b"escape/.git\n");
+        let e = w.run(&p).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(
+            e.details
+                .as_ref()
+                .unwrap()
+                .reasons
+                .contains(&"linked-worktree".to_owned()),
+            "{e:?}"
+        );
+
+        // 9. Mismatched `E/gitdir` (reverse check) -> BROT505.
+        let w = self_contained_worktree_world(false, &[]);
+        w.fs.dir("/Users/s/tmp/wt1/target/sandbox/other").write(
+            format!("{entry}/gitdir"),
+            b"/Users/s/tmp/wt1/target/sandbox/other/.git\n",
+        );
+        let e = w.run(&p).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList);
+        assert!(
+            e.details
+                .as_ref()
+                .unwrap()
+                .reasons
+                .contains(&"linked-worktree".to_owned()),
+            "{e:?}"
+        );
+
+        // 10. ReversibleDirectory plan (quarantine & trash) STILL refuses BROT505.
+        let w = self_contained_worktree_world(false, &[]);
+        for dp in [
+            plan(&["/Users/s/tmp/wt1/target"]),
+            trash_plan(&["/Users/s/tmp/wt1/target"]),
+        ] {
+            let e = w.run(&dp).unwrap_err();
+            assert_eq!(e.code, ErrorCode::DenyList, "{e:?}");
+            assert!(
+                e.details
+                    .as_ref()
+                    .unwrap()
+                    .reasons
+                    .contains(&"linked-worktree".to_owned()),
+                "{e:?}"
+            );
+        }
+
+        // 11. Surviving external sibling borrowing objects from the repo with
+        //     a self-contained linked worktree STILL refuses BROT505.
+        let w = self_contained_worktree_world(false, &["/Users/s/tmp/wt2"]);
+        w.fs.dir("/Users/s/tmp/wt2/.build/pkg/.git/objects/info")
+            .write(
+                "/Users/s/tmp/wt2/.build/pkg/.git/objects/info/alternates",
+                b"/Users/s/tmp/wt1/target/sandbox/repo/.git/objects\n",
+            );
+        let e = w.run(&p).unwrap_err();
+        assert_eq!(e.code, ErrorCode::DenyList, "{e:?}");
+        assert!(
+            e.details
+                .as_ref()
+                .unwrap()
+                .reasons
+                .contains(&"alternates-borrower".to_owned()),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn self_contained_linked_worktree_inode_swap_changes_nested_repo_inventory() {
+        let w = self_contained_worktree_world(false, &[]);
+        let p = ignored_worktree_plan("/Users/s/tmp/wt1", &[b"target/"]);
+        let before = w.run(&p).unwrap();
+        assert_eq!(before.nested_repos.len(), 1);
+        assert_eq!(
+            before.nested_repos[0].worktrees,
+            vec!["target/sandbox/linked"]
+        );
+
+        // Swap the linked worktree directory at the same path with a fresh inode.
+        let entry = "/Users/s/tmp/wt1/target/sandbox/repo/.git/worktrees/linked";
+        w.fs.remove("/Users/s/tmp/wt1/target/sandbox/linked").write(
+            "/Users/s/tmp/wt1/target/sandbox/linked/.git",
+            format!("gitdir: {entry}\n").as_bytes(),
+        );
+        let after = w.run(&p).unwrap();
+        assert_ne!(
+            before.nested_repos, after.nested_repos,
+            "Step 10b compares nested_repos including worktree_ids"
+        );
     }
 }

@@ -16,8 +16,8 @@ use std::path::{Component, Path, PathBuf};
 
 use super::stale_entry;
 use super::worktree_checks::{
-    OPERATION_REFS, dir_identity, linked_worktrees, list_worktrees, operation_names,
-    operations_in_progress, stat_path,
+    OPERATION_REFS, dir_identity, list_worktrees, operation_names, operations_in_progress,
+    stat_path,
 };
 use crate::clean::deny::{Key, key, normalize};
 use crate::error::BrotError;
@@ -104,18 +104,494 @@ pub(crate) fn enclosing_ignored_dir(rel: &Path, ignored_exact: &[Vec<u8>]) -> Op
     best.map(|(_, entry)| entry.to_owned())
 }
 
+/// A deferred linked worktree candidate inside a gitignored directory of a
+/// live worktree plan, awaiting mutual verification against a candidate
+/// repository in the same enclosing ignored directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeferredLinkedWorktree {
+    /// Path relative to the outer plan root.
+    pub rel: PathBuf,
+    /// Absolute path to the linked worktree root `W`.
+    pub abs: PathBuf,
+    /// Longest matching enclosing gitignored directory (e.g. `target/`).
+    pub ignored_dir: String,
+    /// Directory identity of `W`.
+    pub wt_id: FileId,
+    /// Directory identity of the administrative entry `real_T`.
+    pub entry_id: FileId,
+    /// Directory identity of the common git directory `real_C`.
+    pub common_id: FileId,
+}
+
+/// One deferred linked worktree matched to a candidate nested repository,
+/// passed to [`check_repo_hazards`] for mutual verification against
+/// `<repo_git_dir>/worktrees/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AccountedWorktree {
+    /// Path relative to the outer plan root.
+    pub rel: PathBuf,
+    /// Absolute path to the linked worktree root `W`.
+    pub abs: PathBuf,
+    /// Directory identity of `W`.
+    pub wt_id: FileId,
+    /// Directory identity of the administrative entry `real_T`.
+    pub entry_id: FileId,
+}
+
+/// Outcome of [`check_repo_hazards`].
+#[derive(Debug, Default)]
+pub(crate) struct RepoHazards {
+    /// Hard safety hazards (`DenialKind::RepositoryHazard`).
+    pub hazards: Vec<String>,
+    /// Accounted worktrees whose entry under `<repo_git_dir>/worktrees/` validly
+    /// resolved back to `W`.
+    pub matched_worktrees: Vec<AccountedWorktree>,
+    /// Subset of `matched_worktrees` whose administrative entry passed every
+    /// lock, paused-operation, reftable, and `modules/` check.
+    pub verified_worktrees: Vec<AccountedWorktree>,
+}
+
+/// Safely resolve a linked worktree `W` inside a gitignored directory of a
+/// live worktree plan to `(wt_id, entry_id, common_id)`. Returns `None` on
+/// any error, symlink, oversized file, non-UTF-8 content, target mismatch,
+/// or structural anomaly so callers fail closed with `DenialKind::LinkedWorktree`.
+pub(crate) fn resolve_deferred_linked_worktree(
+    at: &dyn FsAtPort,
+    fs: &dyn FsPort,
+    rel_dir: &Path,
+    dir: &Path,
+    classified_target: &Path,
+    ignored_dir: String,
+) -> Option<DeferredLinkedWorktree> {
+    // 1. Open W with O_NOFOLLOW and read W/.git (must be a regular File).
+    let open_w = OpenDir::open(at, dir).ok()?;
+    let wt_id = at.stat_dir(open_w.id()).ok()?.id;
+    let dot_git_stat = at.stat_at(open_w.id(), OsStr::new(".git")).ok()??;
+    if dot_git_stat.kind != FileKind::File {
+        return None;
+    }
+    let bytes = at
+        .read_file_at(open_w.id(), OsStr::new(".git"), GIT_FILE_MAX + 1)
+        .ok()?;
+    if bytes.len() > GIT_FILE_MAX {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("gitdir:")?;
+    let gitdir_str = rest.trim();
+    if gitdir_str.is_empty() {
+        return None;
+    }
+
+    // 2. Resolve gitdir target relative to W without collapsing `..` before
+    //    `realpath`, and verify it agrees with `classify_git_file`'s target.
+    let gitdir_p = Path::new(gitdir_str);
+    let raw_t = if gitdir_p.is_absolute() {
+        gitdir_p.to_path_buf()
+    } else {
+        dir.join(gitdir_p)
+    };
+    let real_t = fs.realpath(&raw_t).ok()?;
+    let real_classified = fs.realpath(classified_target).ok()?;
+    if real_t != real_classified {
+        return None;
+    }
+
+    // 3. Open real_T with O_NOFOLLOW, verify `commondir` is a regular File
+    //    (not a symlink), read bounded, parse trimmed non-empty UTF-8 path,
+    //    and resolve relative to real_T without collapsing `..` before realpath.
+    let open_t = OpenDir::open(at, &real_t).ok()?;
+    let entry_id = at.stat_dir(open_t.id()).ok()?.id;
+    let commondir_stat = at.stat_at(open_t.id(), OsStr::new("commondir")).ok()??;
+    if commondir_stat.kind != FileKind::File {
+        return None;
+    }
+    let cbytes = at
+        .read_file_at(open_t.id(), OsStr::new("commondir"), GIT_FILE_MAX + 1)
+        .ok()?;
+    if cbytes.len() > GIT_FILE_MAX {
+        return None;
+    }
+    let ctext = std::str::from_utf8(&cbytes).ok()?;
+    let ctrimmed = ctext.trim_end_matches(['\r', '\n']);
+    if ctrimmed.is_empty() || ctrimmed.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    let cpath = Path::new(ctrimmed);
+    let raw_c = if cpath.is_absolute() {
+        cpath.to_path_buf()
+    } else {
+        real_t.join(cpath)
+    };
+    let real_c = fs.realpath(&raw_c).ok()?;
+
+    // 4. Verify real_T sits directly inside real_C/worktrees (real_C,
+    //    worktrees/, and the entry must all be regular directories opened
+    //    O_NOFOLLOW, and stat_at identity under real_C/worktrees matches entry_id).
+    let worktrees_dir = real_c.join("worktrees");
+    if real_t.parent() != Some(worktrees_dir.as_path()) {
+        return None;
+    }
+    let entry_name = real_t.file_name()?;
+    let open_c = OpenDir::open(at, &real_c).ok()?;
+    let common_id = at.stat_dir(open_c.id()).ok()?.id;
+    let wts_stat = at.stat_at(open_c.id(), OsStr::new("worktrees")).ok()??;
+    if wts_stat.kind != FileKind::Dir {
+        return None;
+    }
+    let open_wts = open_c.open_at(OsStr::new("worktrees")).ok()?;
+    let entry_stat = at.stat_at(open_wts.id(), entry_name).ok()??;
+    if entry_stat.kind != FileKind::Dir || entry_stat.id != entry_id {
+        return None;
+    }
+
+    Some(DeferredLinkedWorktree {
+        rel: rel_dir.to_path_buf(),
+        abs: dir.to_path_buf(),
+        ignored_dir,
+        wt_id,
+        entry_id,
+        common_id,
+    })
+}
+
+fn check_reftable_operations(
+    ports: &CheckPorts<'_>,
+    git_dir: &Path,
+    prefix: &str,
+    hazards: &mut Vec<String>,
+) {
+    let has_reftable = !matches!(stat_path(ports.at, &git_dir.join("reftable")), Ok(None));
+    if !has_reftable {
+        return;
+    }
+    for pseudo in OPERATION_REFS {
+        let call = GitCall {
+            cwd: git_dir,
+            git_dir: Some(git_dir),
+            config: &[("core.hooksPath", "/dev/null")],
+            args: &["show-ref", "--exists", pseudo],
+            stdin: None,
+            class: GitClass::Read,
+        };
+        match ports.git.run(&call) {
+            Ok(out) => match out.end {
+                GitEnd::Exit(2) => {}
+                GitEnd::Exit(0) => {
+                    hazards.push(format!(
+                        "{prefix}operation in progress ({pseudo} in reftable)"
+                    ));
+                }
+                other => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let stderr = stderr.trim();
+                    let detail = if stderr.is_empty() {
+                        format!("{other:?}")
+                    } else {
+                        format!("{other:?}: {stderr}")
+                    };
+                    hazards.push(format!(
+                        "{prefix}could not verify reftable pseudo-ref {pseudo} ({detail})"
+                    ));
+                }
+            },
+            Err(e) => {
+                hazards.push(format!(
+                    "{prefix}could not run git to verify reftable pseudo-ref {pseudo} ({e})"
+                ));
+            }
+        }
+    }
+}
+
+/// Strictly resolve `<entry>/gitdir`: regular file (not a symlink), bounded,
+/// valid single-line UTF-8 ending in `/.git`, resolved relative to `entry_path`
+/// without pre-collapsing `..` before `realpath`, pointing to an existing
+/// directory on disk.
+fn resolve_worktree_entry_gitdir(
+    at: &dyn FsAtPort,
+    fs: &dyn FsPort,
+    open_entry: &OpenDir<'_>,
+    entry_path: &Path,
+) -> Result<(PathBuf, FileId), String> {
+    let stat = at
+        .stat_at(open_entry.id(), OsStr::new("gitdir"))
+        .map_err(|e| format!("cannot stat gitdir ({e})"))?
+        .ok_or_else(|| "missing gitdir file".to_owned())?;
+    if stat.kind != FileKind::File {
+        return Err("gitdir is not a regular file".to_owned());
+    }
+    let bytes = at
+        .read_file_at(open_entry.id(), OsStr::new("gitdir"), GIT_FILE_MAX + 1)
+        .map_err(|e| format!("cannot read gitdir ({e})"))?;
+    if bytes.len() > GIT_FILE_MAX {
+        return Err(format!("gitdir exceeds {GIT_FILE_MAX} bytes"));
+    }
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| "gitdir contains non-UTF-8 bytes".to_owned())?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0']) {
+        return Err("gitdir is empty or multi-line".to_owned());
+    }
+    let wt_str = trimmed
+        .strip_suffix("/.git")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("gitdir does not end in '/.git': {trimmed}"))?;
+    let wt_p = Path::new(wt_str);
+    let raw_w = if wt_p.is_absolute() {
+        wt_p.to_path_buf()
+    } else {
+        entry_path.join(wt_p)
+    };
+    let real_w = fs.realpath(&raw_w).map_err(|e| {
+        format!(
+            "worktree target {} cannot be resolved ({e})",
+            raw_w.display()
+        )
+    })?;
+    let wt_id = dir_identity(at, &real_w)
+        .map_err(|e| format!("cannot inspect worktree {} ({e})", real_w.display()))?
+        .ok_or_else(|| {
+            format!(
+                "worktree {} does not exist or is not a directory",
+                real_w.display()
+            )
+        })?;
+    Ok((real_w, wt_id))
+}
+
+fn check_worktrees_dir(
+    ports: &CheckPorts<'_>,
+    git_dir: &Path,
+    prefix: &str,
+    accounted_worktrees: &[AccountedWorktree],
+    hazards: &mut Vec<String>,
+) -> (Vec<AccountedWorktree>, Vec<AccountedWorktree>) {
+    let mut matched_all = Vec::new();
+    let mut verified_all = Vec::new();
+    let wts_path = git_dir.join("worktrees");
+    let open_git = match OpenDir::open(ports.at, git_dir) {
+        Ok(d) => d,
+        Err(e) => {
+            hazards.push(format!("{prefix}cannot inspect worktrees/ ({e})"));
+            return (matched_all, verified_all);
+        }
+    };
+    let open_wts = match ports.at.stat_at(open_git.id(), OsStr::new("worktrees")) {
+        Ok(None) => return (matched_all, verified_all),
+        Ok(Some(s)) if s.kind == FileKind::Dir => match open_git.open_at(OsStr::new("worktrees")) {
+            Ok(d) => d,
+            Err(e) => {
+                hazards.push(format!("{prefix}cannot open worktrees/ ({e})"));
+                return (matched_all, verified_all);
+            }
+        },
+        Ok(Some(_)) => {
+            hazards.push(format!(
+                "{prefix}repository has non-directory worktrees/ entry ({})",
+                wts_path.display()
+            ));
+            return (matched_all, verified_all);
+        }
+        Err(e) => {
+            hazards.push(format!("{prefix}cannot inspect worktrees/ ({e})"));
+            return (matched_all, verified_all);
+        }
+    };
+    let mut names = match ports.at.list(open_wts.id()) {
+        Ok(n) => n,
+        Err(e) => {
+            hazards.push(format!("{prefix}cannot list worktrees/ ({e})"));
+            return (matched_all, verified_all);
+        }
+    };
+    names.sort();
+    if names.is_empty() {
+        return (matched_all, verified_all);
+    }
+    if accounted_worktrees.is_empty() {
+        let mut labels = Vec::with_capacity(names.len());
+        for name in &names {
+            let entry_path = wts_path.join(name);
+            let label = open_wts
+                .open_at(name)
+                .ok()
+                .and_then(|d| {
+                    resolve_worktree_entry_gitdir(ports.at, ports.local.fs, &d, &entry_path)
+                        .ok()
+                        .map(|(w, _)| w)
+                })
+                .or_else(|| {
+                    open_wts.open_at(name).ok().and_then(|d| {
+                        read_worktree_entry_gitdir(ports.at, ports.local.fs, &d, &entry_path)
+                    })
+                })
+                .unwrap_or(entry_path);
+            labels.push(label.display().to_string());
+        }
+        hazards.push(format!(
+            "{prefix}repository has linked worktree(s): {}",
+            labels.join(", ")
+        ));
+        return (matched_all, verified_all);
+    }
+
+    for name in names {
+        let entry_path = wts_path.join(&name);
+        let entry_stat = match ports.at.stat_at(open_wts.id(), &name) {
+            Ok(Some(s)) if s.kind == FileKind::Dir => s,
+            Ok(Some(_)) => {
+                hazards.push(format!(
+                    "{prefix}linked worktree entry {} is not a directory",
+                    entry_path.display()
+                ));
+                continue;
+            }
+            Ok(None) => {
+                hazards.push(format!(
+                    "{prefix}linked worktree entry {} disappeared during inspection",
+                    entry_path.display()
+                ));
+                continue;
+            }
+            Err(e) => {
+                hazards.push(format!(
+                    "{prefix}cannot inspect linked worktree entry {} ({e})",
+                    entry_path.display()
+                ));
+                continue;
+            }
+        };
+        let entry_id = entry_stat.id;
+        let open_e = match open_wts.open_at(&name) {
+            Ok(d) => d,
+            Err(e) => {
+                hazards.push(format!(
+                    "{prefix}cannot open linked worktree entry {} ({e})",
+                    entry_path.display()
+                ));
+                continue;
+            }
+        };
+
+        let matched =
+            match resolve_worktree_entry_gitdir(ports.at, ports.local.fs, &open_e, &entry_path) {
+                Ok((real_w, wt_id)) => {
+                    if let Some(aw) = accounted_worktrees
+                        .iter()
+                        .find(|aw| aw.wt_id == wt_id && aw.entry_id == entry_id)
+                    {
+                        Some(aw.clone())
+                    } else {
+                        hazards.push(format!(
+                            "{prefix}repository has unaccounted linked worktree {} ({})",
+                            real_w.display(),
+                            entry_path.display()
+                        ));
+                        None
+                    }
+                }
+                Err(reason) => {
+                    hazards.push(format!(
+                        "{prefix}repository has unverifiable linked worktree entry {} ({reason})",
+                        entry_path.display()
+                    ));
+                    None
+                }
+            };
+
+        let Some(aw) = matched else {
+            continue;
+        };
+        let wt_label = aw.abs.display().to_string();
+        let mut entry_ok = true;
+
+        // 1. Not locked.
+        match ports.at.stat_at(open_e.id(), OsStr::new("locked")) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                entry_ok = false;
+                hazards.push(format!("{prefix}linked worktree {wt_label} is locked"));
+            }
+            Err(e) => {
+                entry_ok = false;
+                hazards.push(format!(
+                    "{prefix}cannot inspect lock on linked worktree {wt_label} ({e})"
+                ));
+            }
+        }
+
+        // 2. No paused git operations.
+        match operations_in_progress(ports.at, &entry_path) {
+            Ok(ops) if !ops.is_empty() => {
+                entry_ok = false;
+                let what = operation_names(ports.at, &entry_path, &ops)
+                    .unwrap_or_else(|_| "a paused git operation".to_owned());
+                hazards.push(format!(
+                    "{prefix}linked worktree {wt_label} has operation in progress ({what})"
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                entry_ok = false;
+                hazards.push(format!(
+                    "{prefix}cannot inspect paused operations on linked worktree {wt_label} ({})",
+                    e.message
+                ));
+            }
+        }
+
+        // 3. Hardened `reftable/` pseudo-ref checks if E/reftable exists.
+        let wt_prefix = format!("{prefix}linked worktree {wt_label}: ");
+        let before = hazards.len();
+        check_reftable_operations(ports, &entry_path, &wt_prefix, hazards);
+        if hazards.len() > before {
+            entry_ok = false;
+        }
+
+        // 4. No unaccounted `modules/` in the linked worktree entry.
+        match stale_entry::unaccounted_modules(ports.at, &entry_path, &[]) {
+            Ok(None) => {}
+            Ok(Some(what)) => {
+                entry_ok = false;
+                hazards.push(format!(
+                    "{prefix}linked worktree {wt_label} has unaccounted repository in modules/: {what}"
+                ));
+            }
+            Err(e) => {
+                entry_ok = false;
+                hazards.push(format!(
+                    "{prefix}cannot inspect modules/ on linked worktree {wt_label} ({})",
+                    e.message
+                ));
+            }
+        }
+
+        matched_all.push(aw.clone());
+        if entry_ok {
+            verified_all.push(aw);
+        }
+    }
+    (matched_all, verified_all)
+}
+
 /// Hard safety hazards on a candidate nested repository and all of its
 /// initialized nested submodules (P25):
 /// - unaccounted repositories under `<repo_git_dir>/modules/`;
-/// - non-empty `<git_dir>/worktrees/` on the repo or any nested submodule;
+/// - `<git_dir>/worktrees/` entries on the repo not mutually accounted for by
+///   `accounted_worktrees` (or any entry that is locked, paused, reftable-paused,
+///   unverifiable, symlinked, or holds `modules/`), and ANY non-empty
+///   `<sub_git_dir>/worktrees/` on any nested submodule;
 /// - paused operation markers (`rebase-merge`, `MERGE_HEAD`, etc.) on the repo
 ///   or any nested submodule;
 /// - paused or unreadable `reftable/` pseudo-refs (`CHERRY_PICK_HEAD`,
 ///   `REVERT_HEAD`, `MERGE_AUTOSTASH`), queried via hardened `BoundedGit`
 ///   (`-c core.hooksPath=/dev/null`, `GitClass::Read`), failing closed on any
 ///   present pseudo-ref or git error.
-///
-/// Returns human-readable hazard descriptions; empty means hazard-free.
 ///
 /// # Errors
 /// `BROT101` only when basic filesystem inspection fails unexpectedly.
@@ -124,13 +600,17 @@ pub(crate) fn check_repo_hazards(
     repo_git_dir: &Path,
     accounted_module_ids: &[FileId],
     sub_git_dirs: &[(String, PathBuf)],
-) -> Result<Vec<String>, BrotError> {
+    accounted_worktrees: &[AccountedWorktree],
+) -> Result<RepoHazards, BrotError> {
     let mut hazards = Vec::new();
     if let Some(what) =
         stale_entry::unaccounted_modules(ports.at, repo_git_dir, accounted_module_ids)?
     {
         hazards.push(format!("unaccounted repository in modules/: {what}"));
     }
+
+    let mut matched_worktrees = Vec::new();
+    let mut verified_worktrees = Vec::new();
 
     // Check the repository itself and every initialized nested submodule git dir.
     let mut targets: Vec<(Option<&str>, &Path)> = vec![(None, repo_git_dir)];
@@ -140,22 +620,18 @@ pub(crate) fn check_repo_hazards(
     for (label, git_dir) in targets {
         let prefix = label.map_or_else(String::new, |s| format!("nested submodule {s}: "));
 
-        // 1. Non-empty worktrees/.
-        match linked_worktrees(ports.at, git_dir) {
-            Ok(wts) if !wts.is_empty() => {
-                let names: Vec<String> = wts
-                    .iter()
-                    .map(|(entry, wt)| wt.as_ref().unwrap_or(entry).display().to_string())
-                    .collect();
-                hazards.push(format!(
-                    "{prefix}repository has linked worktree(s): {}",
-                    names.join(", ")
-                ));
-            }
-            Ok(_) => {}
-            Err(e) => {
-                hazards.push(format!("{prefix}cannot inspect worktrees/ ({})", e.message));
-            }
+        // 1. Inspect worktrees/: only the primary repo may have accounted
+        //    self-contained linked worktrees; nested submodules always use `&[]`.
+        let allowed: &[AccountedWorktree] = if label.is_none() {
+            accounted_worktrees
+        } else {
+            &[]
+        };
+        let (matched, verified) =
+            check_worktrees_dir(ports, git_dir, &prefix, allowed, &mut hazards);
+        if label.is_none() {
+            matched_worktrees = matched;
+            verified_worktrees = verified;
         }
 
         // 2. Filesystem paused-operation markers.
@@ -175,48 +651,13 @@ pub(crate) fn check_repo_hazards(
         }
 
         // 3. Hardened `reftable/` pseudo-ref check (fail closed to BROT505 hazard).
-        let has_reftable = !matches!(stat_path(ports.at, &git_dir.join("reftable")), Ok(None));
-        if has_reftable {
-            for pseudo in OPERATION_REFS {
-                let call = GitCall {
-                    cwd: git_dir,
-                    git_dir: Some(git_dir),
-                    config: &[("core.hooksPath", "/dev/null")],
-                    args: &["show-ref", "--exists", pseudo],
-                    stdin: None,
-                    class: GitClass::Read,
-                };
-                match ports.git.run(&call) {
-                    Ok(out) => match out.end {
-                        GitEnd::Exit(2) => {}
-                        GitEnd::Exit(0) => {
-                            hazards.push(format!(
-                                "{prefix}operation in progress ({pseudo} in reftable)"
-                            ));
-                        }
-                        other => {
-                            let stderr = String::from_utf8_lossy(&out.stderr);
-                            let stderr = stderr.trim();
-                            let detail = if stderr.is_empty() {
-                                format!("{other:?}")
-                            } else {
-                                format!("{other:?}: {stderr}")
-                            };
-                            hazards.push(format!(
-                                "{prefix}could not verify reftable pseudo-ref {pseudo} ({detail})"
-                            ));
-                        }
-                    },
-                    Err(e) => {
-                        hazards.push(format!(
-                            "{prefix}could not run git to verify reftable pseudo-ref {pseudo} ({e})"
-                        ));
-                    }
-                }
-            }
-        }
+        check_reftable_operations(ports, git_dir, &prefix, &mut hazards);
     }
-    Ok(hazards)
+    Ok(RepoHazards {
+        hazards,
+        matched_worktrees,
+        verified_worktrees,
+    })
 }
 
 /// One parsed `objects/info/alternates` entry found inside a peer directory.
@@ -1933,7 +2374,9 @@ mod tests {
             delete_mode: None,
             env: &env,
         };
-        let hazards = check_repo_hazards(&cp, git_dir, &[], &[]).unwrap();
+        let hazards = check_repo_hazards(&cp, git_dir, &[], &[], &[])
+            .unwrap()
+            .hazards;
         assert!(hazards.is_empty(), "{hazards:?}");
         let calls = run.calls();
         assert_eq!(calls.len(), 3);
@@ -1972,7 +2415,9 @@ mod tests {
             delete_mode: None,
             env: &env,
         };
-        let hazards = check_repo_hazards(&cp, git_dir, &[], &[]).unwrap();
+        let hazards = check_repo_hazards(&cp, git_dir, &[], &[], &[])
+            .unwrap()
+            .hazards;
         assert!(
             hazards.iter().any(|h| h.contains("CHERRY_PICK_HEAD")),
             "{hazards:?}"
@@ -1998,7 +2443,9 @@ mod tests {
             delete_mode: None,
             env: &env,
         };
-        let hazards = check_repo_hazards(&cp, git_dir, &[], &[]).unwrap();
+        let hazards = check_repo_hazards(&cp, git_dir, &[], &[], &[])
+            .unwrap()
+            .hazards;
         assert!(!hazards.is_empty());
         assert!(
             hazards
@@ -2025,8 +2472,9 @@ mod tests {
             env: &CleanEnv { ..env },
         };
         assert!(
-            check_repo_hazards(&cp2, git_dir, &[], &[])
+            check_repo_hazards(&cp2, git_dir, &[], &[], &[])
                 .unwrap()
+                .hazards
                 .is_empty()
         );
         assert!(run2.calls().is_empty());

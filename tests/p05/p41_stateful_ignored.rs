@@ -25,6 +25,7 @@ const KEY: &str = "BROT506:stateful-file";
 /// `fix` with one commit pushed and merged into `main`. No ignored file
 /// exists yet: each test writes its own.
 struct Fixture {
+    _root: support::TempDirGuard,
     x: PathBuf,
     wt: PathBuf,
 }
@@ -50,7 +51,7 @@ fn fixture(label: &str) -> Fixture {
     git(&wt, &["push", "-q", "-u", "origin", "fix"]);
     git(&x, &["merge", "-q", "--no-ff", "-m", "merge fix", "fix"]);
     git(&x, &["push", "-q", "origin", "main"]);
-    Fixture { x, wt }
+    Fixture { _root: root, x, wt }
 }
 
 fn write(path: &Path, content: &str) {

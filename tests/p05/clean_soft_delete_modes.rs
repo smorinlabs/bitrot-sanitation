@@ -33,7 +33,7 @@ fn write_project_config(repo_dir: &Path, toml: &str) -> PathBuf {
 /// A real local git repository with a bare `origin` remote, `main` pushed,
 /// and an optional linked worktree or local branch.
 struct GitFixture {
-    _root: PathBuf,
+    _root: support::TempDirGuard,
     repo: PathBuf,
 }
 

@@ -9,7 +9,7 @@ use assert_cmd::cargo::cargo_bin_cmd;
 
 /// A sandbox: XDG dirs, `BROT_DB`, and cwd all inside one temp dir.
 struct Sandbox {
-    root: PathBuf,
+    root: support::TempDirGuard,
 }
 
 impl Sandbox {
@@ -245,7 +245,9 @@ fn config_flag_and_env_replace_the_user_file() {
 #[test]
 fn test_directories_end_the_project_walk_inside_the_sandbox() {
     let tmp = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    for dir in [support::temp_dir("walk"), support::isolated_cwd()] {
+    let walk = support::temp_dir("walk");
+    let cwd = support::isolated_cwd();
+    for dir in [walk.path(), cwd.as_path()] {
         let root = dir
             .ancestors()
             .find(|d| d.join(".git").exists())

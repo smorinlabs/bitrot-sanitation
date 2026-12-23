@@ -21,10 +21,25 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn locks(label: &str) -> FileLocks {
-    FileLocks {
-        dir: support::temp_dir(label).join("locks"),
+struct GuardedLocks {
+    _dir: support::TempDirGuard,
+    locks: FileLocks,
+}
+
+impl std::ops::Deref for GuardedLocks {
+    type Target = FileLocks;
+
+    fn deref(&self) -> &FileLocks {
+        &self.locks
     }
+}
+
+fn locks(label: &str) -> GuardedLocks {
+    let dir = support::temp_dir(label);
+    let locks = FileLocks {
+        dir: dir.join("locks"),
+    };
+    GuardedLocks { _dir: dir, locks }
 }
 
 /// Bounded post-drop retry: under plain parallel `cargo test`, another
@@ -228,7 +243,8 @@ fn t06_migrate_lock_and_backups_follow_the_resolved_database_path() {
 fn t06_a_lock_spelled_through_a_symlinked_ancestor_is_the_same_lock() {
     let _serial = serial();
     let real = support::temp_dir("lock-real");
-    let link = support::temp_dir("lock-link").join("via");
+    let link_dir = support::temp_dir("lock-link");
+    let link = link_dir.join("via");
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let a = FileLocks {
         dir: real.join("data/locks"),

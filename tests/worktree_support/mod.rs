@@ -147,7 +147,8 @@ impl Repo {
             git(&main, &["push", "-q", "origin", "main"]);
             git(&main, &["remote", "set-url", "origin", PLACEHOLDER]);
         });
-        let root = bitrot_sanitation_test_support_temp_dir(label);
+        let guard = std::sync::Arc::new(crate::support::temp_dir(label));
+        let root = guard.to_path_buf();
         let origin = root.join("origin.git");
         let main = root.join("main");
         crate::support::copy_dir_all(&template.join("origin.git"), &origin);
@@ -157,7 +158,6 @@ impl Repo {
             PLACEHOLDER,
             origin.to_str().expect("utf-8 origin"),
         );
-        let guard = std::sync::Arc::new(crate::support::TempDirGuard::new(root.clone()));
         Self {
             root,
             origin,
@@ -333,11 +333,6 @@ impl Repo {
             .lines()
             .any(|l| l == format!("worktree {}", wt.display()))
     }
-}
-
-/// `support::temp_dir`, reached from this module.
-fn bitrot_sanitation_test_support_temp_dir(label: &str) -> PathBuf {
-    crate::support::temp_dir(label)
 }
 
 /// Every path under `dir`, relative and sorted, `.git` directories

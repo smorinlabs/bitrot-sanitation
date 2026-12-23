@@ -285,6 +285,7 @@ mod real_git {
     /// A throwaway repository on `main` with one commit, plus the
     /// `branch-merged` machinery against `feat` and base `main`.
     struct Repo {
+        _root: support::TempDirGuard,
         dir: std::path::PathBuf,
     }
 
@@ -298,9 +299,10 @@ mod real_git {
                 git(&dir, &["add", "-A"]);
                 git(&dir, &["commit", "-q", "-m", "init"]);
             });
-            let dir = support::temp_dir(label).join("x");
+            let root = support::temp_dir(label);
+            let dir = root.join("x");
             support::copy_dir_all(&template.join("x"), &dir);
-            Self { dir }
+            Self { _root: root, dir }
         }
 
         fn git(&self, args: &[&str]) {
@@ -621,7 +623,6 @@ mod real_git {
     #[test]
     fn ensure_template_dir_rebuilds_when_nested_dotgit_is_stripped() {
         let root = support::temp_dir("tmpl-corrupt");
-        let _guard = support::TempDirGuard::new(root.clone());
         let mut builds = 0usize;
 
         let build = |staging: &Path, count: &mut usize| {
@@ -653,7 +654,6 @@ mod real_git {
     #[test]
     fn acquire_template_dir_preserves_leased_generation_across_rebuild_and_gcs_after_drop() {
         let root = support::temp_dir("tmpl-lease-gc");
-        let _guard = support::TempDirGuard::new(root.clone());
         let mut builds = 0usize;
 
         let build = |staging: &Path, count: &mut usize| {
@@ -697,7 +697,8 @@ mod real_git {
             .to_path_buf();
 
         // Active reader on `lease1` can still copy its untouched subtree.
-        let copy1 = support::temp_dir("tmpl-lease-copy1").join("keep");
+        let copy1_root = support::temp_dir("tmpl-lease-copy1");
+        let copy1 = copy1_root.join("keep");
         let _copy1_guard =
             support::TempDirGuard::new(copy1.parent().expect("parent").to_path_buf());
         support::copy_dir_all(&lease1.join("keep"), &copy1);
@@ -736,7 +737,6 @@ mod real_git {
 
         // Part A: 8 threads racing on a cold cache build the template exactly once.
         let cold_root = Arc::new(support::temp_dir("tmpl-cold-race"));
-        let _cold_guard = support::TempDirGuard::new((*cold_root).clone());
         let cold_builds = Arc::new(AtomicUsize::new(0));
         let cold_barrier = Arc::new(Barrier::new(8));
 
@@ -755,7 +755,6 @@ mod real_git {
                     std::fs::write(keep.join(".git/config"), "[core]\n").expect("write config");
                 });
                 let dst_root = support::temp_dir(&format!("tmpl-cold-dst-{tid}"));
-                let _dst_guard = support::TempDirGuard::new(dst_root.clone());
                 let dst = dst_root.join("keep");
                 support::copy_dir_all(&lease.join("keep"), &dst);
                 assert_eq!(
@@ -777,7 +776,6 @@ mod real_git {
         // Part B: 6 parallel reader threads copying continuously while a
         // concurrent rebuilder repeatedly triggers generation swaps & GC.
         let race_root = Arc::new(support::temp_dir("tmpl-rebuild-race"));
-        let _race_guard = support::TempDirGuard::new((*race_root).clone());
         let race_builds = Arc::new(AtomicUsize::new(0));
         let populate = |staging: &Path, counter: &AtomicUsize| {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -814,7 +812,6 @@ mod real_git {
                         populate(s, &builds);
                     });
                     let dst_root = support::temp_dir(&format!("tmpl-race-r{tid}-{iter}"));
-                    let _dst_guard = support::TempDirGuard::new(dst_root.clone());
                     let dst = dst_root.join("keep");
                     support::copy_dir_all(&lease.join("keep"), &dst);
                     assert_eq!(
@@ -872,7 +869,6 @@ mod real_git {
         use std::sync::{Arc, Barrier};
 
         let root = Arc::new(support::temp_dir("tmpl-real-git-race"));
-        let _guard = support::TempDirGuard::new((*root).clone());
         let builds = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(Barrier::new(8));
 
@@ -898,7 +894,6 @@ mod real_git {
                         build_repo(s, &builds);
                     });
                 let dst_root = support::temp_dir(&format!("tmpl-real-git-dst-{tid}"));
-                let _dst_guard = support::TempDirGuard::new(dst_root.clone());
                 let dst = dst_root.join("x");
                 support::copy_dir_all(&lease.join("x"), &dst);
                 assert_eq!(

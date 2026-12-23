@@ -37,7 +37,7 @@ fn the_clean_env_names_the_resolved_paths() {
     std::fs::write(base.join("real/brot.db"), b"").unwrap();
     std::os::unix::fs::symlink(base.join("real"), base.join("data")).unwrap();
     let dirs = Dirs::from_process_env().unwrap();
-    let env = clean_env(&dirs, &base.join("data/brot.db"), base.clone()).unwrap();
+    let env = clean_env(&dirs, &base.join("data/brot.db"), base.to_path_buf()).unwrap();
     assert_eq!(env.db_dir, base.join("real"));
     assert_eq!(env.db_file, base.join("real/brot.db"));
     assert_eq!(env.central_area(), base.join("real/quarantine"));
@@ -46,7 +46,7 @@ fn the_clean_env_names_the_resolved_paths() {
         env.beside_area_name(),
         format!(".brot-quarantine-{}", env.uid)
     );
-    assert_eq!(env.home, base);
+    assert_eq!(env.home, base.path());
     // The files the load used come from the load (review M1, P14).
     assert_eq!(env.config_paths, [dirs.config_dir().to_path_buf()]);
 }

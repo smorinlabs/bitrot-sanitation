@@ -95,7 +95,7 @@ const UNDO_V16: &str = "PRAGMA foreign_keys = OFF; \
      CREATE INDEX objects_repo_common_dir ON objects(repo_common_dir); \
      PRAGMA foreign_keys = ON;";
 
-fn fresh_v15_db(label: &str) -> PathBuf {
+fn fresh_v15_db(label: &str) -> support::TempDb {
     let db = support::fresh_db(label);
     drop(SqliteStore::open(&db).unwrap());
     let conn = Connection::open(&db).unwrap();

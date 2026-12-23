@@ -14,7 +14,7 @@ use predicates::str::contains;
 use rusqlite::Connection;
 
 struct Env {
-    dir: PathBuf,
+    dir: support::TempDirGuard,
     db: PathBuf,
     empty: PathBuf,
 }

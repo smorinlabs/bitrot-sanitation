@@ -51,6 +51,7 @@ impl Logged {
 /// A runner on the stub, with a parent environment of `PATH` (the stub
 /// first), the log variable and `extra`.
 struct Stub {
+    _guard: Option<support::TempDirGuard>,
     dir: PathBuf,
     log: PathBuf,
     env: Vec<(OsString, OsString)>,
@@ -58,7 +59,8 @@ struct Stub {
 
 impl Stub {
     fn new(label: &str, extra: &[(&str, &str)]) -> Self {
-        let dir = support::temp_dir(label);
+        let guard = support::temp_dir(label);
+        let dir = guard.to_path_buf();
         let log = dir.join("git.log");
         let mut path = OsString::from(stub_dir());
         if let Some(p) = std::env::var_os("PATH") {
@@ -70,7 +72,12 @@ impl Stub {
             ("STUB_GIT_LOG".into(), log.clone().into()),
         ];
         env.extend(extra.iter().map(|(k, v)| (k.into(), v.into())));
-        Self { dir, log, env }
+        Self {
+            _guard: Some(guard),
+            dir,
+            log,
+            env,
+        }
     }
 
     fn runner(&self) -> BoundedGit {
@@ -588,6 +595,7 @@ fn ts23_brot_git_calls_follow_the_rules_with_a_stub_on_path() {
         .assert()
         .success();
     let stub = Stub {
+        _guard: None,
         dir: sandbox.dir.clone(),
         log,
         env: Vec::new(),
@@ -612,7 +620,7 @@ fn ts23_brot_git_calls_follow_the_rules_with_a_stub_on_path() {
 
 /// A `gh` for one test: a wrapper in the test's own directory that sets
 /// the stub's variables and runs `tests/fixtures/bin/gh`.
-fn gh_stub(label: &str, vars: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+fn gh_stub(label: &str, vars: &[(&str, &str)]) -> (support::TempDirGuard, PathBuf, PathBuf) {
     let dir = support::temp_dir(label);
     let log = dir.join("gh.log");
     let mut text = String::from("#!/bin/sh\n");
@@ -631,7 +639,7 @@ fn gh_stub(label: &str, vars: &[(&str, &str)]) -> (PathBuf, PathBuf) {
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )
     .expect("gh stub fixture");
-    (wrapper, log)
+    (dir, wrapper, log)
 }
 
 fn gh_log(log: &Path) -> Vec<(i32, i32, Vec<String>, Option<i32>)> {
@@ -672,17 +680,17 @@ fn ts23_gh_effects_read_and_close() {
         ("MERGED", PrState::Merged),
         ("CLOSED", PrState::Closed),
     ] {
-        let (gh, log) = gh_stub("gh-state", &[("STUB_GH_STATE", state)]);
+        let (_dir, gh, log) = gh_stub("gh-state", &[("STUB_GH_STATE", state)]);
         assert_eq!(GhCli::with_program(&gh).pr_view(PR).unwrap(), want);
         let calls = gh_log(&log);
         assert_eq!(calls[0].2, ["pr", "view", "--json", "state", "--", PR]);
         assert_eq!(calls[0].0, calls[0].1, "gh leads its own process group");
     }
-    let (gh, log) = gh_stub("gh-close", &[]);
+    let (_dir, gh, log) = gh_stub("gh-close", &[]);
     GhCli::with_program(&gh).pr_close(PR).unwrap();
     assert_eq!(gh_log(&log)[0].2, ["pr", "close", "--", PR]);
 
-    let (gh, _) = gh_stub("gh-nostate", &[]);
+    let (_dir, gh, _) = gh_stub("gh-nostate", &[]);
     let e = GhCli::with_program(&gh).pr_view(PR).unwrap_err();
     assert_eq!(e.code(), bitrot_sanitation_core::ErrorCode::ExternalTool);
 }
@@ -707,7 +715,7 @@ fn p30_ts02_gh_prs_for_branch_args_parsing_and_failures() {
             {{"number":43,"url":"https://github.com/o/r/pull/43","state":"OPEN","headRefOid":"{sha3}","mergedAt":null,"isCrossRepository":false}}
         ]"#
     );
-    let (gh, log) = gh_stub("gh-branch-prs", &[("STUB_GH_PR_LIST", &payload)]);
+    let (_dir, gh, log) = gh_stub("gh-branch-prs", &[("STUB_GH_PR_LIST", &payload)]);
     let prs = GhCli::with_program(&gh)
         .prs_for_branch("o/r", "feat/topic")
         .unwrap();
@@ -765,7 +773,7 @@ fn p30_ts02_gh_prs_for_branch_args_parsing_and_failures() {
     );
 
     // Empty array parses to empty vec.
-    let (gh, _) = gh_stub("gh-branch-prs-empty", &[("STUB_GH_PR_LIST", "[]")]);
+    let (_dir, gh, _) = gh_stub("gh-branch-prs-empty", &[("STUB_GH_PR_LIST", "[]")]);
     assert_eq!(
         GhCli::with_program(&gh)
             .prs_for_branch("o/r", "none")
@@ -774,7 +782,7 @@ fn p30_ts02_gh_prs_for_branch_args_parsing_and_failures() {
     );
 
     // Leading-dash branch name uses `--head=<branch>` so pflag cannot treat it as a flag.
-    let (gh, log) = gh_stub("gh-branch-prs-dash", &[("STUB_GH_PR_LIST", "[]")]);
+    let (_dir, gh, log) = gh_stub("gh-branch-prs-dash", &[("STUB_GH_PR_LIST", "[]")]);
     GhCli::with_program(&gh)
         .prs_for_branch("o/r", "-odd")
         .unwrap();
@@ -796,7 +804,7 @@ fn p30_ts02_gh_prs_for_branch_args_parsing_and_failures() {
     );
 
     // Invalid JSON -> ExternalTool.
-    let (gh, _) = gh_stub("gh-branch-prs-bad", &[("STUB_GH_PR_LIST", "not-json")]);
+    let (_dir, gh, _) = gh_stub("gh-branch-prs-bad", &[("STUB_GH_PR_LIST", "not-json")]);
     assert_eq!(
         GhCli::with_program(&gh)
             .prs_for_branch("o/r", "topic")
@@ -826,7 +834,7 @@ fn p30_ts02_gh_prs_for_branch_args_parsing_and_failures() {
             ErrorCode::ExternalTool,
         ),
     ] {
-        let (gh, _) = gh_stub("gh-branch-prs-fail", &vars);
+        let (_dir, gh, _) = gh_stub("gh-branch-prs-fail", &vars);
         assert_eq!(
             GhCli::with_program(&gh)
                 .prs_for_branch("o/r", "topic")
@@ -1040,7 +1048,7 @@ mod slow {
         use bitrot_sanitation_core::ErrorCode;
         use bitrot_sanitation_core::ports::ForgeEffects;
 
-        let (gh, log) = gh_stub("gh-slow", &[("STUB_GH_SLEEP", "30")]);
+        let (_dir, gh, log) = gh_stub("gh-slow", &[("STUB_GH_SLEEP", "30")]);
         let started = Instant::now();
         let e = GhCli::with_program(&gh)
             .with_effects_timeout(Duration::from_millis(500))
@@ -1086,7 +1094,7 @@ mod slow {
                 ErrorCode::ExternalTool,
             ),
         ] {
-            let (gh, _) = gh_stub("gh-fail", &vars);
+            let (_dir, gh, _) = gh_stub("gh-fail", &vars);
             let cli = GhCli::with_program(&gh);
             assert_eq!(cli.pr_view(PR).unwrap_err().code(), code, "{vars:?}");
             assert_eq!(cli.pr_close(PR).unwrap_err().code(), code, "{vars:?}");

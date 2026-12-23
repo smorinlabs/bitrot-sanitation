@@ -3604,7 +3604,7 @@ fn v13_concurrent_sqlite_hooks_dedup_and_coalesce_atomically() {
     ];
 
     for i in 0..total_threads {
-        let db = db.clone();
+        let db = db.to_path_buf();
         let barrier = Arc::clone(&barrier);
         let (call_id, url) = if i < 4 {
             // Exact duplicate delivery of the same tool call.
