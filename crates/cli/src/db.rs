@@ -1,4 +1,4 @@
-//! `brot db export|import|prune` (NFR-STO-4, 7; design §12.1).
+//! `brot db init|export|import|prune` (NFR-STO-4, 7; design §12.1; Proposal #5).
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -11,6 +11,57 @@ use serde::Serialize;
 
 use crate::commands::{Call, DbCmd};
 use crate::render::Rendered;
+use crate::{Runtime, UnmigratedStore};
+
+/// `brot db init` result (Proposal #5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DbInitReport {
+    /// Target database path.
+    pub path: String,
+    /// `true` when this call created a new database file.
+    pub created: bool,
+    /// Previous schema version when an older database was migrated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migrated_from: Option<i64>,
+    /// Current schema version after initialization.
+    pub schema_version: i64,
+}
+
+/// Execute idempotent `brot db init`: create and migrate if missing, migrate
+/// if behind, no-op if already current, and fail closed (`BROT501`) if newer.
+///
+/// # Errors
+/// `BROT501` if database schema is newer than this binary; `BROT101`/`BROT104`
+/// on filesystem/migration failure.
+pub(crate) fn run_init(rt: &Runtime<'_>) -> Result<Rendered, BrotError> {
+    let facts = (rt.database_facts)();
+    match (rt.open_read_only)()? {
+        UnmigratedStore::Current(_) => Ok(Rendered::DbInit(DbInitReport {
+            path: facts.path,
+            created: false,
+            migrated_from: None,
+            schema_version: facts.latest,
+        })),
+        UnmigratedStore::Missing => {
+            let _store = (rt.open_store)()?;
+            Ok(Rendered::DbInit(DbInitReport {
+                path: facts.path,
+                created: true,
+                migrated_from: None,
+                schema_version: facts.latest,
+            }))
+        }
+        UnmigratedStore::Behind(found) => {
+            let _store = (rt.open_store)()?;
+            Ok(Rendered::DbInit(DbInitReport {
+                path: facts.path,
+                created: false,
+                migrated_from: Some(found),
+                schema_version: facts.latest,
+            }))
+        }
+    }
+}
 
 /// `db export --output-file`: where it went and what it held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -42,6 +93,12 @@ pub(crate) fn execute(
     call: &Call<'_>,
 ) -> Result<Rendered, BrotError> {
     Ok(match cmd {
+        DbCmd::Init => {
+            return Err(BrotError::new(
+                ErrorCode::Unexpected,
+                "db init is dispatched before the store is opened",
+            ));
+        }
         DbCmd::Export { output_file } => {
             let dump = svc.db_export()?;
             if output_file == Path::new("-") {
@@ -91,6 +148,30 @@ fn total(rows: &BTreeMap<String, usize>) -> usize {
 
 pub(crate) fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
     match r {
+        Rendered::DbInit(i) => {
+            if i.created {
+                crate::render::row!(
+                    out,
+                    "initialized database at {} (schema v{})",
+                    i.path,
+                    i.schema_version
+                )
+            } else if let Some(from) = i.migrated_from {
+                crate::render::row!(
+                    out,
+                    "migrated database at {} (schema v{from} -> v{})",
+                    i.path,
+                    i.schema_version
+                )
+            } else {
+                crate::render::row!(
+                    out,
+                    "database already initialized at {} (schema v{})",
+                    i.path,
+                    i.schema_version
+                )
+            }
+        }
         Rendered::Export(bytes) => out.write_all(bytes),
         Rendered::Exported(e) => crate::render::row!(
             out,

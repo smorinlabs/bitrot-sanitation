@@ -234,7 +234,7 @@ expression: lines
   {
     "attribution": {
       "note": "an unattributed registration names no session, so it cannot be assigned to a harness",
-      "since": "2026-11-05T09:00:00.019Z",
+      "since": "2026-11-05T09:00:00.018Z",
       "unattributed": 1,
       "unattributed_causes": "an agent shell may not pass its session to brot (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID, MUSE_SESSION_ID, OPENCODE_SESSION_ID, ANTIGRAVITY_CONVERSATION_ID, BORG1_SESSION_ID, PI_SESSION_ID, DSH_SESSION_ID, or the BROT_SESSION=opencode:<id> prefix), or brot ran with no terminal outside any agent (a script, a cron job, a pipe)",
       "window": "7d"
@@ -261,7 +261,7 @@ expression: lines
     },
     "fix": false,
     "hooks": {
-      "since": "2026-11-11T09:00:00.019Z",
+      "since": "2026-11-11T09:00:00.018Z",
       "window": "24h"
     },
     "kind": "summary",

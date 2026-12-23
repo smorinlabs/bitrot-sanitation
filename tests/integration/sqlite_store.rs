@@ -79,6 +79,54 @@ fn action_log_triggers_refuse_update_and_delete() {
     assert_eq!(conn.execute("DELETE FROM action_log", []).unwrap(), 1);
 }
 
+/// L3-HOOK-PERF-MAINT (#2): `live_objects` queries MUST use SQLite's
+/// `objects_live_status` partial index rather than scanning the full `objects`
+/// table (which grows monotonically with historical `cleaned`/`gone` rows).
+#[test]
+fn live_objects_uses_objects_live_status_partial_index() {
+    let db = support::fresh_db("live-index-plan");
+    drop(SqliteStore::open(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+
+    let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare explain");
+        stmt.query_map(params, |r| r.get::<_, String>(3))
+            .expect("query explain")
+            .map(|r| r.expect("plan row"))
+            .collect()
+    };
+
+    let all_live_plan = explain(
+        "SELECT id FROM objects INDEXED BY objects_live_status \
+         WHERE status NOT IN ('cleaned', 'gone', 'quarantined') \
+         ORDER BY id",
+        &[],
+    );
+    assert!(
+        all_live_plan
+            .iter()
+            .any(|line| line.contains("objects_live_status")),
+        "expected objects_live_status partial index in plan: {all_live_plan:?}"
+    );
+
+    let typed_live_plan = explain(
+        "SELECT id FROM objects INDEXED BY objects_live_status \
+         WHERE status NOT IN ('cleaned', 'gone', 'quarantined') \
+           AND status IN ('active', 'blocked', 'cleaning', 'keep') \
+           AND type IN (SELECT value FROM json_each(?1)) \
+         ORDER BY id",
+        &[&r#"["file","directory","worktree"]"#],
+    );
+    assert!(
+        typed_live_plan
+            .iter()
+            .any(|line| line.contains("objects_live_status") && line.contains("SEARCH")),
+        "expected objects_live_status index seek in typed plan: {typed_live_plan:?}"
+    );
+}
+
 /// Migration 2: REPLACE's implicit delete fires no delete trigger, so a
 /// BEFORE INSERT trigger refuses any insert onto an existing `action_log`
 /// ID (`INSERT OR REPLACE`, `REPLACE INTO`, and UPSERT alike).

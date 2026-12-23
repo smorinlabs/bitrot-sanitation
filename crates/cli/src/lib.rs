@@ -11,6 +11,7 @@ pub mod commands;
 mod config;
 mod db;
 mod doctor;
+mod maintain;
 mod quarantine;
 mod reconcile;
 pub mod render;
@@ -540,74 +541,78 @@ where
         let scoped = g.session.is_some();
         let (report, store) =
             doctor::run(a, rt, &caller, &config, g.quiet, scoped).map_err(fail)?;
-        finish(&report, format, out)?;
-        if let Some(store) = store {
-            maybe_auto_purge(
-                store.as_ref(),
-                rt,
-                &config,
-                explicit,
-                bitrot_sanitation_core::service::AutoPurgeEvalOptions {
-                    // `doctor` / `doctor --fix` runs recovery; never spawn an
-                    // async purge behind it that could race with follow-up
-                    // recovery commands (for example `quarantine purge` or
-                    // `doctor --fix --assume-lost`).
-                    allow_background: false,
-                    allow_notify: true,
-                    quiet: g.quiet,
-                    stderr_tty: rt.env.stderr_tty,
-                },
-            );
-            maybe_auto_reconcile(
-                store.as_ref(),
-                rt,
-                &config,
-                explicit,
-                bitrot_sanitation_core::service::AutoReconcileEvalOptions {
-                    // Never spawn an async reconcile writer behind `doctor`.
-                    allow_background: false,
-                    allow_notify: true,
-                    quiet: g.quiet,
-                    stderr_tty: rt.env.stderr_tty,
-                },
-            );
-        }
-        return Ok(());
+        return finish_with_maintenance(
+            report,
+            store.as_deref(),
+            rt,
+            &config,
+            explicit,
+            format,
+            g.quiet,
+            // Never spawn an async purge/reconcile writer behind `doctor` / `doctor --fix`.
+            MaintenancePolicy::READ_NOTIFY_ONLY,
+            out,
+        );
+    }
+    if let Command::Db(commands::DbCmd::Init) = &command {
+        let rendered = db::run_init(rt).map_err(fail)?;
+        return finish(&rendered, format, out);
     }
     let needs_clean = matches!(
         &command,
         Command::Status(_)
             | Command::Sweep(_)
+            | Command::Maintain(_)
             | Command::Object(commands::ObjectCmd::Clean(_) | commands::ObjectCmd::Restore { .. })
             | Command::Quarantine(_)
     );
     if let (true, Some(e)) = (needs_clean, rt.clean_error) {
         return Err(fail(e.clone()));
     }
+    if let Command::Maintain(a) = &command {
+        let rendered = maintain::run(a, rt, &caller, &config, g.no_input).map_err(fail)?;
+        return finish(&rendered, format, out);
+    }
     if let Command::Status(a) = &command {
         // Strictly read-only: never creates/migrates DB and never spawns background workers.
-        let rendered = status_sweep::run_status(a, rt, &resolved_ctx, &config).map_err(fail)?;
-        return finish(&rendered, format, out);
+        let (rendered, store) =
+            status_sweep::run_status(a, rt, &resolved_ctx, &config).map_err(fail)?;
+        return finish_with_maintenance(
+            rendered,
+            store.as_deref(),
+            rt,
+            &config,
+            explicit,
+            format,
+            g.quiet,
+            MaintenancePolicy::READ_NOTIFY_ONLY,
+            out,
+        );
     }
     if let Command::Sweep(a) = &command {
         let (rendered, store) =
             status_sweep::run_sweep(a, rt, &resolved_ctx, &config, g.no_input).map_err(fail)?;
-        finish(&rendered, format, out)?;
-        if let Some(store) = store {
-            maybe_auto_purge(
-                store.as_ref(),
-                rt,
-                &config,
-                explicit,
-                bitrot_sanitation_core::service::AutoPurgeEvalOptions {
-                    allow_background: true,
-                    allow_notify: true,
-                    quiet: g.quiet,
-                    stderr_tty: rt.env.stderr_tty,
-                },
-            );
-        }
-        return Ok(());
+        let policy = if a.dry_run {
+            MaintenancePolicy::READ_NOTIFY_ONLY
+        } else {
+            MaintenancePolicy {
+                allow_purge_background: true,
+                allow_purge_notify: true,
+                allow_reconcile_background: false,
+                allow_reconcile_notify: true,
+            }
+        };
+        return finish_with_maintenance(
+            rendered,
+            store.as_deref(),
+            rt,
+            &config,
+            explicit,
+            format,
+            g.quiet,
+            policy,
+            out,
+        );
     }
     if let Command::Reconcile(a) = &command {
         // Parse flags and open read-only for `--dry-run` before touching storage
@@ -619,38 +624,40 @@ where
         // Before the store opens: `--dry-run` may not create or migrate
         // anything (design §9.3).
         let (report, store) = clean::run(a, rt, &caller, &config, g.no_input).map_err(fail)?;
-        finish(&render::Rendered::Clean(Box::new(report)), format, out)?;
-        if !a.dry_run {
-            maybe_auto_purge(
-                store.as_ref(),
-                rt,
-                &config,
-                explicit,
-                bitrot_sanitation_core::service::AutoPurgeEvalOptions {
-                    allow_background: true,
-                    allow_notify: true,
-                    quiet: g.quiet,
-                    stderr_tty: rt.env.stderr_tty,
-                },
-            );
-            maybe_auto_reconcile(
-                store.as_ref(),
-                rt,
-                &config,
-                explicit,
-                bitrot_sanitation_core::service::AutoReconcileEvalOptions {
-                    allow_background: true,
-                    allow_notify: true,
-                    quiet: g.quiet,
-                    stderr_tty: rt.env.stderr_tty,
-                },
-            );
-        }
-        return Ok(());
+        let policy = if a.dry_run {
+            MaintenancePolicy::READ_NOTIFY_ONLY
+        } else {
+            MaintenancePolicy::WRITE_FULL
+        };
+        return finish_with_maintenance(
+            render::Rendered::Clean(Box::new(report)),
+            Some(store.as_ref()),
+            rt,
+            &config,
+            explicit,
+            format,
+            g.quiet,
+            policy,
+            out,
+        );
     }
-    let (allow_background, allow_notify) = auto_purge_eligibility(&command);
-    let (reconcile_background, reconcile_notify) = auto_reconcile_eligibility(&command);
-    let store = (rt.open_store)().map_err(fail)?;
+    let read_only = is_read_only_command(&command);
+    let policy = maintenance_policy(&command);
+    let store = if read_only {
+        preflight_read_only(&command).map_err(fail)?;
+        match (rt.open_read_only)().map_err(fail)? {
+            UnmigratedStore::Current(s) => s,
+            UnmigratedStore::Behind(v) => {
+                return Err(fail(db_behind(v, (rt.database_facts)().latest)));
+            }
+            UnmigratedStore::Missing => {
+                let empty = missing_db_read_result(&command, rt).map_err(fail)?;
+                return finish(&empty, format, out);
+            }
+        }
+    } else {
+        (rt.open_store)().map_err(fail)?
+    };
     let svc = Services {
         store: store.as_ref(),
         types: rt.types,
@@ -719,67 +726,262 @@ where
             (rt.warn)(&format!("{} does not exist; {after}", r.object.locator));
         }
     }
-    finish(&result, format, out)?;
-    maybe_auto_purge(
-        store.as_ref(),
+    finish_with_maintenance(
+        result,
+        Some(store.as_ref()),
         rt,
         &config,
         explicit,
-        bitrot_sanitation_core::service::AutoPurgeEvalOptions {
-            allow_background,
-            allow_notify,
-            quiet: g.quiet,
-            stderr_tty: rt.env.stderr_tty,
-        },
-    );
-    maybe_auto_reconcile(
-        store.as_ref(),
-        rt,
-        &config,
-        explicit,
-        bitrot_sanitation_core::service::AutoReconcileEvalOptions {
-            allow_background: reconcile_background,
-            allow_notify: reconcile_notify,
-            quiet: g.quiet,
-            stderr_tty: rt.env.stderr_tty,
-        },
-    );
+        format,
+        g.quiet,
+        policy,
+        out,
+    )
+}
+
+/// `BROT501` (exit 5) error for read-only / unmigrated commands hitting a
+/// behind-schema database (ADR-0001 §3.2 item 4, Q5.A).
+pub(crate) fn db_behind(found: i64, latest: i64) -> BrotError {
+    BrotError::new(
+        ErrorCode::SchemaTooNew,
+        format!("DB BEHIND: database schema v{found} is behind this brot (v{latest})"),
+    )
+    .with_hint("run 'brot doctor --fix' to migrate the database, then retry")
+}
+
+/// Commands handled through the generic `commands::execute` path that MUST open
+/// the database strictly read-only (`open_read_only`), perform zero DB writes,
+/// and spawn zero background workers (ADR-0001 §3.2 item 4, Q5.A).
+fn is_read_only_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Object(commands::ObjectCmd::List(_) | commands::ObjectCmd::View { .. })
+            | Command::Blocker(commands::BlockerCmd::List { .. })
+            | Command::Session(commands::SessionCmd::List | commands::SessionCmd::View { .. })
+            | Command::Quarantine(
+                commands::QuarantineCmd::List
+                    | commands::QuarantineCmd::Purge { dry_run: true, .. }
+            )
+            | Command::Db(
+                commands::DbCmd::Export { .. } | commands::DbCmd::Prune { dry_run: true, .. }
+            )
+    )
+}
+
+/// Validate read-only command flags BEFORE checking for a missing database so
+/// syntax/flag errors always return `BROT201` rather than an empty exit-0 list.
+fn preflight_read_only(command: &Command) -> Result<(), BrotError> {
+    match command {
+        Command::Object(commands::ObjectCmd::List(a)) => {
+            if let Some(d) = a.older_than.as_deref() {
+                bitrot_sanitation_core::config::DurationValue::from_flag(d)?;
+            }
+        }
+        Command::Session(commands::SessionCmd::View { id }) => {
+            bitrot_sanitation_core::context::SessionRef::parse(id)?;
+        }
+        Command::Quarantine(commands::QuarantineCmd::Purge {
+            older_than: Some(d),
+            ..
+        }) => {
+            bitrot_sanitation_core::config::DurationValue::from_flag(d)?;
+        }
+        Command::Db(commands::DbCmd::Prune { cleaned_before, .. }) => {
+            bitrot_sanitation_core::dbio::parse_cutoff(cleaned_before)?;
+        }
+        _ => {}
+    }
     Ok(())
 }
 
-/// Which commands may trigger opportunistic background auto-purge and/or
-/// `notify` stderr notices after succeeding (P29).
-fn auto_purge_eligibility(command: &Command) -> (bool, bool) {
+/// Result returned by a read-only command when no database file exists yet:
+/// list/dry-run commands return an empty result with exit `0` and create no DB
+/// file (Proposal #5); single-item lookups and raw exports return `BROT301`.
+fn missing_db_read_result(
+    command: &Command,
+    rt: &Runtime<'_>,
+) -> Result<render::Rendered, BrotError> {
     match command {
-        Command::Quarantine(commands::QuarantineCmd::Purge { .. })
-        | Command::Reconcile(_)
-        | Command::Config(_)
-        | Command::Rule(_)
-        | Command::Skill(_)
-        | Command::Hook(_)
-        | Command::Db(commands::DbCmd::Export { .. } | commands::DbCmd::Import { .. })
-        | Command::Object(commands::ObjectCmd::Restore { .. }) => (false, false),
-        Command::Quarantine(commands::QuarantineCmd::List) => (false, true),
-        Command::Db(commands::DbCmd::Prune { dry_run: true, .. }) => (false, true),
-        _ => (true, true),
+        Command::Object(commands::ObjectCmd::List(_)) => Ok(render::Rendered::Objects(Vec::new())),
+        Command::Object(commands::ObjectCmd::View { id }) => Err(BrotError::new(
+            ErrorCode::NotFound,
+            format!("object {id} not found"),
+        )),
+        Command::Blocker(commands::BlockerCmd::List { .. }) => {
+            Ok(render::Rendered::Blockers(Vec::new()))
+        }
+        Command::Session(commands::SessionCmd::List) => Ok(render::Rendered::Sessions(Vec::new())),
+        Command::Session(commands::SessionCmd::View { id }) => Err(BrotError::new(
+            ErrorCode::NotFound,
+            format!("session {id} not found"),
+        )),
+        Command::Quarantine(commands::QuarantineCmd::List) => Ok(render::Rendered::Held(
+            bitrot_sanitation_core::service::QuarantineList {
+                held: Vec::new(),
+                backup_refs: Vec::new(),
+            },
+        )),
+        Command::Quarantine(commands::QuarantineCmd::Purge {
+            dry_run: true, ids, ..
+        }) => {
+            if let Some(id) = ids.first() {
+                return Err(BrotError::new(
+                    ErrorCode::NotFound,
+                    format!("{id} has nothing held in quarantine"),
+                ));
+            }
+            Ok(render::Rendered::Purged(Box::new(
+                bitrot_sanitation_core::service::PurgeReport {
+                    dry_run: true,
+                    ..bitrot_sanitation_core::service::PurgeReport::default()
+                },
+            )))
+        }
+        Command::Db(commands::DbCmd::Prune {
+            cleaned_before,
+            dry_run: true,
+            ..
+        }) => {
+            let cutoff = bitrot_sanitation_core::dbio::parse_cutoff(cleaned_before)?;
+            Ok(render::Rendered::Pruned(
+                bitrot_sanitation_core::service::PruneReport {
+                    dry_run: true,
+                    cutoff: bitrot_sanitation_core::model::format_ts(cutoff),
+                    objects: Vec::new(),
+                    kept: Vec::new(),
+                    export: None,
+                },
+            ))
+        }
+        Command::Db(commands::DbCmd::Export { .. }) => Err(BrotError::new(
+            ErrorCode::NotFound,
+            format!("no database at {}", (rt.database_facts)().path),
+        )
+        .with_hint("run 'brot db init' to create the database")),
+        _ => Err(BrotError::new(
+            ErrorCode::Unexpected,
+            "non-read-only command reached missing_db_read_result",
+        )),
     }
 }
 
-/// Which commands may trigger opportunistic background reconcile and/or
-/// `notify` stderr notices after succeeding.
-fn auto_reconcile_eligibility(command: &Command) -> (bool, bool) {
+/// Controls whether a command may emit `maintenance_due: true` JSON hints /
+/// `notify` stderr lines and/or spawn opt-in `on-write` background workers.
+#[derive(Debug, Clone, Copy)]
+struct MaintenancePolicy {
+    allow_purge_background: bool,
+    allow_purge_notify: bool,
+    allow_reconcile_background: bool,
+    allow_reconcile_notify: bool,
+}
+
+impl MaintenancePolicy {
+    const NONE: Self = Self {
+        allow_purge_background: false,
+        allow_purge_notify: false,
+        allow_reconcile_background: false,
+        allow_reconcile_notify: false,
+    };
+
+    const READ_NOTIFY_ONLY: Self = Self {
+        allow_purge_background: false,
+        allow_purge_notify: true,
+        allow_reconcile_background: false,
+        allow_reconcile_notify: true,
+    };
+
+    const WRITE_FULL: Self = Self {
+        allow_purge_background: true,
+        allow_purge_notify: true,
+        allow_reconcile_background: true,
+        allow_reconcile_notify: true,
+    };
+}
+
+/// Maintenance eligibility for commands dispatched through `commands::execute`.
+/// All read commands strictly disallow background spawns (`Q5.A`).
+fn maintenance_policy(command: &Command) -> MaintenancePolicy {
     match command {
-        Command::Reconcile(_)
-        | Command::Quarantine(commands::QuarantineCmd::Purge { .. })
+        Command::Quarantine(commands::QuarantineCmd::Purge { .. })
+        | Command::Reconcile(_)
+        | Command::Maintain(_)
         | Command::Config(_)
         | Command::Rule(_)
+        | Command::Check(_)
+        | Command::Skill(_)
         | Command::Hook(_)
-        | Command::Db(commands::DbCmd::Export { .. } | commands::DbCmd::Import { .. })
-        | Command::Object(commands::ObjectCmd::Restore { .. }) => (false, false),
-        Command::Quarantine(commands::QuarantineCmd::List) => (false, true),
-        Command::Db(commands::DbCmd::Prune { dry_run: true, .. }) => (false, true),
-        _ => (true, true),
+        | Command::Db(
+            commands::DbCmd::Init | commands::DbCmd::Export { .. } | commands::DbCmd::Import { .. },
+        )
+        | Command::Object(commands::ObjectCmd::Restore { .. }) => MaintenancePolicy::NONE,
+        cmd if is_read_only_command(cmd) => MaintenancePolicy::READ_NOTIFY_ONLY,
+        _ => MaintenancePolicy::WRITE_FULL,
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single post-command render + maintenance dispatch helper"
+)]
+fn finish_with_maintenance(
+    result: render::Rendered,
+    store: Option<&dyn Store>,
+    rt: &Runtime<'_>,
+    config: &Config,
+    explicit: Option<&std::path::Path>,
+    format: OutputFormat,
+    quiet: bool,
+    policy: MaintenancePolicy,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let mut rendered = result;
+    if format == OutputFormat::Json
+        && let Some(store) = store
+        && (policy.allow_purge_notify || policy.allow_reconcile_notify)
+    {
+        use bitrot_sanitation_core::config::{AutoPurgeMode, ReconcileMode};
+        let due =
+            bitrot_sanitation_core::service::evaluate_maintenance_due(store, rt.clock, config);
+        let purge_will_spawn = policy.allow_purge_background
+            && rt.spawn_auto_purge.is_some()
+            && config.delete.auto_purge == AutoPurgeMode::OnWrite;
+        let rec_will_spawn = policy.allow_reconcile_background
+            && rt.spawn_auto_reconcile.is_some()
+            && config.reconcile.mode == ReconcileMode::OnWrite;
+        let hint_due = (policy.allow_purge_notify && due.auto_purge && !purge_will_spawn)
+            || (policy.allow_reconcile_notify && due.reconcile && !rec_will_spawn);
+        if hint_due {
+            rendered = render::Rendered::with_maintenance_due(rendered, true);
+        }
+    }
+    finish(&rendered, format, out)?;
+    if let Some(store) = store {
+        maybe_auto_purge(
+            store,
+            rt,
+            config,
+            explicit,
+            bitrot_sanitation_core::service::AutoPurgeEvalOptions {
+                allow_background: policy.allow_purge_background,
+                allow_notify: policy.allow_purge_notify,
+                quiet,
+                stderr_tty: rt.env.stderr_tty,
+            },
+        );
+        maybe_auto_reconcile(
+            store,
+            rt,
+            config,
+            explicit,
+            bitrot_sanitation_core::service::AutoReconcileEvalOptions {
+                allow_background: policy.allow_reconcile_background,
+                allow_notify: policy.allow_reconcile_notify,
+                quiet,
+                stderr_tty: rt.env.stderr_tty,
+            },
+        );
+    }
+    Ok(())
 }
 
 fn maybe_auto_reconcile(
@@ -845,15 +1047,15 @@ fn finish(
             error,
             format,
             exit: status,
-            emit_stderr: matches!(result, render::Rendered::StatusSweep(_))
+            emit_stderr: matches!(result.inner(), render::Rendered::StatusSweep(_))
                 || matches!(
-                    result,
+                    result.inner(),
                     render::Rendered::Clean(c)
                         if !c.batch
                             && c.objects.iter().any(|o| !o.pre_gate_refusals.is_empty())
                 )
                 || (format == OutputFormat::Name
-                    && matches!(result, render::Rendered::SkillMutation(_))),
+                    && matches!(result.inner(), render::Rendered::SkillMutation(_))),
         }),
         None => Ok(()),
     }

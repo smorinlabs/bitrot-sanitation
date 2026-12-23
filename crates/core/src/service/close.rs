@@ -63,9 +63,10 @@ pub struct PreparedClosePath {
 pub struct PreparedCloseWorktree {
     /// Normalized written and parent-canonicalized path forms.
     pub forms: Vec<PathBuf>,
-    /// True when `prepare` already received an affirmative `linked_worktrees`
-    /// listing excluding this worktree; false defers verification to
-    /// `apply_closes` against the tracked object's stored owning repo.
+    /// True when `prepare_with_store` received an affirmative `linked_worktrees`
+    /// listing excluding this worktree (either from `cwd` or from the tracked
+    /// worktree's stored owning repo outside any write transaction); false
+    /// fails closed in `apply_closes` with zero git calls inside the write tx.
     pub git_verified: bool,
     /// Permanent fixed code (`X101`, `X106`, `UX001`..`UX999`).
     pub rule_code: String,
@@ -340,16 +341,32 @@ pub fn prepare_with_store(
             DeleteTarget::CustomClose { object_type, .. } if object_type == "worktree"
         )
     });
-    if let (true, Some(st)) = (needs_worktree_snapshot, store) {
-        let map = crate::store::read(st, |r| {
-            Ok(r.objects(None)?
-                .into_iter()
-                .filter(|o| o.type_key == "worktree")
-                .map(|o| (o.id, o.revision))
-                .collect::<BTreeMap<_, _>>())
+    let live_worktrees: Vec<ObjectRow> = if let (true, Some(st)) = (needs_worktree_snapshot, store)
+    {
+        let rows = crate::store::read(st, |r| r.live_objects(&["worktree"]))?;
+        out.observed_worktrees = Some(rows.iter().map(|o| (o.id, o.revision)).collect());
+        rows
+    } else {
+        Vec::new()
+    };
+
+    let verify_worktree_absent = |cwd: Option<&Path>, forms: &[PathBuf]| -> Option<bool> {
+        if let Some(res) = cwd.and_then(|d| worktree_absent_in_git(d, forms, ports)) {
+            return Some(res);
+        }
+        // Fallback when `cwd` is absent or was the deleted worktree itself:
+        // verify against the tracked worktree's stored owning repository here,
+        // OUTSIDE any SQLite `BEGIN IMMEDIATE` write transaction (#2).
+        let stored_repo = live_worktrees.iter().find_map(|o| {
+            let obj_path = Path::new(stored_object_path(o)?);
+            forms
+                .iter()
+                .any(|f| f == obj_path)
+                .then(|| stored_worktree_repo(o))
+                .flatten()
         })?;
-        out.observed_worktrees = Some(map);
-    }
+        worktree_absent_in_git(Path::new(stored_repo), forms, ports)
+    };
 
     // Pending background runs (Muse `background_running`) have not exited yet:
     // skip unverified remote/custom closes while still letting verified local
@@ -416,12 +433,10 @@ pub fn prepare_with_store(
                 if !path_is_absent(&forms, ports) {
                     continue;
                 }
-                // Affirmatively check `linked_worktrees` when `cwd` resolves;
-                // if `cwd` is absent or deleted, defer affirmative verification
-                // to `apply_closes` using the tracked object's stored owning repo.
-                let git_check = cwd
-                    .as_deref()
-                    .and_then(|d| worktree_absent_in_git(d, &forms, ports));
+                // Affirmatively check `linked_worktrees` outside any SQLite
+                // write transaction (via `cwd`, falling back to the tracked
+                // worktree's stored owning repo when `cwd` is absent/deleted).
+                let git_check = verify_worktree_absent(cwd.as_deref(), &forms);
                 if git_check == Some(false) {
                     continue;
                 }
@@ -664,9 +679,7 @@ pub fn prepare_with_store(
                             continue;
                         }
                         if object_type == "worktree" {
-                            let git_check = cwd
-                                .as_deref()
-                                .and_then(|d| worktree_absent_in_git(d, &forms, ports));
+                            let git_check = verify_worktree_absent(cwd.as_deref(), &forms);
                             if git_check == Some(false) {
                                 continue;
                             }
@@ -806,48 +819,44 @@ pub(super) fn apply_closes(
         || !prepared.worktrees.is_empty()
         || !prepared.worktree_prunes.is_empty()
     {
-        // Load held quarantine items ONCE (O(1) lookup per object instead of O(N^2) queries).
-        let held_by_object: std::collections::HashMap<ObjectId, _> = if !prepared.paths.is_empty() {
-            tx.quarantine_items(&[QuarantineState::Held])?
-                .into_iter()
-                .map(|q| (q.object_id, q))
-                .collect()
-        } else {
-            std::collections::HashMap::new()
-        };
-
-        for obj in tx.objects(None)? {
-            if matches!(obj.status, Status::Cleaned | Status::Gone) {
-                continue;
-            }
-            // Safeguard for `Status::Quarantined`: never match on the old original
-            // path that `brot` already moved into quarantine. Only match if a path
-            // close targeted a `Held` quarantine artifact path and it is now absent.
-            if obj.status == Status::Quarantined {
-                if let Some(q) = held_by_object.get(&obj.id) {
-                    let q_path = Path::new(&q.quarantine_path);
-                    let hit = prepared.paths.iter().find(|p| {
-                        p.forms.iter().any(|f| {
-                            f == q_path
-                                || (p.recursive && q_path.starts_with(f))
-                                || f.starts_with(q_path)
-                        })
+        // 1a. Tampered held quarantine artifacts (O(held items), zero full-table scan).
+        // Safeguard for `Status::Quarantined`: never match on the old original
+        // path that `brot` already moved into quarantine; only match if a path
+        // close targeted a `Held` quarantine artifact path and it is now absent.
+        if !prepared.paths.is_empty() {
+            for q in tx.quarantine_items(&[QuarantineState::Held])? {
+                let q_path = Path::new(&q.quarantine_path);
+                let hit = prepared.paths.iter().find(|p| {
+                    p.forms.iter().any(|f| {
+                        f == q_path
+                            || (p.recursive && q_path.starts_with(f))
+                            || f.starts_with(q_path)
+                    })
+                });
+                if let Some(hit) = hit
+                    && matches!(svc.ports.fs.lstat(q_path), Ok(None))
+                    && let Some(obj) = tx.object(q.object_id)?
+                    && obj.status == Status::Quarantined
+                {
+                    matched.push(MatchSpec {
+                        obj,
+                        rule_code: hit.rule_code.clone(),
+                        rule_id: hit.rule_id.clone(),
+                        verified: CloseVerification::Verified,
+                        tampered_quarantine_id: Some(q.id),
                     });
-                    if let Some(hit) = hit
-                        && matches!(svc.ports.fs.lstat(q_path), Ok(None))
-                    {
-                        matched.push(MatchSpec {
-                            obj,
-                            rule_code: hit.rule_code.clone(),
-                            rule_id: hit.rule_id.clone(),
-                            verified: CloseVerification::Verified,
-                            tampered_quarantine_id: Some(q.id),
-                        });
-                    }
                 }
-                continue;
             }
+        }
 
+        // 1b. Live path-bearing / worktree candidates via `objects_live_status`
+        // partial index (zero full-table `objects(None)` scan, zero git calls).
+        let live_types: &[&str] = if !prepared.paths.is_empty() {
+            &["file", "directory", "worktree"]
+        } else {
+            &["worktree"]
+        };
+        for obj in tx.live_objects(live_types)? {
             let Some(obj_path_str) = stored_object_path(&obj) else {
                 continue;
             };
@@ -882,25 +891,18 @@ pub(super) fn apply_closes(
                 if let Some(w) = prepared
                     .worktrees
                     .iter()
-                    .find(|w| w.forms.iter().any(|f| f == obj_path))
+                    .find(|w| w.git_verified && w.forms.iter().any(|f| f == obj_path))
+                    && wt_revision_ok
                     && matches!(svc.ports.fs.lstat(obj_path), Ok(None))
                 {
-                    let git_ok = (w.git_verified && wt_revision_ok)
-                        || (!w.git_verified
-                            && stored_worktree_repo(&obj).is_some_and(|repo| {
-                                worktree_absent_in_git(Path::new(repo), &w.forms, &svc.ports)
-                                    == Some(true)
-                            }));
-                    if git_ok {
-                        matched.push(MatchSpec {
-                            obj,
-                            rule_code: w.rule_code.clone(),
-                            rule_id: w.rule_id.clone(),
-                            verified: CloseVerification::Verified,
-                            tampered_quarantine_id: None,
-                        });
-                        continue;
-                    }
+                    matched.push(MatchSpec {
+                        obj,
+                        rule_code: w.rule_code.clone(),
+                        rule_id: w.rule_id.clone(),
+                        verified: CloseVerification::Verified,
+                        tampered_quarantine_id: None,
+                    });
+                    continue;
                 }
                 let stored_repo = stored_worktree_repo(&obj).map(Path::new);
                 if wt_revision_ok
@@ -1620,19 +1622,22 @@ mod tests {
         };
 
         // Without repo registered in FakeGit, `linked_worktrees` fails -> worktree NOT closed.
-        let prep_wt = prepare(
-            &[DeleteTarget::Worktree {
-                path: PathBuf::from("/wt/gone"),
-                cwd: None,
-                rule: DeleteRule::HarnessWorktreeRemove,
-            }],
+        let wt_targets = [DeleteTarget::Worktree {
+            path: PathBuf::from("/wt/gone"),
+            cwd: None,
+            rule: DeleteRule::HarnessWorktreeRemove,
+        }];
+        let prep_wt = prepare_with_store(
+            &wt_targets,
             &cfg,
             true,
             false,
             None,
             &types,
             &ports,
-        );
+            Some(&store),
+        )
+        .unwrap();
         let closed_no_git = store::write(&store, |tx| {
             apply_closes(&svc, tx, &actor, &prep_wt, "post-tool-use", now)
         })
@@ -1642,18 +1647,37 @@ mod tests {
             "worktree must not close without affirmative linked_worktrees check"
         );
 
-        // Once `/repo/.git` is known to FakeGit without `/wt/gone`, affirmative check succeeds.
+        // Once `/repo/.git` is known to FakeGit without `/wt/gone`, fallback
+        // verification runs in `prepare_with_store` (OUTSIDE the write tx) and
+        // `apply_closes` succeeds without invoking git inside the write tx.
         git.repo(FakeRepo {
             common_dir: PathBuf::from("/repo/.git"),
             worktrees: vec![PathBuf::from("/repo")],
             ..FakeRepo::default()
         });
+        let prep_wt_verified = prepare_with_store(
+            &wt_targets,
+            &cfg,
+            true,
+            false,
+            None,
+            &types,
+            &ports,
+            Some(&store),
+        )
+        .unwrap();
+        assert!(prep_wt_verified.worktrees[0].git_verified);
         let closed_with_git = store::write(&store, |tx| {
-            apply_closes(&svc, tx, &actor, &prep_wt, "post-tool-use", now)
+            apply_closes(&svc, tx, &actor, &prep_wt_verified, "post-tool-use", now)
         })
         .unwrap();
         assert_eq!(closed_with_git.len(), 1);
         assert_eq!(closed_with_git[0].id, wt_id);
+        assert_eq!(
+            store.whole_object_reads(),
+            0,
+            "close prepare_with_store and apply_closes must never call objects(None)"
+        );
 
         // 4. Custom `directory` close rule must not close an exact tracked `file` at same path.
         let dir_cfg = crate::config::resolve(&[crate::config::LayerTable {
@@ -2735,5 +2759,154 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(cloud_tri, crate::types::Tri::FalseBecause(_)));
+    }
+
+    #[test]
+    fn fallback_worktree_verification_runs_outside_write_tx_and_never_scans_all_objects() {
+        use crate::fakes::{FakeFs, FakeGit, FakeRepo, FixedClock};
+        use crate::model::{Harness, NewObject, Source, StartSource};
+        use crate::ports::GitPort;
+        use crate::service::HostFacts;
+        use crate::store::{self, InMemoryStore};
+
+        struct PanickingGit;
+        impl GitPort for PanickingGit {
+            fn common_dir(&self, _: &Path) -> std::io::Result<PathBuf> {
+                panic!("GitPort::common_dir called inside SQLite write tx")
+            }
+            fn toplevel(&self, _: &Path) -> std::io::Result<PathBuf> {
+                panic!("GitPort::toplevel called inside SQLite write tx")
+            }
+            fn remote_url(&self, _: &Path, _: &str) -> std::io::Result<String> {
+                panic!("GitPort::remote_url called inside SQLite write tx")
+            }
+            fn ref_exists(&self, _: &Path, _: &str) -> std::io::Result<bool> {
+                panic!("GitPort::ref_exists called inside SQLite write tx")
+            }
+            fn is_ancestor(&self, _: &Path, _: &str, _: &str) -> std::io::Result<bool> {
+                panic!("GitPort::is_ancestor called inside SQLite write tx")
+            }
+            fn symbolic_ref(&self, _: &Path, _: &str) -> std::io::Result<Option<String>> {
+                panic!("GitPort::symbolic_ref called inside SQLite write tx")
+            }
+            fn rev_parse(&self, _: &Path, _: &str) -> std::io::Result<Option<String>> {
+                panic!("GitPort::rev_parse called inside SQLite write tx")
+            }
+            fn linked_worktrees(&self, _: &Path) -> std::io::Result<Vec<PathBuf>> {
+                panic!("GitPort::linked_worktrees called inside SQLite write tx")
+            }
+            fn local_branches(&self, _: &Path) -> std::io::Result<Vec<String>> {
+                panic!("GitPort::local_branches called inside SQLite write tx")
+            }
+            fn patches_in_base(&self, _: &Path, _: &str, _: &str) -> std::io::Result<bool> {
+                panic!("GitPort::patches_in_base called inside SQLite write tx")
+            }
+            fn commit_exists(&self, _: &Path, _: &str) -> std::io::Result<bool> {
+                panic!("GitPort::commit_exists called inside SQLite write tx")
+            }
+            fn first_parent_commits(
+                &self,
+                _: &Path,
+                _: &str,
+                _: &str,
+            ) -> std::io::Result<Vec<String>> {
+                panic!("GitPort::first_parent_commits called inside SQLite write tx")
+            }
+        }
+
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        git.repo(FakeRepo {
+            common_dir: PathBuf::from("/repo/.git"),
+            worktrees: vec![PathBuf::from("/repo")],
+            ..FakeRepo::default()
+        });
+        let types = crate::types::builtin_registry();
+        let clock = FixedClock::default_start();
+        let host = HostFacts {
+            hostname: "h".into(),
+            os_user: "u".into(),
+            brot_version: "0.12.0".into(),
+        };
+        let now = "2026-12-20T00:00:00.000Z";
+        let (wt_id, sid) = store::write(&store, |tx| {
+            let sid =
+                tx.insert_session(&Harness::ClaudeCode.slug(), "s1", StartSource::Startup, now)?;
+            let wt_id = tx.insert_object(&NewObject {
+                type_key: "worktree".to_owned(),
+                subtype: None,
+                locator_key: "worktree:/wt/removed?repo=/repo/.git".to_owned(),
+                locator_json: json!({ "path": "/wt/removed", "repo": "/repo/.git" }).to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "test".to_owned(),
+                now: now.to_owned(),
+                planes: ObjectPlanes::ephemeral_unknown(),
+            })?;
+            Ok((wt_id, sid))
+        })
+        .unwrap();
+
+        let cfg = Config::default();
+        let prep_ports = Ports { fs: &fs, git: &git };
+        // `cwd: Some("/wt/removed")` mimics a hook whose cwd was the deleted worktree itself.
+        let prep = prepare_with_store(
+            &[DeleteTarget::Worktree {
+                path: PathBuf::from("/wt/removed"),
+                cwd: Some(PathBuf::from("/wt/removed")),
+                rule: DeleteRule::GitWorktreeRemove,
+            }],
+            &cfg,
+            true,
+            false,
+            None,
+            &types,
+            &prep_ports,
+            Some(&store),
+        )
+        .unwrap();
+        assert_eq!(prep.worktrees.len(), 1);
+        assert!(prep.worktrees[0].git_verified);
+
+        let actor = Actor {
+            session: Some((sid, Harness::ClaudeCode.slug())),
+            source: Source::Hook,
+        };
+        // Pass PanickingGit into `apply_closes` to prove ZERO git calls run in the write tx!
+        let tx_svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports {
+                fs: &fs,
+                git: &PanickingGit,
+            },
+            clock: &clock,
+            host: &host,
+        };
+        let closed = store::write(&store, |tx| {
+            apply_closes(&tx_svc, tx, &actor, &prep, "post-tool-use", now)
+        })
+        .unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].id, wt_id);
+
+        // Even if someone passes an unverified `PreparedCloseWorktree`, `apply_closes`
+        // fails closed without calling git inside the write tx.
+        let unverified = PreparedClose {
+            worktrees: vec![PreparedCloseWorktree {
+                forms: vec![PathBuf::from("/wt/removed")],
+                git_verified: false,
+                rule_code: "X101".to_owned(),
+                rule_id: "close.git-worktree-remove".to_owned(),
+            }],
+            ..PreparedClose::default()
+        };
+        let none_closed = store::write(&store, |tx| {
+            apply_closes(&tx_svc, tx, &actor, &unverified, "post-tool-use", now)
+        })
+        .unwrap();
+        assert!(none_closed.is_empty());
+        assert_eq!(store.whole_object_reads(), 0);
     }
 }

@@ -29,14 +29,6 @@ use crate::commands::{StatusArgs, SweepArgs};
 use crate::render::{Rendered, ReportedExit, json_line, row};
 use crate::{Runtime, UnmigratedStore};
 
-fn db_behind(found: i64, latest: i64) -> BrotError {
-    BrotError::new(
-        ErrorCode::SchemaTooNew,
-        format!("DB BEHIND: database schema v{found} is behind this brot (v{latest})"),
-    )
-    .with_hint("run 'brot doctor --fix' to migrate the database, then retry")
-}
-
 /// Dispatch `brot status` (100% strictly read-only).
 ///
 /// # Errors
@@ -48,7 +40,7 @@ pub(crate) fn run_status(
     rt: &Runtime<'_>,
     resolved: &ResolvedContext,
     config: &Config,
-) -> Result<Rendered, BrotError> {
+) -> Result<(Rendered, Option<Arc<dyn Store>>), BrotError> {
     let req = StatusRequest {
         context: resolved,
         repo: a.repo.as_deref(),
@@ -67,10 +59,10 @@ pub(crate) fn run_status(
     let store = match (rt.open_read_only)()? {
         UnmigratedStore::Missing => {
             let report = preflight_missing_db("status", &req, rt.git)?;
-            return Ok(Rendered::StatusSweep(Box::new(report)));
+            return Ok((Rendered::StatusSweep(Box::new(report)), None));
         }
         UnmigratedStore::Behind(v) => {
-            return Err(db_behind(v, (rt.database_facts)().latest));
+            return Err(crate::db_behind(v, (rt.database_facts)().latest));
         }
         UnmigratedStore::Current(s) => s,
     };
@@ -85,7 +77,7 @@ pub(crate) fn run_status(
         host: rt.host,
     };
     let report = svc.status(&req)?;
-    Ok(Rendered::StatusSweep(Box::new(report)))
+    Ok((Rendered::StatusSweep(Box::new(report)), Some(store)))
 }
 
 /// Dispatch `brot sweep`.
@@ -143,7 +135,7 @@ pub(crate) fn run_sweep(
                 return Ok((Rendered::StatusSweep(Box::new(report)), None));
             }
             UnmigratedStore::Behind(v) => {
-                return Err(db_behind(v, (rt.database_facts)().latest));
+                return Err(crate::db_behind(v, (rt.database_facts)().latest));
             }
             UnmigratedStore::Current(s) => s,
         }
@@ -170,7 +162,7 @@ pub(crate) fn run_sweep(
                 return Ok((Rendered::StatusSweep(Box::new(report)), None));
             }
             UnmigratedStore::Behind(v) => {
-                return Err(db_behind(v, (rt.database_facts)().latest));
+                return Err(crate::db_behind(v, (rt.database_facts)().latest));
             }
             UnmigratedStore::Current(s) => s,
         }
@@ -196,7 +188,7 @@ pub(crate) fn run_sweep(
         confirm: rt.prompt,
     };
     let report = svc.sweep(&req)?;
-    let ret_store = (!a.dry_run && report.exit_error.is_none()).then_some(store);
+    let ret_store = (report.exit_error.is_none()).then_some(store);
     Ok((Rendered::StatusSweep(Box::new(report)), ret_store))
 }
 

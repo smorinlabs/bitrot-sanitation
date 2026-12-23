@@ -181,7 +181,7 @@ pub enum Command {
     /// List and inspect sessions
     #[command(subcommand)]
     Session(SessionCmd),
-    /// Export, import, and prune the database
+    /// Initialize, export, import, and prune the database
     #[command(subcommand)]
     Db(DbCmd),
     /// List and purge quarantined items
@@ -191,6 +191,8 @@ pub enum Command {
     Doctor(DoctorArgs),
     /// Verify unverified auto-closes, reconcile stale open objects, and report SLA status
     Reconcile(ReconcileArgs),
+    /// Run explicit maintenance: reconcile tracked objects and purge expired quarantine items
+    Maintain(MaintainArgs),
     /// Inspect and validate the effective configuration
     #[command(subcommand)]
     Config(ConfigCmd),
@@ -746,6 +748,35 @@ pub struct ReconcileArgs {
     pub background: bool,
 }
 
+/// `brot maintain` arguments (`Q5.A`).
+#[derive(Debug, Args)]
+#[command(
+    after_help = "Examples:\n  brot maintain --dry-run\n  brot maintain --yes\n  brot maintain --local-only --yes\n  brot maintain --skip-reconcile --older-than 7d --yes"
+)]
+pub struct MaintainArgs {
+    /// Preview what maintain would reconcile and purge without writing anything (strictly read-only)
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Consent to purge expired or over-cap quarantine items without prompting
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Check local filesystem and git state only during reconcile (skip forge/remote network probes)
+    #[arg(long, conflicts_with = "network")]
+    pub local_only: bool,
+    /// Enable forge and remote-branch network probes during reconcile regardless of `[reconcile] network`
+    #[arg(long, conflicts_with = "local_only")]
+    pub network: bool,
+    /// Skip the reconcile phase and run quarantine purge only
+    #[arg(long, conflicts_with = "skip_purge")]
+    pub skip_reconcile: bool,
+    /// Skip the quarantine purge phase and run reconcile only
+    #[arg(long, conflicts_with = "skip_reconcile")]
+    pub skip_purge: bool,
+    /// Override quarantine retention window for purge (default: `delete.quarantine-retention`)
+    #[arg(long, value_name = "DURATION")]
+    pub older_than: Option<String>,
+}
+
 impl TypeArg {
     /// The stored type key.
     #[must_use]
@@ -1157,7 +1188,7 @@ pub enum BlockerCmd {
 /// `brot session …`.
 #[derive(Debug, Subcommand)]
 pub enum SessionCmd {
-    /// List sessions, checking liveness first
+    /// List sessions with live liveness status (strictly read-only)
     List,
     /// Show one session (ses_<n> or <harness>:<id>)
     View {
@@ -1190,9 +1221,11 @@ pub struct LinkArgs {
     pub spawned: Option<String>,
 }
 
-/// `brot db …` (NFR-STO-4, 7).
+/// `brot db …` (NFR-STO-4, 7; Proposal #5).
 #[derive(Debug, Subcommand)]
 pub enum DbCmd {
+    /// Create and initialize the database if it does not exist yet (idempotent)
+    Init,
     /// Write every table to a JSON export
     Export {
         /// Where to write it (`-`: standard output)
@@ -1441,10 +1474,9 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         Command::Blocker(BlockerCmd::Resolve { id, note }) => {
             Rendered::Blocker(svc.blocker_resolve(caller, id, note.as_deref())?)
         }
-        Command::Session(SessionCmd::List) => {
-            svc.liveness_apply(call.liveness, call.config.liveness.stale_after.duration)?;
-            Rendered::Sessions(svc.session_list()?)
-        }
+        Command::Session(SessionCmd::List) => Rendered::Sessions(
+            svc.session_list_checked(call.liveness, call.config.liveness.stale_after.duration)?,
+        ),
         Command::Session(SessionCmd::View { id }) => {
             Rendered::SessionDetail(Box::new(svc.session_view(&SessionRef::parse(&id)?)?))
         }
@@ -1454,6 +1486,12 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             return Err(BrotError::new(
                 bitrot_sanitation_core::ErrorCode::Unexpected,
                 "reconcile is dispatched before the store is opened",
+            ));
+        }
+        Command::Maintain(_) => {
+            return Err(BrotError::new(
+                bitrot_sanitation_core::ErrorCode::Unexpected,
+                "maintain is dispatched before the store is opened",
             ));
         }
         Command::Object(ObjectCmd::Restore { id }) => crate::quarantine::restore(id, svc, call)?,

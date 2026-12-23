@@ -894,6 +894,33 @@ impl StoreRead for Db<'_> {
         }
     }
 
+    fn live_objects(&self, types: &[&str]) -> StoreResult<Vec<ObjectRow>> {
+        if types.is_empty() {
+            return self.all(
+                &format!(
+                    "SELECT {OBJECT_COLS} FROM objects INDEXED BY objects_live_status \
+                     WHERE status NOT IN ('cleaned', 'gone', 'quarantined') \
+                     ORDER BY id"
+                ),
+                [],
+                object_row,
+            );
+        }
+        let wanted = serde_json::to_string(types)
+            .map_err(|e| BrotError::new(ErrorCode::Unexpected, e.to_string()))?;
+        self.all(
+            &format!(
+                "SELECT {OBJECT_COLS} FROM objects INDEXED BY objects_live_status \
+                 WHERE status NOT IN ('cleaned', 'gone', 'quarantined') \
+                   AND status IN ('active', 'blocked', 'cleaning', 'keep') \
+                   AND type IN (SELECT value FROM json_each(?1)) \
+                 ORDER BY id"
+            ),
+            [wanted],
+            object_row,
+        )
+    }
+
     fn registrations(&self, object: ObjectId) -> StoreResult<Vec<RegistrationRow>> {
         self.all(
             "SELECT id, object_id, session_id, source, origin, created_at, seen_count, \

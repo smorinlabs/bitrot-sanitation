@@ -56,7 +56,7 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
         }
       ],
       "note": "an unattributed registration names no session, so it cannot be assigned to a harness",
-      "since": "2026-11-05T09:00:00.013Z",
+      "since": "2026-11-05T09:00:00.012Z",
       "unattributed": 0,
       "window": "7d"
     },
@@ -188,7 +188,7 @@ expression: "json(&h.ok(&[\"brot\", \"doctor\", \"-o\", \"json\"]))"
           "sources": []
         }
       ],
-      "since": "2026-11-11T09:00:00.013Z",
+      "since": "2026-11-11T09:00:00.012Z",
       "window": "24h"
     },
     "objects": [

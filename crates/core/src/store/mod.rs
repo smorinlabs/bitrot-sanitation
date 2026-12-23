@@ -131,6 +131,14 @@ pub trait StoreRead {
     /// Storage failure.
     fn objects(&self, session: Option<SessionId>) -> StoreResult<Vec<ObjectRow>>;
 
+    /// Live-locator objects (`status NOT IN ('cleaned', 'gone', 'quarantined')`),
+    /// optionally restricted to `types` (empty slice returns all live types),
+    /// ordered by ID. Backed by SQLite's `objects_live_status` partial index.
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn live_objects(&self, types: &[&str]) -> StoreResult<Vec<ObjectRow>>;
+
     /// An object's registrations, oldest first.
     ///
     /// # Errors

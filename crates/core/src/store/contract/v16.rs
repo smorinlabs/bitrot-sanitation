@@ -23,6 +23,7 @@ const T2: &str = "2026-12-19T02:00:00.000Z";
 pub(super) fn run<S: Store>(make: &impl Fn() -> S) {
     three_plane_persistence_m6_and_retired_ready(&make());
     partial_live_locator_uniqueness_and_live_first_lookup(&make());
+    live_objects_filters_to_live_locators_and_types(&make());
     lifetime_guard_skips_increment_when_leaving_restoring(&make());
     backup_ref_restore_started_and_id_floor_retirement(&make(), &make());
     harness_slug_and_session_instance_id_round_trip(&make());
@@ -260,6 +261,117 @@ fn partial_live_locator_uniqueness_and_live_first_lookup(store: &dyn Store) {
         all_after.iter().map(|o| o.id).collect::<Vec<_>>(),
         vec![o3, o2, o1]
     );
+}
+
+fn live_objects_filters_to_live_locators_and_types(store: &dyn Store) {
+    let ids = write(store, |tx| {
+        let active_file = tx.insert_object(&new_file(
+            "file:/w/live-a",
+            Status::Active,
+            ObjectPlanes::ephemeral_unknown(),
+        ))?;
+        let keep_dir = tx.insert_object(&NewObject {
+            type_key: "directory".to_owned(),
+            subtype: None,
+            locator_key: "directory:/w/live-dir".to_owned(),
+            locator_json: "{\"path\":\"/w/live-dir\"}".to_owned(),
+            status: Status::Keep,
+            needs_validation: false,
+            status_reason: "pinned".to_owned(),
+            now: T0.to_owned(),
+            planes: ObjectPlanes {
+                intent: Intent::Pinned,
+                ..ObjectPlanes::ephemeral_unknown()
+            },
+        })?;
+        let live_wt = tx.insert_object(&NewObject {
+            type_key: "worktree".to_owned(),
+            subtype: None,
+            locator_key: "worktree:/w/wt?repo=/repo/.git".to_owned(),
+            locator_json: "{\"path\":\"/w/wt\",\"repo\":\"/repo/.git\"}".to_owned(),
+            status: Status::Blocked,
+            needs_validation: false,
+            status_reason: "blocked".to_owned(),
+            now: T0.to_owned(),
+            planes: ObjectPlanes::ephemeral_unknown(),
+        })?;
+        let live_pr = tx.insert_object(&NewObject {
+            type_key: "pr".to_owned(),
+            subtype: None,
+            locator_key: "pr:https://github.com/o/r/pull/1".to_owned(),
+            locator_json: "{\"url\":\"https://github.com/o/r/pull/1\"}".to_owned(),
+            status: Status::Cleaning,
+            needs_validation: false,
+            status_reason: "claiming".to_owned(),
+            now: T0.to_owned(),
+            planes: ObjectPlanes {
+                ledger_state: LedgerState::Claiming,
+                ..ObjectPlanes::ephemeral_unknown()
+            },
+        })?;
+        let cleaned_file = tx.insert_object(&new_file(
+            "file:/w/cleaned-a",
+            Status::Cleaned,
+            ObjectPlanes::for_initial_status(Status::Cleaned, T0),
+        ))?;
+        let gone_wt = tx.insert_object(&NewObject {
+            type_key: "worktree".to_owned(),
+            subtype: None,
+            locator_key: "worktree:/w/gone-wt?repo=/repo/.git".to_owned(),
+            locator_json: "{\"path\":\"/w/gone-wt\",\"repo\":\"/repo/.git\"}".to_owned(),
+            status: Status::Gone,
+            needs_validation: false,
+            status_reason: "gone".to_owned(),
+            now: T0.to_owned(),
+            planes: ObjectPlanes::for_initial_status(Status::Gone, T0),
+        })?;
+        let quar_file = tx.insert_object(&new_file(
+            "file:/w/quar-a",
+            Status::Quarantined,
+            ObjectPlanes::for_initial_status(Status::Quarantined, T0),
+        ))?;
+        Ok((
+            active_file,
+            keep_dir,
+            live_wt,
+            live_pr,
+            cleaned_file,
+            gone_wt,
+            quar_file,
+        ))
+    })
+    .expect("seed live_objects");
+
+    let all_live = read(store, |r| r.live_objects(&[])).expect("all live");
+    assert_eq!(
+        all_live.iter().map(|o| o.id).collect::<Vec<_>>(),
+        vec![ids.0, ids.1, ids.2, ids.3],
+        "empty types returns every live-locator object in id ASC order"
+    );
+
+    let path_live = read(store, |r| {
+        r.live_objects(&["file", "directory", "worktree"])
+    })
+    .expect("path live");
+    assert_eq!(
+        path_live.iter().map(|o| o.id).collect::<Vec<_>>(),
+        vec![ids.0, ids.1, ids.2]
+    );
+
+    let wt_live = read(store, |r| r.live_objects(&["worktree"])).expect("wt live");
+    assert_eq!(
+        wt_live.iter().map(|o| o.id).collect::<Vec<_>>(),
+        vec![ids.2]
+    );
+
+    let pr_live = read(store, |r| r.live_objects(&["pr"])).expect("pr live");
+    assert_eq!(
+        pr_live.iter().map(|o| o.id).collect::<Vec<_>>(),
+        vec![ids.3]
+    );
+
+    let none_live = read(store, |r| r.live_objects(&["branch"])).expect("branch live");
+    assert!(none_live.is_empty());
 }
 
 fn lifetime_guard_skips_increment_when_leaving_restoring(store: &dyn Store) {

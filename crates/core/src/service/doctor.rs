@@ -1,11 +1,13 @@
-//! `brot doctor` (design §8.3; FR-STAT-3, 9, 10; FR-HOOK-18; NFR-STO-3).
+//! `brot doctor` (design §8.3; FR-STAT-3, 9 amended by ADR-0001 Q5.A, 10;
+//! FR-HOOK-18; NFR-STO-3).
 //!
 //! Every fact is gathered first, outside any transaction: blocker
 //! evaluation (which may reach the network), session liveness, and
 //! `locate`. The report is computed from those facts in memory. A
-//! report-only run then appends exactly one `doctor` action and writes
-//! nothing else (FR-STAT-9); `--fix` writes the same computed corrections in
-//! one transaction, re-checking each object's stored status there.
+//! report-only run writes nothing at all — not even an `Action::Doctor` row
+//! (FR-STAT-9 amended by ADR-0001 §3.2 / Q5.A) — and operates over a strictly
+//! read-only store; `--fix` writes the computed corrections and its `doctor`
+//! action in one transaction, re-checking each object's stored status there.
 
 use std::collections::BTreeSet;
 
@@ -146,8 +148,8 @@ pub struct DoctorRequest<'a> {
     pub forge: &'a dyn ForgePort,
     /// Check commands, for cloud objects and `cloud-gone` (design §11).
     /// Used only with `fix`: a report-only run runs none, because every
-    /// run is logged (FR-CLOUD-7f) and that run writes only its `doctor`
-    /// action (FR-STAT-9).
+    /// run is logged (FR-CLOUD-7f) and a report-only run writes nothing at
+    /// all (FR-STAT-9 amended by ADR-0001 Q5.A).
     pub checks: Checks<'a>,
     /// Session liveness facts.
     pub liveness: &'a dyn LivenessPort,
@@ -508,7 +510,7 @@ const fn existence_checked(status: Status) -> bool {
 
 /// The caller as recorded, without the writes [`Services::actor`] makes
 /// (creating a first-seen session, reviving a presumed-dead one): a
-/// report-only run writes nothing but its one action (FR-STAT-9), and
+/// report-only run writes nothing (FR-STAT-9 amended by ADR-0001 Q5.A), and
 /// `--fix` writes only what its report showed.
 pub(super) fn observed_actor(r: &dyn StoreRead, caller: &Caller) -> Result<Actor, BrotError> {
     let session = match &caller.session {
@@ -584,10 +586,10 @@ impl Services<'_> {
     ///    what would change and why.
     /// 3. The caller's session is resolved read-only in both modes: it is
     ///    never created or revived, because `--session` is a scope flag
-    ///    here (FR-STAT-10). Report-only: append one `doctor` action and
-    ///    nothing else. With
-    ///    `fix`: one transaction writes session liveness and `orphaned`, the
-    ///    evaluation results (with a `blocker-evaluate` action per state
+    ///    here (FR-STAT-10). Report-only writes nothing at all — zero
+    ///    `Action::Doctor` rows (FR-STAT-9 amended by ADR-0001 §3.2 / Q5.A).
+    ///    With `fix`: one transaction writes session liveness and `orphaned`,
+    ///    the evaluation results (with a `blocker-evaluate` action per state
     ///    change, as `blocker evaluate` does), and the statuses, re-checking
     ///    each stored status first; it appends one `doctor-fix` action per
     ///    changed object and one `doctor` action for the run.
@@ -850,14 +852,13 @@ impl Services<'_> {
                 "evaluated": report.evaluation.ran,
             })
         };
-        let now = self.now();
         if !req.fix {
-            store::write(self.store, |tx| {
-                let actor = observed_actor(tx, caller)?;
-                self.log(tx, &actor, Action::Doctor, None, &detail(&report), &now)
-            })?;
+            // FR-STAT-9 amended by ADR-0001 §3.2 / Q5.A: report-only `doctor`
+            // is strictly read-only and writes zero rows (including zero
+            // `Action::Doctor` rows).
             return Ok(report);
         }
+        let now = self.now();
         // A `gone` correction rests on an existence read made with no
         // lock: another process's clean may have had the item in
         // quarantine then and moved it back since (review R2-N7). Those

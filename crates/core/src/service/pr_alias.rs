@@ -45,9 +45,9 @@ pub(crate) fn live_pr_aliases(
             .collect());
     }
     let mut matches: Vec<ObjectRow> = r
-        .objects(None)?
+        .live_objects(&["pr"])?
         .into_iter()
-        .filter(|o| o.is_live_locator() && matches_canonical_pr(o, canonical_key))
+        .filter(|o| matches_canonical_pr(o, canonical_key))
         .collect();
     matches.sort_by_key(|o| o.id);
     Ok(matches)

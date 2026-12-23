@@ -95,6 +95,7 @@ fn writes_nothing(lab: &Lab, args: &[&str], code: i32, needle: &str) {
 #[test]
 fn ts22_refusals_of_stages_1_and_3_to_9_write_nothing() {
     let lab = Lab::new("wr-nothing");
+    lab.ok(&["db", "init"]);
     // Stage 1.
     writes_nothing(&lab, &["object", "clean", "obj_999"], 3, "BROT301");
     let keep = lab.file("keep", "k");

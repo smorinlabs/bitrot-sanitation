@@ -427,7 +427,7 @@ pub fn evaluate_auto_purge(
 
     match config.delete.auto_purge {
         AutoPurgeMode::Off => return AutoPurgeAction::None,
-        AutoPurgeMode::Background if !opts.allow_background => return AutoPurgeAction::None,
+        AutoPurgeMode::OnWrite if !opts.allow_background => return AutoPurgeAction::None,
         AutoPurgeMode::Notify
             if !opts.allow_notify
                 || opts.quiet
@@ -435,7 +435,7 @@ pub fn evaluate_auto_purge(
         {
             return AutoPurgeAction::None;
         }
-        AutoPurgeMode::Background | AutoPurgeMode::Notify => {}
+        AutoPurgeMode::OnWrite | AutoPurgeMode::Notify => {}
     }
 
     let now = clock.now();
@@ -453,7 +453,7 @@ pub fn evaluate_auto_purge(
 
     match config.delete.auto_purge {
         AutoPurgeMode::Off => AutoPurgeAction::None,
-        AutoPurgeMode::Background => AutoPurgeAction::SpawnBackground,
+        AutoPurgeMode::OnWrite => AutoPurgeAction::SpawnBackground,
         AutoPurgeMode::Notify => format_notify_line(&summary, now, config)
             .map_or(AutoPurgeAction::None, AutoPurgeAction::Notify),
     }

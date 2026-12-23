@@ -2790,7 +2790,8 @@ fn p29_ts05_evaluate_auto_purge_and_notify_formatting() {
     w.clean(id, DeleteMode::Quarantine).unwrap();
     w.clock.advance(jiff::SignedDuration::from_hours(19 * 24));
 
-    // Background mode: spawns when allowed, skips when disallowed.
+    // OnWrite mode (opt-in; `background` alias): spawns when allowed, skips when disallowed.
+    cfg.delete.auto_purge = AutoPurgeMode::OnWrite;
     assert_eq!(
         evaluate_auto_purge(&w.store, &w.clock, &cfg, full_opts),
         AutoPurgeAction::SpawnBackground

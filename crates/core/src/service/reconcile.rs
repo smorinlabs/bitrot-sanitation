@@ -158,7 +158,7 @@ pub fn evaluate_auto_reconcile(
 
     match config.reconcile.mode {
         ReconcileMode::Off => return AutoReconcileAction::None,
-        ReconcileMode::Background if !opts.allow_background => return AutoReconcileAction::None,
+        ReconcileMode::OnWrite if !opts.allow_background => return AutoReconcileAction::None,
         ReconcileMode::Notify
             if !opts.allow_notify
                 || opts.quiet
@@ -166,7 +166,7 @@ pub fn evaluate_auto_reconcile(
         {
             return AutoReconcileAction::None;
         }
-        ReconcileMode::Background | ReconcileMode::Notify => {}
+        ReconcileMode::OnWrite | ReconcileMode::Notify => {}
     }
 
     let now = clock.now();
@@ -176,7 +176,7 @@ pub fn evaluate_auto_reconcile(
 
     match config.reconcile.mode {
         ReconcileMode::Off => AutoReconcileAction::None,
-        ReconcileMode::Background => {
+        ReconcileMode::OnWrite => {
             if summary.has_background_work() {
                 AutoReconcileAction::SpawnBackground
             } else {

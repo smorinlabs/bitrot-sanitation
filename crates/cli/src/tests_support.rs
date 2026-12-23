@@ -1054,10 +1054,21 @@ fn liveness_orphans_adopt_and_link() {
         "2026-11-12T02:00:00Z".parse().unwrap(),
     );
 
+    // `session list` is strictly read-only: it reports `presumed-dead` in memory
+    // without mutating `sessions.liveness` or `objects.orphaned`.
     assert_eq!(
         h.ok(&["brot", "session", "list"]),
         "ses_1  claude-code  dead  presumed-dead  outstanding  1 object\n"
     );
+    assert_eq!(
+        h.ok(&["brot", "object", "list"]),
+        "obj_1  file  /Users/s/tmp/out.csv  active · as of 09:00Z  (agent)\n"
+    );
+    let v = json(&h.ok(&["brot", "object", "view", "obj_1", "--json"]));
+    assert_eq!(v["object"]["orphaned"], false);
+
+    // `doctor --fix` persists the computed liveness and orphaned flag.
+    h.ok(&["brot", "doctor", "--fix", "--all"]);
     assert_eq!(
         h.ok(&["brot", "object", "list"]),
         "obj_1  file  /Users/s/tmp/out.csv  active · as of 09:00Z  (agent, orphaned)\n"
@@ -1106,7 +1117,7 @@ fn liveness_orphans_adopt_and_link() {
     assert_eq!(
         h.ok(&["brot", "session", "link", "ses_2", "--continues", "ses_1"]),
         "ses_2  claude-code  heir  active  outstanding  1 object\n  \
-         started: 2026-11-12T09:00:00.003Z\n  \
+         started: 2026-11-12T09:00:00.008Z\n  \
          ses_2 continues ses_1 (human: brot session link)\n  \
          object: obj_1\n"
     );
@@ -1626,8 +1637,9 @@ fn doctor_table_prints_no_control_characters() {
     );
 }
 
-/// P03-TS02 through the CLI: report-only appends one action row; `--fix`
-/// writes the corrections and then nothing is left to fix.
+/// P03-TS02 through the CLI: report-only writes zero rows (FR-STAT-9 amended
+/// by ADR-0001 Q5.A); `--fix` writes the corrections and then nothing is left
+/// to fix.
 #[test]
 fn doctor_fix_applies_what_the_report_recommends() {
     use bitrot_sanitation_core::store;
@@ -1640,12 +1652,10 @@ fn doctor_fix_applies_what_the_report_recommends() {
     let before = snapshot();
     h.ok(&["brot", "doctor"]);
     let after = snapshot();
-    for (table, rows) in &before {
-        if table != "action_log" {
-            assert_eq!(rows, &after[table], "{table} changed");
-        }
-    }
-    assert_eq!(after["action_log"].len(), before["action_log"].len() + 1);
+    assert_eq!(
+        after, before,
+        "report-only doctor must write zero rows (including action_log)"
+    );
     let opens = h.opens.get();
     h.ok(&["brot", "doctor"]);
     assert_eq!(
@@ -1669,20 +1679,16 @@ fn doctor_fix_applies_what_the_report_recommends() {
     assert!(h.ok(&["brot", "doctor"]).ends_with("no changes\n"));
 }
 
-/// A schema behind or a missing database is reported and nothing is
-/// written; `--fix` takes the migrating open (design §4).
+/// A schema behind fails closed with `BROT501` and writes nothing; a missing
+/// database is reported with exit 0 and creates nothing; `--fix` takes the
+/// migrating open (design §4; ADR-0001 §3.2 / Q5.A).
 #[test]
 fn doctor_reports_a_schema_behind_and_fix_migrates() {
     let mut h = doctor_scenario();
     let (n, opens) = (action_count(&h), h.opens.get());
     h.schema_behind = Some(1);
-    assert_eq!(
-        h.ok(&["brot", "doctor"]),
-        "schema behind (v1 → v2); objects were not checked; run 'brot doctor --fix' to migrate\n"
-    );
-    let v = json(&h.ok(&["brot", "doctor", "--json"]));
-    assert_eq!(v["doctor"]["database"]["schema"]["state"], "behind");
-    assert_eq!(v["doctor"]["checked"], false);
+    assert_eq!(h.err(&["brot", "doctor"]), "BROT501");
+    assert_eq!(h.err(&["brot", "doctor", "--json"]), "BROT501");
     assert_eq!(
         (action_count(&h), h.opens.get()),
         (n, opens),
@@ -1690,7 +1696,7 @@ fn doctor_reports_a_schema_behind_and_fix_migrates() {
     );
     h.schema_behind = Some(0);
     assert!(h.ok(&["brot", "doctor"]).starts_with(
-        "no database at /Users/s/.local/share/brot/brot.db yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists\n"
+        "no database at /Users/s/.local/share/brot/brot.db yet: run 'brot db init' or 'brot doctor --fix' to create it; hooks record nothing until it exists\n"
     ));
     assert_eq!(action_count(&h), n);
     h.schema_behind = Some(1);

@@ -13,7 +13,7 @@ expression: value
       "rules": {}
     },
     "delete": {
-      "auto_purge": "background",
+      "auto_purge": "notify",
       "mode": "quarantine",
       "mode_by_type": {
         "directory": "trash"
@@ -215,7 +215,7 @@ expression: value
     "reconcile": {
       "local_interval": "6h",
       "max_network_checks": 50,
-      "mode": "background",
+      "mode": "notify",
       "network": true,
       "network_interval": "24h",
       "notify_when_non_tty": false,
