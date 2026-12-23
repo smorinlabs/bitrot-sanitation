@@ -1,0 +1,20 @@
+# Optional: `flox activate` opens a shell with this repository's development tools.
+# mise.toml lists the same tools for mise. `just check-tool-drift` compares the two.
+# After an edit, run `flox activate` once to update manifest.lock, and commit both files.
+# Rust isn't listed, because rustup manages it.
+schema-version = "1.12.0"
+
+# Each tool has its own pkg-group, so Flox can pick each version independently.
+[install]
+cargo-deny.pkg-path = "cargo-deny"
+cargo-deny.pkg-group = "cargo-deny"
+cargo-deny.version = "0.20.2"
+cargo-nextest.pkg-path = "cargo-nextest"
+cargo-nextest.pkg-group = "cargo-nextest"
+cargo-nextest.version = "0.9.146"
+just.pkg-path = "just"
+just.pkg-group = "just"
+just.version = "1.59.0"
+
+[options]
+systems = ["aarch64-darwin", "aarch64-linux", "x86_64-linux"]
