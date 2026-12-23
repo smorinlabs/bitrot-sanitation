@@ -208,26 +208,28 @@ impl DurationValue {
     }
 }
 
-/// `delete.auto-purge` modes (design §9.5, §13; P29).
+/// `delete.auto-purge` modes (design §9.5, §13; P29; Q5.A).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AutoPurgeMode {
-    /// Opportunistically spawn a detached background purge after eligible CLI commands.
+    /// Print one concise notice line to `stderr` (and emit `maintenance_due: true`
+    /// in JSON) when quarantine has work ready to purge. Default under Q5.A.
     #[default]
-    Background,
-    /// Print one concise notice line to `stderr` when quarantine has work ready to purge.
     Notify,
-    /// Never auto-purge or emit quarantine notices; only explicit `brot quarantine purge` acts.
+    /// Opt-in: opportunistically spawn a detached background purge after eligible
+    /// write CLI commands (`background` accepted as a compatibility alias).
+    OnWrite,
+    /// Never auto-purge or emit quarantine notices; only explicit `brot quarantine purge` / `brot maintain` acts.
     Off,
 }
 
 impl AutoPurgeMode {
-    /// Parse a `delete.auto-purge` mode spelling.
+    /// Parse a `delete.auto-purge` mode spelling (`background` aliases `on-write`).
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "background" => Some(Self::Background),
             "notify" => Some(Self::Notify),
+            "on-write" | "background" => Some(Self::OnWrite),
             "off" => Some(Self::Off),
             _ => None,
         }
@@ -237,8 +239,8 @@ impl AutoPurgeMode {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Background => "background",
             Self::Notify => "notify",
+            Self::OnWrite => "on-write",
             Self::Off => "off",
         }
     }
@@ -248,8 +250,9 @@ impl std::str::FromStr for AutoPurgeMode {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
-            .ok_or_else(|| format!("'{s}' is not an auto-purge mode (background, notify, off)"))
+        Self::parse(s).ok_or_else(|| {
+            format!("'{s}' is not an auto-purge mode (notify, on-write, off; alias: background)")
+        })
     }
 }
 
@@ -974,7 +977,7 @@ pub struct DeleteConfig {
     pub quarantine_retention: DurationValue,
     /// `delete.quarantine-max-size`; default `10GiB` (`None` when `0` / `unlimited`).
     pub quarantine_max_size: ByteSizeValue,
-    /// `delete.auto-purge`; default `background`.
+    /// `delete.auto-purge`; default `notify` (`Q5.A`).
     pub auto_purge: AutoPurgeMode,
     /// `delete.notify-when-non-tty`; default `false`.
     pub notify_when_non_tty: bool,
@@ -1239,26 +1242,28 @@ impl CloseConfig {
     }
 }
 
-/// `reconcile.mode` modes (opportunistic background reconcile vs stderr notice vs off).
+/// `reconcile.mode` modes (stderr notice + JSON hint vs opt-in on-write background vs off; Q5.A).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReconcileMode {
-    /// Opportunistically spawn a detached background reconcile after eligible CLI commands.
+    /// Print one concise notice line to `stderr` (and emit `maintenance_due: true`
+    /// in JSON) when unverified closes or past-SLA items need attention. Default under Q5.A.
     #[default]
-    Background,
-    /// Print one concise notice line to `stderr` when unverified closes or past-SLA items need attention.
     Notify,
-    /// Never auto-reconcile or emit notices; only explicit `brot reconcile` acts.
+    /// Opt-in: opportunistically spawn a detached background reconcile after eligible
+    /// write CLI commands (`background` accepted as a compatibility alias).
+    OnWrite,
+    /// Never auto-reconcile or emit notices; only explicit `brot reconcile` / `brot maintain` acts.
     Off,
 }
 
 impl ReconcileMode {
-    /// Parse a `reconcile.mode` spelling.
+    /// Parse a `reconcile.mode` spelling (`background` aliases `on-write`).
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "background" => Some(Self::Background),
             "notify" => Some(Self::Notify),
+            "on-write" | "background" => Some(Self::OnWrite),
             "off" => Some(Self::Off),
             _ => None,
         }
@@ -1268,8 +1273,8 @@ impl ReconcileMode {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Background => "background",
             Self::Notify => "notify",
+            Self::OnWrite => "on-write",
             Self::Off => "off",
         }
     }
@@ -1279,8 +1284,9 @@ impl std::str::FromStr for ReconcileMode {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
-            .ok_or_else(|| format!("'{s}' is not a reconcile mode (background, notify, off)"))
+        Self::parse(s).ok_or_else(|| {
+            format!("'{s}' is not a reconcile mode (notify, on-write, off; alias: background)")
+        })
     }
 }
 
@@ -1379,7 +1385,7 @@ pub struct ReconcileConfig {
 impl Default for ReconcileConfig {
     fn default() -> Self {
         Self {
-            mode: ReconcileMode::Background,
+            mode: ReconcileMode::Notify,
             notify_when_non_tty: false,
             local_interval: DurationValue::default_of("6h"),
             network: true,
@@ -1510,7 +1516,7 @@ impl Default for Config {
                 mode: DeleteMode::Quarantine,
                 quarantine_retention: DurationValue::default_of("14d"),
                 quarantine_max_size: ByteSizeValue::default_of("10GiB"),
-                auto_purge: AutoPurgeMode::Background,
+                auto_purge: AutoPurgeMode::Notify,
                 notify_when_non_tty: false,
                 mode_by_type: BTreeMap::new(),
             },
@@ -1925,7 +1931,7 @@ fn apply_delete(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), Brot
                 config.delete.auto_purge = AutoPurgeMode::parse(raw).ok_or_else(|| {
                     cx.invalid(
                         &key,
-                        format!("'{raw}' is not an auto-purge mode (background, notify, off)"),
+                        format!("'{raw}' is not an auto-purge mode (notify, on-write, off; alias: background)"),
                     )
                 })?;
             }
@@ -2220,7 +2226,7 @@ fn apply_reconcile(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), B
                 let mode = ReconcileMode::parse(raw).ok_or_else(|| {
                     cx.invalid(
                         &key,
-                        format!("'{raw}' is not a reconcile mode (background, notify, off)"),
+                        format!("'{raw}' is not a reconcile mode (notify, on-write, off; alias: background)"),
                     )
                 })?;
                 config.reconcile.mode = mode;
@@ -3996,7 +4002,7 @@ mod tests {
     #[test]
     fn p29_ts01_auto_purge_max_size_and_notify_config_and_layer_rules() {
         let def = resolve(&[]).unwrap();
-        assert_eq!(def.delete.auto_purge, AutoPurgeMode::Background);
+        assert_eq!(def.delete.auto_purge, AutoPurgeMode::Notify);
         assert_eq!(def.delete.quarantine_max_size.text, "10GiB");
         assert_eq!(
             def.delete.quarantine_max_size.bytes,
@@ -4004,17 +4010,18 @@ mod tests {
         );
         assert!(!def.delete.notify_when_non_tty);
 
-        for (raw, want) in [
-            ("background", AutoPurgeMode::Background),
-            ("notify", AutoPurgeMode::Notify),
-            ("off", AutoPurgeMode::Off),
+        for (raw, want, canonical) in [
+            ("notify", AutoPurgeMode::Notify, "notify"),
+            ("on-write", AutoPurgeMode::OnWrite, "on-write"),
+            ("background", AutoPurgeMode::OnWrite, "on-write"),
+            ("off", AutoPurgeMode::Off, "off"),
         ] {
             let c = resolve(&[user(json!({ "delete": { "auto-purge": raw } }))]).unwrap();
             assert_eq!(c.delete.auto_purge, want);
             assert_eq!(c.origins["delete.auto-purge"], "/u/brot_config.toml");
             assert_eq!(c.origin_layers["delete.auto-purge"], Layer::User);
             assert_eq!(raw.parse::<AutoPurgeMode>(), Ok(want));
-            assert_eq!(want.to_string(), raw);
+            assert_eq!(want.to_string(), canonical);
         }
 
         // Byte-size parser: binary, SI, decimals, plain bytes, 0/unlimited.
@@ -4841,9 +4848,20 @@ mod tests {
 
     #[test]
     fn reconcile_config_defaults_layers_sla_tightening_and_project_refusals() {
-        // 1. Defaults match locked-in plan (`network = true`, `mode = background`, `sla = 14d`).
+        // 1. Defaults match locked-in Q5.A ruling (`network = true`, `mode = notify`, `sla = 14d`).
         let def = resolve(&[]).unwrap();
-        assert_eq!(def.reconcile.mode, ReconcileMode::Background);
+        assert_eq!(def.reconcile.mode, ReconcileMode::Notify);
+        for (raw, want, canonical) in [
+            ("notify", ReconcileMode::Notify, "notify"),
+            ("on-write", ReconcileMode::OnWrite, "on-write"),
+            ("background", ReconcileMode::OnWrite, "on-write"),
+            ("off", ReconcileMode::Off, "off"),
+        ] {
+            let c = resolve(&[user(json!({ "reconcile": { "mode": raw } }))]).unwrap();
+            assert_eq!(c.reconcile.mode, want);
+            assert_eq!(raw.parse::<ReconcileMode>(), Ok(want));
+            assert_eq!(want.to_string(), canonical);
+        }
         assert!(!def.reconcile.notify_when_non_tty);
         assert_eq!(def.reconcile.local_interval.text, "6h");
         assert!(def.reconcile.network);

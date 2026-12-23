@@ -1252,7 +1252,7 @@ fn p36_ts08_agent_ownership_subagents_inferred_links_fork_hints_and_local_merges
     std::fs::create_dir_all(&cfg).unwrap();
 
     // Initialize the DB before running hooks (hooks stay silent when no DB exists yet).
-    let init = run_brot(&db, &cfg, &fx.repo.path, &["object", "list", "--all"], &[]);
+    let init = run_brot(&db, &cfg, &fx.repo.path, &["db", "init"], &[]);
     assert_eq!(init.code, Some(0), "{}", init.stderr);
 
     // 1. Seed parent session (`ses_1`), a live subagent (`ses_2`), an ended subagent (`ses_3`),
@@ -2525,13 +2525,14 @@ fn p36_coderabbit_regressions_absent_branch_satisfied_blocker_and_fetch_no_tags(
     let fx = GhRemoteFixture::new("p36-cr-repo");
 
     // Seed the database so `brot hook` records captures.
-    let _ = run_brot(
+    let init = run_brot(
         &db,
         &cfg,
         &fx.repo.path,
-        &["object", "list", "--json"],
+        &["db", "init"],
         &[("CLAUDE_CODE_SESSION_ID", "agent-cr")],
     );
+    assert_eq!(init.code, Some(0), "{}", init.stderr);
 
     // 1. Thread [12] & [15]: An already-absent local branch reconciled in Pass 1 must
     //    NOT be re-processed into `raced` by Pass 3, and a hook-captured absent item
@@ -3793,7 +3794,7 @@ fn p36_q2_clean_refusal_names_validate_for_unvalidated_hook_worktree() {
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     std::fs::create_dir_all(&cfg).unwrap();
     // Hooks never create the database, so seed it before the first hook.
-    let seed = run_brot(&db, &cfg, &repo_dir, &["object", "list", "--all"], &[]);
+    let seed = run_brot(&db, &cfg, &repo_dir, &["db", "init"], &[]);
     assert_eq!(seed.code, Some(0), "{}", seed.stderr);
 
     run_hook(

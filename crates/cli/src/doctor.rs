@@ -37,7 +37,7 @@ pub(crate) fn run(
     let latest = facts.latest;
     let mut created = false;
     let (store, schema): (Option<std::sync::Arc<dyn Store>>, SchemaCheck) = {
-        let found = (rt.open_unmigrated)()?;
+        let found = (rt.open_read_only)()?;
         let check = |found, state| SchemaCheck {
             found,
             latest,
@@ -50,7 +50,12 @@ pub(crate) fn run(
         };
         match (found, a.fix) {
             (UnmigratedStore::Current(s), false) => (Some(s), check(version, state)),
-            (_, false) => (None, check(version, state)),
+            (UnmigratedStore::Missing, false) => (None, check(version, state)),
+            // ADR-0001 §3.2 / Q5.A: all read commands (including report-only
+            // `doctor`) fail closed with `BROT501` (exit 5) on a behind schema.
+            (UnmigratedStore::Behind(v), false) => {
+                return Err(crate::db_behind(v, latest));
+            }
             // `--fix` opens the normal way, which migrates (or creates).
             (found, true) => {
                 created = state == SchemaState::Missing;
@@ -66,18 +71,15 @@ pub(crate) fn run(
     };
     let database = DatabaseCheck::new(facts.path, facts.filesystem, schema).with_created(created);
     let Some(store) = store else {
-        // The harness configuration needs no store, so a machine with no
-        // database yet still gets its hook report (and no database).
-        let report = if database.schema.state == SchemaState::Missing {
-            let hooks = hooks_without_store(
-                rt.harness_config,
-                rt.clock.now(),
-                session_flag || a.all || a.object.is_some() || !a.type_.is_empty(),
-            );
-            DoctorReport::unchecked_with_hooks(database, hooks)
-        } else {
-            DoctorReport::unchecked(database)
-        };
+        // Only `SchemaState::Missing` reaches here (`Behind` returns `BROT501`
+        // above); the harness configuration needs no store, so a machine with
+        // no database yet still gets its hook report (and no database).
+        let hooks = hooks_without_store(
+            rt.harness_config,
+            rt.clock.now(),
+            session_flag || a.all || a.object.is_some() || !a.type_.is_empty(),
+        );
+        let report = DoctorReport::unchecked_with_hooks(database, hooks);
         return Ok((Rendered::Doctor(Box::new(report)), None));
     };
     let svc = Services {
@@ -174,7 +176,7 @@ fn schema_line(d: &DatabaseCheck) -> Option<String> {
             s.found, s.latest
         )),
         SchemaState::Missing => Some(format!(
-            "no database at {} yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists",
+            "no database at {} yet: run 'brot db init' or 'brot doctor --fix' to create it; hooks record nothing until it exists",
             d.path
         )),
         SchemaState::Migrated => Some(format!("schema migrated (v{} → v{})", s.found, s.latest)),

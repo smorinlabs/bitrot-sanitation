@@ -1,7 +1,7 @@
 //! P03-T04 and P03-TS02 through the built binary and a real database: a
-//! report-only `brot doctor` never creates, converts, or migrates the
-//! database and appends exactly one action row; `--fix` migrates and writes
-//! the corrections. `gh` is never the real one (an empty `PATH`).
+//! report-only `brot doctor` never creates, converts, migrates, or writes to
+//! the database (FR-STAT-9 amended by ADR-0001 Q5.A); `--fix` migrates and
+//! writes the corrections. `gh` is never the real one (an empty `PATH`).
 #![allow(clippy::unwrap_used, reason = "test helpers panic on setup failure")]
 use crate::support;
 
@@ -96,7 +96,7 @@ fn doctor_without_database_still_reports_hooks() {
     let out = String::from_utf8(out).unwrap();
     assert!(
         out.starts_with(&format!(
-            "no database at {} yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists\n",
+            "no database at {} yet: run 'brot db init' or 'brot doctor --fix' to create it; hooks record nothing until it exists\n",
             e.db.display()
         )),
         "{out}"
@@ -277,14 +277,14 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     // No database yet: reported, and nothing is created.
     let e = Env::new("doctor-missing");
     e.run(&["doctor"]).success().stdout(contains(format!(
-        "no database at {} yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists",
+        "no database at {} yet: run 'brot db init' or 'brot doctor --fix' to create it; hooks record nothing until it exists",
         e.db.display()
     )));
     assert!(!e.db.parent().unwrap().exists(), "not even the directory");
 
     // A v1 database, as 0.2.0 left it.
     let e = Env::new("doctor-v1");
-    e.run(&["object", "list"]).success();
+    e.run(&["db", "init"]).success();
     let data = e.db.parent().unwrap();
     Connection::open(&e.db)
         .unwrap()
@@ -390,18 +390,19 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
     std::fs::remove_file(data.join("migrate.lock")).unwrap();
     let (schema, bytes) = (schema_sql(&e.db), std::fs::read(&e.db).unwrap());
 
-    e.run(&["doctor"]).success().stdout(
-        "schema behind (v1 → v16); objects were not checked; run 'brot doctor --fix' to migrate\n",
-    );
-    let out = e
+    e.run(&["doctor"])
+        .code(5)
+        .stdout(predicates::str::is_empty())
+        .stderr(contains("BROT501").and(contains("v1")).and(contains("v16")));
+    let err = e
         .run(&["doctor", "-o", "json"])
-        .success()
+        .code(5)
+        .stdout(predicates::str::is_empty())
         .get_output()
-        .stdout
+        .stderr
         .clone();
-    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["doctor"]["database"]["schema"]["state"], "behind");
-    assert_eq!(v["doctor"]["checked"], false);
+    let v: serde_json::Value = serde_json::from_slice(&err).unwrap();
+    assert_eq!(v["error"]["code"], "BROT501", "{v}");
     assert_eq!(user_version(&e.db), 1, "never migrated");
     assert_eq!(schema_sql(&e.db), schema);
     assert_eq!(
@@ -432,7 +433,7 @@ fn report_only_never_creates_or_migrates_and_fix_does() {
 }
 
 #[test]
-fn report_only_appends_one_action_and_fix_writes_the_corrections() {
+fn report_only_writes_nothing_and_fix_writes_the_corrections() {
     let e = Env::new("doctor-fix");
     let kept = e.dir.join("kept.txt");
     let gone = e.dir.join("gone.txt");
@@ -468,18 +469,10 @@ fn report_only_appends_one_action_and_fix_writes_the_corrections() {
         )),
     );
     let after = e.export_tables();
-    for (table, rows) in before.as_object().unwrap() {
-        if table != "action_log" {
-            assert_eq!(rows, &after[table], "{table} changed");
-        }
-    }
-    let (old, new) = (
-        before["action_log"].as_array().unwrap(),
-        after["action_log"].as_array().unwrap(),
+    assert_eq!(
+        after, before,
+        "report-only doctor must write zero rows (including action_log)"
     );
-    assert_eq!(new.len(), old.len() + 1);
-    assert_eq!(new[..old.len()], old[..]);
-    assert_eq!(new[old.len()]["action"], "doctor");
 
     e.run(&["doctor", "--fix"]).success().stdout(contains(
         "obj_2  stored=active  computed=gone  (found missing by doctor)  fixed\n",
@@ -621,7 +614,7 @@ fn hook_sections_read_harness_config_and_write_nothing() {
         ("XDG_CONFIG_HOME", &xdg_config),
         ("XDG_DATA_HOME", &xdg_data),
     ];
-    e.run(&["object", "list"]).success();
+    e.run(&["db", "init"]).success();
     Connection::open(&e.db)
         .unwrap()
         .execute_batch(
@@ -680,17 +673,10 @@ fn hook_sections_read_harness_config_and_write_nothing() {
     );
 
     let after = e.export_tables();
-    for (table, rows) in before.as_object().unwrap() {
-        if table != "action_log" {
-            assert_eq!(rows, &after[table], "{table} changed");
-        }
-    }
-    let (old, new) = (
-        before["action_log"].as_array().unwrap(),
-        after["action_log"].as_array().unwrap(),
+    assert_eq!(
+        after, before,
+        "report-only doctor must write zero rows (including action_log)"
     );
-    assert_eq!(new.len(), old.len() + 1, "exactly one new action row");
-    assert_eq!(new[old.len()]["action"], "doctor");
     assert_eq!(tree(&root), files, "the harness configuration is unchanged");
     assert_eq!(
         tree(&e.dir.join(".gemini/config")),

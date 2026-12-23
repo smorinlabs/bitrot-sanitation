@@ -341,7 +341,8 @@ fn background_reconcile_modes_locks_notify_hooks_and_child_guards() {
         assert_eq!(object_status(&lab, &id), "active");
     }
 
-    // 6. Lock contention skips pile-up in `background` mode.
+    // 6. Lock contention skips pile-up in `on-write` (alias `background`) mode,
+    //    and read-only commands never spawn background reconcile even unlocked.
     write_user_config(
         &lab,
         "[delete]\nauto-purge = \"off\"\n[reconcile]\nmode = \"background\"\nnetwork = false\n",
@@ -355,7 +356,14 @@ fn background_reconcile_modes_locks_notify_hooks_and_child_guards() {
         .open(&lock_path)
         .unwrap();
     held_lock.try_lock().unwrap();
-    let locked_out = lab.ok(&["object", "list", "--all", "--json"]);
+    let locked_out = lab.ok(&[
+        "object",
+        "note",
+        &id,
+        "--text",
+        "locked-reconcile",
+        "--json",
+    ]);
     assert!(locked_out.stderr.is_empty(), "{}", locked_out.text());
     let _ = locked_out.json();
     std::thread::sleep(Duration::from_millis(150));
@@ -366,18 +374,32 @@ fn background_reconcile_modes_locks_notify_hooks_and_child_guards() {
     );
     drop(held_lock);
 
-    // 7. Releasing lock lets an eligible CLI command spawn detached reconcile and sync DB.
-    let trigger = lab.ok(&["object", "list", "--all", "--json"]);
+    let ro = lab.ok(&["object", "list", "--all", "--json"]);
+    assert!(ro.stderr.is_empty(), "{}", ro.text());
+    let _ = ro.json();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        object_status(&lab, &id),
+        "active",
+        "read-only object list must never spawn background reconcile"
+    );
+
+    // 7. Releasing lock lets an eligible write CLI command spawn detached reconcile and sync DB.
+    let trigger = lab.ok(&[
+        "object",
+        "note",
+        &id,
+        "--text",
+        "trigger-reconcile",
+        "--json",
+    ]);
     assert!(trigger.stderr.is_empty(), "{}", trigger.text());
     let _ = trigger.json();
     let reconciled = wait_until(Duration::from_secs(10), || {
         object_status(&lab, &id) == "gone" && meta_value(&lab, "last_reconcile_local_at").is_some()
     });
     wait_for_reconcile_idle(&lab);
-    assert!(
-        reconciled,
-        "background reconcile should mark stale.txt gone"
-    );
+    assert!(reconciled, "on-write reconcile should mark stale.txt gone");
 
     // 8. Child with missing DB creates nothing and logs path-free line to reconcile.log.
     let missing_db = lab.sb.dir.join("never-created/missing.db");

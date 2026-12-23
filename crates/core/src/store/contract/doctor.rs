@@ -1,6 +1,6 @@
-//! Contract cases for `brot doctor` (P03-TS02, FR-STAT-9): a report-only
-//! run appends exactly one `doctor` action and changes nothing else, on
-//! every store; `--fix` writes the corrections the report computed.
+//! Contract cases for `brot doctor` (P03-TS02, FR-STAT-9 amended by ADR-0001
+//! Q5.A): a report-only run writes nothing at all — zero `Action::Doctor` rows
+//! — on every store; `--fix` writes the corrections the report computed.
 
 use super::{World, caller, file};
 use crate::dbio::Tables;
@@ -17,7 +17,7 @@ use crate::service::{
 use crate::store::{Store, read, write};
 
 pub(super) fn run<S: Store>(make: &impl Fn() -> S) {
-    report_only_appends_one_action_and_nothing_else(&make());
+    report_only_writes_nothing(&make());
     report_only_never_creates_or_revives_the_caller(&make());
     fix_writes_the_computed_corrections(&make());
 }
@@ -167,7 +167,7 @@ fn check(report: &DoctorReport, id: ObjectId) -> &crate::service::ObjectCheck {
         .expect("object in the report")
 }
 
-fn report_only_appends_one_action_and_nothing_else(store: &dyn Store) {
+fn report_only_writes_nothing(store: &dyn Store) {
     let w = World::new();
     let (forge, live) = (FakeForge::new(), FakeLiveness::new());
     let s = seed(&w, store, &live);
@@ -232,19 +232,12 @@ fn report_only_appends_one_action_and_nothing_else(store: &dyn Store) {
     assert_eq!((claude.events, claude.errors), (1, 1));
     assert!(report.attribution.is_some(), "attribution section");
 
-    // ... and wrote exactly one action row.
+    // ... and wrote nothing at all (FR-STAT-9 amended by ADR-0001 Q5.A).
     let after = tables(store);
-    for (table, rows) in &before {
-        if table != "action_log" {
-            assert_eq!(rows, &after[table], "table {table} changed");
-        }
-    }
-    let (old, new) = (&before["action_log"], &after["action_log"]);
-    assert_eq!(new.len(), old.len() + 1, "exactly one new action row");
-    assert_eq!(&new[..old.len()], &old[..]);
-    let row = &new[old.len()];
-    assert_eq!(row["action"], "doctor");
-    assert!(row["object_id"].is_null());
+    assert_eq!(
+        before, after,
+        "report-only doctor must write zero rows to every table including action_log"
+    );
 }
 
 fn report_only_never_creates_or_revives_the_caller(store: &dyn Store) {
@@ -273,12 +266,10 @@ fn report_only_never_creates_or_revives_the_caller(store: &dyn Store) {
             .expect("doctor");
         assert!(report.checked);
         let after = tables(store);
-        for (table, rows) in &before {
-            if table != "action_log" {
-                assert_eq!(rows, &after[table], "table {table} changed");
-            }
-        }
-        assert_eq!(after["action_log"].len(), before["action_log"].len() + 1);
+        assert_eq!(
+            before, after,
+            "report-only doctor must write zero rows to every table"
+        );
     }
     let dead = read(store, |r| {
         r.session_by_harness(&Harness::ClaudeCode.slug(), "dead")

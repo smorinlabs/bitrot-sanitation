@@ -300,6 +300,7 @@ fn dispatch(store: &SqliteStore, dirs: Option<&Dirs>, req: &HookRequest<'_>) -> 
             Some(SpawnRefresh {
                 exe: std::env::current_exe().ok()?,
                 lock_dir: d.state_dir().join("refresh"),
+                db_path: database_path(d, std::env::var_os("BROT_DB")),
                 config: None,
             })
         }),

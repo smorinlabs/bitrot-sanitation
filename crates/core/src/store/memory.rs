@@ -51,6 +51,9 @@ struct State {
     /// How many times the whole action log was read (`actions(None)`),
     /// shared by every copy of this state (P09-T06).
     whole_log_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// How many times the whole objects table was scanned (`objects(None)`),
+    /// shared by every copy of this state (L3-HOOK-PERF-MAINT).
+    whole_object_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The next key after the highest in use, as SQLite assigns a rowid; a
@@ -170,6 +173,10 @@ impl StoreRead for State {
     }
 
     fn objects(&self, session: Option<SessionId>) -> StoreResult<Vec<ObjectRow>> {
+        if session.is_none() {
+            self.whole_object_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(self
             .objects
             .iter()
@@ -184,6 +191,19 @@ impl StoreRead for State {
             })
             .cloned()
             .collect())
+    }
+
+    fn live_objects(&self, types: &[&str]) -> StoreResult<Vec<ObjectRow>> {
+        let mut out: Vec<ObjectRow> = self
+            .objects
+            .iter()
+            .filter(|o| {
+                o.is_live_locator() && (types.is_empty() || types.contains(&o.type_key.as_str()))
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|o| o.id);
+        Ok(out)
     }
 
     fn registrations(&self, object: ObjectId) -> StoreResult<Vec<RegistrationRow>> {
@@ -1476,6 +1496,17 @@ impl InMemoryStore {
             .lock()
             .expect("in-memory store lock")
             .whole_log_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many times the whole `objects` table has been scanned
+    /// (`objects(None)`), for tests proving hot hook paths use indexed queries.
+    #[must_use]
+    pub fn whole_object_reads(&self) -> usize {
+        self.state
+            .lock()
+            .expect("in-memory store lock")
+            .whole_object_reads
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 }

@@ -40,6 +40,8 @@ pub enum Rendered {
     Evaluations(Vec<BlockerEvaluation>, usize),
     /// `blocker add`: the new blocker and its hints (also warned on stderr).
     BlockerAdded(BlockerView, Vec<String>),
+    /// `db init` (Proposal #5).
+    DbInit(crate::db::DbInitReport),
     /// `db export` to standard output: the export itself, in any format.
     Export(Vec<u8>),
     /// `db export --output-file`.
@@ -56,6 +58,8 @@ pub enum Rendered {
     Doctor(Box<bitrot_sanitation_core::service::DoctorReport>),
     /// `reconcile` (rendered by `crate::reconcile`).
     Reconcile(Box<bitrot_sanitation_core::service::ReconcileReport>),
+    /// `maintain` (rendered by `crate::maintain`).
+    Maintain(Box<crate::maintain::MaintainReport>),
     /// `object clean` (rendered by `crate::clean`).
     Clean(Box<bitrot_sanitation_core::service::CleanReport>),
     /// `object restore` (rendered by `crate::quarantine`).
@@ -88,6 +92,8 @@ pub enum Rendered {
     SkillStatus(bitrot_sanitation_core::skill::install::SkillStatusReport),
     /// `skill install` / `skill uninstall` (rendered by `crate::skill`).
     SkillMutation(bitrot_sanitation_core::skill::install::SkillMutationReport),
+    /// Wrapper adding top-level `"maintenance_due": true` in JSON output (`Q5.A`).
+    WithMaintenanceDue(Box<Rendered>),
 }
 
 impl Rendered {
@@ -101,17 +107,41 @@ impl Rendered {
         }
     }
 
+    /// Wrap `inner` to emit `"maintenance_due": true` in JSON output when `due`.
+    #[must_use]
+    pub fn with_maintenance_due(inner: Rendered, due: bool) -> Rendered {
+        if due {
+            Rendered::WithMaintenanceDue(Box::new(inner))
+        } else {
+            inner
+        }
+    }
+
+    /// Unwrap decorative wrappers (`WithMaintenanceDue`, `Hinted`, `WithValidation`).
+    #[must_use]
+    pub fn inner(&self) -> &Rendered {
+        let mut cur = self;
+        while let Rendered::WithMaintenanceDue(inner)
+        | Rendered::Hinted(inner, _)
+        | Rendered::WithValidation(inner, _) = cur
+        {
+            cur = inner;
+        }
+        cur
+    }
+
     /// The failure a command still exits with after its results were
     /// printed (R6.3): one object of a batch refused, `quarantine purge`
     /// skipped a row, a worktree directory was left over. `None`: exit 0.
     #[must_use]
     pub fn exit_error(&self) -> Option<ReportedExit> {
-        match self {
+        match self.inner() {
             Rendered::Clean(c) => crate::clean::exit_error(c),
             Rendered::Purged(p) => crate::quarantine::exit_error(p),
             Rendered::Doctor(d) => crate::doctor::exit_error(d),
             Rendered::StatusSweep(s) => crate::status_sweep::exit_error(s),
             Rendered::SkillMutation(m) => crate::skill::exit_error(m),
+            Rendered::Maintain(m) => crate::maintain::exit_error(m),
             _ => None,
         }
     }
@@ -440,12 +470,14 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             }
             Ok(())
         }
-        Rendered::Export(_)
+        Rendered::DbInit(_)
+        | Rendered::Export(_)
         | Rendered::Exported(_)
         | Rendered::Imported(_)
         | Rendered::Pruned(_) => crate::db::table(r, out),
         Rendered::Doctor(d) => crate::doctor::table(d, out),
         Rendered::Reconcile(r) => crate::reconcile::table(r, out),
+        Rendered::Maintain(m) => crate::maintain::table(m, out),
         Rendered::Clean(c) => crate::clean::table(c, out),
         Rendered::Restored(r) => crate::quarantine::restored_table(r, out),
         Rendered::Held(h) => crate::quarantine::held_table(h, out),
@@ -476,6 +508,7 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             table(inner, out)?;
             hints.iter().try_for_each(|h| row!(out, "{}", h.message))
         }
+        Rendered::WithMaintenanceDue(inner) => table(inner, out),
     }
 }
 
@@ -491,10 +524,14 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Sessions(v) => v.iter().map(|s| s.id.to_string()).collect(),
         Rendered::SessionDetail(d) => vec![d.summary.id.to_string()],
         Rendered::Evaluations(v, _) => v.iter().map(|e| e.blocker.id.to_string()).collect(),
-        Rendered::Export(_) | Rendered::Exported(_) | Rendered::Imported(_) => Vec::new(),
+        Rendered::DbInit(_)
+        | Rendered::Export(_)
+        | Rendered::Exported(_)
+        | Rendered::Imported(_) => Vec::new(),
         Rendered::Pruned(p) => p.objects.iter().map(|o| o.id.to_string()).collect(),
         Rendered::Doctor(d) => crate::doctor::names(d),
         Rendered::Reconcile(r) => crate::reconcile::names(r),
+        Rendered::Maintain(m) => crate::maintain::names(m),
         Rendered::Clean(c) => crate::clean::names(c),
         Rendered::Restored(r) => vec![r.id.to_string()],
         Rendered::Held(h) => {
@@ -539,7 +576,9 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::SkillList(v) => crate::skill::list_names(v),
         Rendered::SkillStatus(v) => crate::skill::status_names(v),
         Rendered::SkillMutation(v) => crate::skill::mutation_names(v),
-        Rendered::Hinted(inner, _) | Rendered::WithValidation(inner, _) => {
+        Rendered::Hinted(inner, _)
+        | Rendered::WithValidation(inner, _)
+        | Rendered::WithMaintenanceDue(inner) => {
             return names(inner, out);
         }
     };
@@ -570,12 +609,14 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::SessionDetail(d) => json!({ "session": d }),
         Rendered::Evaluations(v, 0) => json!({ "evaluations": v }),
         Rendered::Evaluations(v, left) => json!({ "evaluations": v, "left": left }),
+        Rendered::DbInit(i) => json!({ "init": i }),
         Rendered::Export(b) => serde_json::from_slice(b).unwrap_or_default(),
         Rendered::Exported(e) => json!({ "export": e }),
         Rendered::Imported(i) => json!({ "import": i }),
         Rendered::Pruned(p) => json!({ "prune": p }),
         Rendered::Doctor(d) => json!({ "doctor": d }),
         Rendered::Reconcile(r) => crate::reconcile::json_doc(r),
+        Rendered::Maintain(m) => crate::maintain::json_doc(m),
         Rendered::Clean(c) => crate::clean::json(c),
         Rendered::Restored(r) => json!({ "restored": r }),
         Rendered::Held(h) => json!(h),
@@ -606,6 +647,13 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
             }
             doc
         }
+        Rendered::WithMaintenanceDue(inner) => {
+            let mut doc = json_document(inner);
+            if let Some(map) = doc.as_object_mut() {
+                map.insert("maintenance_due".to_owned(), json!(true));
+            }
+            doc
+        }
     }
 }
 
@@ -628,6 +676,7 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::Evaluations(v, _) => v.iter().try_for_each(|e| json_line(out, e)),
             Rendered::Doctor(d) => crate::doctor::jsonl(d, out),
             Rendered::Reconcile(r) => crate::reconcile::jsonl(r, out),
+            Rendered::Maintain(m) => crate::maintain::jsonl(m, out),
             Rendered::Clean(c) => crate::clean::jsonl(c, out),
             Rendered::RuleList(v) => crate::rule::list_jsonl(v, out),
             Rendered::CheckList(v) => crate::check::list_jsonl(v, out),
@@ -644,7 +693,9 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
                 }
                 Ok(())
             }
-            Rendered::Hinted(inner, _) => render(inner, format, out),
+            Rendered::Hinted(inner, _) | Rendered::WithMaintenanceDue(inner) => {
+                render(inner, format, out)
+            }
             Rendered::WithValidation(inner, items) => {
                 render(inner, format, out)?;
                 items.iter().try_for_each(|v| json_line(out, v))

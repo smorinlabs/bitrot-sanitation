@@ -442,9 +442,13 @@ fn the_session_start_refresh_runs_no_check_command() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
-    // The child ran: its lock file exists and it recorded the path-absent
-    // result; then it exited (the lock is free again).
-    let lock = env.dir.join("state/brot/refresh/ses_1.lock");
+    // The child ran: its namespaced lock file exists and it recorded the
+    // path-absent result; then it exited (the lock is free again).
+    let lock = bitrot_sanitation::refresh::lock_path(
+        &env.dir.join("state/brot/refresh"),
+        &env.db,
+        bitrot_sanitation_core::model::SessionId(1),
+    );
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let evaluated: i64 = Connection::open(&env.db)

@@ -2,16 +2,41 @@
 
 use std::io::{self, Write};
 
+use bitrot_sanitation_core::BrotError;
 use bitrot_sanitation_core::config::{Config, DurationValue};
 use bitrot_sanitation_core::context::Caller;
 use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::service::{ReconcileReport, ReconcileRequest, Scope, Services};
-use bitrot_sanitation_core::{BrotError, ErrorCode};
 use serde_json::{Value, json};
 
 use crate::commands::ReconcileArgs;
 use crate::render::{Rendered, json_line, row};
 use crate::{Runtime, UnmigratedStore};
+
+pub(crate) fn empty_report(dry_run: bool, network_enabled: bool) -> ReconcileReport {
+    ReconcileReport {
+        dry_run,
+        network_enabled,
+        network_checks_used: 0,
+        network_cap_reached: false,
+        deadline_expired: false,
+        verify_checked: 0,
+        verified_closes: Vec::new(),
+        reopened_closes: Vec::new(),
+        reopen_skipped: Vec::new(),
+        verify_skipped: 0,
+        open_checked: 0,
+        reconciled_open: Vec::new(),
+        open_confirmed_alive: 0,
+        open_skipped: 0,
+        superseded: 0,
+        within_sla: 0,
+        past_sla: 0,
+        sla_items: Vec::new(),
+        unverified_closes_remaining: 0,
+        bypasses_total: 0,
+    }
+}
 
 /// Execute `brot reconcile`, parsing flags before touching storage and opening
 /// read-only for `--dry-run` (never creating or migrating a database).
@@ -47,35 +72,13 @@ pub(crate) fn run(
         match (rt.open_read_only)()? {
             UnmigratedStore::Current(s) => s,
             UnmigratedStore::Behind(v) => {
-                return Err(BrotError::new(
-                    ErrorCode::SchemaTooNew,
-                    format!("database schema v{v} is behind this brot; a dry run never migrates"),
-                )
-                .with_hint("run 'brot doctor --fix' to migrate, then retry"));
+                return Err(crate::db_behind(v, (rt.database_facts)().latest));
             }
             UnmigratedStore::Missing => {
-                return Ok(Rendered::Reconcile(Box::new(ReconcileReport {
-                    dry_run: true,
+                return Ok(Rendered::Reconcile(Box::new(empty_report(
+                    true,
                     network_enabled,
-                    network_checks_used: 0,
-                    network_cap_reached: false,
-                    deadline_expired: false,
-                    verify_checked: 0,
-                    verified_closes: Vec::new(),
-                    reopened_closes: Vec::new(),
-                    reopen_skipped: Vec::new(),
-                    verify_skipped: 0,
-                    open_checked: 0,
-                    reconciled_open: Vec::new(),
-                    open_confirmed_alive: 0,
-                    open_skipped: 0,
-                    superseded: 0,
-                    within_sla: 0,
-                    past_sla: 0,
-                    sla_items: Vec::new(),
-                    unverified_closes_remaining: 0,
-                    bypasses_total: 0,
-                })));
+                ))));
             }
         }
     } else {

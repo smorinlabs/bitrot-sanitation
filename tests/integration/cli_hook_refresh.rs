@@ -184,10 +184,14 @@ done
             .unwrap()
     }
 
-    /// Wait (bounded) until the refresh lock is free again: the child has
-    /// exited.
+    /// Wait (bounded) until the namespaced refresh lock is free again: the
+    /// child has exited.
     fn wait_for_refresh(&self) {
-        let lock = self.dir.join("state/brot/refresh/ses_1.lock");
+        let lock = bitrot_sanitation::refresh::lock_path(
+            &self.dir.join("state/brot/refresh"),
+            &self.db,
+            bitrot_sanitation_core::model::SessionId(1),
+        );
         let deadline = Instant::now() + Duration::from_secs(25);
         while Instant::now() < deadline {
             if let Ok(f) = std::fs::File::open(&lock)
@@ -197,7 +201,7 @@ done
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("the refresh did not finish");
+        panic!("the refresh did not finish ({})", lock.display());
     }
 }
 
@@ -713,4 +717,115 @@ fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// L3-HOOK-PERF-MAINT (#2): two distinct databases sharing `$XDG_STATE_HOME`
+/// both have `ses_1` and get separate namespaced refresh locks, so an in-flight
+/// refresh on DB A never blocks DB B; meanwhile a symlinked spelling of DB A
+/// shares DB A's lock and prevents pile-up.
+#[test]
+fn refresh_locks_are_namespaced_per_database_and_deduplicate_symlinks() {
+    let env_a = Env::new_gated("refresh-ns-a").with_pr_blocker();
+    let shared_state = env_a.dir.join("state");
+    let db_b = env_a.dir.join("data-b/brot.db");
+    let link_a = env_a.dir.join("link-a.db");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&env_a.db, &link_a).unwrap();
+
+    // Seed DB B (also session `ses_1`) with its own PR blocker.
+    for args in [
+        &["object", "register", PR, "--type", "pr"][..],
+        &[
+            "blocker",
+            "add",
+            "obj_1",
+            "--condition",
+            "pr-merged-or-closed",
+            "--ref",
+            PR,
+        ][..],
+    ] {
+        env_a
+            .cmd()
+            .env("BROT_DB", &db_b)
+            .env("BROT_SESSION", "claude-code:S1")
+            .args(args)
+            .assert()
+            .success();
+    }
+
+    // Start gated refresh on DB A (`ses_1`) and wait until its `gh` stub is running.
+    env_a.start();
+    env_a.wait_for_gh_started();
+
+    // A second start via symlink to DB A must collide on the SAME namespaced lock.
+    #[cfg(unix)]
+    {
+        let payload = format!(
+            r#"{{"session_id":"S1","source":"resume","cwd":"{}"}}"#,
+            env_a.dir.display()
+        );
+        let out = env_a
+            .cmd()
+            .env("BROT_DB", &link_a)
+            .args(["hook", "claude-code", "session-start"])
+            .write_stdin(payload)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+    }
+
+    // Start refresh on DB B (also `ses_1`, sharing the SAME `$XDG_STATE_HOME`)
+    // while DB A's lock is still held — it MUST spawn independently!
+    let payload_b = format!(
+        r#"{{"session_id":"S1","source":"resume","cwd":"{}"}}"#,
+        env_a.dir.display()
+    );
+    let out_b = env_a
+        .cmd()
+        .env("BROT_DB", &db_b)
+        .env("XDG_STATE_HOME", &shared_state)
+        .args(["hook", "claude-code", "session-start"])
+        .write_stdin(payload_b)
+        .output()
+        .unwrap();
+    assert_eq!(out_b.status.code(), Some(0));
+
+    // Wait for both `gh` calls to appear in `gh.log` BEFORE releasing the gate.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && env_a.gh_calls() < 2 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        env_a.gh_calls(),
+        2,
+        "DB B must run concurrently with DB A while symlinked DB A deduplicated"
+    );
+
+    env_a.release_gh();
+    env_a.wait_for_refresh();
+    // Wait for DB B's namespaced lock as well.
+    let lock_b = bitrot_sanitation::refresh::lock_path(
+        &shared_state.join("brot/refresh"),
+        &db_b,
+        bitrot_sanitation_core::model::SessionId(1),
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(f) = std::fs::File::open(&lock_b)
+            && f.try_lock().is_ok()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let state_b: String = Connection::open(&db_b)
+        .unwrap()
+        .query_row("SELECT state FROM blockers WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state_b, "satisfied");
+    assert!(
+        !shared_state.join("brot/refresh/ses_1.lock").exists(),
+        "bare ses_1.lock must never be created"
+    );
 }

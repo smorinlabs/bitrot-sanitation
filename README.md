@@ -306,7 +306,7 @@ To undo the cleanup before the archive is purged, restore the worktree.
 brot object restore "$worktree_id"
 ```
 
-You can also list held quarantine items (with recorded payload sizes) and Git backup refs (`refs/brot/backup/…`), and preview which ones are past retention (`14d` default) or over the `10GiB` oldest-first size cap. By default (`delete.auto-purge = "background"`), eligible CLI commands opportunistically purge expired or over-cap items in a detached background process (never on `brot hook` tool paths); set `delete.auto-purge = "notify"` for a concise `stderr` reminder instead, or `"off"` to purge only manually. Purging a worktree archive also deletes its linked backup ref(s) without running `git gc`.
+You can also list held quarantine items (with recorded payload sizes) and Git backup refs (`refs/brot/backup/…`), and preview which ones are past retention (`14d` default) or over the `10GiB` oldest-first size cap. By default (`delete.auto-purge = "notify"`), `brot` never spawns hidden background writers on read commands—it emits `"maintenance_due": true` in JSON output and a concise `stderr` reminder on TTYs (`brot quarantine purge --dry-run`; run `brot maintain` for combined reconcile + purge, or set `delete.auto-purge = "on-write"`—legacy alias `"background"`—for opt-in detached purging on write commands, or `"off"` to disable reminders). Purging a worktree archive also deletes its linked backup ref(s) without running `git gc`.
 
 ```sh
 brot quarantine list
@@ -355,10 +355,13 @@ brot reconcile --all                            # verify unverified closes once,
 ### Health, Discovery, Orphans & Database Maintenance
 
 ```sh
-brot doctor                            # report-only check of statuses, blockers, hooks, and attribution
+brot db init                           # idempotently initialize or migrate the database
+brot maintain --dry-run                # preview reconcile + expired quarantine purge
+brot maintain --yes                    # run explicit foreground maintenance (reconcile + purge)
+brot doctor                            # strictly read-only check of statuses, blockers, hooks, and attribution
 brot doctor --discover                 # list unregistered worktrees and branches near tracked repos
 brot doctor --fix                      # apply status updates, migrate schema, and recover interrupted cleans
-brot session list                      # list sessions with liveness checks
+brot session list                      # read-only list of sessions with liveness checks
 brot session adopt ses_1 --session ses_2  # adopt ses_1's orphaned objects into ses_2 (omit --session inside an active agent session)
 brot db export --output-file backup.json
 brot db prune --cleaned-before 2026-01-01 --dry-run
@@ -398,7 +401,7 @@ remote-branches = "auto"          # auto (default, Rung 4 hardened backup-ref) |
 mode = "quarantine"               # file/directory default: quarantine | trash | hard
 quarantine-retention = "14d"
 quarantine-max-size = "10GiB"     # oldest-first eviction cap (0 or unlimited disables)
-auto-purge = "background"         # background (default) | notify | off
+auto-purge = "notify"             # notify (default) | on-write (alias: background) | off
 notify-when-non-tty = false       # emit notify stderr line when non-TTY (still obeys -q)
 
 [delete.mode-by-type]
@@ -425,7 +428,7 @@ enabled = true                    # post-tool auto-close capture (user/system co
 X202 = "on"                       # record `gh pr merge` (with or without `--delete-branch`)
 
 [reconcile]
-mode = "background"               # background (default) | notify | off (user/system only)
+mode = "notify"                   # notify (default) | on-write (alias: background) | off (user/system only)
 notify-when-non-tty = false       # emit notify stderr line when non-TTY (still obeys -q)
 local-interval = "6h"             # cadence between background local open-item scans
 network = true                    # enable background gh/remote checks (user/system only)

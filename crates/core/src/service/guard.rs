@@ -536,14 +536,16 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
     };
 
     if !prepared.paths.is_empty() || !prepared.worktrees.is_empty() {
-        // ADR-0001 §2.2: match `original_path` ONLY for `is_live_locator()`
-        // objects so historical `quarantined`/`cleaned`/`gone` rows never shadow
-        // a recreated object's path. Held quarantine payloads are matched
+        // ADR-0001 §2.2 & L3-HOOK-PERF-MAINT (#2): query ONLY live-locator
+        // path-bearing candidates via `objects_live_status` (zero full-table
+        // `objects(None)` scans). Held quarantine payloads are matched
         // separately by `quarantine_items.quarantine_path WHERE state = 'held'`.
-        for obj in r.objects(None)? {
-            if !obj.is_live_locator() {
-                continue;
-            }
+        let live_types: &[&str] = if !prepared.paths.is_empty() {
+            &["file", "directory", "worktree"]
+        } else {
+            &["worktree"]
+        };
+        for obj in r.live_objects(live_types)? {
             let Some(obj_path_str) = stored_object_path(&obj) else {
                 continue;
             };
@@ -1357,5 +1359,10 @@ mod tests {
         let hit_q = store::read(&store, |r| match_store(r, &prep_q)).unwrap();
         assert_eq!(hit_q.objects.len(), 1);
         assert_eq!(hit_q.objects[0].id, q_id);
+        assert_eq!(
+            store.whole_object_reads(),
+            0,
+            "guard::match_store must use indexed live_objects instead of objects(None)"
+        );
     }
 }

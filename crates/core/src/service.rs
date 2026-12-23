@@ -2728,7 +2728,7 @@ impl Services<'_> {
         })
     }
 
-    /// `session list`.
+    /// `session list` (stored liveness only, read-only).
     ///
     /// # Errors
     /// Storage failure.
@@ -2737,6 +2737,35 @@ impl Services<'_> {
             r.sessions()?
                 .into_iter()
                 .map(|s| session_summary(r, s))
+                .collect()
+        })
+    }
+
+    /// `session list` with in-memory liveness evaluation (100% read-only,
+    /// zero DB writes; ADR-0001 §3.2 / Q5.A).
+    ///
+    /// # Errors
+    /// Storage failure.
+    pub fn session_list_checked(
+        &self,
+        liveness: &dyn crate::ports::LivenessPort,
+        stale_after: jiff::SignedDuration,
+    ) -> Result<Vec<SessionSummary>, BrotError> {
+        let report = self.liveness_check(liveness, stale_after)?;
+        let computed: std::collections::BTreeMap<SessionId, Liveness> = report
+            .sessions
+            .into_iter()
+            .map(|s| (s.session, s.computed))
+            .collect();
+        store::read(self.store, |r| {
+            r.sessions()?
+                .into_iter()
+                .map(|mut s| {
+                    if let Some(&live) = computed.get(&s.id) {
+                        s.liveness = live;
+                    }
+                    session_summary(r, s)
+                })
                 .collect()
         })
     }
@@ -2770,6 +2799,71 @@ impl Services<'_> {
             })
         })
     }
+}
+
+/// Read-only summary of whether configured maintenance (quarantine purge or
+/// reconcile) is currently due, used for `maintenance_due: true` JSON hints
+/// (`Q5.A` / `L3-HOOK-PERF-MAINT`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MaintenanceDue {
+    /// Quarantine has expired or over-cap items/backup refs ready to purge
+    /// (when `delete.auto-purge != off`).
+    pub auto_purge: bool,
+    /// Reconcile has due unverified hook closes or past-SLA objects
+    /// (when `reconcile.mode != off`).
+    pub reconcile: bool,
+}
+
+impl MaintenanceDue {
+    /// True when any configured maintenance task is due.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.auto_purge || self.reconcile
+    }
+}
+
+/// Evaluate whether maintenance is due in one read-only transaction with zero
+/// filesystem, git, or network I/O. Fails open to [`MaintenanceDue::default()`]
+/// on any read error so CLI output is never disrupted.
+#[must_use]
+pub fn evaluate_maintenance_due(
+    store: &dyn Store,
+    clock: &dyn Clock,
+    config: &crate::config::Config,
+) -> MaintenanceDue {
+    use crate::config::{AutoPurgeMode, ReconcileMode};
+
+    let check_purge = config.delete.auto_purge != AutoPurgeMode::Off;
+    let check_reconcile = config.reconcile.mode != ReconcileMode::Off;
+    if !check_purge && !check_reconcile {
+        return MaintenanceDue::default();
+    }
+    let now = clock.now();
+    let cutoff_str = if check_purge {
+        now.checked_sub(config.delete.quarantine_retention.duration)
+            .ok()
+            .map(format_ts)
+    } else {
+        None
+    };
+    let max_size = config.delete.quarantine_max_size.bytes;
+    store::read(store, |r| {
+        let auto_purge = if let Some(ref cutoff) = cutoff_str {
+            r.quarantine_summary(cutoff, max_size)?.has_work()
+        } else {
+            false
+        };
+        let reconcile = if check_reconcile {
+            reconcile::summary_in_tx(r, &config.reconcile, now)?.has_notify_work()
+        } else {
+            false
+        };
+        Ok(MaintenanceDue {
+            auto_purge,
+            reconcile,
+        })
+    })
+    .unwrap_or_default()
 }
 
 mod db;

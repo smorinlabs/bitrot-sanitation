@@ -119,6 +119,24 @@ impl Harness {
     }
 
     pub fn run_with(&self, args: &[&str], info: &BuildInfo) -> (Result<(), CliError>, String) {
+        let prompt = |q: &str| {
+            self.prompts.borrow_mut().push(q.to_owned());
+            let mut answers = self.answers.borrow_mut();
+            Ok(if answers.is_empty() {
+                false
+            } else {
+                answers.remove(0)
+            })
+        };
+        self.run_with_prompt(args, info, &prompt)
+    }
+
+    pub fn run_with_prompt(
+        &self,
+        args: &[&str],
+        info: &BuildInfo,
+        prompt: &dyn Fn(&str) -> Result<bool, bitrot_sanitation_core::BrotError>,
+    ) -> (Result<(), CliError>, String) {
         let store = Arc::clone(&self.store);
         let opens = &self.opens;
         let open = move || {
@@ -155,15 +173,6 @@ impl Harness {
                 }
                 Some(0) => crate::UnmigratedStore::Missing,
                 Some(v) => crate::UnmigratedStore::Behind(v),
-            })
-        };
-        let prompt = |q: &str| {
-            self.prompts.borrow_mut().push(q.to_owned());
-            let mut answers = self.answers.borrow_mut();
-            Ok(if answers.is_empty() {
-                false
-            } else {
-                answers.remove(0)
             })
         };
         let clean = bitrot_sanitation_core::ports::CleanPorts {
@@ -204,7 +213,7 @@ impl Harness {
             harness_config: &self.harness_config,
             skill_install: &self.skill_install,
             clean: &clean,
-            prompt: &prompt,
+            prompt,
             open_read_only: &open_read_only,
             clean_error: self.clean_error.as_ref(),
         };
@@ -1054,10 +1063,21 @@ fn liveness_orphans_adopt_and_link() {
         "2026-11-12T02:00:00Z".parse().unwrap(),
     );
 
+    // `session list` is strictly read-only: it reports `presumed-dead` in memory
+    // without mutating `sessions.liveness` or `objects.orphaned`.
     assert_eq!(
         h.ok(&["brot", "session", "list"]),
         "ses_1  claude-code  dead  presumed-dead  outstanding  1 object\n"
     );
+    assert_eq!(
+        h.ok(&["brot", "object", "list"]),
+        "obj_1  file  /Users/s/tmp/out.csv  active · as of 09:00Z  (agent)\n"
+    );
+    let v = json(&h.ok(&["brot", "object", "view", "obj_1", "--json"]));
+    assert_eq!(v["object"]["orphaned"], false);
+
+    // `doctor --fix` persists the computed liveness and orphaned flag.
+    h.ok(&["brot", "doctor", "--fix", "--all"]);
     assert_eq!(
         h.ok(&["brot", "object", "list"]),
         "obj_1  file  /Users/s/tmp/out.csv  active · as of 09:00Z  (agent, orphaned)\n"
@@ -1106,7 +1126,7 @@ fn liveness_orphans_adopt_and_link() {
     assert_eq!(
         h.ok(&["brot", "session", "link", "ses_2", "--continues", "ses_1"]),
         "ses_2  claude-code  heir  active  outstanding  1 object\n  \
-         started: 2026-11-12T09:00:00.003Z\n  \
+         started: 2026-11-12T09:00:00.008Z\n  \
          ses_2 continues ses_1 (human: brot session link)\n  \
          object: obj_1\n"
     );
@@ -1626,8 +1646,9 @@ fn doctor_table_prints_no_control_characters() {
     );
 }
 
-/// P03-TS02 through the CLI: report-only appends one action row; `--fix`
-/// writes the corrections and then nothing is left to fix.
+/// P03-TS02 through the CLI: report-only writes zero rows (FR-STAT-9 amended
+/// by ADR-0001 Q5.A); `--fix` writes the corrections and then nothing is left
+/// to fix.
 #[test]
 fn doctor_fix_applies_what_the_report_recommends() {
     use bitrot_sanitation_core::store;
@@ -1640,12 +1661,10 @@ fn doctor_fix_applies_what_the_report_recommends() {
     let before = snapshot();
     h.ok(&["brot", "doctor"]);
     let after = snapshot();
-    for (table, rows) in &before {
-        if table != "action_log" {
-            assert_eq!(rows, &after[table], "{table} changed");
-        }
-    }
-    assert_eq!(after["action_log"].len(), before["action_log"].len() + 1);
+    assert_eq!(
+        after, before,
+        "report-only doctor must write zero rows (including action_log)"
+    );
     let opens = h.opens.get();
     h.ok(&["brot", "doctor"]);
     assert_eq!(
@@ -1669,20 +1688,16 @@ fn doctor_fix_applies_what_the_report_recommends() {
     assert!(h.ok(&["brot", "doctor"]).ends_with("no changes\n"));
 }
 
-/// A schema behind or a missing database is reported and nothing is
-/// written; `--fix` takes the migrating open (design §4).
+/// A schema behind fails closed with `BROT501` and writes nothing; a missing
+/// database is reported with exit 0 and creates nothing; `--fix` takes the
+/// migrating open (design §4; ADR-0001 §3.2 / Q5.A).
 #[test]
 fn doctor_reports_a_schema_behind_and_fix_migrates() {
     let mut h = doctor_scenario();
     let (n, opens) = (action_count(&h), h.opens.get());
     h.schema_behind = Some(1);
-    assert_eq!(
-        h.ok(&["brot", "doctor"]),
-        "schema behind (v1 → v2); objects were not checked; run 'brot doctor --fix' to migrate\n"
-    );
-    let v = json(&h.ok(&["brot", "doctor", "--json"]));
-    assert_eq!(v["doctor"]["database"]["schema"]["state"], "behind");
-    assert_eq!(v["doctor"]["checked"], false);
+    assert_eq!(h.err(&["brot", "doctor"]), "BROT501");
+    assert_eq!(h.err(&["brot", "doctor", "--json"]), "BROT501");
     assert_eq!(
         (action_count(&h), h.opens.get()),
         (n, opens),
@@ -1690,7 +1705,7 @@ fn doctor_reports_a_schema_behind_and_fix_migrates() {
     );
     h.schema_behind = Some(0);
     assert!(h.ok(&["brot", "doctor"]).starts_with(
-        "no database at /Users/s/.local/share/brot/brot.db yet: run 'brot doctor --fix' to create it; hooks record nothing until it exists\n"
+        "no database at /Users/s/.local/share/brot/brot.db yet: run 'brot db init' or 'brot doctor --fix' to create it; hooks record nothing until it exists\n"
     ));
     assert_eq!(action_count(&h), n);
     h.schema_behind = Some(1);
@@ -2215,4 +2230,172 @@ fn object_validate_accepts_multiple_ids_atomically() {
     assert_eq!(single["object"]["id"], "obj_3");
     assert_eq!(single["object"]["needs_validation"], false);
     assert_eq!(single["object"]["status"], "keep");
+}
+
+#[test]
+fn maintain_declined_tty_prompt_does_not_mutate_reconcile() {
+    use bitrot_sanitation_core::model::{ObjectId, Status};
+    use bitrot_sanitation_core::store;
+
+    let mut h = Harness::new();
+    h.env.stdin_tty = true;
+    h.fs.file("/Users/s/.local/share/brot/brot.db");
+    h.fs.file("/Users/s/tmp/exp.bin");
+    h.fs.file("/Users/s/tmp/stale.txt");
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/exp.bin",
+        "--type",
+        "file",
+    ]);
+    h.ok(&["brot", "object", "clean", "obj_1", "--yes"]);
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/stale.txt",
+        "--type",
+        "file",
+    ]);
+    h.fs.remove("/Users/s/tmp/stale.txt");
+
+    // Declining the TTY prompt must abort with BROT205 BEFORE reconcile mutates obj_2.
+    h.answers.borrow_mut().push(false);
+    assert_eq!(
+        h.err(&["brot", "maintain", "--local-only", "--older-than", "0s"]),
+        "BROT205"
+    );
+    assert_eq!(h.prompts.borrow().len(), 1);
+    let obj2 = store::read(h.store.as_ref(), |r| r.object(ObjectId(2)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        obj2.status,
+        Status::Active,
+        "declining maintain purge prompt must not commit reconcile changes"
+    );
+
+    // Accepting the TTY prompt prompts once, reconciles obj_2, and purges obj_1.
+    h.prompts.borrow_mut().clear();
+    h.answers.borrow_mut().push(true);
+    let out = json(&h.ok(&[
+        "brot",
+        "maintain",
+        "--local-only",
+        "--older-than",
+        "0s",
+        "-o",
+        "json",
+    ]));
+    assert_eq!(h.prompts.borrow().len(), 1, "must prompt only once");
+    assert_eq!(
+        out["maintain"]["reconcile"]["reconciled_open"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        out["maintain"]["purge"]["purged"].as_array().unwrap().len(),
+        1
+    );
+    let obj2_after = store::read(h.store.as_ref(), |r| r.object(ObjectId(2)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(obj2_after.status, Status::Gone);
+}
+
+#[test]
+fn maintain_tty_prompt_only_purges_listed_items_when_another_arrives_during_prompt() {
+    use bitrot_sanitation_core::model::{ObjectId, QuarantineState, Status};
+    use bitrot_sanitation_core::store;
+
+    let mut h = Harness::new();
+    h.env.stdin_tty = true;
+    h.fs.file("/Users/s/.local/share/brot/brot.db");
+    h.fs.file("/Users/s/tmp/first.bin");
+    h.fs.file("/Users/s/tmp/concurrent.bin");
+    h.fs.file("/Users/s/tmp/stale.txt");
+
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/first.bin",
+        "--type",
+        "file",
+    ]);
+    h.ok(&["brot", "object", "clean", "obj_1", "--yes"]);
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/concurrent.bin",
+        "--type",
+        "file",
+    ]);
+    h.ok(&[
+        "brot",
+        "object",
+        "register",
+        "tmp/stale.txt",
+        "--type",
+        "file",
+    ]);
+    h.fs.remove("/Users/s/tmp/stale.txt");
+
+    // While the interactive maintain prompt is waiting for confirmation on
+    // `obj_1`, another agent cleans `obj_2` into quarantine. Accepting `y`
+    // must purge ONLY `obj_1` (shown in the prompt) and leave `obj_2` held.
+    let prompt_cb = |q: &str| {
+        assert!(q.contains("obj_1"), "prompt must list obj_1: {q}");
+        assert!(!q.contains("obj_2"), "prompt must not list obj_2 yet: {q}");
+        h.ok(&["brot", "object", "clean", "obj_2", "--yes"]);
+        Ok(true)
+    };
+    let (res, out_str) = h.run_with_prompt(
+        &[
+            "brot",
+            "maintain",
+            "--local-only",
+            "--older-than",
+            "0s",
+            "-o",
+            "json",
+        ],
+        &INFO,
+        &prompt_cb,
+    );
+    res.expect("maintain should succeed");
+    let out = json(&out_str);
+    let purged: Vec<&str> = out["maintain"]["purge"]["purged"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["object"].as_str().unwrap())
+        .collect();
+    assert_eq!(purged, ["obj_1"], "must purge ONLY the listed item: {out}");
+    assert_eq!(
+        out["maintain"]["reconcile"]["reconciled_open"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let held = store::read(h.store.as_ref(), |r| {
+        r.quarantine_items(&[QuarantineState::Held])
+    })
+    .unwrap();
+    assert_eq!(
+        held.iter().map(|i| i.object_id).collect::<Vec<_>>(),
+        vec![ObjectId(2)],
+        "concurrently quarantined obj_2 must remain held"
+    );
+    let obj3 = store::read(h.store.as_ref(), |r| r.object(ObjectId(3)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(obj3.status, Status::Gone);
 }

@@ -352,15 +352,38 @@ fn p29_ts04_background_auto_purge_clears_over_cap_and_expired_without_blocking()
     .unwrap();
     drop(conn);
 
-    // Enable default `background` auto-purge with 250B cap and run a normal CLI command.
+    // Enable opt-in `on-write` (via legacy alias `background`) auto-purge with
+    // 250B cap: read-only commands must NEVER spawn background work, while an
+    // explicit write command spawns the detached purge.
     write_user_config(
         &lab,
         "[delete]\nauto-purge = \"background\"\nquarantine-max-size = \"250B\"\n",
     );
-    let out = lab.ok(&["object", "list", "--all", "--json"]);
+    let ro = lab.ok(&["object", "list", "--all", "--json"]);
+    assert!(
+        ro.stderr.is_empty(),
+        "read-only command must keep stderr empty: {}",
+        ro.text()
+    );
+    let _ = ro.json();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        held_objects(&lab),
+        [p05::num(&id_exp), p05::num(&id_old), p05::num(&id_new)],
+        "read-only object list must never spawn background auto-purge"
+    );
+
+    let out = lab.ok(&[
+        "object",
+        "note",
+        &id_new,
+        "--text",
+        "trigger-purge",
+        "--json",
+    ]);
     assert!(
         out.stderr.is_empty(),
-        "background auto-purge must keep stderr empty: {}",
+        "on-write auto-purge must keep stderr empty: {}",
         out.text()
     );
     // stdout must be clean valid JSON.
@@ -372,7 +395,7 @@ fn p29_ts04_background_auto_purge_clears_over_cap_and_expired_without_blocking()
     wait_for_auto_purge_idle(&lab);
     assert!(
         done,
-        "expected background auto-purge to leave only {id_new}, held={:?}",
+        "expected on-write auto-purge to leave only {id_new}, held={:?}",
         held_objects(&lab)
     );
 }
@@ -397,12 +420,13 @@ fn p29_ts04_lock_prevents_pileup_recursion_guard_missing_db_and_off_mode() {
     .unwrap();
     drop(conn);
 
-    // 1. With `auto-purge = "off"`, normal CLI command never purges.
-    lab.ok(&["object", "list", "--all"]);
+    // 1. With `auto-purge = "off"`, a write command never purges.
+    lab.ok(&["object", "note", &id, "--text", "off-check"]);
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(held_objects(&lab), [p05::num(&id)]);
 
-    // 2. Enable `background`, but hold `<db-dir>/locks/auto-purge.lock` exclusively.
+    // 2. Enable `on-write` (via `background` alias), but hold
+    //    `<db-dir>/locks/auto-purge.lock` exclusively.
     write_user_config(&lab, "[delete]\nauto-purge = \"background\"\n");
     let lock_path = auto_purge_lock_path(&lab);
     fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
@@ -414,7 +438,7 @@ fn p29_ts04_lock_prevents_pileup_recursion_guard_missing_db_and_off_mode() {
         .unwrap();
     held_lock.try_lock().unwrap();
 
-    lab.ok(&["object", "list", "--all"]);
+    lab.ok(&["object", "note", &id, "--text", "locked-check"]);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(
         held_objects(&lab),
@@ -422,10 +446,11 @@ fn p29_ts04_lock_prevents_pileup_recursion_guard_missing_db_and_off_mode() {
         "no child may spawn while auto-purge.lock is held"
     );
 
-    // 3. Recursion guard: `BROT_AUTO_PURGE_CHILD=1` on a normal command never spawns.
+    // 3. Recursion guard: `BROT_AUTO_PURGE_CHILD=1` on a write command never spawns,
+    //    and a read-only command never spawns even without the guard.
     drop(held_lock);
     let out = lab.run_env(
-        &["object", "list", "--all"],
+        &["object", "note", &id, "--text", "child-guard-check"],
         &[("BROT_AUTO_PURGE_CHILD", "1")],
     );
     assert_eq!(out.code, Some(0), "{}", out.text());
@@ -436,11 +461,19 @@ fn p29_ts04_lock_prevents_pileup_recursion_guard_missing_db_and_off_mode() {
         "BROT_AUTO_PURGE_CHILD=1 must suppress background spawn"
     );
 
-    // 4. Now without lock or child guard, background purge runs and clears the item.
     lab.ok(&["object", "list", "--all"]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        held_objects(&lab),
+        [p05::num(&id)],
+        "read-only object list must never spawn background auto-purge"
+    );
+
+    // 4. Now without lock or child guard, an eligible write command spawns purge.
+    lab.ok(&["object", "note", &id, "--text", "trigger-check"]);
     let done = wait_until(Duration::from_secs(10), || held_objects(&lab).is_empty());
     wait_for_auto_purge_idle(&lab);
-    assert!(done, "expected background purge after lock release");
+    assert!(done, "expected on-write purge after lock release");
 
     // 5. Child invoked with a missing DB exits 0, never creates the DB, and logs
     //    no path to `auto-purge.log`.

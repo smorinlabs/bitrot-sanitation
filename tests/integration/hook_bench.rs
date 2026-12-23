@@ -178,13 +178,7 @@ mod slow {
             dir: work.clone(),
         };
         std::fs::create_dir_all(work.join("home")).unwrap();
-        assert!(
-            b.cmd(&["session", "list"])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
+        assert!(b.cmd(&["db", "init"]).output().unwrap().status.success());
 
         // A directory of 10,000 entries outside any repository.
         let big = work.join("big");

@@ -12,10 +12,11 @@ Commands:
   object      Register, list, and inspect objects
   blocker     Add, list, and resolve blockers
   session     List and inspect sessions
-  db          Export, import, and prune the database
+  db          Initialize, export, import, and prune the database
   quarantine  List and purge quarantined items
   doctor      Recompute statuses from the facts and report what is stale (`--fix` writes)
   reconcile   Verify unverified auto-closes, reconcile stale open objects, and report SLA status
+  maintain    Run explicit maintenance: reconcile tracked objects and purge expired quarantine items
   config      Inspect and validate the effective configuration
   rule        Inspect built-in auto-capture, guard, and parser rules
   check       Inspect fixed, read-only safety checks enforced by status, sweep, and clean

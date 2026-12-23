@@ -472,7 +472,7 @@ fn racing_migrators_write_one_backup_and_both_succeed() {
             Command::new("/bin/sh")
                 .args([
                     "-c",
-                    "while [ ! -e \"$GO\" ]; do :; done; exec \"$BROT\" object list --all",
+                    "while [ ! -e \"$GO\" ]; do :; done; exec \"$BROT\" db init",
                 ])
                 .env("GO", &go)
                 .env("BROT", env!("CARGO_BIN_EXE_brot"))

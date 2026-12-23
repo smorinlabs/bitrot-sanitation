@@ -12,11 +12,13 @@ brot blocker list -o json
 brot quarantine list -o json
 ```
 
-Note: `brot status` and `brot sweep --dry-run` are 100% read-only and never
-trigger background auto-purge, whereas `brot object list` and `brot blocker list`
-may trigger background auto-purge (`[delete] auto-purge = "background"` by
-default) for expired or over-cap quarantine items, and `brot quarantine list` is
-notification-only. Report recoverability as of the check.
+Note: all read commands above (`status`, `sweep --dry-run`, `object list`,
+`blocker list`, `quarantine list`, `session list`, and report-only `doctor`)
+are 100% read-only—they perform zero database writes and never spawn background
+workers. By default `[delete] auto-purge = "notify"` and `[reconcile] mode = "notify"`;
+when maintenance is due, JSON output includes `"maintenance_due": true` so you
+can offer to run `brot maintain --dry-run` (or `brot maintain --yes` if the
+user approves). Report recoverability as of the check.
 
 ## What to include
 

@@ -48,9 +48,9 @@ impl Env {
         cmd
     }
 
-    /// A migrated database, made by an ordinary command.
+    /// A migrated database, initialized explicitly via `brot db init`.
     fn with_db(self) -> Self {
-        self.cmd().args(["session", "list"]).assert().success();
+        self.cmd().args(["db", "init"]).assert().success();
         assert!(self.db.exists());
         self
     }

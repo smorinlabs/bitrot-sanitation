@@ -36,6 +36,7 @@ mod doctor_recovery;
 mod fs_contract;
 mod git_run;
 mod l2_clean_plan;
+mod l3_read_only_maintain_init;
 mod p05_crash;
 mod p05_e2e;
 mod p05_network;

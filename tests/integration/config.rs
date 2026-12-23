@@ -727,7 +727,7 @@ fn p29_ts01_delete_auto_purge_and_max_size_config_cli() {
         .stdout
         .clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["config"]["delete"]["auto_purge"], "background");
+    assert_eq!(v["config"]["delete"]["auto_purge"], "notify");
     assert_eq!(v["config"]["delete"]["quarantine_max_size"], "10GiB");
     assert_eq!(v["config"]["delete"]["notify_when_non_tty"], false);
     assert_eq!(
@@ -743,10 +743,11 @@ fn p29_ts01_delete_auto_purge_and_max_size_config_cli() {
         "default"
     );
 
-    // User config overrides show up in both JSON and table output.
+    // User config overrides (`on-write` and legacy alias `background`) show up
+    // in both JSON and table output.
     write(
         &s.user_config(),
-        "[delete]\nauto-purge = \"notify\"\nquarantine-max-size = \"512MiB\"\nnotify-when-non-tty = true\n",
+        "[delete]\nauto-purge = \"background\"\nquarantine-max-size = \"512MiB\"\nnotify-when-non-tty = true\n",
     );
     let out = s
         .brot(&repo)
@@ -757,7 +758,7 @@ fn p29_ts01_delete_auto_purge_and_max_size_config_cli() {
         .stdout
         .clone();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["config"]["delete"]["auto_purge"], "notify");
+    assert_eq!(v["config"]["delete"]["auto_purge"], "on-write");
     assert_eq!(v["config"]["delete"]["quarantine_max_size"], "512MiB");
     assert_eq!(v["config"]["delete"]["notify_when_non_tty"], true);
     assert_eq!(v["config"]["origins"]["delete.auto-purge"]["layer"], "user");
@@ -780,7 +781,7 @@ fn p29_ts01_delete_auto_purge_and_max_size_config_cli() {
             .clone(),
     )
     .unwrap();
-    assert!(table.contains("delete.auto-purge = notify"), "{table}");
+    assert!(table.contains("delete.auto-purge = on-write"), "{table}");
     assert!(
         table.contains("delete.quarantine-max-size = 512MiB"),
         "{table}"
@@ -789,6 +790,19 @@ fn p29_ts01_delete_auto_purge_and_max_size_config_cli() {
         table.contains("delete.notify-when-non-tty = true"),
         "{table}"
     );
+
+    // Canonical `on-write` parses identically.
+    write(&s.user_config(), "[delete]\nauto-purge = \"on-write\"\n");
+    let out = s
+        .brot(&repo)
+        .args(["config", "view", "-o", "json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["config"]["delete"]["auto_purge"], "on-write");
 
     // Invalid byte size -> BROT203, exit 2.
     write(

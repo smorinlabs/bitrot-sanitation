@@ -332,9 +332,7 @@ impl Lab {
         let tables = if self.sb.db.exists() {
             snapshot_tables(&self.db())
         } else {
-            let o = self.run_plain(&["db", "export"]);
-            assert_eq!(o.code, Some(0), "db export\n{}", o.text());
-            o.json()["tables"].clone()
+            serde_json::json!({})
         };
         Snapshot {
             tables,

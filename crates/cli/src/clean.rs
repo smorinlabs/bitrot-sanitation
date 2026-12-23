@@ -34,11 +34,7 @@ pub(crate) fn run(
         match (rt.open_read_only)()? {
             UnmigratedStore::Current(s) => s,
             UnmigratedStore::Behind(v) => {
-                return Err(BrotError::new(
-                    bitrot_sanitation_core::ErrorCode::SchemaTooNew,
-                    format!("database schema v{v} is behind this brot; a dry run never migrates"),
-                )
-                .with_hint("run 'brot doctor --fix' to migrate, then retry"));
+                return Err(crate::db_behind(v, (rt.database_facts)().latest));
             }
             UnmigratedStore::Missing => {
                 return Err(BrotError::new(

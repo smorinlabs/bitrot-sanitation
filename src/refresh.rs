@@ -18,14 +18,18 @@
 //!   call in flight is killed and nothing is written. After
 //!   [`REFRESH_GRACE`] more it exits regardless; an exit mid-write loses
 //!   only the uncommitted transaction.
-//! - **No pile-up.** A lock file per session,
-//!   `$XDG_STATE_HOME/brot/refresh/ses_<n>.lock`, is locked with
-//!   [`File::try_lock`] before the spawn. A held lock means a refresh for
-//!   that session is still running, and none is started. The locked file
-//!   is the child's stdin, so the child holds the lock (an `flock` belongs
-//!   to the open file, which the child shares) until it exits; there is no
-//!   gap between the hook's check and the child's run.
+//! - **No pile-up (namespaced per database).** A lock file per `(db, session)`,
+//!   `$XDG_STATE_HOME/brot/refresh/<db-hash>-ses_<n>.lock`, is locked with
+//!   [`File::try_lock`] before the spawn, where `<db-hash>` is derived from
+//!   the canonical database path so distinct databases sharing one
+//!   `$XDG_STATE_HOME` never collide on bare numeric session IDs. A held lock
+//!   means a refresh for that session in that database is still running, and
+//!   none is started. The locked file is the child's stdin, so the child holds
+//!   the lock (an `flock` belongs to the open file, which the child shares)
+//!   until it exits; there is no gap between the hook's check and the child's
+//!   run.
 
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -37,6 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use bitrot_sanitation_core::model::SessionId;
 use bitrot_sanitation_core::ports::{ForgePort, PrState, RefreshPort};
+use sha2::{Digest, Sha256};
 
 use crate::adapters::GhCli;
 use bitrot_sanitation_core::{BrotError, ErrorCode};
@@ -157,7 +162,11 @@ impl ForgePort for DeadlineForge {
 ///
 /// A relative value with no readable working directory is passed on
 /// unchanged; the child then refuses on a missing database.
-fn child_env(cwd: Option<&Path>, config: Option<&Path>) -> Vec<(&'static str, PathBuf)> {
+fn child_env(
+    cwd: Option<&Path>,
+    db_path: &Path,
+    config: Option<&Path>,
+) -> Vec<(&'static str, PathBuf)> {
     let absolute = |p: PathBuf| match cwd {
         Some(d) if p.is_relative() => d.join(p),
         _ => p,
@@ -167,16 +176,57 @@ fn child_env(cwd: Option<&Path>, config: Option<&Path>) -> Vec<(&'static str, Pa
     if let Some(home) = set("HOME").map(PathBuf::from).filter(|p| p.is_relative()) {
         out.push(("HOME", absolute(home)));
     }
-    if let Ok(dirs) = crate::paths::Dirs::from_process_env() {
-        out.push((
-            "BROT_DB",
-            absolute(crate::database_path(&dirs, set("BROT_DB"))),
-        ));
-    }
+    out.push(("BROT_DB", absolute(db_path.to_path_buf())));
     if let Some(cfg) = config {
         out.push(("BROT_CONFIG", absolute(cfg.to_path_buf())));
     }
     out
+}
+
+/// Canonicalize `db_path` for stable refresh-lock namespacing across relative
+/// and symlinked spellings of the same database file.
+fn canonical_db_identity_path(db_path: &Path) -> PathBuf {
+    if let Ok(real) = fs::canonicalize(db_path) {
+        return real;
+    }
+    let abs = if db_path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(db_path))
+            .unwrap_or_else(|_| db_path.to_path_buf())
+    } else {
+        db_path.to_path_buf()
+    };
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+        && let Ok(real_parent) = fs::canonicalize(parent)
+    {
+        return real_parent.join(name);
+    }
+    abs
+}
+
+/// 32-char lowercase hex prefix (128 bits) of SHA-256 over the canonical
+/// database path, used to namespace refresh locks across distinct databases.
+#[must_use]
+pub fn db_namespace(db_path: &Path) -> String {
+    let canonical = canonical_db_identity_path(db_path);
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(canonical.as_os_str());
+    #[cfg(not(unix))]
+    let utf8 = canonical.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = utf8.as_bytes();
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Namespaced refresh lock path `<lock_dir>/<db_namespace>-<session>.lock`.
+#[must_use]
+pub fn lock_path(lock_dir: &Path, db_path: &Path, session: SessionId) -> PathBuf {
+    lock_dir.join(format!("{}-{session}.lock", db_namespace(db_path)))
 }
 
 /// Run first for `--trigger session-start`: whether it may go on. It never
@@ -213,6 +263,8 @@ pub struct SpawnRefresh {
     pub exe: PathBuf,
     /// `$XDG_STATE_HOME/brot/refresh`.
     pub lock_dir: PathBuf,
+    /// Database path used to namespace the refresh lock and populate child `BROT_DB`.
+    pub db_path: PathBuf,
     /// The configuration file the hook read for `BROT_CONFIG`, absolute;
     /// `None` when it read none (the child then gets no `BROT_CONFIG`).
     pub config: Option<PathBuf>,
@@ -229,7 +281,7 @@ impl RefreshPort for SpawnRefresh {
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.lock_dir.join(format!("{session}.lock")))
+            .open(lock_path(&self.lock_dir, &self.db_path, session))
             .map_err(|e| io("opening the refresh lock", &e))?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -256,6 +308,7 @@ impl RefreshPort for SpawnRefresh {
         .env(CHILD_MARKER, "1")
         .envs(child_env(
             std::env::current_dir().ok().as_deref(),
+            &self.db_path,
             self.config.as_deref(),
         ))
         .stdin(Stdio::from(lock))
@@ -290,5 +343,48 @@ mod tests {
             "2026-11-14T11:05:25.796015Z  WARN background refresh failed: BROT202\n\
              2026-11-14T11:05:25.796015Z  WARN second\n"
         );
+    }
+
+    #[test]
+    fn refresh_lock_path_is_namespaced_by_canonical_db_path() {
+        let base = std::env::temp_dir().join(format!(
+            "brot-refresh-ns-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        let db_a = base.join("a/brot.db");
+        let db_b = base.join("b/brot.db");
+        fs::create_dir_all(db_a.parent().unwrap()).unwrap();
+        fs::create_dir_all(db_b.parent().unwrap()).unwrap();
+        fs::write(&db_a, b"").unwrap();
+        fs::write(&db_b, b"").unwrap();
+        let link_a = base.join("link-a.db");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&db_a, &link_a).unwrap();
+
+        let lock_dir = base.join("refresh");
+        let lock_a = lock_path(&lock_dir, &db_a, SessionId(1));
+        let lock_b = lock_path(&lock_dir, &db_b, SessionId(1));
+        assert_ne!(lock_a, lock_b, "distinct DBs must have distinct locks");
+        assert_ne!(
+            lock_a.file_name().unwrap().to_str().unwrap(),
+            "ses_1.lock",
+            "lock must not use bare session ID"
+        );
+        assert!(
+            lock_a
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .ends_with("-ses_1.lock")
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            lock_a,
+            lock_path(&lock_dir, &link_a, SessionId(1)),
+            "symlink to same DB must share exact same refresh lock"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }
