@@ -295,7 +295,7 @@ pub enum SkillCmd {
     },
     /// Install the thin skill stub and clean direct hooks where no brot plugin is installed
     #[command(
-        after_help = "Examples:\n  brot skill install --dry-run\n  brot skill install --harness opencode\n  brot skill install --project --skill-only"
+        after_help = "Examples:\n  brot skill install --dry-run\n  brot skill install --print --harness claude-code\n  brot skill install --harness opencode\n  brot skill install --project --skill-only"
     )]
     Install {
         /// Limit to one or more harnesses (repeatable; default: detected harnesses)
@@ -307,6 +307,9 @@ pub enum SkillCmd {
         /// Install thin SKILL.md stubs only; do not write hooks
         #[arg(long)]
         skill_only: bool,
+        /// Print the canonical skill stub and hook configuration to stdout without writing any files
+        #[arg(long, conflicts_with_all = ["dry_run", "force", "yes"])]
+        print: bool,
         /// Show planned changes without writing any files
         #[arg(long)]
         dry_run: bool,

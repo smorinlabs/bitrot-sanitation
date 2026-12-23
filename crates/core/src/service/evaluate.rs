@@ -225,7 +225,7 @@ impl Services<'_> {
         // Resolve the caller first, read-only, so an unknown session fails
         // before any check (and any network call) runs (review N5).
         let (actor, mut candidates, objects) = store::read(self.store, |r| {
-            let actor = super::doctor::observed_actor(r, caller)?;
+            let actor = super::doctor_core::observed_actor(r, caller)?;
             let objects = Self::scoped_objects(r, caller, scope)?;
             Ok((actor, evaluation_candidates(r, &objects)?, objects))
         })?;
@@ -905,11 +905,11 @@ mod tests {
         let w = World::new();
         w.forge.pr(PR, PrState::Open);
         let mine = Caller {
-            session: Some(SessionRef::Harness(Harness::ClaudeCode, "s1".to_owned())),
+            session: Some(SessionRef::from_harness(Harness::ClaudeCode, "s1")),
             source: Source::Agent,
         };
         let theirs = Caller {
-            session: Some(SessionRef::Harness(Harness::Codex, "s2".to_owned())),
+            session: Some(SessionRef::from_harness(Harness::Codex, "s2")),
             source: Source::Agent,
         };
         let a = w.register_file(&mine, FILE);
@@ -925,7 +925,7 @@ mod tests {
         assert_eq!(out[0].blocker.object, a);
         assert_eq!(w.forge.calls(), vec![PR.to_owned()]);
         let unknown = Caller {
-            session: Some(SessionRef::Harness(Harness::Muse, "none".to_owned())),
+            session: Some(SessionRef::from_harness(Harness::Muse, "none")),
             source: Source::Agent,
         };
         assert!(w.evaluate(&unknown, Scope::Caller).is_empty());
@@ -960,7 +960,7 @@ mod tests {
                 .count()
         };
         let agent = Caller {
-            session: Some(SessionRef::Harness(Harness::ClaudeCode, "s1".to_owned())),
+            session: Some(SessionRef::from_harness(Harness::ClaudeCode, "s1")),
             source: Source::Agent,
         };
         let v = w.svc().blocker_resolve(&agent, b, Some("shipped")).unwrap();
@@ -1090,7 +1090,7 @@ mod tests {
         use crate::model::Liveness;
         let w = World::new();
         let dead = Caller {
-            session: Some(SessionRef::Harness(Harness::ClaudeCode, "dead".to_owned())),
+            session: Some(SessionRef::from_harness(Harness::ClaudeCode, "dead")),
             source: Source::Agent,
         };
         let a = w.register_file(&dead, OTHER);
@@ -1130,7 +1130,7 @@ mod tests {
         w.block(b, ConditionKind::PathAbsent, "/r/x/src/also-never.rs");
         let before = store::read(&w.store, |r| r.sessions()).unwrap().len();
         let stranger = Caller {
-            session: Some(SessionRef::Harness(Harness::Codex, "unseen".to_owned())),
+            session: Some(SessionRef::from_harness(Harness::Codex, "unseen")),
             source: Source::Agent,
         };
         let out = w.evaluate(&stranger, Scope::All);

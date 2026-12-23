@@ -1463,18 +1463,21 @@ fn ts05_the_emptied_beside_item_area_goes() {
 /// choose `hard` (`BROT203`).
 #[test]
 fn ts05_ts19_project_config_limits() {
-    use crate::config::{Layer, LayerTable, resolve};
+    use crate::config::{EmptyRuleCatalog, Layer, LayerTable, resolve_with_rules};
     for json in [
         serde_json::json!({ "delete": { "quarantine-retention": "1d" } }),
         serde_json::json!({ "delete": { "mode": "hard" } }),
         serde_json::json!({ "delete": { "mode-by-type": { "directory": "hard" } } }),
         serde_json::json!({ "evaluate": { "triggers": ["on-demand"] } }),
     ] {
-        let e = resolve(&[LayerTable {
-            layer: Layer::Project,
-            origin: "/p/.brot/brot_config.toml".into(),
-            table: json.clone(),
-        }])
+        let e = resolve_with_rules(
+            &[LayerTable {
+                layer: Layer::Project,
+                origin: "/p/.brot/brot_config.toml".into(),
+                table: json.clone(),
+            }],
+            &EmptyRuleCatalog,
+        )
         .unwrap_err();
         assert_eq!(e.code, ErrorCode::ConfigInvalid, "{json}");
     }

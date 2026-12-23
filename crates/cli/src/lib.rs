@@ -135,22 +135,9 @@ pub enum LogLevel {
 pub struct CallEnv {
     /// `BROT_SESSION`.
     pub brot_session: Option<String>,
-    /// `CLAUDE_CODE_SESSION_ID`.
-    pub claude_code_session_id: Option<String>,
-    /// `CODEX_THREAD_ID`.
-    pub codex_thread_id: Option<String>,
-    /// `MUSE_SESSION_ID`.
-    pub muse_session_id: Option<String>,
-    /// `OPENCODE_SESSION_ID`.
-    pub opencode_session_id: Option<String>,
-    /// `ANTIGRAVITY_CONVERSATION_ID`.
-    pub antigravity_conversation_id: Option<String>,
-    /// `BORG1_SESSION_ID`.
-    pub borg1_session_id: Option<String>,
-    /// `PI_SESSION_ID`.
-    pub pi_session_id: Option<String>,
-    /// `DSH_SESSION_ID`.
-    pub dsh_session_id: Option<String>,
+    /// Ambient harness session environment variables collected via
+    /// [`bitrot_sanitation_core::harness_spec::collect_session_env`].
+    pub harness_env: Vec<bitrot_sanitation_core::context::HarnessEnvEntry>,
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
     /// Whether stderr is a terminal (used by `delete.auto-purge = "notify"`, P29).
@@ -162,6 +149,36 @@ pub struct CallEnv {
     /// `BROT_CONFIG`, when set and not empty: the `--config` default. Read
     /// here rather than by clap, so an empty value means unset.
     pub brot_config: Option<PathBuf>,
+}
+
+impl CallEnv {
+    /// Set or clear a compiled harness's ambient session ID in canonical
+    /// [`bitrot_sanitation_core::harness_spec::HARNESS_SPECS`] precedence order.
+    pub fn set_harness_session(
+        &mut self,
+        harness: bitrot_sanitation_core::model::Harness,
+        session_id: Option<&str>,
+    ) {
+        let Some(spec) = bitrot_sanitation_core::harness_spec::find_spec(harness) else {
+            return;
+        };
+        self.harness_env
+            .retain(|entry| entry.env_var != spec.session_env_var);
+        if let Some(id) = session_id.filter(|s| !s.is_empty()) {
+            self.harness_env
+                .push(bitrot_sanitation_core::context::HarnessEnvEntry {
+                    harness: bitrot_sanitation_core::model::HarnessSlug::from(harness),
+                    env_var: spec.session_env_var,
+                    session_id: id.to_owned(),
+                });
+            self.harness_env.sort_by_key(|entry| {
+                bitrot_sanitation_core::harness_spec::HARNESS_SPECS
+                    .iter()
+                    .position(|s| s.session_env_var == entry.env_var)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+    }
 }
 
 /// Loads the effective configuration (design §13): the `--config` /
@@ -252,9 +269,9 @@ pub struct Runtime<'a> {
     /// Where the database is and its filesystem.
     pub database_facts: &'a dyn Fn() -> DatabaseFacts,
     /// The harnesses' own configuration, read-only (`doctor`, design §10.5).
-    pub harness_config: &'a dyn bitrot_sanitation_core::ports::HarnessConfigPort,
+    pub harness_config: &'a dyn bitrot_sanitation_core::harness_config::HarnessConfigPort,
     /// Harness skill/hook installation port (`brot skill status|install|uninstall`).
-    pub skill_install: &'a dyn bitrot_sanitation_core::skill::install::SkillInstallPort,
+    pub skill_install: &'a dyn bitrot_sanitation_setup::SkillInstallPort,
     /// The clean pipeline's ports (design §9).
     pub clean: &'a bitrot_sanitation_core::ports::CleanPorts<'a>,
     /// Shows a question on stderr and reads a yes or no from the terminal
@@ -496,14 +513,7 @@ where
             .brot_session
             .clone()
             .or_else(|| (!session_from_cli).then(|| g.session.clone()).flatten()),
-        claude_code_session_id: rt.env.claude_code_session_id.clone(),
-        codex_thread_id: rt.env.codex_thread_id.clone(),
-        muse_session_id: rt.env.muse_session_id.clone(),
-        opencode_session_id: rt.env.opencode_session_id.clone(),
-        antigravity_conversation_id: rt.env.antigravity_conversation_id.clone(),
-        borg1_session_id: rt.env.borg1_session_id.clone(),
-        pi_session_id: rt.env.pi_session_id.clone(),
-        dsh_session_id: rt.env.dsh_session_id.clone(),
+        harness_env: rt.env.harness_env.clone(),
         stdin_tty: rt.env.stdin_tty,
         as_human: g.as_human,
         on_behalf_of: g.on_behalf_of.clone(),

@@ -17,8 +17,8 @@ use crate::clean::walk::{MountTable, walk};
 use crate::clean::{CleanEnv, CleanOutcome, ExecFailure, PhaseMarker, TypeCheck};
 use crate::config::DeleteMode;
 use crate::fakes::{
-    FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun, FakeHarnessConfig,
-    FakeLiveness, FakeLocks, FakeSignals, FakeTrash, FixedClock, FixedTokens, FsOp,
+    FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun, FakeLiveness,
+    FakeLocks, FakeSignals, FakeTrash, FixedClock, FixedTokens, FsOp,
 };
 use crate::model::{NewObject, NewQuarantineItem, QuarantineItemId, Source, format_ts};
 use crate::ports::{
@@ -26,8 +26,8 @@ use crate::ports::{
 };
 use crate::service::clean_tx::ClaimSpec;
 use crate::service::{
-    DEFAULT_STALE_AFTER, DatabaseCheck, DoctorReport, DoctorRequest, HostFacts, PurgeRequest,
-    RegisterRequest, SchemaCheck, SchemaState, Scope,
+    DEFAULT_STALE_AFTER, DatabaseCheck, DoctorCoreReport, DoctorCoreRequest, HostFacts,
+    PurgeRequest, RegisterRequest, SchemaCheck, SchemaState, Scope,
 };
 use crate::store::InMemoryStore;
 use crate::types::{
@@ -1254,7 +1254,7 @@ fn doctor(
     w: &World,
     fix: bool,
     assume_lost: Option<(ObjectId, &str)>,
-) -> Result<DoctorReport, BrotError> {
+) -> Result<DoctorCoreReport, BrotError> {
     doctor_as(w, fix, assume_lost, &human(), Scope::All)
 }
 
@@ -1264,7 +1264,7 @@ fn doctor_as(
     assume_lost: Option<(ObjectId, &str)>,
     caller: &Caller,
     scope: Scope,
-) -> Result<DoctorReport, BrotError> {
+) -> Result<DoctorCoreReport, BrotError> {
     doctor_typed(w, fix, assume_lost, caller, scope, Vec::new())
 }
 
@@ -1275,14 +1275,10 @@ fn doctor_typed(
     caller: &Caller,
     scope: Scope,
     types: Vec<String>,
-) -> Result<DoctorReport, BrotError> {
-    let (forge, live, hc) = (
-        FakeForge::new(),
-        FakeLiveness::new(),
-        FakeHarnessConfig::new(),
-    );
+) -> Result<DoctorCoreReport, BrotError> {
+    let (forge, live) = (FakeForge::new(), FakeLiveness::new());
     let ports = w.ports();
-    let req = DoctorRequest {
+    let req = DoctorCoreRequest {
         checks: crate::service::NO_CHECKS,
         scope,
         object: None,
@@ -1303,22 +1299,20 @@ fn doctor_typed(
                 state: SchemaState::Current,
             },
         ),
-        harness_config: &hc,
-        scoped: false,
         clean: Some(&ports),
         assume_lost,
         reconcile: None,
     };
-    w.svc().doctor(caller, &req)
+    w.svc().doctor_core(caller, &req)
 }
 
 /// A caller in session `name`, with one file of its own registered so the
 /// session exists and its scope is that file alone.
 fn session_with_a_file(w: &World, name: &str) -> Caller {
     let caller = Caller {
-        session: Some(crate::service::SessionRef::Harness(
+        session: Some(crate::service::SessionRef::from_harness(
             crate::model::Harness::ClaudeCode,
-            name.to_owned(),
+            name,
         )),
         source: Source::Agent,
     };
@@ -1625,14 +1619,10 @@ fn doctor_assume_lost_writes_nothing_when_the_scope_is_refused() {
     let id = quarantined(&w);
     let row = w.live(id).unwrap();
     w.fs.remove(&row.quarantine_path);
-    let (forge, live, hc) = (
-        FakeForge::new(),
-        FakeLiveness::new(),
-        FakeHarnessConfig::new(),
-    );
+    let (forge, live) = (FakeForge::new(), FakeLiveness::new());
     let ports = w.ports();
     let before = w.snapshot();
-    let req = DoctorRequest {
+    let req = DoctorCoreRequest {
         checks: crate::service::NO_CHECKS,
         scope: Scope::All,
         object: Some(ObjectId(99)),
@@ -1653,13 +1643,11 @@ fn doctor_assume_lost_writes_nothing_when_the_scope_is_refused() {
                 state: SchemaState::Current,
             },
         ),
-        harness_config: &hc,
-        scoped: false,
         clean: Some(&ports),
         assume_lost: Some((id, "gone")),
         reconcile: None,
     };
-    let e = w.svc().doctor(&human(), &req).unwrap_err();
+    let e = w.svc().doctor_core(&human(), &req).unwrap_err();
     assert_eq!(e.code, ErrorCode::NotFound);
     assert_eq!(w.snapshot(), before);
 }
@@ -1673,9 +1661,9 @@ fn ts26_assume_lost_records_its_calling_session() {
     let row = w.live(id).unwrap();
     w.fs.remove(&row.quarantine_path);
     let caller = Caller {
-        session: Some(crate::context::SessionRef::Harness(
+        session: Some(crate::context::SessionRef::from_harness(
             crate::model::Harness::ClaudeCode,
-            "first-seen".to_owned(),
+            "first-seen",
         )),
         source: Source::Agent,
     };
@@ -2013,12 +2001,8 @@ fn doctor_fix_marks_gone_one_lock_at_a_time_and_under_it() {
         locks: &locks,
         ..w.ports()
     };
-    let (forge, live, hc) = (
-        FakeForge::new(),
-        FakeLiveness::new(),
-        FakeHarnessConfig::new(),
-    );
-    let req = DoctorRequest {
+    let (forge, live) = (FakeForge::new(), FakeLiveness::new());
+    let req = DoctorCoreRequest {
         checks: crate::service::NO_CHECKS,
         scope: Scope::All,
         object: None,
@@ -2039,13 +2023,11 @@ fn doctor_fix_marks_gone_one_lock_at_a_time_and_under_it() {
                 state: SchemaState::Current,
             },
         ),
-        harness_config: &hc,
-        scoped: false,
         clean: Some(&ports),
         assume_lost: None,
         reconcile: None,
     };
-    svc.doctor(&human(), &req).unwrap();
+    svc.doctor_core(&human(), &req).unwrap();
     for id in &ids {
         assert_eq!(w.object(*id).status, Status::Gone, "{id}");
     }
@@ -2131,8 +2113,8 @@ fn doctor_fix_still_corrects_a_busy_objects_blockers() {
         };
         let forge = FakeForge::new();
         forge.pr(url, crate::ports::PrState::Merged);
-        let (live, hc) = (FakeLiveness::new(), FakeHarnessConfig::new());
-        let req = DoctorRequest {
+        let live = FakeLiveness::new();
+        let req = DoctorCoreRequest {
             checks: crate::service::NO_CHECKS,
             scope: Scope::All,
             object: None,
@@ -2153,13 +2135,11 @@ fn doctor_fix_still_corrects_a_busy_objects_blockers() {
                     state: SchemaState::Current,
                 },
             ),
-            harness_config: &hc,
-            scoped: false,
             clean: Some(&ports),
             assume_lost: None,
             reconcile: None,
         };
-        let r = svc.doctor(&human(), &req).unwrap();
+        let r = svc.doctor_core(&human(), &req).unwrap();
         assert_eq!(w.object(id).status, Status::Active, "held {held}");
         let check = r.objects.iter().find(|o| o.id == id).unwrap();
         let want = if held {

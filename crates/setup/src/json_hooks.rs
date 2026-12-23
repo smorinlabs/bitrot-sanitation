@@ -13,9 +13,11 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
 
-use crate::harness_config::{CommandMatch, argv_match, command_match};
-use crate::model::Harness;
-use crate::skill::catalog::{ANTIGRAVITY_HOOKS_JSON, CLAUDE_HOOKS_JSON, CODEX_HOOKS_JSON};
+use bitrot_sanitation_core::harness_config::{CommandMatch, argv_match, command_match};
+use bitrot_sanitation_core::model::Harness;
+use bitrot_sanitation_core::skill::catalog::{
+    ANTIGRAVITY_HOOKS_JSON, CLAUDE_HOOKS_JSON, CODEX_HOOKS_JSON,
+};
 
 /// Maximum file size `brot` will read or write for a hook settings file (1 MiB).
 pub const MAX_SETTINGS_BYTES: usize = 1024 * 1024;

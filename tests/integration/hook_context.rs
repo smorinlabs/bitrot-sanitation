@@ -83,7 +83,7 @@ impl World {
 
     fn caller(id: &str) -> Caller {
         Caller {
-            session: Some(SessionRef::Harness(Harness::ClaudeCode, id.to_owned())),
+            session: Some(SessionRef::from_harness(Harness::ClaudeCode, id)),
             source: Source::Agent,
         }
     }
@@ -765,7 +765,7 @@ fn every_harness_prints_nothing_for_an_empty_scope() {
 fn a_repeated_opencode_root_session_created_is_idempotent() {
     let w = World::new();
     let caller = Caller {
-        session: Some(SessionRef::Harness(Harness::OpenCode, "ses_R".to_owned())),
+        session: Some(SessionRef::from_harness(Harness::OpenCode, "ses_R")),
         source: Source::Agent,
     };
     w.fs.file("/w/o.txt").file("/w/gate");
@@ -1406,7 +1406,7 @@ fn p21_claude_code_compaction_sequence_and_other_harnesses() {
     ] {
         let w2 = World::new();
         let caller = Caller {
-            session: Some(SessionRef::Harness(h, sid.to_owned())),
+            session: Some(SessionRef::from_harness(h, sid)),
             source: Source::Agent,
         };
         w2.fs.file("/w/item.txt").file("/w/gate");
@@ -1479,7 +1479,7 @@ fn p21_claude_code_compaction_sequence_and_other_harnesses() {
 fn borg1_compact_session_start_emits_post_compact_fyi_without_refresh() {
     let w = World::new();
     let caller = Caller {
-        session: Some(SessionRef::Harness(Harness::Borg1, "b1-compact".to_owned())),
+        session: Some(SessionRef::from_harness(Harness::Borg1, "b1-compact")),
         source: Source::Agent,
     };
     w.fs.file("/w/tracked.txt")

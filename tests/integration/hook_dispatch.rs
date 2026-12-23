@@ -3975,8 +3975,8 @@ fn v13_stage1_and_stage2_dedup_preserve_remotes_and_collapse_true_duplicates() {
     // registration rows (Codex §7).
     let custom_file = format!("{scratch}/multi-origin.txt");
     w.fs.file(&custom_file);
-    let custom_cfg =
-        bitrot_sanitation_core::config::resolve(&[bitrot_sanitation_core::config::LayerTable {
+    let custom_cfg = bitrot_sanitation_core::rules::resolve_config(&[
+        bitrot_sanitation_core::config::LayerTable {
             layer: bitrot_sanitation_core::config::Layer::User,
             origin: "/u/brot_config.toml".to_owned(),
             table: serde_json::json!({
@@ -3992,8 +3992,9 @@ fn v13_stage1_and_stage2_dedup_preserve_remotes_and_collapse_true_duplicates() {
                     }]
                 }
             }),
-        }])
-        .unwrap();
+        },
+    ])
+    .unwrap();
     w.config.recognize = custom_cfg.recognize;
     let multi_origin = serde_json::json!({
         "session_id": "s-stage",

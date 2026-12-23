@@ -1286,7 +1286,7 @@ impl Services<'_> {
             })?;
         } else {
             store::write(self.store, |tx| {
-                let actor = super::doctor::observed_actor(tx, caller)?;
+                let actor = super::doctor_core::observed_actor(tx, caller)?;
                 // Filter backoff updates against live revisions BEFORE applying
                 // Pass 1 / Pass 2 writes so a superseded failed probe never
                 // delays a concurrently mutated or re-registered object (MI05).
@@ -1550,7 +1550,7 @@ impl Services<'_> {
                         continue;
                     };
                     let outcome = store::write(self.store, |tx| {
-                        let actor = super::doctor::observed_actor(tx, caller)?;
+                        let actor = super::doctor_core::observed_actor(tx, caller)?;
                         self.apply_reopen_in_tx(
                             tx,
                             &actor,
@@ -1633,7 +1633,7 @@ impl Services<'_> {
                         }
                     }
                     if let Some(rec) = store::write(self.store, |tx| {
-                        let actor = super::doctor::observed_actor(tx, caller)?;
+                        let actor = super::doctor_core::observed_actor(tx, caller)?;
                         self.apply_open_reconcile_in_tx(tx, &actor, &row, new_status, &reason, &now)
                     })? {
                         reconciled_open.push(rec);

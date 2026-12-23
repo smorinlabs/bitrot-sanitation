@@ -15,7 +15,6 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::cloud::{Checks, CloudChecks, NO_ON_DEMAND_SKIPS_CHECKS, REPORT_ONLY_SKIPS_CHECKS};
-use super::doctor_hooks::{AttributionSection, HooksSection};
 use super::evaluate::{
     Timed, evaluation_candidates, legacy_branch_blockers, next_state, object_cleaned,
 };
@@ -29,7 +28,7 @@ use crate::model::{
     Action, BlockerId, BlockerRow, BlockerState, ConditionKind, Intent, LedgerState, ObjectId,
     ObjectPlanes, ObjectRow, ObservedConfidence, ObservedState, Status,
 };
-use crate::ports::{ForgePort, HarnessConfigPort, LivenessPort};
+use crate::ports::{ForgePort, LivenessPort};
 use crate::status::{StatusFacts, derive_status};
 use crate::store::{self, StoreRead, StoreTx};
 use crate::types::{Existence, Locator, Tri, display_locator, is_location_missing};
@@ -131,8 +130,10 @@ impl DatabaseCheck {
     }
 }
 
-/// What `doctor` checks and whether it writes.
-pub struct DoctorRequest<'a> {
+/// What `doctor_core` checks and whether it writes (engine boundary: zero
+/// harness configuration dependencies; composed with `doctor_hooks` at the
+/// CLI/facade boundary — ADR-0001 §3.2).
+pub struct DoctorCoreRequest<'a> {
     /// `--all` or the calling session's scope (the default).
     pub scope: Scope,
     /// `--object`: only this object.
@@ -160,11 +161,6 @@ pub struct DoctorRequest<'a> {
     pub warn: &'a dyn Fn(&str),
     /// The database section, from the facade.
     pub database: DatabaseCheck,
-    /// The harnesses' own configuration, read-only (design §10.5).
-    pub harness_config: &'a dyn HarnessConfigPort,
-    /// Whether a scope flag was given: the hook and attribution sections
-    /// are machine-wide and say so.
-    pub scoped: bool,
     /// The clean ports, for claim recovery under `--fix` (design §8.3);
     /// `None` where no recovery can run.
     pub clean: Option<&'a crate::ports::CleanPorts<'a>>,
@@ -267,7 +263,7 @@ pub struct DiscoverSection {
 }
 
 /// Objects stuck in `cleaning` (design §8.3), recovered by `--fix` from
-/// their claim rows and phase markers ([`DoctorReport::recovery`]).
+/// their claim rows and phase markers ([`DoctorCoreReport::recovery`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CleaningSection {
     /// The objects.
@@ -329,13 +325,10 @@ const NO_CLEANING: &str = "no object is in cleaning; 'brot doctor --fix' recover
 const NO_RECOVERY: &str =
     "recovery needs the database directory, which could not be resolved in this run";
 
-/// The whole `doctor` report.
-///
-/// The per-harness hook and attribution sections of design §8.3
-/// (FR-HOOK-5a, 9) are machine-wide, absent when the database was not
-/// checked, and never count as changes.
+/// The engine-side `doctor` report (database, evaluation, objects, sessions,
+/// cleaning, recovery, discover, reconcile — zero harness config sections).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DoctorReport {
+pub struct DoctorCoreReport {
     /// Whether this run wrote corrections (`--fix`).
     pub fix: bool,
     /// Explicit scope indicator when missing attribution prevented default
@@ -373,21 +366,19 @@ pub struct DoctorReport {
     /// `branch-merged` blockers from before P03; absent when none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub legacy_blockers: Vec<LegacyBlocker>,
-    /// Hooks per harness (FR-HOOK-9); absent when not checked.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hooks: Option<HooksSection>,
-    /// Attribution per harness (FR-HOOK-5a); absent when not checked.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub attribution: Option<AttributionSection>,
     /// Machine-wide reconcile & SLA summary (read-only, zero I/O); absent when not checked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reconcile: Option<super::reconcile::ReconcileSummary>,
     /// Corrections recommended (or written, with `--fix`): objects plus
     /// sessions whose liveness changes.
     pub changes: usize,
+    /// Timestamp captured when checking the store, shared with `doctor_hooks`
+    /// so hooks, attribution, and reconcile windows agree to the millisecond.
+    #[serde(skip)]
+    pub checked_at: Option<jiff::Timestamp>,
 }
 
-impl DoctorReport {
+impl DoctorCoreReport {
     /// The report for a database `doctor` did not check because its schema
     /// is behind or it does not exist yet (design §4): nothing is read or
     /// written, and `--fix` migrates.
@@ -414,23 +405,9 @@ impl DoctorReport {
             quarantine_left: Vec::new(),
             discover: None,
             legacy_blockers: Vec::new(),
-            hooks: None,
-            attribution: None,
             reconcile: None,
             changes: 0,
-        }
-    }
-}
-
-impl DoctorReport {
-    /// [`DoctorReport::unchecked`] for a machine with no database yet, plus
-    /// the hook configuration, which is read from harness files and needs
-    /// no store (design §8.3). No event counts exist, and no attribution.
-    #[must_use]
-    pub fn unchecked_with_hooks(database: DatabaseCheck, hooks: HooksSection) -> Self {
-        Self {
-            hooks: Some(hooks),
-            ..Self::unchecked(database)
+            checked_at: None,
         }
     }
 
@@ -543,7 +520,7 @@ pub(super) fn observed_actor(r: &dyn StoreRead, caller: &Caller) -> Result<Actor
             r.session(*id)?
                 .ok_or_else(|| not_found(format!("session {id}")))?,
         ),
-        Some(SessionRef::Harness(h, hid)) => r.session_by_harness(&h.slug(), hid)?,
+        Some(SessionRef::Harness(h, hid)) => r.session_by_harness(h, hid)?,
     };
     Ok(Actor {
         session: session.map(|s| (s.id, s.harness)),
@@ -631,11 +608,11 @@ impl Services<'_> {
     /// `BROT301` for an unknown `--object` or calling session ID; the
     /// codes of `--assume-lost` (design §8.3); `BROT901` to `BROT903` after a
     /// signal between recoveries; storage failure.
-    pub fn doctor(
+    pub fn doctor_core(
         &self,
         caller: &Caller,
-        req: &DoctorRequest<'_>,
-    ) -> Result<DoctorReport, BrotError> {
+        req: &DoctorCoreRequest<'_>,
+    ) -> Result<DoctorCoreReport, BrotError> {
         let mut recovery = Vec::new();
         if req.assume_lost.is_some() && !req.fix {
             return Err(BrotError::new(
@@ -829,16 +806,12 @@ impl Services<'_> {
         } else {
             None
         };
-        let integration = crate::harness_config::IntegrationReport::new(req.harness_config);
-        let configs = integration.all();
         let default_reconcile = crate::config::ReconcileConfig::default();
         let reconcile_cfg = req.reconcile.unwrap_or(&default_reconcile);
-        let (hooks, attribution, reconcile) = store::read(self.store, |r| {
+        let (checked_at, reconcile) = store::read(self.store, |r| {
             let checked_at = self.clock.now();
-            let (hooks, attribution) =
-                super::doctor_hooks::sections(r, &configs, checked_at, req.scoped)?;
             let reconcile = super::reconcile::summary_in_tx(r, reconcile_cfg, checked_at)?;
-            Ok((hooks, attribution, reconcile))
+            Ok((checked_at, reconcile))
         })?;
         let session_changes = liveness
             .sessions
@@ -851,7 +824,7 @@ impl Services<'_> {
             .count()
             + session_changes
             + recovery_changes;
-        let mut report = DoctorReport {
+        let mut report = DoctorCoreReport {
             fix: req.fix,
             scope: unresolved_attribution.then_some(UNRESOLVED_ATTRIBUTION_KIND),
             hints: if unresolved_attribution {
@@ -869,12 +842,11 @@ impl Services<'_> {
             quarantine_left,
             discover,
             legacy_blockers: legacy,
-            hooks: Some(hooks),
-            attribution: Some(attribution),
             reconcile: Some(reconcile),
             changes,
+            checked_at: Some(checked_at),
         };
-        let detail = |report: &DoctorReport| {
+        let detail = |report: &DoctorCoreReport| {
             json!({
                 "fix": report.fix,
                 "scope": match (req.object, resolved_scope) {
@@ -1137,7 +1109,7 @@ impl Services<'_> {
         &self,
         rows: &[ObjectRow],
         whole_machine: bool,
-        req: &DoctorRequest<'_>,
+        req: &DoctorCoreRequest<'_>,
         cloud: &CloudChecks<'_>,
     ) -> Result<DoctorEvaluation, BrotError> {
         if !req.evaluate {
@@ -1495,7 +1467,6 @@ mod tests {
         host: HostFacts,
         forge: FakeForge,
         live: FakeLiveness,
-        harness_config: crate::fakes::FakeHarnessConfig,
     }
 
     const PR: &str = "https://github.com/o/x/pull/12";
@@ -1534,7 +1505,6 @@ mod tests {
                 },
                 forge: FakeForge::new(),
                 live: FakeLiveness::new(),
-                harness_config: crate::fakes::FakeHarnessConfig::new(),
             }
         }
 
@@ -1583,8 +1553,8 @@ mod tests {
                 .unwrap();
         }
 
-        fn request<'a>(&'a self, warn: &'a dyn Fn(&str)) -> DoctorRequest<'a> {
-            DoctorRequest {
+        fn request<'a>(&'a self, warn: &'a dyn Fn(&str)) -> DoctorCoreRequest<'a> {
+            DoctorCoreRequest {
                 checks: crate::service::NO_CHECKS,
                 scope: Scope::Caller,
                 object: None,
@@ -1605,16 +1575,14 @@ mod tests {
                         state: SchemaState::Current,
                     },
                 ),
-                harness_config: &self.harness_config,
-                scoped: false,
                 clean: None,
                 assume_lost: None,
                 reconcile: None,
             }
         }
 
-        fn doctor(&self, who: &Caller, req: &DoctorRequest<'_>) -> DoctorReport {
-            self.svc().doctor(who, req).unwrap()
+        fn doctor(&self, who: &Caller, req: &DoctorCoreRequest<'_>) -> DoctorCoreReport {
+            self.svc().doctor_core(who, req).unwrap()
         }
 
         fn set_status(&self, id: ObjectId, status: Status) {
@@ -1646,24 +1614,31 @@ mod tests {
         }
     }
 
-    /// Resolves one blocker the first time `doctor` reads the harness
-    /// configuration: another process, between the run's read and its
-    /// transaction.
-    struct ResolvesMeanwhile<'a> {
-        w: &'a World,
-        blocker: crate::model::BlockerId,
-        done: std::sync::atomic::AtomicBool,
+    /// Runs `on_write` right before the first `Store::write` transaction,
+    /// simulating another process mutating the database between `doctor_core`'s
+    /// read/gather phase and its `--fix` write transaction.
+    pub(super) struct BeforeWriteStore<'a, F: Fn() + Send + Sync> {
+        pub(super) inner: &'a InMemoryStore,
+        pub(super) on_write: F,
+        pub(super) done: std::sync::atomic::AtomicBool,
     }
 
-    impl crate::ports::HarnessConfigPort for ResolvesMeanwhile<'_> {
-        fn hook_config(&self, harness: crate::model::Harness) -> crate::harness_config::HookConfig {
+    impl<F: Fn() + Send + Sync> crate::store::Store for BeforeWriteStore<'_, F> {
+        fn read(
+            &self,
+            f: &mut dyn FnMut(&dyn StoreRead) -> crate::store::StoreResult<()>,
+        ) -> crate::store::StoreResult<()> {
+            self.inner.read(f)
+        }
+
+        fn write(
+            &self,
+            f: &mut dyn FnMut(&mut dyn StoreTx) -> crate::store::StoreResult<()>,
+        ) -> crate::store::StoreResult<()> {
             if !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                self.w
-                    .svc()
-                    .blocker_resolve(&human(), self.blocker, Some("another process"))
-                    .unwrap();
+                (self.on_write)();
             }
-            self.w.harness_config.hook_config(harness)
+            self.inner.write(f)
         }
     }
 
@@ -1700,17 +1675,24 @@ mod tests {
         };
         let w = World::new();
         let (file, blocker) = setup(&w);
-        let meanwhile = ResolvesMeanwhile {
-            w: &w,
-            blocker,
+        let intercepted = super::tests::BeforeWriteStore {
+            inner: &w.store,
+            on_write: || {
+                w.svc()
+                    .blocker_resolve(&human(), blocker, Some("another process"))
+                    .unwrap();
+            },
             done: std::sync::atomic::AtomicBool::new(false),
         };
         let mut req = w.request(&|_| {});
         req.scope = Scope::All;
         req.fix = true;
-        req.harness_config = &meanwhile;
-        let r = w.doctor(&human(), &req);
-        assert!(meanwhile.done.load(std::sync::atomic::Ordering::SeqCst));
+        let svc = Services {
+            store: &intercepted,
+            ..w.svc()
+        };
+        let r = svc.doctor_core(&human(), &req).unwrap();
+        assert!(intercepted.done.load(std::sync::atomic::Ordering::SeqCst));
         let c = r.objects.iter().find(|c| c.id == file).unwrap();
         assert!(
             c.blockers.iter().any(|b| b.computed != b.stored),
@@ -1731,9 +1713,9 @@ mod tests {
 
     fn agent(session: &str) -> Caller {
         Caller {
-            session: Some(SessionRef::Harness(
+            session: Some(SessionRef::from_harness(
                 crate::model::Harness::ClaudeCode,
-                session.to_owned(),
+                session,
             )),
             source: Source::Agent,
         }
@@ -2028,7 +2010,7 @@ mod tests {
             let mut req = w.request(&|_| {});
             req.scope = Scope::All;
             req.fix = fix;
-            let e = w.svc().doctor(&human(), &req).unwrap_err();
+            let e = w.svc().doctor_core(&human(), &req).unwrap_err();
             assert_eq!(e.code, crate::ErrorCode::Interrupted, "fix={fix}");
         }
         let after = store::read(&w.store, |r| r.snapshot()).unwrap().tables;
@@ -2053,7 +2035,7 @@ mod tests {
                 let mut req = w.request(&|_| {});
                 req.scope = Scope::All;
                 req.fix = fix;
-                let e = w.svc().doctor(&human(), &req).unwrap_err();
+                let e = w.svc().doctor_core(&human(), &req).unwrap_err();
                 assert_eq!(e.code, code, "fix={fix}");
             }
         }
@@ -2218,7 +2200,7 @@ mod tests {
         let r = w.doctor(&human(), &req);
         assert_eq!(r.objects.iter().map(|c| c.id).collect::<Vec<_>>(), vec![wt]);
         req.object = Some(ObjectId(99));
-        let e = w.svc().doctor(&human(), &req).unwrap_err();
+        let e = w.svc().doctor_core(&human(), &req).unwrap_err();
         assert_eq!(e.code, crate::ErrorCode::NotFound);
     }
 
@@ -2422,7 +2404,6 @@ mod fix_tests {
         host: HostFacts,
         forge: FakeForge,
         live: FakeLiveness,
-        harness_config: crate::fakes::FakeHarnessConfig,
     }
 
     impl W {
@@ -2442,7 +2423,6 @@ mod fix_tests {
                 },
                 forge: FakeForge::new(),
                 live: FakeLiveness::new(),
-                harness_config: crate::fakes::FakeHarnessConfig::new(),
             }
         }
 
@@ -2477,11 +2457,11 @@ mod fix_tests {
                 .id
         }
 
-        fn run(&self, who: &Caller, fix: bool) -> DoctorReport {
+        fn run(&self, who: &Caller, fix: bool) -> DoctorCoreReport {
             self.svc()
-                .doctor(
+                .doctor_core(
                     who,
-                    &DoctorRequest {
+                    &DoctorCoreRequest {
                         checks: crate::service::NO_CHECKS,
                         scope: Scope::All,
                         object: None,
@@ -2502,8 +2482,6 @@ mod fix_tests {
                                 state: SchemaState::Current,
                             },
                         ),
-                        harness_config: &self.harness_config,
-                        scoped: false,
                         clean: None,
                         assume_lost: None,
                         reconcile: None,
@@ -2547,7 +2525,7 @@ mod fix_tests {
 
     fn session(id: &str) -> Caller {
         Caller {
-            session: Some(SessionRef::Harness(Harness::ClaudeCode, id.to_owned())),
+            session: Some(SessionRef::from_harness(Harness::ClaudeCode, id)),
             source: Source::Agent,
         }
     }
@@ -2585,39 +2563,6 @@ mod fix_tests {
         );
     }
 
-    /// Changes an object's stored status the first time doctor reads the
-    /// harness configurations: after the run read its rows and located
-    /// them, before its write transaction (as another process would).
-    struct ChangesStatusMeanwhile<'a> {
-        store: &'a InMemoryStore,
-        object: ObjectId,
-        to: Status,
-        done: std::sync::atomic::AtomicBool,
-        inner: crate::fakes::FakeHarnessConfig,
-    }
-
-    impl crate::ports::HarnessConfigPort for ChangesStatusMeanwhile<'_> {
-        fn hook_config(&self, harness: Harness) -> crate::harness_config::HookConfig {
-            if !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                store::write(self.store, |tx| {
-                    tx.set_status(
-                        self.object,
-                        &StatusUpdate {
-                            status: self.to,
-                            reason: "another process".to_owned(),
-                            needs_validation: false,
-                            checked_at: "t".to_owned(),
-                            now: "t".to_owned(),
-                            planes: crate::model::ObjectPlanes::for_initial_status(self.to, "t"),
-                        },
-                    )
-                })
-                .unwrap();
-            }
-            self.inner.hook_config(harness)
-        }
-    }
-
     /// Review R4-N2: a status another process wrote between the run's
     /// read and its transaction is not this run's fix: no `fixed`, no
     /// `doctor-fix` row.
@@ -2630,18 +2575,37 @@ mod fix_tests {
         };
         let o = w.register(&human, "/w/a");
         w.fs.remove("/w/a");
-        let meanwhile = ChangesStatusMeanwhile {
-            store: &w.store,
-            object: o,
-            to: Status::Gone,
+        let intercepted = super::tests::BeforeWriteStore {
+            inner: &w.store,
+            on_write: || {
+                store::write(&w.store, |tx| {
+                    tx.set_status(
+                        o,
+                        &StatusUpdate {
+                            status: Status::Gone,
+                            reason: "another process".to_owned(),
+                            needs_validation: false,
+                            checked_at: "t".to_owned(),
+                            now: "t".to_owned(),
+                            planes: crate::model::ObjectPlanes::for_initial_status(
+                                Status::Gone,
+                                "t",
+                            ),
+                        },
+                    )
+                })
+                .unwrap();
+            },
             done: std::sync::atomic::AtomicBool::new(false),
-            inner: crate::fakes::FakeHarnessConfig::new(),
         };
-        let r = w
-            .svc()
-            .doctor(
+        let svc = Services {
+            store: &intercepted,
+            ..w.svc()
+        };
+        let r = svc
+            .doctor_core(
                 &human,
-                &DoctorRequest {
+                &DoctorCoreRequest {
                     checks: crate::service::NO_CHECKS,
                     scope: Scope::All,
                     object: None,
@@ -2662,15 +2626,13 @@ mod fix_tests {
                             state: SchemaState::Current,
                         },
                     ),
-                    harness_config: &meanwhile,
-                    scoped: false,
                     clean: None,
                     assume_lost: None,
                     reconcile: None,
                 },
             )
             .unwrap();
-        assert!(meanwhile.done.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(intercepted.done.load(std::sync::atomic::Ordering::SeqCst));
         let check = r.objects.iter().find(|c| c.id == o).unwrap();
         assert!(check.fix_recommended, "the run saw active, found missing");
         assert!(!check.fixed, "the other process made the change");

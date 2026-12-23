@@ -635,7 +635,10 @@ mod tests {
 
         // Register one object in-repo under an ended session, one outside-repo under an ended session,
         // and one in-repo under a LIVE session.
-        h.env.claude_code_session_id = Some("ended-1".to_owned());
+        h.env.set_harness_session(
+            bitrot_sanitation_core::model::Harness::ClaudeCode,
+            Some("ended-1"),
+        );
         h.ok(&[
             "brot",
             "object",
@@ -653,7 +656,10 @@ mod tests {
             "file",
         ]);
 
-        h.env.claude_code_session_id = Some("live-1".to_owned());
+        h.env.set_harness_session(
+            bitrot_sanitation_core::model::Harness::ClaudeCode,
+            Some("live-1"),
+        );
         h.fs.file("/Users/s/repo/live-owned.txt");
         h.ok(&[
             "brot",
@@ -671,7 +677,8 @@ mod tests {
         .unwrap();
 
         // Switch to human TTY (no harness session env).
-        h.env.claude_code_session_id = None;
+        h.env
+            .set_harness_session(bitrot_sanitation_core::model::Harness::ClaudeCode, None);
         let st_doc = ok_json(&h, &["brot", "status", "--json"]);
         assert_eq!(st_doc["scope"]["kind"], "repo");
         assert_eq!(st_doc["scope"]["via"], "via cwd");
@@ -712,7 +719,10 @@ mod tests {
         h.fs.dir("/Users/s/.local/share/brot")
             .file("/Users/s/.local/share/brot/brot.db");
         h.env.stdin_tty = false;
-        h.env.claude_code_session_id = Some("agent-1".to_owned());
+        h.env.set_harness_session(
+            bitrot_sanitation_core::model::Harness::ClaudeCode,
+            Some("agent-1"),
+        );
         h.fs.file("/Users/s/tmp/a.txt");
         h.fs.file("/Users/s/tmp/b.txt");
         h.ok(&[
@@ -774,7 +784,10 @@ mod tests {
             .dir("/Users/s/.local/share/brot")
             .file("/Users/s/.local/share/brot/brot.db");
         h2.env.stdin_tty = false;
-        h2.env.claude_code_session_id = Some("agent-2".to_owned());
+        h2.env.set_harness_session(
+            bitrot_sanitation_core::model::Harness::ClaudeCode,
+            Some("agent-2"),
+        );
         h2.config
             .delete
             .mode_by_type
@@ -836,7 +849,8 @@ mod tests {
         h.fs.dir("/Users/s/.local/share/brot")
             .file("/Users/s/.local/share/brot/brot.db");
         h.env.stdin_tty = false;
-        h.env.claude_code_session_id = Some("agent-budget".to_owned());
+        h.env
+            .set_harness_session(Harness::ClaudeCode, Some("agent-budget"));
         h.fs.file("/Users/s/tmp/b1.txt");
         h.fs.file("/Users/s/tmp/b2.txt");
         h.fs.file("/Users/s/tmp/q1.txt");
@@ -885,9 +899,9 @@ mod tests {
 
         let resolved = ResolvedContext {
             caller: Caller {
-                session: Some(SessionRef::Harness(
+                session: Some(SessionRef::from_harness(
                     Harness::ClaudeCode,
-                    "agent-budget".to_owned(),
+                    "agent-budget",
                 )),
                 source: Source::Agent,
             },

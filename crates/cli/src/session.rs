@@ -221,7 +221,7 @@ pub(crate) fn run_current(
                 r.machine_id()?;
                 let row = match &resolved.caller.session {
                     Some(SessionRef::Id(id)) => r.session(*id)?,
-                    Some(SessionRef::Harness(h, hid)) => r.session_by_harness(&h.slug(), hid)?,
+                    Some(SessionRef::Harness(h, hid)) => r.session_by_harness(h, hid)?,
                     None => None,
                 };
                 let start_hook_verified = match row.as_ref() {
@@ -394,33 +394,21 @@ fn detect_active_harness(
         return Some(h);
     }
     if let Some(SessionRef::Harness(h, _)) = &resolved.caller.session
-        && *h != Harness::Other
+        && let Some(known) = h.known_harness()
+        && known != Harness::Other
     {
-        return Some(*h);
+        return Some(known);
     }
     // Explicit `--as-human` intentionally drops ambient harness context.
     if resolved.caller.source == Source::Human {
         return None;
     }
-    if rt.env.claude_code_session_id.is_some() {
-        Some(Harness::ClaudeCode)
-    } else if rt.env.codex_thread_id.is_some() {
-        Some(Harness::Codex)
-    } else if rt.env.muse_session_id.is_some() {
-        Some(Harness::Muse)
-    } else if rt.env.opencode_session_id.is_some() {
-        Some(Harness::OpenCode)
-    } else if rt.env.antigravity_conversation_id.is_some() {
-        Some(Harness::Antigravity)
-    } else if rt.env.borg1_session_id.is_some() {
-        Some(Harness::Borg1)
-    } else if rt.env.pi_session_id.is_some() {
-        Some(Harness::Pi)
-    } else if rt.env.dsh_session_id.is_some() {
-        Some(Harness::DeepSeekHarness)
-    } else {
-        None
-    }
+    rt.env.harness_env.iter().find_map(|entry| {
+        entry
+            .harness
+            .known_harness()
+            .filter(|h| *h != Harness::Other)
+    })
 }
 
 /// Execute `brot session report` (single-call read-only end-of-session report
@@ -759,7 +747,8 @@ mod tests {
             .file("/Users/s/work/old.log");
         h.env.cwd = Some(PathBuf::from("/Users/s/work"));
         h.env.stdin_tty = false;
-        h.env.claude_code_session_id = Some("cc-session-1".to_owned());
+        h.env
+            .set_harness_session(Harness::ClaudeCode, Some("cc-session-1"));
 
         // Pre-register the calling session with StartSource::Startup so
         // `start_hook_verified` is true.
@@ -834,8 +823,9 @@ mod tests {
         .unwrap();
 
         // obj_3: same-workspace orphan registered by dead peer session ses_2.
-        h.env.claude_code_session_id = None;
-        h.env.codex_thread_id = Some("codex-dead-1".to_owned());
+        h.env.set_harness_session(Harness::ClaudeCode, None);
+        h.env
+            .set_harness_session(Harness::Codex, Some("codex-dead-1"));
         h.ok(&[
             "brot",
             "object",
@@ -856,8 +846,9 @@ mod tests {
         .unwrap();
 
         // obj_4: quarantined file with a held quarantine item + held backup ref.
-        h.env.codex_thread_id = None;
-        h.env.claude_code_session_id = Some("cc-session-1".to_owned());
+        h.env.set_harness_session(Harness::Codex, None);
+        h.env
+            .set_harness_session(Harness::ClaudeCode, Some("cc-session-1"));
         h.ok(&[
             "brot",
             "object",
@@ -1059,7 +1050,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        h.env.claude_code_session_id = None;
+        h.env.set_harness_session(Harness::ClaudeCode, None);
         h.env.stdin_tty = false;
         h.opens.set(0);
 
@@ -1141,7 +1132,7 @@ mod tests {
             "ambient ended caller's own objects must not be flagged as self-orphans: {ambient}"
         );
 
-        h.env.claude_code_session_id = None;
+        h.env.set_harness_session(Harness::ClaudeCode, None);
         let explicit = parse_json(&h.ok(&[
             "brot",
             "--session",
@@ -1236,7 +1227,8 @@ mod tests {
             )
         })
         .unwrap();
-        h.env.claude_code_session_id = Some("cc-subagent-1".to_owned());
+        h.env
+            .set_harness_session(Harness::ClaudeCode, Some("cc-subagent-1"));
         let before = parse_json(&h.ok(&["brot", "session", "current", "-o", "json"]));
         assert_eq!(before["session"]["registered"], true);
         assert_eq!(before["session"]["start_source"], "subagent");
@@ -1269,7 +1261,8 @@ mod tests {
         // 2. Fresh unregistered harness session calling `session report --all`
         //    on an initialized DB must report top-level `registered: false`
         //    (agreeing with `session current`).
-        h.env.claude_code_session_id = Some("cc-never-registered".to_owned());
+        h.env
+            .set_harness_session(Harness::ClaudeCode, Some("cc-never-registered"));
         let cur = parse_json(&h.ok(&["brot", "session", "current", "-o", "json"]));
         assert_eq!(cur["session"]["registered"], false);
         let rep_all = parse_json(&h.ok(&["brot", "session", "report", "--all", "-o", "json"]));

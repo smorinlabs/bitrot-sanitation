@@ -2948,3 +2948,176 @@ fn skill_install_upgrades_the_v0_11_0_cli_stub_without_force() {
         "expected the v0.11.0 CLI stub to upgrade to the current CLI stub"
     );
 }
+
+#[test]
+fn skill_install_receipts_support_future_upgrades_edit_protection_and_uninstall() {
+    use bitrot_sanitation_setup::receipts::{
+        InstallReceipt, RECEIPTS_SUBDIR, ReceiptKind, receipt_filename,
+    };
+
+    let home = crate::support::temp_dir("skill-receipts-e2e");
+    let state_home = home.join(".local/state");
+    let claude_dir = home.join(".claude");
+    fs::create_dir_all(&claude_dir).unwrap();
+
+    // 1. Fresh install writes target files AND per-entry receipts under `$XDG_STATE_HOME/brot/install-receipts/`.
+    brot_in(&home, &home)
+        .env("XDG_STATE_HOME", &state_home)
+        .args(["skill", "install", "--harness", "claude-code", "-o", "json"])
+        .assert()
+        .success();
+
+    let skill_path = claude_dir.join("skills/brot/SKILL.md");
+    let hooks_path = claude_dir.join("settings.json");
+    let receipts_dir = state_home.join("brot").join(RECEIPTS_SUBDIR);
+    let skill_receipt_path = receipts_dir.join(receipt_filename(&skill_path));
+    let hooks_receipt_path = receipts_dir.join(receipt_filename(&hooks_path));
+    assert!(
+        skill_receipt_path.is_file(),
+        "expected skill receipt at {}",
+        skill_receipt_path.display()
+    );
+    assert!(
+        hooks_receipt_path.is_file(),
+        "expected hooks receipt at {}",
+        hooks_receipt_path.display()
+    );
+
+    // 2. Simulate an arbitrary future-version stub whose digest matches its per-entry receipt:
+    //    `brot skill install` recognizes ownership via receipt and upgrades cleanly WITHOUT `--force`.
+    let future_stub = "---\nname: brot\nbrot-stub-version: \"99\"\nbrot-managed-by: \"cli\"\n---\n# Simulated prior CLI release\n";
+    fs::write(&skill_path, future_stub).unwrap();
+    let future_receipt =
+        InstallReceipt::for_content(ReceiptKind::SkillStub, &skill_path, future_stub);
+    fs::write(
+        &skill_receipt_path,
+        future_receipt.to_json_pretty().unwrap(),
+    )
+    .unwrap();
+
+    let upgrade_out: Value = serde_json::from_slice(
+        &brot_in(&home, &home)
+            .env("XDG_STATE_HOME", &state_home)
+            .args([
+                "skill",
+                "install",
+                "--harness",
+                "claude-code",
+                "--skill-only",
+                "-o",
+                "json",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(upgrade_out["actions"][0]["outcome"], "updated");
+    assert_eq!(fs::read_to_string(&skill_path).unwrap(), THIN_STUB_CLI_MD);
+
+    // 3. Hand-editing the stub breaks its receipt digest -> preserved as foreign (exit 5 / BROT503).
+    let edited = format!("{THIN_STUB_CLI_MD}\n# local user customization\n");
+    fs::write(&skill_path, &edited).unwrap();
+    brot_in(&home, &home)
+        .env("XDG_STATE_HOME", &state_home)
+        .args([
+            "skill",
+            "install",
+            "--harness",
+            "claude-code",
+            "--skill-only",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .code(5);
+    assert_eq!(fs::read_to_string(&skill_path).unwrap(), edited);
+
+    // Restore canonical stub (which matches the receipt written during step 2), then uninstall -> receipts removed.
+    fs::write(&skill_path, THIN_STUB_CLI_MD).unwrap();
+    brot_in(&home, &home)
+        .env("XDG_STATE_HOME", &state_home)
+        .args([
+            "skill",
+            "uninstall",
+            "--harness",
+            "claude-code",
+            "--yes",
+            "-o",
+            "json",
+        ])
+        .assert()
+        .success();
+    assert!(!skill_path.exists());
+    assert!(
+        !skill_receipt_path.exists(),
+        "uninstall must remove skill receipt"
+    );
+    assert!(
+        !hooks_receipt_path.exists(),
+        "uninstall must remove hooks receipt"
+    );
+}
+
+#[test]
+fn skill_install_print_writes_nothing_and_refuses_symlinked_receipt_dir_on_real_install() {
+    use bitrot_sanitation_setup::receipts::RECEIPTS_SUBDIR;
+
+    let home = crate::support::temp_dir("skill-print-and-symlink-receipts");
+    let state_home = home.join(".local/state");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+
+    // 1. `brot skill install --print` is strictly read-only across table and JSON outputs.
+    let print_json: Value = serde_json::from_slice(
+        &brot_in(&home, &home)
+            .env("XDG_STATE_HOME", &state_home)
+            .args([
+                "skill",
+                "install",
+                "--print",
+                "--harness",
+                "claude-code",
+                "-o",
+                "json",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(print_json["v"], 1);
+    assert_eq!(print_json["scope"], "user");
+    assert_eq!(print_json["artifacts"].as_array().unwrap().len(), 2);
+    assert!(!home.join(".claude/skills/brot/SKILL.md").exists());
+    assert!(!home.join(".claude/settings.json").exists());
+    assert!(!state_home.join("brot").join(RECEIPTS_SUBDIR).exists());
+
+    // 2. Symlinked `$XDG_STATE_HOME/brot/install-receipts` fails closed before mutating targets.
+    #[cfg(unix)]
+    {
+        let decoy = home.join("decoy-receipts");
+        fs::create_dir_all(&decoy).unwrap();
+        fs::create_dir_all(state_home.join("brot")).unwrap();
+        std::os::unix::fs::symlink(&decoy, state_home.join("brot").join(RECEIPTS_SUBDIR)).unwrap();
+
+        brot_in(&home, &home)
+            .env("XDG_STATE_HOME", &state_home)
+            .args([
+                "skill",
+                "install",
+                "--harness",
+                "claude-code",
+                "--skill-only",
+                "-o",
+                "json",
+            ])
+            .assert()
+            .code(5);
+        assert!(
+            !home.join(".claude/skills/brot/SKILL.md").exists(),
+            "symlinked receipts directory must abort before creating SKILL.md"
+        );
+    }
+}

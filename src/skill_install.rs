@@ -36,11 +36,14 @@ use std::os::fd::{AsFd, OwnedFd};
 
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::SignalPort;
-use bitrot_sanitation_core::skill::install::{
+use bitrot_sanitation_core::{BrotError, ErrorCode};
+use bitrot_sanitation_setup::install::{
     ExpectedPrior, FileState, HarnessTargetPaths, SkillInstallPort,
 };
-use bitrot_sanitation_core::skill::json_hooks::MAX_SETTINGS_BYTES;
-use bitrot_sanitation_core::{BrotError, ErrorCode};
+use bitrot_sanitation_setup::json_hooks::MAX_SETTINGS_BYTES;
+use bitrot_sanitation_setup::receipts::{
+    InstallReceipt, RECEIPTS_SUBDIR, ReceiptOp, receipt_filename,
+};
 
 /// Maximum bytes read or written for a single skill or hook file (1 MiB).
 const MAX_FILE_BYTES: u64 = MAX_SETTINGS_BYTES as u64;
@@ -63,6 +66,7 @@ pub struct SystemSkillInstall {
     deepseek_harness: Option<PathBuf>,
     workspace: Option<PathBuf>,
     lock_dir: Option<PathBuf>,
+    receipts_dir: Option<PathBuf>,
 }
 
 fn expand_tilde(raw: OsString, home: Option<&Path>) -> Option<PathBuf> {
@@ -114,7 +118,8 @@ impl SystemSkillInstall {
             borg1: under_home(".borg1"),
             pi,
             deepseek_harness,
-            lock_dir: state_home.map(|d| d.join("brot/locks")),
+            lock_dir: state_home.as_ref().map(|d| d.join("brot/locks")),
+            receipts_dir: state_home.map(|d| d.join("brot").join(RECEIPTS_SUBDIR)),
             home,
             workspace,
         }
@@ -204,6 +209,244 @@ impl SystemSkillInstall {
             Ok(_) => Ok(None),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(format!("cannot stat {} ({})", path.display(), e.kind())),
+        }
+    }
+
+    /// Preflight the per-entry receipt directory and filename for symlinks
+    /// BEFORE mutating any target file, so a symlinked receipt store fails
+    /// cleanly with zero partial mutation (`C1`, `H1`, `Q6.B`).
+    fn preflight_receipt_path(&self, target_path: &Path, op: &ReceiptOp) -> Result<(), BrotError> {
+        if matches!(op, ReceiptOp::Keep) {
+            return Ok(());
+        }
+        let Some(dir) = self.receipts_dir.as_deref() else {
+            return Ok(());
+        };
+        let receipt_path = dir.join(receipt_filename(target_path));
+        if let Ok(Some(_)) = self.detect_symlink(&receipt_path) {
+            return Err(BrotError::new(
+                ErrorCode::NotCleanable,
+                format!(
+                    "refusing to mutate install receipt through symlink {}",
+                    receipt_path.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Apply `op` to `target_path`'s per-entry receipt under the caller's
+    /// already-held `skill.lock` (`Q6.B`).
+    fn apply_receipt_op_locked(&self, target_path: &Path, op: &ReceiptOp) -> Result<(), BrotError> {
+        let Some(dir) = self.receipts_dir.as_deref() else {
+            return Ok(());
+        };
+        let filename = receipt_filename(target_path);
+        let receipt_path = dir.join(&filename);
+        match op {
+            ReceiptOp::Keep => Ok(()),
+            ReceiptOp::Write(receipt) => {
+                self.preflight_receipt_path(target_path, op)?;
+                let body = receipt.to_json_pretty().map_err(|e| {
+                    BrotError::new(
+                        ErrorCode::Io,
+                        format!(
+                            "serializing install receipt {}: {e}",
+                            receipt_path.display()
+                        ),
+                    )
+                })?;
+                #[cfg(unix)]
+                {
+                    let dir_fd = ensure_verified_dir(dir, self)?;
+                    let file_name = OsStr::new(&filename);
+                    match rustix::fs::statat(
+                        &dir_fd,
+                        file_name,
+                        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+                    ) {
+                        Ok(st)
+                            if rustix::fs::FileType::from_raw_mode(st.st_mode)
+                                == rustix::fs::FileType::Symlink =>
+                        {
+                            return Err(BrotError::new(
+                                ErrorCode::NotCleanable,
+                                format!(
+                                    "refusing to replace symlinked install receipt {}",
+                                    receipt_path.display()
+                                ),
+                            ));
+                        }
+                        Ok(_) | Err(rustix::io::Errno::NOENT) => {}
+                        Err(e) => {
+                            return Err(BrotError::new(
+                                ErrorCode::Io,
+                                format!("statting install receipt {}: {e}", receipt_path.display()),
+                            ));
+                        }
+                    }
+                    let (mut file, tmp_name) =
+                        create_private_temp_at(&dir_fd, file_name, &receipt_path)?;
+                    let mut guard = DirTempFileGuard::new(&dir_fd, tmp_name.clone());
+                    file.write_all(body.as_bytes()).map_err(|e| {
+                        BrotError::new(
+                            ErrorCode::Io,
+                            format!(
+                                "writing install receipt {}: {}",
+                                receipt_path.display(),
+                                e.kind()
+                            ),
+                        )
+                    })?;
+                    file.sync_all().map_err(|e| {
+                        BrotError::new(
+                            ErrorCode::Io,
+                            format!(
+                                "syncing install receipt {}: {}",
+                                receipt_path.display(),
+                                e.kind()
+                            ),
+                        )
+                    })?;
+                    drop(file);
+                    rustix::fs::renameat(&dir_fd, tmp_name.as_os_str(), &dir_fd, file_name)
+                        .map_err(|e| {
+                            BrotError::new(
+                                ErrorCode::Io,
+                                format!(
+                                    "committing install receipt {}: {e}",
+                                    receipt_path.display()
+                                ),
+                            )
+                        })?;
+                    guard.disarm();
+                    let _ = rustix::fs::fsync(&dir_fd);
+                    Ok(())
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::create_dir_all(dir).map_err(|e| {
+                        BrotError::new(
+                            ErrorCode::Io,
+                            format!("creating directory {}: {}", dir.display(), e.kind()),
+                        )
+                    })?;
+                    let file_name = OsStr::new(&filename);
+                    let (mut file, tmp_path) = create_private_temp_path(dir, file_name)?;
+                    let mut guard = PathTempFileGuard::new(tmp_path.clone());
+                    file.write_all(body.as_bytes()).map_err(|e| {
+                        BrotError::new(
+                            ErrorCode::Io,
+                            format!(
+                                "writing install receipt {}: {}",
+                                receipt_path.display(),
+                                e.kind()
+                            ),
+                        )
+                    })?;
+                    file.sync_all().map_err(|e| {
+                        BrotError::new(
+                            ErrorCode::Io,
+                            format!(
+                                "syncing install receipt {}: {}",
+                                receipt_path.display(),
+                                e.kind()
+                            ),
+                        )
+                    })?;
+                    drop(file);
+                    fs::rename(&tmp_path, &receipt_path).map_err(|e| {
+                        BrotError::new(
+                            ErrorCode::Io,
+                            format!(
+                                "committing install receipt {}: {}",
+                                receipt_path.display(),
+                                e.kind()
+                            ),
+                        )
+                    })?;
+                    guard.disarm();
+                    Ok(())
+                }
+            }
+            ReceiptOp::Remove => {
+                self.preflight_receipt_path(target_path, op)?;
+                match fs::symlink_metadata(dir) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Ok(m) if m.file_type().is_symlink() => {
+                        return Err(BrotError::new(
+                            ErrorCode::NotCleanable,
+                            format!(
+                                "refusing to remove install receipt through symlinked dir {}",
+                                dir.display()
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return Err(BrotError::new(
+                            ErrorCode::Io,
+                            format!("statting receipt directory {}: {}", dir.display(), e.kind()),
+                        ));
+                    }
+                }
+                #[cfg(unix)]
+                {
+                    let dir_fd = open_verified_dir(dir, self)?;
+                    let file_name = OsStr::new(&filename);
+                    match rustix::fs::statat(
+                        &dir_fd,
+                        file_name,
+                        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+                    ) {
+                        Err(rustix::io::Errno::NOENT) => return Ok(()),
+                        Ok(st)
+                            if rustix::fs::FileType::from_raw_mode(st.st_mode)
+                                == rustix::fs::FileType::Symlink =>
+                        {
+                            return Err(BrotError::new(
+                                ErrorCode::NotCleanable,
+                                format!(
+                                    "refusing to remove symlinked install receipt {}",
+                                    receipt_path.display()
+                                ),
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            return Err(BrotError::new(
+                                ErrorCode::Io,
+                                format!("statting install receipt {}: {e}", receipt_path.display()),
+                            ));
+                        }
+                    }
+                    match rustix::fs::unlinkat(&dir_fd, file_name, rustix::fs::AtFlags::empty()) {
+                        Ok(()) | Err(rustix::io::Errno::NOENT) => {
+                            let _ = rustix::fs::fsync(&dir_fd);
+                            Ok(())
+                        }
+                        Err(e) => Err(BrotError::new(
+                            ErrorCode::Io,
+                            format!("removing install receipt {}: {e}", receipt_path.display()),
+                        )),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    match fs::remove_file(&receipt_path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(BrotError::new(
+                            ErrorCode::Io,
+                            format!(
+                                "removing install receipt {}: {}",
+                                receipt_path.display(),
+                                e.kind()
+                            ),
+                        )),
+                    }
+                }
+            }
         }
     }
 
@@ -728,12 +971,36 @@ impl SkillInstallPort for SystemSkillInstall {
         }
     }
 
+    fn read_receipt(&self, path: &Path) -> Option<InstallReceipt> {
+        let dir = self.receipts_dir.as_deref()?;
+        let filename = receipt_filename(path);
+        let receipt_path = dir.join(&filename);
+        // Fail closed on any symlink anywhere along the receipt path or dir.
+        if !matches!(self.detect_symlink(&receipt_path), Ok(None)) {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            let dir_fd = open_verified_dir(dir, self).ok()?;
+            match read_file_at(&dir_fd, OsStr::new(&filename), &receipt_path) {
+                FileState::File { content, .. } => InstallReceipt::parse_json(&content),
+                _ => None,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let (content, _) = read_bounded_utf8_with_id(&receipt_path).ok()?;
+            InstallReceipt::parse_json(&content)
+        }
+    }
+
     fn commit_write(
         &self,
         path: &Path,
         expected: &ExpectedPrior,
         content: &str,
         is_settings_json: bool,
+        receipt_op: &ReceiptOp,
         signals: &dyn SignalPort,
     ) -> Result<(), BrotError> {
         if (content.len() as u64) > MAX_FILE_BYTES {
@@ -747,6 +1014,7 @@ impl SkillInstallPort for SystemSkillInstall {
             ));
         }
         let _lock = self.acquire_skill_lock(signals)?;
+        self.preflight_receipt_path(path, receipt_op)?;
 
         let Some(parent) = path.parent() else {
             return Err(BrotError::new(
@@ -878,6 +1146,7 @@ impl SkillInstallPort for SystemSkillInstall {
                 })?;
                 guard.disarm();
                 let _ = rustix::fs::fsync(&parent_fd);
+                self.apply_receipt_op_locked(path, receipt_op)?;
                 Ok(())
             } else {
                 commit_exchange_existing(
@@ -892,7 +1161,9 @@ impl SkillInstallPort for SystemSkillInstall {
                         expected,
                     },
                     &mut guard,
-                )
+                )?;
+                self.apply_receipt_op_locked(path, receipt_op)?;
+                Ok(())
             }
         }
         #[cfg(not(unix))]
@@ -954,6 +1225,7 @@ impl SkillInstallPort for SystemSkillInstall {
                 })?;
                 guard.disarm();
             }
+            self.apply_receipt_op_locked(path, receipt_op)?;
             Ok(())
         }
     }
@@ -965,6 +1237,7 @@ impl SkillInstallPort for SystemSkillInstall {
         signals: &dyn SignalPort,
     ) -> Result<(), BrotError> {
         let _lock = self.acquire_skill_lock(signals)?;
+        self.preflight_receipt_path(path, &ReceiptOp::Remove)?;
         let Some(parent) = path.parent() else {
             return Err(BrotError::new(
                 ErrorCode::Io,
@@ -1000,6 +1273,7 @@ impl SkillInstallPort for SystemSkillInstall {
             {
                 let _ = fs::remove_dir(parent);
             }
+            self.apply_receipt_op_locked(path, &ReceiptOp::Remove)?;
             Ok(())
         }
         #[cfg(not(unix))]
@@ -1030,8 +1304,47 @@ impl SkillInstallPort for SystemSkillInstall {
             {
                 let _ = fs::remove_dir(parent);
             }
+            self.apply_receipt_op_locked(path, &ReceiptOp::Remove)?;
             Ok(())
         }
+    }
+
+    fn bootstrap_receipt(
+        &self,
+        path: &Path,
+        receipt: &InstallReceipt,
+        signals: &dyn SignalPort,
+    ) -> Result<(), BrotError> {
+        let _lock = self.acquire_skill_lock(signals)?;
+        match self.read_file(path) {
+            FileState::File { content, .. } if receipt.matches(receipt.kind, &content) => {}
+            FileState::Symlink { .. } => {
+                return Err(BrotError::new(
+                    ErrorCode::NotCleanable,
+                    format!(
+                        "refusing to bootstrap receipt for symlink {}",
+                        path.display()
+                    ),
+                ));
+            }
+            FileState::Unreadable(msg) => return Err(BrotError::new(ErrorCode::Io, msg)),
+            _ => {
+                return Err(BrotError::new(
+                    ErrorCode::TargetChanged,
+                    format!(
+                        "{} changed before bootstrapping install receipt",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        if let Some(sig) = signals.pending() {
+            return Err(BrotError::new(
+                sig,
+                "interrupted by signal before bootstrapping install receipt",
+            ));
+        }
+        self.apply_receipt_op_locked(path, &ReceiptOp::Write(receipt.clone()))
     }
 }
 
@@ -1611,6 +1924,7 @@ mod tests {
                 },
                 "{\"v\":2}\n",
                 true,
+                &ReceiptOp::Keep,
                 &sig,
             )
             .unwrap_err();
@@ -1685,6 +1999,7 @@ mod tests {
                     &ExpectedPrior::Missing,
                     "{}\n",
                     true,
+                    &ReceiptOp::Keep,
                     &sig,
                 )
                 .unwrap_err();
@@ -1714,6 +2029,7 @@ mod tests {
                     },
                     "{\"v\":2}\n",
                     true,
+                    &ReceiptOp::Keep,
                     &sig,
                 )
                 .unwrap_err();
@@ -2025,6 +2341,7 @@ mod tests {
                 &ExpectedPrior::ExactContent { content, file_id },
                 "{\"brot\":\"updated\"}\n",
                 true,
+                &ReceiptOp::Keep,
                 &clean_sig,
             )
             .unwrap();
@@ -2032,6 +2349,109 @@ mod tests {
                 fs::read_to_string(&race_target).unwrap(),
                 "{\"brot\":\"updated\"}\n"
             );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_receipts_round_trip_bootstrap_remove_and_refuse_symlinks() {
+        use bitrot_sanitation_setup::receipts::ReceiptKind;
+
+        let base =
+            std::env::temp_dir().join(format!("brot-skill-receipt-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let state = base.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let port = SystemSkillInstall::from_env(
+            |k| match k {
+                "HOME" => Some(base.clone().into_os_string()),
+                "XDG_STATE_HOME" => Some(state.clone().into_os_string()),
+                _ => None,
+            },
+            None,
+        );
+        let sig = bitrot_sanitation_core::fakes::FakeSignals::new();
+        let stub = base.join(".claude/skills/brot/SKILL.md");
+        let v1 = "# stub v1\n";
+        let r1 = InstallReceipt::for_content(ReceiptKind::SkillStub, &stub, v1);
+
+        // 1. Write target + per-entry receipt atomically under lock.
+        port.commit_write(
+            &stub,
+            &ExpectedPrior::Missing,
+            v1,
+            false,
+            &ReceiptOp::Write(r1.clone()),
+            &sig,
+        )
+        .unwrap();
+        assert_eq!(port.read_receipt(&stub), Some(r1.clone()));
+        let receipt_file = state
+            .join("brot")
+            .join(RECEIPTS_SUBDIR)
+            .join(receipt_filename(&stub));
+        assert!(receipt_file.is_file());
+
+        // 2. Removing the target removes its per-entry receipt too.
+        let FileState::File { content, file_id } = port.read_file(&stub) else {
+            panic!("expected written stub");
+        };
+        port.commit_remove(
+            &stub,
+            &ExpectedPrior::ExactContent { content, file_id },
+            &sig,
+        )
+        .unwrap();
+        assert!(port.read_receipt(&stub).is_none());
+        assert!(!receipt_file.exists());
+
+        // 3. Bootstrap receipt succeeds only when on-disk bytes match digest.
+        fs::create_dir_all(stub.parent().unwrap()).unwrap();
+        fs::write(&stub, v1).unwrap();
+        let mismatch = InstallReceipt::for_content(ReceiptKind::SkillStub, &stub, "# other\n");
+        let err = port.bootstrap_receipt(&stub, &mismatch, &sig).unwrap_err();
+        assert_eq!(err.code, ErrorCode::TargetChanged);
+        assert!(port.read_receipt(&stub).is_none());
+
+        port.bootstrap_receipt(&stub, &r1, &sig).unwrap();
+        assert_eq!(port.read_receipt(&stub), Some(r1));
+
+        // 4. Symlinked receipts directory is refused BEFORE touching the target and fails closed on read.
+        #[cfg(unix)]
+        {
+            let sym_state = base.join("sym-state");
+            let real_dir = base.join("real-receipts");
+            fs::create_dir_all(sym_state.join("brot")).unwrap();
+            fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, sym_state.join("brot").join(RECEIPTS_SUBDIR))
+                .unwrap();
+            let port_sym = SystemSkillInstall::from_env(
+                |k| match k {
+                    "HOME" => Some(base.clone().into_os_string()),
+                    "XDG_STATE_HOME" => Some(sym_state.clone().into_os_string()),
+                    _ => None,
+                },
+                None,
+            );
+            let target2 = base.join("untouched.md");
+            let r2 = InstallReceipt::for_content(ReceiptKind::SkillStub, &target2, "new\n");
+            let err = port_sym
+                .commit_write(
+                    &target2,
+                    &ExpectedPrior::Missing,
+                    "new\n",
+                    false,
+                    &ReceiptOp::Write(r2),
+                    &sig,
+                )
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::NotCleanable);
+            assert!(
+                !target2.exists(),
+                "symlinked receipts dir must fail before mutating target"
+            );
+            assert!(port_sym.read_receipt(&stub).is_none());
         }
 
         let _ = fs::remove_dir_all(&base);

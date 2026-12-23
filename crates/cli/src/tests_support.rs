@@ -4,12 +4,14 @@
 use std::sync::Arc;
 
 use bitrot_sanitation_core::fakes::{
-    FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun, FakeHarnessConfig,
-    FakeLiveness, FakeLocks, FakeSignals, FakeSkillInstall, FakeTrash, FixedClock, FixedTokens,
+    FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun, FakeLiveness,
+    FakeLocks, FakeSignals, FakeTrash, FixedClock, FixedTokens,
 };
+use bitrot_sanitation_core::harness_config::FakeHarnessConfig;
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{InMemoryStore, Store};
 use bitrot_sanitation_core::types::{TypeRegistry, builtin_registry};
+use bitrot_sanitation_setup::FakeSkillInstall;
 
 use crate::{BuildInfo, CallEnv, CliError, Runtime};
 
@@ -1273,13 +1275,14 @@ fn session_list_uses_the_configured_stale_after() {
     use bitrot_sanitation_core::store;
 
     let mut h = Harness::new();
-    h.config =
-        bitrot_sanitation_core::config::resolve(&[bitrot_sanitation_core::config::LayerTable {
+    h.config = bitrot_sanitation_core::rules::resolve_config(&[
+        bitrot_sanitation_core::config::LayerTable {
             layer: bitrot_sanitation_core::config::Layer::User,
             origin: "/u/brot_config.toml".to_owned(),
             table: serde_json::json!({ "liveness": { "stale-after": "12h" } }),
-        }])
-        .unwrap();
+        },
+    ])
+    .unwrap();
     h.ok(&[
         "brot",
         "object",
@@ -1522,9 +1525,13 @@ fn doctor_reports_hook_sections_in_every_format() {
     // for Claude Code. (The scenario's `--session` registration does not
     // count: a flag says nothing about the environment.)
     h.fs.file("/Users/s/tmp/a.txt");
-    h.env.claude_code_session_id = Some("7f3e".to_owned());
+    h.env.set_harness_session(
+        bitrot_sanitation_core::model::Harness::ClaudeCode,
+        Some("7f3e"),
+    );
     h.ok(&["brot", "object", "register", "tmp/a.txt", "--type", "file"]);
-    h.env.claude_code_session_id = None;
+    h.env
+        .set_harness_session(bitrot_sanitation_core::model::Harness::ClaudeCode, None);
     h.env.stdin_tty = true;
     insta::assert_snapshot!("doctor_hooks_table", h.ok(&["brot", "doctor"]));
     insta::assert_json_snapshot!(

@@ -70,7 +70,7 @@ impl World {
 
 fn caller(source: Source, session: Option<&str>) -> Caller {
     Caller {
-        session: session.map(|s| SessionRef::Harness(Harness::ClaudeCode, s.to_owned())),
+        session: session.map(|s| SessionRef::from_harness(Harness::ClaudeCode, s)),
         source,
     }
 }
@@ -130,7 +130,6 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     v14_reconcile_superseded_failed_probe_withholds_cadence_and_blocks_reopen_during_cleaning(
         &make(),
     );
-    v13_failed_dispatcher_retry_with_same_delivery_key(&make());
 }
 
 /// P36: `set_provenance` writes the four migration-14 columns, every read and
@@ -2760,68 +2759,5 @@ fn v14_reconcile_superseded_failed_probe_withholds_cadence_and_blocks_reopen_dur
             .status,
         Status::Cleaned,
         "T10: cleaned PR alias must stay Cleaned while canonical sibling holds Cleaning claim"
-    );
-}
-
-/// P1: a failing dispatcher transaction rolls back without claiming
-/// `delivery_key`, so a subsequent retry with the same `call_id` succeeds.
-fn v13_failed_dispatcher_retry_with_same_delivery_key(store: &dyn Store) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use crate::hook::dispatch::{Applied, HookDispatcher, HookRequest, handle};
-    use crate::hook::{HookEnv, HookEvent};
-    use crate::model::HookOutcome;
-    use crate::store::{StoreResult, StoreTx};
-
-    struct FailOnce {
-        failed_once: AtomicBool,
-    }
-    impl HookDispatcher for FailOnce {
-        type Facts = ();
-        fn gather(&self, _event: &HookEvent) {}
-        fn apply(
-            &self,
-            _tx: &mut dyn StoreTx,
-            _event: &HookEvent,
-            _facts: &(),
-            _now: &str,
-        ) -> StoreResult<Applied> {
-            if !self.failed_once.swap(true, Ordering::SeqCst) {
-                return Err(crate::BrotError::new(ErrorCode::Io, "transient boom"));
-            }
-            Ok(Applied::default())
-        }
-    }
-
-    let dispatcher = FailOnce {
-        failed_once: AtomicBool::new(false),
-    };
-    let payload = br#"{"session_id":"s-retry","tool_use_id":"toolu_retry_1","tool_name":"Bash","tool_input":{"command":"touch /w/a"},"tool_response":{"stdout":""}}"#;
-    let env = HookEnv::default();
-    let req = HookRequest {
-        harness: Harness::ClaudeCode,
-        event: "post-tool-use",
-        payload,
-        env: &env,
-        plugin_version: None,
-        received_at: "2026-11-14T09:00:00.000Z".to_owned(),
-    };
-
-    let first = handle(Some(store), &dispatcher, &req);
-    assert_eq!(first.outcome, HookOutcome::Error);
-    assert!(first.recorded);
-
-    // Retry with the exact same `tool_use_id` must succeed because the failed
-    // transaction rolled back without claiming `delivery_key`.
-    let second = handle(Some(store), &dispatcher, &req);
-    assert_eq!(second.outcome, HookOutcome::Ok);
-    assert!(second.recorded);
-
-    // Third delivery is now properly deduplicated.
-    let third = handle(Some(store), &dispatcher, &req);
-    assert_eq!(third.outcome, HookOutcome::Ignored);
-    assert_eq!(
-        third.ignored,
-        Some(crate::hook::IgnoreReason::DuplicateDelivery)
     );
 }

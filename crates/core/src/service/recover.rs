@@ -691,7 +691,9 @@ impl Services<'_> {
         let _defer = guard.as_ref().map(|_| ports.signals.defer());
         let g = self.gather(id)?;
         let decided = self.decide_with_probes(&g, guard.is_some(), ports)?;
-        let actor = store::read(self.store, |r| super::doctor::observed_actor(r, caller))?;
+        let actor = store::read(self.store, |r| {
+            super::doctor_core::observed_actor(r, caller)
+        })?;
         let mut notes = Vec::new();
         let done = if decided.changes_nothing() {
             decided

@@ -2750,7 +2750,7 @@ impl Services<'_> {
     ) -> Result<Option<SessionId>, BrotError> {
         Ok(match sref {
             SessionRef::Id(id) => r.session(*id)?.map(|s| s.id),
-            SessionRef::Harness(h, id) => r.session_by_harness(&h.slug(), id)?.map(|s| s.id),
+            SessionRef::Harness(h, id) => r.session_by_harness(h, id)?.map(|s| s.id),
         })
     }
 

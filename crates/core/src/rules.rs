@@ -10,504 +10,126 @@
 
 use serde::Serialize;
 
+pub use crate::config::{
+    BuiltinRuleInfo, CaptureRuleAction, CloseRuleAction, CustomCaptureRule, CustomCloseRule,
+    CustomGuardAction, CustomGuardRule, CustomGuardTarget, CustomLocatorSource, GuardRuleAction,
+    MAX_CUSTOM_FLAGS, MAX_CUSTOM_PREFIX_TOKENS, MAX_CUSTOM_RULES, MAX_CUSTOM_TEXT_BYTES,
+    MAX_CUSTOM_TOKEN_BYTES, RuleCatalog, RuleDefault, RuleFamily, RuleSource, is_valid_custom_code,
+    is_valid_custom_name, static_object_type,
+};
+use crate::config::{
+    CloseConfig, Config, GuardConfig, LayerTable, ParseConfig, RecognizeConfig, resolve_with_rules,
+};
+use crate::error::BrotError;
 use crate::model::Harness;
 
-/// Maximum user-defined custom rules allowed per family (`[[guard.custom-rules]]`
-/// and `[[recognize.custom-rules]]`) so hook evaluation stays strictly bounded.
-pub const MAX_CUSTOM_RULES: usize = 64;
+/// Built-in [`RuleCatalog`] backed by [`RULES`], passed into
+/// [`crate::config::resolve_with_rules`] by [`resolve_config`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BuiltinRuleCatalog;
 
-/// Maximum tokens in a custom rule's `argv-prefix`.
-pub const MAX_CUSTOM_PREFIX_TOKENS: usize = 8;
+impl RuleCatalog for BuiltinRuleCatalog {
+    fn find_by_family_key(&self, family: RuleFamily, key_or_code: &str) -> Option<BuiltinRuleInfo> {
+        find_by_family_key(family, key_or_code).map(|r| BuiltinRuleInfo {
+            config_key: r.config_key,
+            code: r.code,
+            id: r.id,
+            default_state: r.default_state,
+        })
+    }
 
-/// Maximum bytes in one custom rule prefix token or flag string.
-pub const MAX_CUSTOM_TOKEN_BYTES: usize = 128;
-
-/// Maximum entries in `require-any-flag` or `exclude-any-flag`.
-pub const MAX_CUSTOM_FLAGS: usize = 16;
-
-/// Maximum bytes in a custom rule `summary` or `reason`.
-pub const MAX_CUSTOM_TEXT_BYTES: usize = 256;
-
-/// Where a rule in `brot rule` originates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RuleSource {
-    /// Compiled into `brot`'s central [`RULES`] registry.
-    Builtin,
-    /// Declared by the user in `[[guard.custom-rules]]` or `[[recognize.custom-rules]]`.
-    Custom,
-}
-
-impl RuleSource {
-    /// Canonical lowercase spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            RuleSource::Builtin => "builtin",
-            RuleSource::Custom => "custom",
-        }
+    fn collides_with_builtin(&self, family: RuleFamily, name: &str) -> bool {
+        collides_with_builtin_in_family(family, name)
     }
 }
 
-/// What a user-defined `[[guard.custom-rules]]` entry guards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CustomGuardTarget {
-    /// Guard the command itself unconditionally when matched (e.g. `limactl delete`, `gh release delete`).
-    #[default]
-    Command,
-    /// Extract non-flag path operands and guard only when targeting a tracked object or `[deny]` path.
-    TrackedPath,
-}
-
-impl CustomGuardTarget {
-    /// Parse from TOML string.
-    #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "command" => Some(Self::Command),
-            "tracked-path" => Some(Self::TrackedPath),
-            _ => None,
-        }
-    }
-
-    /// Canonical spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Command => "command",
-            Self::TrackedPath => "tracked-path",
-        }
-    }
-}
-
-/// Default action on a `[[guard.custom-rules]]` entry before `[guard.rules]` overrides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CustomGuardAction {
-    /// Inherit `[guard].mode` (`off -> ignore`, `warn -> warn`, `block -> block`).
-    #[default]
-    Inherit,
-    /// Pass-through unless overridden in `[guard.rules]`.
-    Ignore,
-    /// Emit an advisory warning when `[guard].enabled = true`.
-    Warn,
-    /// Block execution when `[guard].enabled = true`.
-    Block,
-}
-
-impl CustomGuardAction {
-    /// Parse from TOML string.
-    #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "inherit" => Some(Self::Inherit),
-            "ignore" | "off" => Some(Self::Ignore),
-            "warn" => Some(Self::Warn),
-            "block" => Some(Self::Block),
-            _ => None,
-        }
-    }
-
-    /// Canonical label.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Inherit => "inherit",
-            Self::Ignore => "ignore",
-            Self::Warn => "warn",
-            Self::Block => "block",
-        }
-    }
-}
-
-/// One user-defined pre-tool guard rule from `[[guard.custom-rules]]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CustomGuardRule {
-    /// Fixed user rule code (`UG001`..`UG999`).
-    pub code: String,
-    /// Unique kebab-case rule name (`[a-z0-9][a-z0-9-]{0,63}`).
-    pub name: String,
-    /// Full rule ID (`guard.custom.<name>`).
-    pub id: String,
-    /// Short key inside `[guard.rules]` (`custom.<name>`).
-    pub config_key: String,
-    /// Concise one-line description shown in `brot rule list`.
-    pub summary: String,
-    /// Required leading argv tokens (`argv[0]` also matches basename).
-    pub argv_prefix: Vec<String>,
-    /// If non-empty, at least one listed flag must be present in remaining args.
-    pub require_any_flag: Vec<String>,
-    /// If any listed flag is present in remaining args, the rule does not fire.
-    pub exclude_any_flag: Vec<String>,
-    /// Whether to guard the command unconditionally or only tracked/denied paths.
-    pub target: CustomGuardTarget,
-    /// For `TrackedPath`, whether to match descendants recursively.
-    pub recursive: bool,
-    /// Default action before `[guard.rules]` overrides.
-    pub default_action: CustomGuardAction,
-    /// Human-readable reason shown in block/warn messages.
-    pub reason: String,
-}
-
-/// Where a `[[recognize.custom-rules]]` rule extracts its object locator from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CustomLocatorSource {
-    /// Last non-flag positional argument after `argv-prefix`.
-    LastArg,
-    /// Zero-based positional argument index after `argv-prefix`.
-    Arg(usize),
-    /// Value of a named option (`--name <val>`, `--name=<val>`, or `-n <val>`).
-    Flag(String),
-    /// Single non-empty trimmed line emitted on unredirected command stdout.
-    StdoutLine,
-}
-
-impl CustomLocatorSource {
-    /// Parse from TOML string (`"last-arg"`, `"arg:<n>"`, `"flag:<opt>"`, `"stdout-line"`).
-    #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        if s == "last-arg" {
-            return Some(Self::LastArg);
-        }
-        if s == "stdout-line" {
-            return Some(Self::StdoutLine);
-        }
-        if let Some(rest) = s.strip_prefix("arg:") {
-            let idx = rest.parse::<usize>().ok()?;
-            return (idx < 32).then_some(Self::Arg(idx));
-        }
-        if let Some(flag) = s.strip_prefix("flag:")
-            && flag.starts_with('-')
-            && flag.len() >= 2
-            && flag.len() <= MAX_CUSTOM_TOKEN_BYTES
-            && !flag.chars().any(char::is_whitespace)
-        {
-            return Some(Self::Flag(flag.to_owned()));
-        }
-        None
-    }
-
-    /// Canonical TOML spelling.
-    #[must_use]
-    pub fn as_toml_string(&self) -> String {
-        match self {
-            Self::LastArg => "last-arg".to_owned(),
-            Self::Arg(n) => format!("arg:{n}"),
-            Self::Flag(f) => format!("flag:{f}"),
-            Self::StdoutLine => "stdout-line".to_owned(),
-        }
-    }
-}
-
-/// One user-defined post-tool capture or hint rule from `[[recognize.custom-rules]]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CustomCaptureRule {
-    /// Fixed user rule code (`UC001`..`UC999`).
-    pub code: String,
-    /// Unique kebab-case rule name (`[a-z0-9][a-z0-9-]{0,63}`).
-    pub name: String,
-    /// Full rule ID (`capture.custom.<name>`).
-    pub id: String,
-    /// Short key inside `[recognize.rules]` (`custom.<name>`).
-    pub config_key: String,
-    /// Concise one-line description shown in `brot rule list`.
-    pub summary: String,
-    /// Required leading argv tokens (`argv[0]` also matches basename when `P101` is on).
-    pub argv_prefix: Vec<String>,
-    /// If non-empty, at least one listed flag must be present in remaining args.
-    pub require_any_flag: Vec<String>,
-    /// If any listed flag is present in remaining args, the rule does not fire.
-    pub exclude_any_flag: Vec<String>,
-    /// Default capture state (`hint`, `on`, or `off`) before `[recognize.rules]` overrides.
-    pub default_action: CaptureRuleAction,
-    /// Target `brot` object type (`file`, `directory`, `worktree`, `branch`, `pr`, `cloud`, `custom`).
-    pub object_type: String,
-    /// Optional subtype (required when `object_type == "custom"` and `action == "on"`).
-    pub subtype: Option<String>,
-    /// Locator extraction strategy (required when `action == "on"`).
-    pub locator_from: Option<CustomLocatorSource>,
-}
-
-/// Configured or effective state for a post-tool auto-close capture rule (`[close.rules]`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CloseRuleAction {
-    /// Disabled: rule never records closes.
-    Off,
-    /// Active: matching succeeded commands/tools close already-tracked objects.
-    #[default]
-    On,
-}
-
-impl CloseRuleAction {
-    /// Parse a close rule state string.
-    #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "off" | "ignore" => Some(CloseRuleAction::Off),
-            "on" => Some(CloseRuleAction::On),
-            _ => None,
-        }
-    }
-
-    /// Canonical spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            CloseRuleAction::Off => "off",
-            CloseRuleAction::On => "on",
-        }
-    }
-}
-
-/// One user-defined post-tool auto-close rule from `[[close.custom-rules]]`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CustomCloseRule {
-    /// Fixed user rule code (`UX001`..`UX999`).
-    pub code: String,
-    /// Unique kebab-case rule name (`[a-z0-9][a-z0-9-]{0,63}`).
-    pub name: String,
-    /// Full rule ID (`close.custom.<name>`).
-    pub id: String,
-    /// Short key inside `[close.rules]` (`custom.<name>`).
-    pub config_key: String,
-    /// Concise one-line description shown in `brot rule list`.
-    pub summary: String,
-    /// Required leading argv tokens (`argv[0]` also matches basename).
-    pub argv_prefix: Vec<String>,
-    /// If non-empty, at least one listed flag must be present in remaining args.
-    pub require_any_flag: Vec<String>,
-    /// If any listed flag is present in remaining args, the rule does not fire.
-    pub exclude_any_flag: Vec<String>,
-    /// Default close state (`on` or `off`) before `[close.rules]` overrides.
-    pub default_action: CloseRuleAction,
-    /// Target `brot` object type (`file`, `directory`, `worktree`, `branch`, `pr`, `cloud`, `custom`).
-    pub object_type: String,
-    /// Optional subtype (for `object_type == "custom"`).
-    pub subtype: Option<String>,
-    /// Locator extraction strategy (`last-arg`, `arg:<n>`, `flag:<opt>`).
-    pub locator_from: CustomLocatorSource,
-    /// For `file`/`directory`, whether to close tracked descendants recursively.
-    pub recursive: bool,
-}
-
-/// Validate a custom rule name (`[a-z0-9][a-z0-9-]{0,63}`, no trailing `-` or `--`).
-#[must_use]
-pub fn is_valid_custom_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 64 {
-        return false;
-    }
-    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
-        return false;
-    }
-    if bytes[bytes.len() - 1] == b'-' {
-        return false;
-    }
-    !name.contains("--")
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-}
-
-/// Validate a custom rule fixed code: `UG` + 3 digits for guards, `UC` + 3 digits for captures,
-/// and `UX` + 3 digits for auto-close rules.
-#[must_use]
-pub fn is_valid_custom_code(family: RuleFamily, code: &str) -> bool {
-    let prefix = match family {
-        RuleFamily::Guard => "UG",
-        RuleFamily::Capture => "UC",
-        RuleFamily::Close => "UX",
-        RuleFamily::Parse => return false,
-    };
-    let Some(rest) = code.strip_prefix(prefix) else {
-        return false;
-    };
-    rest.len() == 3 && rest != "000" && rest.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Map a validated `brot` object type name to its static type key.
-#[must_use]
-pub fn static_object_type(raw: &str) -> Option<&'static str> {
-    match raw {
-        "file" => Some("file"),
-        "directory" => Some("directory"),
-        "worktree" => Some("worktree"),
-        "branch" => Some("branch"),
-        "pr" => Some("pr"),
-        "cloud" => Some("cloud"),
-        "custom" => Some("custom"),
-        _ => None,
-    }
-}
-
-/// Which hook phase a rule belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RuleFamily {
-    /// `PostToolUse` / `tool-after` auto-capture rules (`[recognize.rules]`).
-    Capture,
-    /// `PostToolUse` / `tool-after` non-blocking auto-close rules (`[close.rules]`).
-    Close,
-    /// `PreToolUse` / `pre-tool` raw-delete guard rules (`[guard.rules]`).
-    Guard,
-    /// Shell-command normalization options for capture parsing (`[recognize.parse]`).
-    Parse,
-}
-
-impl RuleFamily {
-    /// Stable lowercase spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            RuleFamily::Capture => "capture",
-            RuleFamily::Close => "close",
-            RuleFamily::Guard => "guard",
-            RuleFamily::Parse => "parse",
-        }
-    }
-
-    /// Parse from CLI or config text.
-    #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "capture" => Some(RuleFamily::Capture),
-            "close" => Some(RuleFamily::Close),
-            "guard" => Some(RuleFamily::Guard),
-            "parse" => Some(RuleFamily::Parse),
-            _ => None,
-        }
-    }
-
-    /// TOML table path where rules in this family are configured.
-    #[must_use]
-    pub const fn config_table(self) -> &'static str {
-        match self {
-            RuleFamily::Capture => "recognize.rules",
-            RuleFamily::Close => "close.rules",
-            RuleFamily::Guard => "guard.rules",
-            RuleFamily::Parse => "recognize.parse",
-        }
-    }
-
-    /// Single-letter fixed code prefix (`C` capture, `X` close, `G` guard, `P` parse).
-    #[must_use]
-    pub const fn code_prefix(self) -> char {
-        match self {
-            RuleFamily::Capture => 'C',
-            RuleFamily::Close => 'X',
-            RuleFamily::Guard => 'G',
-            RuleFamily::Parse => 'P',
-        }
-    }
-}
-
-/// Configured or effective state for an auto-capture rule (`[recognize.rules]`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CaptureRuleAction {
-    /// Disabled: rule never emits candidates or hints.
-    Off,
-    /// Passive hint only: never auto-registers into SQLite; emits a diagnostic
-    /// hint for the agent/skill when supported.
-    Hint,
-    /// Active: auto-registers accepted candidates into SQLite (`needs_validation`).
-    On,
-}
-
-impl CaptureRuleAction {
-    /// Parse a capture rule state string.
-    #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "off" | "ignore" => Some(CaptureRuleAction::Off),
-            "hint" => Some(CaptureRuleAction::Hint),
-            "on" => Some(CaptureRuleAction::On),
-            _ => None,
-        }
-    }
-
-    /// Canonical spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            CaptureRuleAction::Off => "off",
-            CaptureRuleAction::Hint => "hint",
-            CaptureRuleAction::On => "on",
-        }
-    }
-}
-
-/// Configured or effective state for a pre-tool guard rule (`[guard.rules]`).
+/// Resolve layered configuration using the built-in [`RULES`] registry for
+/// `[recognize]`, `[close]`, and `[guard]` rule validation (ADR-0001 §3.2).
 ///
-/// Ordered from least strict (`Ignore`) to strictest (`Block`) so project-layer
-/// monotonicity checks (`parsed < current`) are a single comparison.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum GuardRuleAction {
-    /// Pass-through: this rule never warns or blocks.
-    #[default]
-    Ignore,
-    /// Allow execution, emitting a harness-native advisory warning naming the rule ID.
-    Warn,
-    /// Deny execution via harness-native pre-tool block envelope naming the rule ID.
-    Block,
+/// # Errors
+/// Same as [`crate::config::resolve_with_rules`].
+pub fn resolve_config(layers: &[LayerTable]) -> Result<Config, BrotError> {
+    resolve_with_rules(layers, &BuiltinRuleCatalog)
 }
 
-impl GuardRuleAction {
-    /// Parse a guard rule action string.
+impl GuardConfig {
+    /// Effective action for a guard rule identified by its short `config_key`,
+    /// fixed code (`"G104"` / `"g104"`), or full ID (`"guard.git-push-delete"`).
     #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "ignore" | "off" => Some(GuardRuleAction::Ignore),
-            "warn" => Some(GuardRuleAction::Warn),
-            "block" => Some(GuardRuleAction::Block),
-            _ => None,
-        }
-    }
-
-    /// Canonical spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            GuardRuleAction::Ignore => "ignore",
-            GuardRuleAction::Warn => "warn",
-            GuardRuleAction::Block => "block",
-        }
+    pub fn effective_rule(&self, key_or_code: &str) -> GuardRuleAction {
+        let spec = find_by_family_key(RuleFamily::Guard, key_or_code);
+        let canonical = spec.map_or(key_or_code, |r| r.config_key);
+        let default_state = spec.map_or(RuleDefault::GuardInherit, |r| r.default_state);
+        self.effective_action_for(canonical, default_state)
     }
 }
 
-/// Built-in default behavior of a rule before user/project overrides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuleDefault {
-    /// Default capture state (`on`, `hint`, or `off`).
-    Capture(CaptureRuleAction),
-    /// Default auto-close state (`on` or `off`).
-    Close(CloseRuleAction),
-    /// Guard rule inherits `[guard].mode` (`off -> ignore`, `warn -> warn`, `block -> block`).
-    GuardInherit,
-    /// Guard rule uses a fixed ceiling when `[guard].mode != off` (e.g. `warn` or `ignore`),
-    /// and is `ignore` when `[guard].mode == off` unless explicitly overridden in `[guard.rules]`.
-    GuardWhenActive(GuardRuleAction),
-    /// Default boolean state for a `[recognize.parse]` toggle.
-    Parse(bool),
+impl ParseConfig {
+    /// Look up one parse option by its registry `config_key`, fixed code (`"P101"`), or full ID.
+    #[must_use]
+    pub fn get(&self, key_or_code: &str) -> Option<bool> {
+        let canonical = find_by_family_key(RuleFamily::Parse, key_or_code)
+            .map_or(key_or_code, |r| r.config_key);
+        self.get_canonical(canonical)
+    }
 }
 
-impl RuleDefault {
-    /// Human-readable default label for tables and `rule view`.
+impl RecognizeConfig {
+    /// Effective action for a capture rule identified by its short `config_key`,
+    /// fixed code (`"C101"` / `"c101"`), or full ID (`"capture.git-worktree-add"`).
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            RuleDefault::Capture(a) => a.as_str(),
-            RuleDefault::Close(a) => a.as_str(),
-            RuleDefault::GuardInherit => "inherit",
-            RuleDefault::GuardWhenActive(GuardRuleAction::Ignore) => "ignore",
-            RuleDefault::GuardWhenActive(GuardRuleAction::Warn) => "warn (when active)",
-            RuleDefault::GuardWhenActive(GuardRuleAction::Block) => "block (when active)",
-            RuleDefault::Parse(true) => "on",
-            RuleDefault::Parse(false) => "off",
+    pub fn effective_rule(&self, key_or_code: &str) -> CaptureRuleAction {
+        if !self.enabled {
+            return CaptureRuleAction::Off;
+        }
+        let spec = find_by_family_key(RuleFamily::Capture, key_or_code);
+        let canonical = spec.map_or(key_or_code, |r| r.config_key);
+        if let Some(&overridden) = self.rules.get(canonical) {
+            return overridden;
+        }
+        match spec.map(|r| r.default_state) {
+            Some(RuleDefault::Capture(action)) => action,
+            _ => CaptureRuleAction::Off,
+        }
+    }
+
+    /// Effective state for a `[recognize.parse]` toggle.
+    #[must_use]
+    pub fn effective_parse(&self, config_key: &str) -> bool {
+        self.enabled && self.parse.get(config_key).unwrap_or(false)
+    }
+}
+
+impl CloseConfig {
+    /// Whether any auto-close rule can fire under this configuration.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        rules_in_family(RuleFamily::Close)
+            .any(|r| self.effective_rule(r.config_key) == CloseRuleAction::On)
+            || self
+                .custom_rules
+                .iter()
+                .any(|r| self.effective_custom_rule(&r.config_key) == CloseRuleAction::On)
+    }
+
+    /// Effective action for a built-in close rule identified by its short
+    /// `config_key`, fixed code (`"X202"` / `"x202"`), or full ID (`"close.gh-pr-merge"`).
+    #[must_use]
+    pub fn effective_rule(&self, key_or_code: &str) -> CloseRuleAction {
+        if !self.enabled {
+            return CloseRuleAction::Off;
+        }
+        let spec = find_by_family_key(RuleFamily::Close, key_or_code);
+        let canonical = spec.map_or(key_or_code, |r| r.config_key);
+        if let Some(&overridden) = self.rules.get(canonical) {
+            return overridden;
+        }
+        match spec.map(|r| r.default_state) {
+            Some(RuleDefault::Close(action)) => action,
+            _ => CloseRuleAction::Off,
         }
     }
 }
@@ -2507,5 +2129,693 @@ mod tests {
         assert!(find_by_family_key(RuleFamily::Capture, "G104").is_none());
         assert!(find_by_family_key(RuleFamily::Close, "G104").is_none());
         assert!(find_rule("nonexistent").is_none());
+    }
+
+    fn cfg_layer(
+        layer: crate::config::Layer,
+        origin: &str,
+        table: serde_json::Value,
+    ) -> LayerTable {
+        LayerTable {
+            layer,
+            origin: origin.to_owned(),
+            table,
+        }
+    }
+
+    fn system(table: serde_json::Value) -> LayerTable {
+        cfg_layer(
+            crate::config::Layer::System,
+            "/etc/xdg/brot/brot_config.toml",
+            table,
+        )
+    }
+
+    fn user(table: serde_json::Value) -> LayerTable {
+        cfg_layer(crate::config::Layer::User, "/u/brot_config.toml", table)
+    }
+
+    fn project(table: serde_json::Value) -> LayerTable {
+        cfg_layer(
+            crate::config::Layer::Project,
+            "/r/.brot/brot_config.toml",
+            table,
+        )
+    }
+
+    fn invalid(layers: &[LayerTable]) -> BrotError {
+        let e = resolve_config(layers).expect_err("should be refused");
+        assert_eq!(e.code, crate::error::ErrorCode::ConfigInvalid, "{e:?}");
+        e
+    }
+
+    #[test]
+    fn rule_registry_guard_master_switch_and_per_rule_monotonicity() {
+        // Default: enabled = true, mode = off -> not active.
+        let def = Config::default();
+        assert!(def.guard.enabled);
+        assert!(!def.guard.is_active());
+        assert_eq!(def.guard.effective_rule("rm"), GuardRuleAction::Ignore);
+
+        // Master kill switch turns off ALL guards even when mode = block and rules = block.
+        let killed = resolve_config(&[user(serde_json::json!({
+            "guard": {
+                "enabled": false,
+                "mode": "block",
+                "rules": { "rm": "block", "git-push-delete": "block" }
+            }
+        }))])
+        .unwrap();
+        assert!(!killed.guard.enabled);
+        assert!(!killed.guard.is_active());
+        assert_eq!(killed.guard.effective_rule("rm"), GuardRuleAction::Ignore);
+        assert_eq!(
+            killed.guard.effective_rule("git-push-delete"),
+            GuardRuleAction::Ignore
+        );
+        assert_eq!(
+            killed.guard.effective_rule("deny-list"),
+            GuardRuleAction::Ignore
+        );
+
+        // Project layer may NOT touch guard.enabled.
+        invalid(&[project(
+            serde_json::json!({ "guard": { "enabled": false } }),
+        )]);
+        invalid(&[
+            user(serde_json::json!({ "guard": { "enabled": false } })),
+            project(serde_json::json!({ "guard": { "enabled": true } })),
+        ]);
+
+        // Even if project sets mode=block, user's guard.enabled=false still keeps guards off.
+        let killed_with_proj = resolve_config(&[
+            user(serde_json::json!({ "guard": { "enabled": false } })),
+            project(
+                serde_json::json!({ "guard": { "mode": "block", "rules": { "rm": "block" } } }),
+            ),
+        ])
+        .unwrap();
+        assert!(!killed_with_proj.guard.is_active());
+        assert_eq!(
+            killed_with_proj.guard.effective_rule("rm"),
+            GuardRuleAction::Ignore
+        );
+
+        // Per-rule overrides work even when guard.mode is left at off.
+        let selective = resolve_config(&[user(serde_json::json!({
+            "guard": { "rules": { "rm": "block", "git-push-delete": "warn" } }
+        }))])
+        .unwrap();
+        assert!(selective.guard.is_active());
+        assert_eq!(selective.guard.effective_rule("rm"), GuardRuleAction::Block);
+        assert_eq!(
+            selective.guard.effective_rule("git-push-delete"),
+            GuardRuleAction::Warn
+        );
+        assert_eq!(
+            selective.guard.effective_rule("git-branch-delete"),
+            GuardRuleAction::Ignore
+        );
+
+        // GuardWhenActive defaults: warn for git-worktree-prune & gh-api-delete-ref,
+        // ignore for gh-pr-merge-delete-branch when mode = block.
+        let blk =
+            resolve_config(&[user(serde_json::json!({ "guard": { "mode": "block" } }))]).unwrap();
+        assert_eq!(blk.guard.effective_rule("rm"), GuardRuleAction::Block);
+        assert_eq!(
+            blk.guard.effective_rule("git-worktree-prune"),
+            GuardRuleAction::Warn
+        );
+        assert_eq!(
+            blk.guard.effective_rule("gh-api-delete-ref"),
+            GuardRuleAction::Warn
+        );
+        assert_eq!(
+            blk.guard.effective_rule("gh-pr-merge-delete-branch"),
+            GuardRuleAction::Ignore
+        );
+
+        // Project may tighten a guard rule or keep it equal, never weaken it.
+        let tightened = resolve_config(&[
+            user(serde_json::json!({ "guard": { "mode": "warn" } })),
+            project(serde_json::json!({
+                "guard": {
+                    "mode": "block",
+                    "rules": { "rm": "warn", "git-push-delete": "block" }
+                }
+            })),
+        ])
+        .unwrap();
+        assert_eq!(tightened.guard.effective_rule("rm"), GuardRuleAction::Warn);
+        assert_eq!(
+            tightened.guard.effective_rule("git-push-delete"),
+            GuardRuleAction::Block
+        );
+
+        // Weakening below user fails with BROT203.
+        invalid(&[
+            user(serde_json::json!({ "guard": { "mode": "block" } })),
+            project(serde_json::json!({ "guard": { "rules": { "rm": "warn" } } })),
+        ]);
+        invalid(&[
+            user(serde_json::json!({ "guard": { "rules": { "git-push-delete": "warn" } } })),
+            project(serde_json::json!({ "guard": { "rules": { "git-push-delete": "ignore" } } })),
+        ]);
+
+        // Unknown guard rule fails with BROT203 + CLI hint.
+        let err = invalid(&[user(
+            serde_json::json!({ "guard": { "rules": { "rm-rf": "block" } } }),
+        )]);
+        assert!(
+            err.hint.as_deref().unwrap_or("").contains("brot rule list"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn rule_registry_recognize_master_switch_rules_and_parse() {
+        let def = Config::default();
+        assert!(def.recognize.enabled);
+        assert_eq!(
+            def.recognize.effective_rule("git-worktree-add"),
+            CaptureRuleAction::On
+        );
+        assert_eq!(
+            def.recognize.effective_rule("git-push-remote-branch"),
+            CaptureRuleAction::Off
+        );
+        assert_eq!(
+            def.recognize.effective_rule("cloud-cli"),
+            CaptureRuleAction::Hint
+        );
+        assert!(def.recognize.parse.abs_bin_path);
+        assert!(def.recognize.parse.shell_wrapper);
+        assert!(def.recognize.parse.pr_trailing_hint);
+        assert!(def.recognize.parse.multiline_errexit_cd);
+
+        let custom = resolve_config(&[user(serde_json::json!({
+            "recognize": {
+                "enabled": false,
+                "rules": {
+                    "git-worktree-add": "off",
+                    "git-push-remote-branch": "on",
+                    "git-clone": "on"
+                },
+                "parse": {
+                    "shell-wrapper": false,
+                    "pr-trailing-hint": false
+                }
+            }
+        }))])
+        .unwrap();
+        assert!(!custom.recognize.enabled);
+        // Master switch forces every capture rule Off.
+        assert_eq!(
+            custom.recognize.effective_rule("git-push-remote-branch"),
+            CaptureRuleAction::Off
+        );
+        assert!(!custom.recognize.parse.shell_wrapper);
+        assert!(!custom.recognize.parse.pr_trailing_hint);
+        assert!(custom.recognize.parse.abs_bin_path);
+
+        // Project layer may not touch recognize.enabled, rules, or parse.
+        invalid(&[project(
+            serde_json::json!({ "recognize": { "enabled": false } }),
+        )]);
+        invalid(&[project(
+            serde_json::json!({ "recognize": { "rules": { "git-branch": "off" } } }),
+        )]);
+        invalid(&[project(
+            serde_json::json!({ "recognize": { "parse": { "shell-wrapper": false } } }),
+        )]);
+
+        // Unknown capture / parse keys rejected with BROT203.
+        invalid(&[user(
+            serde_json::json!({ "recognize": { "rules": { "nope": "on" } } }),
+        )]);
+        invalid(&[user(
+            serde_json::json!({ "recognize": { "parse": { "nope": true } } }),
+        )]);
+
+        // Fixed Ruff-style rule codes work interchangeably with names across all 3 families.
+        let by_code = resolve_config(&[user(serde_json::json!({
+            "guard": {
+                "mode": "off",
+                "rules": { "G104": "warn", "g301": "block" }
+            },
+            "recognize": {
+                "rules": { "C106": "on", "c101": "off" },
+                "parse": { "P102": false, "p103": false }
+            }
+        }))])
+        .unwrap();
+        assert_eq!(
+            by_code.guard.effective_rule("git-push-delete"),
+            crate::rules::GuardRuleAction::Warn
+        );
+        assert_eq!(
+            by_code.guard.effective_rule("G104"),
+            crate::rules::GuardRuleAction::Warn
+        );
+        assert_eq!(
+            by_code.guard.effective_rule("rm"),
+            crate::rules::GuardRuleAction::Block
+        );
+        assert_eq!(
+            by_code.recognize.effective_rule("git-push-remote-branch"),
+            CaptureRuleAction::On
+        );
+        assert_eq!(
+            by_code.recognize.effective_rule("C101"),
+            CaptureRuleAction::Off
+        );
+        assert!(!by_code.recognize.parse.shell_wrapper);
+        assert!(!by_code.recognize.parse.pr_trailing_hint);
+
+        // Duplicate alias (code + name) in the same table -> BROT203.
+        invalid(&[user(serde_json::json!({
+            "guard": { "rules": { "G104": "warn", "git-push-delete": "block" } }
+        }))]);
+        invalid(&[user(serde_json::json!({
+            "recognize": { "rules": { "C101": "off", "git-worktree-add": "on" } }
+        }))]);
+        invalid(&[user(serde_json::json!({
+            "recognize": { "parse": { "P101": false, "abs-bin-path": true } }
+        }))]);
+
+        // C401 (`capture.cloud-cli`) is hint-only: `on` is rejected with BROT203 naming C401.
+        let err = resolve_config(&[user(serde_json::json!({
+            "recognize": { "rules": { "C401": "on" } }
+        }))])
+        .unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::ConfigInvalid);
+        assert!(err.message.contains("C401"), "{}", err.message);
+        let c401_hint = resolve_config(&[user(serde_json::json!({
+            "recognize": { "rules": { "C401": "hint" } }
+        }))])
+        .unwrap();
+        assert_eq!(
+            c401_hint.recognize.effective_rule("cloud-cli"),
+            CaptureRuleAction::Hint
+        );
+        let c401_off = resolve_config(&[user(serde_json::json!({
+            "recognize": { "rules": { "C401": "off" } }
+        }))])
+        .unwrap();
+        assert_eq!(
+            c401_off.recognize.effective_rule("cloud-cli"),
+            CaptureRuleAction::Off
+        );
+
+        // Cross-alias project-layer weakening (user sets G104="block", project sets git-push-delete="warn") -> BROT203.
+        invalid(&[
+            user(serde_json::json!({ "guard": { "rules": { "G104": "block" } } })),
+            project(serde_json::json!({ "guard": { "rules": { "git-push-delete": "warn" } } })),
+        ]);
+    }
+
+    #[test]
+    fn custom_rules_validation_auto_codes_overrides_and_project_refusal() {
+        // 1. Valid user custom guard + capture rules, including auto-assigned codes and `[*.rules]` overrides.
+        let c = resolve_config(&[user(serde_json::json!({
+            "guard": {
+                "mode": "off",
+                "custom-rules": [
+                    {
+                        "name": "limactl-delete",
+                        "code": "UG101",
+                        "argv-prefix": ["limactl", "delete"],
+                        "exclude-any-flag": ["--dry-run"],
+                        "target": "command",
+                        "action": "block",
+                        "reason": "Clean Lima VMs via brot"
+                    },
+                    {
+                        "name": "rimraf",
+                        "argv-prefix": ["rimraf"],
+                        "target": "tracked-path",
+                        "recursive": true,
+                        "action": "block"
+                    }
+                ],
+                "rules": {
+                    "UG101": "warn"
+                }
+            },
+            "recognize": {
+                "custom-rules": [
+                    {
+                        "name": "cp-clone-dir",
+                        "code": "UC101",
+                        "argv-prefix": ["cp"],
+                        "require-any-flag": ["-R", "-r"],
+                        "action": "on",
+                        "object-type": "directory",
+                        "locator-from": "last-arg"
+                    },
+                    {
+                        "name": "wrangler-d1",
+                        "argv-prefix": ["wrangler", "d1", "create"],
+                        "object-type": "cloud"
+                    }
+                ],
+                "rules": {
+                    "UC101": "off"
+                }
+            }
+        }))])
+        .unwrap();
+
+        assert!(
+            c.guard.is_active(),
+            "explicit custom guard makes guard active even when guard.mode = off"
+        );
+        assert_eq!(c.guard.custom_rules.len(), 2);
+        assert_eq!(c.guard.custom_rules[0].code, "UG101");
+        assert_eq!(c.guard.custom_rules[1].code, "UG001");
+        assert_eq!(
+            c.guard.effective_custom_rule("UG101"),
+            crate::rules::GuardRuleAction::Warn
+        );
+        assert_eq!(
+            c.guard.effective_custom_rule("rimraf"),
+            crate::rules::GuardRuleAction::Block
+        );
+
+        assert_eq!(c.recognize.custom_rules.len(), 2);
+        assert_eq!(c.recognize.custom_rules[0].code, "UC101");
+        assert_eq!(c.recognize.custom_rules[1].code, "UC001");
+        assert_eq!(
+            c.recognize.effective_custom_rule("UC101"),
+            CaptureRuleAction::Off
+        );
+        assert_eq!(
+            c.recognize.effective_custom_rule("wrangler-d1"),
+            CaptureRuleAction::Hint
+        );
+
+        // 2. Master kill switches suppress custom rules too.
+        let off = resolve_config(&[user(serde_json::json!({
+            "guard": {
+                "enabled": false,
+                "custom-rules": [{ "name": "limactl-delete", "argv-prefix": ["limactl", "delete"], "action": "block" }]
+            },
+            "recognize": {
+                "enabled": false,
+                "custom-rules": [{
+                    "name": "cp-clone",
+                    "argv-prefix": ["cp"],
+                    "action": "on",
+                    "object-type": "directory",
+                    "locator-from": "last-arg"
+                }]
+            }
+        }))])
+        .unwrap();
+        assert!(!off.guard.is_active());
+        assert_eq!(
+            off.guard.effective_custom_rule("limactl-delete"),
+            crate::rules::GuardRuleAction::Ignore
+        );
+        assert_eq!(
+            off.recognize.effective_custom_rule("cp-clone"),
+            CaptureRuleAction::Off
+        );
+
+        // 3. Layer::Project MUST refuse custom rules and overrides on user custom rules (BROT203).
+        invalid(&[project(serde_json::json!({
+            "guard": { "custom-rules": [{ "name": "x", "argv-prefix": ["foo"] }] }
+        }))]);
+        invalid(&[project(serde_json::json!({
+            "recognize": { "custom-rules": [{ "name": "x", "argv-prefix": ["foo"] }] }
+        }))]);
+        invalid(&[
+            user(serde_json::json!({
+                "guard": { "custom-rules": [{ "name": "limactl-delete", "code": "UG101", "argv-prefix": ["limactl", "delete"], "action": "block" }] }
+            })),
+            project(serde_json::json!({ "guard": { "rules": { "UG101": "block" } } })),
+        ]);
+
+        // 4. Invalid names, codes, built-in collisions, cloud action="on", missing locator-from/subtype, >64 cap.
+        invalid(&[user(serde_json::json!({
+            "guard": { "custom-rules": [{ "name": "Bad_Name", "argv-prefix": ["x"] }] }
+        }))]);
+        invalid(&[user(serde_json::json!({
+            "guard": { "custom-rules": [{ "name": "rm", "argv-prefix": ["x"] }] }
+        }))]);
+        invalid(&[user(serde_json::json!({
+            "guard": { "custom-rules": [{ "name": "ok-one", "code": "G101", "argv-prefix": ["x"] }] }
+        }))]);
+        invalid(&[user(serde_json::json!({
+            "recognize": { "custom-rules": [{
+                "name": "bad-cloud",
+                "argv-prefix": ["wrangler", "d1", "create"],
+                "object-type": "cloud",
+                "action": "on",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+        invalid(&[user(serde_json::json!({
+            "recognize": { "custom-rules": [{
+                "name": "missing-loc",
+                "argv-prefix": ["cp"],
+                "object-type": "directory",
+                "action": "on"
+            }] }
+        }))]);
+        invalid(&[user(serde_json::json!({
+            "recognize": { "custom-rules": [{
+                "name": "missing-subtype",
+                "argv-prefix": ["limactl", "create"],
+                "object-type": "custom",
+                "action": "on",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+        let too_many: Vec<serde_json::Value> = (0..65)
+            .map(|i| serde_json::json!({ "name": format!("rule-{i}"), "argv-prefix": ["tool", format!("sub-{i}")] }))
+            .collect();
+        invalid(&[user(
+            serde_json::json!({ "guard": { "custom-rules": too_many } }),
+        )]);
+    }
+
+    #[test]
+    fn close_config_defaults_overrides_custom_rules_and_project_refusal() {
+        // 1. Defaults: `[close].enabled = true` and every built-in `X###` rule is `on`.
+        let def = resolve_config(&[]).unwrap();
+        assert!(def.close.enabled);
+        assert!(def.close.is_active());
+        for spec in crate::rules::rules_in_family(RuleFamily::Close) {
+            assert_eq!(
+                def.close.effective_rule(spec.config_key),
+                CloseRuleAction::On,
+                "expected {} ({}) to default to on",
+                spec.code,
+                spec.id
+            );
+        }
+
+        // 2. Per-rule overrides by fixed code, short key, full ID, plus custom UX rules.
+        let c = resolve_config(&[user(serde_json::json!({
+            "close": {
+                "enabled": true,
+                "custom-rules": [
+                    {
+                        "name": "limactl-delete",
+                        "code": "UX101",
+                        "argv-prefix": ["limactl", "delete"],
+                        "exclude-any-flag": ["--dry-run"],
+                        "object-type": "custom",
+                        "subtype": "lima-vm",
+                        "locator-from": "last-arg"
+                    },
+                    {
+                        "name": "rimraf",
+                        "argv-prefix": ["rimraf"],
+                        "object-type": "directory",
+                        "locator-from": "last-arg",
+                        "recursive": true
+                    }
+                ],
+                "rules": {
+                    "X202": "off",
+                    "close.rm": "off",
+                    "trash": "off",
+                    "UX101": "off"
+                }
+            }
+        }))])
+        .unwrap();
+        assert_eq!(c.close.effective_rule("gh-pr-merge"), CloseRuleAction::Off);
+        assert_eq!(c.close.effective_rule("rm"), CloseRuleAction::Off);
+        assert_eq!(c.close.effective_rule("trash"), CloseRuleAction::Off);
+        assert_eq!(c.close.effective_rule("gh-pr-close"), CloseRuleAction::On);
+        assert_eq!(c.close.custom_rules.len(), 2);
+        assert_eq!(c.close.custom_rules[0].code, "UX101");
+        assert_eq!(c.close.custom_rules[1].code, "UX001");
+        assert_eq!(c.close.effective_custom_rule("UX101"), CloseRuleAction::Off);
+        assert_eq!(c.close.effective_custom_rule("rimraf"), CloseRuleAction::On);
+
+        // 3. Master kill switch `[close].enabled = false` suppresses all built-in and custom close rules.
+        let off = resolve_config(&[user(serde_json::json!({
+            "close": {
+                "enabled": false,
+                "custom-rules": [{
+                    "name": "rimraf",
+                    "argv-prefix": ["rimraf"],
+                    "object-type": "directory",
+                    "locator-from": "last-arg"
+                }]
+            }
+        }))])
+        .unwrap();
+        assert!(!off.close.is_active());
+        assert_eq!(off.close.effective_rule("rm"), CloseRuleAction::Off);
+        assert_eq!(
+            off.close.effective_custom_rule("rimraf"),
+            CloseRuleAction::Off
+        );
+
+        // 4. `Layer::Project` MUST refuse all `[close]` keys (`BROT203`).
+        for tbl in [
+            serde_json::json!({ "close": { "enabled": false } }),
+            serde_json::json!({ "close": { "rules": { "X301": "off" } } }),
+            serde_json::json!({ "close": { "custom-rules": [{
+                "name": "rimraf",
+                "argv-prefix": ["rimraf"],
+                "object-type": "directory",
+                "locator-from": "last-arg"
+            }] } }),
+        ] {
+            let err = resolve_config(&[project(tbl)]).unwrap_err();
+            assert_eq!(err.code, crate::error::ErrorCode::ConfigInvalid);
+        }
+
+        // 5. Rejects built-in collisions (including shared short keys like `rm`),
+        //    wrong code prefix, duplicate rules in same table, and missing subtype.
+        invalid(&[user(serde_json::json!({
+            "close": { "custom-rules": [{
+                "name": "rm",
+                "argv-prefix": ["rm"],
+                "object-type": "file",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+        invalid(&[user(serde_json::json!({
+            "close": { "custom-rules": [{
+                "name": "bad-code",
+                "code": "UG101",
+                "argv-prefix": ["foo"],
+                "object-type": "file",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+        invalid(&[user(serde_json::json!({
+            "close": { "rules": { "X301": "off", "rm": "on" } }
+        }))]);
+        invalid(&[user(serde_json::json!({
+            "close": { "custom-rules": [{
+                "name": "missing-sub",
+                "argv-prefix": ["limactl", "delete"],
+                "object-type": "custom",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+        // `UX000` is outside the documented `UX001`..`UX999` range.
+        invalid(&[user(serde_json::json!({
+            "close": { "custom-rules": [{
+                "name": "zero-code",
+                "code": "UX000",
+                "argv-prefix": ["foo"],
+                "object-type": "file",
+                "locator-from": "last-arg"
+            }] }
+        }))]);
+
+        // 6. Replacing `[[close.custom-rules]]` in a higher layer clears lower-layer custom `[close.rules]` overrides.
+        let replaced = resolve_config(&[
+            system(serde_json::json!({
+                "close": {
+                    "custom-rules": [{
+                        "name": "my-tool",
+                        "code": "UX101",
+                        "argv-prefix": ["my-tool", "rm"],
+                        "object-type": "file",
+                        "locator-from": "last-arg"
+                    }],
+                    "rules": { "UX101": "off" }
+                }
+            })),
+            user(serde_json::json!({
+                "close": {
+                    "custom-rules": [{
+                        "name": "my-tool",
+                        "code": "UX101",
+                        "argv-prefix": ["my-tool", "delete"],
+                        "object-type": "file",
+                        "locator-from": "last-arg"
+                    }]
+                }
+            })),
+        ])
+        .unwrap();
+        assert_eq!(
+            replaced.close.effective_custom_rule("UX101"),
+            CloseRuleAction::On
+        );
+        assert!(
+            !replaced.origins.contains_key("close.rules.custom.my-tool")
+                && !replaced
+                    .origin_layers
+                    .contains_key("close.rules.custom.my-tool"),
+            "pruned override must be cleared from both origins and origin_layers"
+        );
+
+        // 7. Fixed codes take precedence over short names in `find_custom_rule`,
+        //    and cross-family built-in short names (like `gh-pr-merge`) remain valid
+        //    for custom guard/capture rules.
+        let precedence = resolve_config(&[user(serde_json::json!({
+            "guard": {
+                "custom-rules": [{
+                    "name": "gh-pr-merge",
+                    "code": "UG101",
+                    "argv-prefix": ["gh", "pr", "merge"],
+                    "action": "warn"
+                }]
+            },
+            "close": {
+                "custom-rules": [
+                    {
+                        "name": "ux002",
+                        "code": "UX001",
+                        "argv-prefix": ["tool-a"],
+                        "object-type": "file",
+                        "locator-from": "last-arg"
+                    },
+                    {
+                        "name": "tool-b",
+                        "code": "UX002",
+                        "argv-prefix": ["tool-b"],
+                        "object-type": "file",
+                        "locator-from": "last-arg"
+                    }
+                ],
+                "rules": { "ux002": "off" }
+            }
+        }))])
+        .unwrap();
+        assert_eq!(
+            precedence.close.effective_custom_rule("UX001"),
+            CloseRuleAction::On
+        );
+        assert_eq!(
+            precedence.close.effective_custom_rule("UX002"),
+            CloseRuleAction::Off
+        );
+        assert_eq!(
+            precedence.guard.effective_custom_rule("UG101"),
+            GuardRuleAction::Warn
+        );
     }
 }

@@ -17,20 +17,27 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::error::{BrotError, DenialDetail, ErrorCode, ErrorDetails};
-use crate::harness_config::{
-    Declaration, HookConfig, SourceMatch, SourceScope, Trust, opencode_plugin_match,
+use bitrot_sanitation_core::error::{BrotError, DenialDetail, ErrorCode, ErrorDetails};
+use bitrot_sanitation_core::harness_config::{
+    Declaration, HarnessConfigPort, HookConfig, SourceMatch, SourceScope, Trust,
+    opencode_plugin_match,
 };
-use crate::model::Harness;
-use crate::ports::{HarnessConfigPort, SignalPort};
-use crate::skill::catalog::{
-    OPENCODE_BROT_JS_CLI, STUB_VERSION, THIN_STUB_CLI_MD, THIN_STUB_PLUGIN_MD,
+use bitrot_sanitation_core::harness_spec::{display_name as spec_display_name, find_spec};
+use bitrot_sanitation_core::model::Harness;
+use bitrot_sanitation_core::ports::SignalPort;
+use bitrot_sanitation_core::skill::catalog::{
+    OPENCODE_BROT_JS_CLI, STUB_VERSION, THIN_STUB_CLI_MD,
 };
-use crate::skill::json_hooks::{
+
+use crate::json_hooks::{
     JsonHookState, JsonPatchResult, classify_antigravity_hooks, classify_settings_hooks,
     plan_antigravity_hook_merge, plan_antigravity_hook_remove, plan_settings_hook_merge,
     plan_settings_hook_remove,
 };
+use crate::legacy_migrate::{
+    is_legacy_pre_receipt_cli_stub, is_legacy_pre_receipt_opencode_js, is_plugin_stub,
+};
+use crate::receipts::{InstallReceipt, ReceiptKind, ReceiptOp};
 
 /// Canonical order of harnesses managed by `brot skill`.
 pub const MANAGED_HARNESSES: &[Harness] = &[
@@ -46,44 +53,6 @@ pub const MANAGED_HARNESSES: &[Harness] = &[
 
 /// Ownership prefix stamped on line 1 of CLI-managed OpenCode `brot.js`.
 pub const OPENCODE_MANAGED_PREFIX: &str = "// brot-managed: v";
-
-/// Exact historical CLI-owned `SKILL.md` SHA-256 digests eligible for automatic
-/// update or removal (`H4`, `NEW2-M1`). Any hand-edited copy fails exact match
-/// and is preserved as foreign.
-const HISTORICAL_CLI_STUB_SHA256: &[&str] = &[
-    // P32 commit a694b3a
-    "499ba4268dc5f1f5a816d97f26bb62ee9f21b45bfde4b0efaec8148b34b97c0a",
-    // P32 commit 7cf8201
-    "3b8642041ce7100f7fb009ef5613a4beb32549303bdcbd4c7dd83585c76b8176",
-    // P32 commit 63152a9
-    "258a4df280ec977144a521aed10ab2d18ea363d9553c339262906b2578843e1a",
-    // P32 commit 0c87d29
-    "73444818865e389038c5ea142ee3afc67ae951d1b019fd0f5de1e8f509d0c4b7",
-    // v0.11.0 (commit d9e7a9c)
-    "69a35581b11ec096482c1609a0840f5dfe63c59c74b174c354b153500b44a7f6",
-];
-
-/// Exact plugin-owned `SKILL.md` templates (external; never overwritten or
-/// deleted by `brot skill install|uninstall` — `C1`).
-const KNOWN_PLUGIN_STUBS: &[&str] = &[THIN_STUB_PLUGIN_MD];
-
-/// Exact historical CLI-owned OpenCode `brot.js` SHA-256 digests (`H4`, `NEW2-M1`).
-const HISTORICAL_CLI_OPENCODE_JS_SHA256: &[&str] = &[
-    // P32 commit a694b3a
-    "334214edf246d130763a94472c216414db2a8416801d47dce4d3038b7ffcc566",
-    // P32 commit 7cf8201
-    "f631116365132fc1d1d7952e0c26b6d7e616484cdc1f2c2e6b6b0016ea0791cf",
-    // P32 commit 63152a9
-    "0e58b01d7cd6ee7a5046d239d65728cc2db82daf403854a44812e8a1ef0b7dd7",
-    // P32 commit 0c87d29
-    "422aae11ff5cc16c0c105551760b4c2e56118ce018d72c7bbaea7a678e53e84c",
-    // P32 commit b79842b
-    "68627c51221e1994f33f5e94f2a179e2a34fa872a2145105503ae633ef3879d2",
-    // P32 commit 06c0c42
-    "b21a6e454a14dc8d214548c5c30de89c84463e81ac879eb2e7f39939a72cd935",
-    // P32 commit 1a65fc7
-    "98fcf8f92c3e17a7453d81bd4faf7bfa3935e69516aeed405d4e48c0445977c2",
-];
 
 /// Outcome of reading a single path through [`SkillInstallPort`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,25 +131,41 @@ pub trait SkillInstallPort {
     /// Inspect `path`, checking managed parent directories and final component
     /// for symlinks and enforcing bounded non-blocking UTF-8 reads.
     fn read_file(&self, path: &Path) -> FileState;
+    /// Read the per-entry installation receipt for `path` from
+    /// `$XDG_STATE_HOME/brot/install-receipts/`, failing closed (`None`) on
+    /// absence, symlinks, or malformed JSON (ADR-0001 §3.2 / Q6.B).
+    fn read_receipt(&self, path: &Path) -> Option<InstallReceipt>;
     /// Atomically write UTF-8 `content` to `path` under lock after revalidating
     /// that `path` is not a symlink (nor under a symlinked managed dir) and
-    /// still matches `expected`, polling `signals` before lock and before commit
-    /// (`H1`, `H5`, `H6`, `H14`).
+    /// still matches `expected`, updating the per-entry receipt per
+    /// `receipt_op` under the same lock, and polling `signals` before lock and
+    /// before commit (`H1`, `H5`, `H6`, `H14`, `Q6.B`).
     fn commit_write(
         &self,
         path: &Path,
         expected: &ExpectedPrior,
         content: &str,
         is_settings_json: bool,
+        receipt_op: &ReceiptOp,
         signals: &dyn SignalPort,
     ) -> Result<(), BrotError>;
-    /// Remove `path` under lock after revalidating that `path` is not a symlink
-    /// (nor under a symlinked managed dir) and still matches `expected`,
-    /// polling `signals` before lock and before commit (`C1`, `H5`, `H14`).
+    /// Remove `path` and its per-entry receipt under lock after revalidating
+    /// that `path` is not a symlink (nor under a symlinked managed dir) and
+    /// still matches `expected`, polling `signals` before lock and before
+    /// commit (`C1`, `H5`, `H14`, `Q6.B`).
     fn commit_remove(
         &self,
         path: &Path,
         expected: &ExpectedPrior,
+        signals: &dyn SignalPort,
+    ) -> Result<(), BrotError>;
+    /// Bootstrap a missing per-entry receipt for an already-current target file
+    /// under lock after verifying the on-disk file is a non-symlink regular
+    /// file matching `receipt.sha256` (`Q6.B`).
+    fn bootstrap_receipt(
+        &self,
+        path: &Path,
+        receipt: &InstallReceipt,
         signals: &dyn SignalPort,
     ) -> Result<(), BrotError>;
 }
@@ -378,10 +363,15 @@ enum ExecutionSpec {
         expected: ExpectedPrior,
         content: String,
         is_settings_json: bool,
+        receipt_op: ReceiptOp,
     },
     Remove {
         path: PathBuf,
         expected: ExpectedPrior,
+    },
+    BootstrapReceipt {
+        path: PathBuf,
+        receipt: InstallReceipt,
     },
 }
 
@@ -625,185 +615,18 @@ fn build_target_error(action: &SkillAction, code: ErrorCode, hint: Option<String
     err
 }
 
-/// Human-readable display name for each managed harness.
+/// Human-readable display name for each managed harness, sourced from
+/// [`bitrot_sanitation_core::harness_spec::HARNESS_SPECS`].
 #[must_use]
-pub const fn harness_display_name(harness: Harness) -> &'static str {
-    match harness {
-        Harness::ClaudeCode => "Claude Code",
-        Harness::Codex => "Codex",
-        Harness::Muse => "Muse",
-        Harness::OpenCode => "OpenCode",
-        Harness::Antigravity => "Antigravity",
-        Harness::Borg1 => "Borg One",
-        Harness::Pi => "Pi",
-        Harness::DeepSeekHarness => "DeepSeek Harness",
-        Harness::Other => "Other",
-    }
+pub fn harness_display_name(harness: Harness) -> &'static str {
+    spec_display_name(harness)
 }
 
-/// Minimal FIPS-180-4 SHA-256 hex digest (zero external crates, zero `unsafe`)
-/// used to recognize exact unmodified historical CLI-installed templates (`NEW2-M1`).
-fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len() + 72);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (i, slot) in w[..16].iter_mut().enumerate() {
-            let off = i * 4;
-            *slot =
-                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (acc, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *acc = acc.wrapping_add(v);
-        }
-    }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{word:08x}");
-    }
-    out
-}
-
-/// Extract the value of `key:` inside closed YAML frontmatter (`---` ... `---`).
-fn frontmatter_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    let mut lines = text.lines();
-    if lines.next()?.trim() != "---" {
-        return None;
-    }
-    let mut found: Option<&'a str> = None;
-    for line in lines {
-        let trimmed = line.trim();
-        if trimmed == "---" {
-            return found;
-        }
-        if let Some(rest) = trimmed.strip_prefix(key) {
-            found = Some(rest.trim().trim_matches('"').trim_matches('\''));
-        }
-    }
-    None // unclosed frontmatter is never trusted (`H4`)
-}
-
-fn is_plugin_stub(text: &str) -> bool {
-    KNOWN_PLUGIN_STUBS.contains(&text)
-        || frontmatter_field(text, "brot-managed-by:") == Some("plugin")
-}
-
-/// Classify a `SKILL.md` file with strict CLI-vs-plugin ownership and exact
-/// template matching including historical CLI digests (`C1`, `H4`, `NEW2-M1`).
+/// Classify a `SKILL.md` file with strict CLI-vs-plugin ownership backed by
+/// per-entry `sha2` receipts and frozen one-time pre-receipt (`<= v0.12.0`)
+/// migration fallback (`C1`, `H4`, `Q6.B`).
 #[must_use]
-pub fn classify_skill_stub(state: &FileState) -> ItemStatus {
+pub fn classify_skill_stub(state: &FileState, receipt: Option<&InstallReceipt>) -> ItemStatus {
     match state {
         FileState::Missing => ItemStatus::Missing,
         FileState::Unreadable(_) => ItemStatus::Unreadable,
@@ -815,7 +638,9 @@ pub fn classify_skill_stub(state: &FileState) -> ItemStatus {
         FileState::File { content: text, .. } => {
             if text == THIN_STUB_CLI_MD {
                 ItemStatus::Current
-            } else if HISTORICAL_CLI_STUB_SHA256.contains(&sha256_hex(text.as_bytes()).as_str()) {
+            } else if receipt.is_some_and(|r| r.matches(ReceiptKind::SkillStub, text))
+                || (receipt.is_none() && is_legacy_pre_receipt_cli_stub(text))
+            {
                 ItemStatus::Outdated
             } else if is_plugin_stub(text) {
                 ItemStatus::Plugin
@@ -826,9 +651,13 @@ pub fn classify_skill_stub(state: &FileState) -> ItemStatus {
     }
 }
 
-/// Classify an OpenCode `brot.js` file (`H1` skill, `H4`, `NEW2-M1`).
+/// Classify an OpenCode `brot.js` file backed by per-entry `sha2` receipts and
+/// frozen one-time pre-receipt (`<= v0.12.0`) migration fallback (`H1`, `H4`, `Q6.B`).
 #[must_use]
-pub fn classify_opencode_plugin_file(state: &FileState) -> ItemStatus {
+pub fn classify_opencode_plugin_file(
+    state: &FileState,
+    receipt: Option<&InstallReceipt>,
+) -> ItemStatus {
     match state {
         FileState::Missing => ItemStatus::Missing,
         FileState::Unreadable(_) => ItemStatus::Unreadable,
@@ -842,8 +671,8 @@ pub fn classify_opencode_plugin_file(state: &FileState) -> ItemStatus {
         FileState::File { content: text, .. } => {
             if text == OPENCODE_BROT_JS_CLI {
                 ItemStatus::Current
-            } else if HISTORICAL_CLI_OPENCODE_JS_SHA256
-                .contains(&sha256_hex(text.as_bytes()).as_str())
+            } else if receipt.is_some_and(|r| r.matches(ReceiptKind::OpenCodePlugin, text))
+                || (receipt.is_none() && is_legacy_pre_receipt_opencode_js(text))
             {
                 ItemStatus::Outdated
             } else if text.starts_with(OPENCODE_MANAGED_PREFIX) {
@@ -945,19 +774,22 @@ fn inspect_harness(
     // from shared `~/.agents/skills/brot/SKILL.md`, preserving unreadable/broken
     // states and routing them through the same preflight and uninstall logic (`NEW2-H1`).
     let mut alternate_skill = None;
-    let raw_skill_state = paths
-        .skill_path
-        .as_deref()
-        .map(|p| install_port.read_file(p));
-    let mut raw_skill = match &raw_skill_state {
-        Some(st) => classify_skill_stub(st),
+    let raw_skill = match paths.skill_path.as_deref() {
+        Some(p) => classify_skill_stub(
+            &install_port.read_file(p),
+            install_port.read_receipt(p).as_ref(),
+        ),
         None => ItemStatus::Unreadable,
     };
+    let mut raw_skill = raw_skill;
     let mut reported_skill_path = paths.skill_path.as_ref().map(|p| p.display().to_string());
 
     if raw_skill == ItemStatus::Missing {
         for alt_path in install_port.alternate_skill_paths(harness, project) {
-            let alt_status = classify_skill_stub(&install_port.read_file(&alt_path));
+            let alt_status = classify_skill_stub(
+                &install_port.read_file(&alt_path),
+                install_port.read_receipt(&alt_path).as_ref(),
+            );
             if alt_status != ItemStatus::Missing {
                 raw_skill = alt_status;
                 reported_skill_path = Some(alt_path.display().to_string());
@@ -1168,8 +1000,10 @@ fn detect_effective_plugin(
                 let src_path = src.effective_path();
                 let is_direct_target = paths.hook_path.as_deref() == Some(src_path);
                 if !is_direct_target
-                    || classify_opencode_plugin_file(&install_port.read_file(src_path))
-                        == ItemStatus::Plugin
+                    || classify_opencode_plugin_file(
+                        &install_port.read_file(src_path),
+                        install_port.read_receipt(src_path).as_ref(),
+                    ) == ItemStatus::Plugin
                 {
                     let display = match (&src.plugin, &src.version) {
                         (Some(name), Some(ver)) => format!("{name}@{ver} ({})", src.path),
@@ -1281,7 +1115,10 @@ fn inspect_direct_hooks(
         },
         Harness::OpenCode if project => ItemStatus::Unsupported,
         Harness::OpenCode => match paths.hook_path.as_deref() {
-            Some(p) => classify_opencode_plugin_file(&install_port.read_file(p)),
+            Some(p) => classify_opencode_plugin_file(
+                &install_port.read_file(p),
+                install_port.read_receipt(p).as_ref(),
+            ),
             None => ItemStatus::Unsupported,
         },
         Harness::ClaudeCode | Harness::Codex => match paths.hook_path.as_deref() {
@@ -1553,14 +1390,19 @@ pub fn plan_install(
     // suppress mutating its hooks target so it is never left half-installed.
     let final_hooks: Vec<PlannedTarget> = hook_targets
         .into_iter()
-        .map(|ht| {
+        .map(|mut ht| {
             if ht.execution.is_some() && harness_skill_failed.contains(ht.action.harness) {
-                skipped_target(
-                    ht.action.harnesses,
-                    ht.action.target,
-                    ht.action.path.as_deref().map(Path::new),
-                    "skipped because skill target has a conflict or error".to_owned(),
-                )
+                if ht.action.outcome == ActionOutcome::Unchanged {
+                    ht.execution = None;
+                    ht
+                } else {
+                    skipped_target(
+                        ht.action.harnesses,
+                        ht.action.target,
+                        ht.action.path.as_deref().map(Path::new),
+                        "skipped because skill target has a conflict or error".to_owned(),
+                    )
+                }
             } else {
                 ht
             }
@@ -1640,7 +1482,10 @@ pub fn plan_uninstall(
         }
         for alt_path in install_port.alternate_skill_paths(*harness, opts.project) {
             if matches!(
-                classify_skill_stub(&install_port.read_file(&alt_path)),
+                classify_skill_stub(
+                    &install_port.read_file(&alt_path),
+                    install_port.read_receipt(&alt_path).as_ref(),
+                ),
                 ItemStatus::Current | ItemStatus::Outdated
             ) {
                 skill_consumers.entry(alt_path).or_default().push(slug);
@@ -1719,7 +1564,10 @@ pub fn plan_uninstall(
         //    concrete brot hook/plugin evidence (a bare empty `~/.config/muse`
         //    directory does NOT prove Muse owns a Codex `--skill-only` stub!).
         let existing_stub_managed = matches!(
-            classify_skill_stub(&install_port.read_file(&path)),
+            classify_skill_stub(
+                &install_port.read_file(&path),
+                install_port.read_receipt(&path).as_ref(),
+            ),
             ItemStatus::Current | ItemStatus::Outdated
         );
         if filtered && existing_stub_managed {
@@ -1843,9 +1691,10 @@ fn plan_skill_file_install(
     force: bool,
 ) -> PlannedTarget {
     let state = install_port.read_file(path);
+    let receipt = install_port.read_receipt(path);
     match &state {
         FileState::Symlink { via_parent, .. } => {
-            if classify_skill_stub(&state) == ItemStatus::Plugin {
+            if classify_skill_stub(&state, receipt.as_ref()) == ItemStatus::Plugin {
                 return skipped_target(
                     harnesses,
                     "skill",
@@ -1886,18 +1735,34 @@ fn plan_skill_file_install(
                 expected: ExpectedPrior::Missing,
                 content: THIN_STUB_CLI_MD.to_owned(),
                 is_settings_json: false,
+                receipt_op: ReceiptOp::Write(InstallReceipt::for_content(
+                    ReceiptKind::SkillStub,
+                    path,
+                    THIN_STUB_CLI_MD,
+                )),
             }),
         },
         FileState::File {
             content: existing,
             file_id,
-        } => match classify_skill_stub(&state) {
-            ItemStatus::Current => unchanged_target(
-                harnesses,
-                "skill",
-                Some(path),
-                format!("thin skill stub (v{STUB_VERSION}) is already up to date"),
-            ),
+        } => match classify_skill_stub(&state, receipt.as_ref()) {
+            ItemStatus::Current => {
+                let mut target = unchanged_target(
+                    harnesses,
+                    "skill",
+                    Some(path),
+                    format!("thin skill stub (v{STUB_VERSION}) is already up to date"),
+                );
+                let desired =
+                    InstallReceipt::for_content(ReceiptKind::SkillStub, path, THIN_STUB_CLI_MD);
+                if receipt.as_ref() != Some(&desired) {
+                    target.execution = Some(ExecutionSpec::BootstrapReceipt {
+                        path: path.to_path_buf(),
+                        receipt: desired,
+                    });
+                }
+                target
+            }
             ItemStatus::Outdated => PlannedTarget {
                 action: SkillAction {
                     harness: harnesses[0],
@@ -1919,6 +1784,11 @@ fn plan_skill_file_install(
                     },
                     content: THIN_STUB_CLI_MD.to_owned(),
                     is_settings_json: false,
+                    receipt_op: ReceiptOp::Write(InstallReceipt::for_content(
+                        ReceiptKind::SkillStub,
+                        path,
+                        THIN_STUB_CLI_MD,
+                    )),
                 }),
             },
             ItemStatus::Plugin => skipped_target(
@@ -1962,6 +1832,11 @@ fn plan_skill_file_install(
                         },
                         content: THIN_STUB_CLI_MD.to_owned(),
                         is_settings_json: false,
+                        receipt_op: ReceiptOp::Write(InstallReceipt::for_content(
+                            ReceiptKind::SkillStub,
+                            path,
+                            THIN_STUB_CLI_MD,
+                        )),
                     }),
                 }
             }
@@ -1983,6 +1858,7 @@ fn plan_skill_file_uninstall(
     path: &Path,
 ) -> PlannedTarget {
     let state = install_port.read_file(path);
+    let receipt = install_port.read_receipt(path);
     match &state {
         FileState::Missing => unchanged_target(
             harnesses,
@@ -2007,7 +1883,7 @@ fn plan_skill_file_uninstall(
         FileState::File {
             content: existing,
             file_id,
-        } => match classify_skill_stub(&state) {
+        } => match classify_skill_stub(&state, receipt.as_ref()) {
             ItemStatus::Current | ItemStatus::Outdated => PlannedTarget {
                 action: SkillAction {
                     harness: harnesses[0],
@@ -2248,9 +2124,10 @@ fn plan_opencode_hook_install(
     force: bool,
 ) -> PlannedTarget {
     let state = install_port.read_file(path);
+    let receipt = install_port.read_receipt(path);
     match &state {
         FileState::Symlink { .. } => {
-            if classify_opencode_plugin_file(&state) == ItemStatus::Plugin {
+            if classify_opencode_plugin_file(&state, receipt.as_ref()) == ItemStatus::Plugin {
                 return skipped_target(
                     vec![slug],
                     "hooks",
@@ -2293,18 +2170,37 @@ fn plan_opencode_hook_install(
                 expected: ExpectedPrior::Missing,
                 content: OPENCODE_BROT_JS_CLI.to_owned(),
                 is_settings_json: false,
+                receipt_op: ReceiptOp::Write(InstallReceipt::for_content(
+                    ReceiptKind::OpenCodePlugin,
+                    path,
+                    OPENCODE_BROT_JS_CLI,
+                )),
             }),
         },
         FileState::File {
             content: existing,
             file_id,
-        } => match classify_opencode_plugin_file(&state) {
-            ItemStatus::Current => unchanged_target(
-                vec![slug],
-                "hooks",
-                Some(path),
-                "OpenCode brot.js plugin is already up to date".to_owned(),
-            ),
+        } => match classify_opencode_plugin_file(&state, receipt.as_ref()) {
+            ItemStatus::Current => {
+                let mut target = unchanged_target(
+                    vec![slug],
+                    "hooks",
+                    Some(path),
+                    "OpenCode brot.js plugin is already up to date".to_owned(),
+                );
+                let desired = InstallReceipt::for_content(
+                    ReceiptKind::OpenCodePlugin,
+                    path,
+                    OPENCODE_BROT_JS_CLI,
+                );
+                if receipt.as_ref() != Some(&desired) {
+                    target.execution = Some(ExecutionSpec::BootstrapReceipt {
+                        path: path.to_path_buf(),
+                        receipt: desired,
+                    });
+                }
+                target
+            }
             ItemStatus::Plugin => skipped_target(
                 vec![slug],
                 "hooks",
@@ -2332,6 +2228,11 @@ fn plan_opencode_hook_install(
                     },
                     content: OPENCODE_BROT_JS_CLI.to_owned(),
                     is_settings_json: false,
+                    receipt_op: ReceiptOp::Write(InstallReceipt::for_content(
+                        ReceiptKind::OpenCodePlugin,
+                        path,
+                        OPENCODE_BROT_JS_CLI,
+                    )),
                 }),
             },
             ItemStatus::Foreign => {
@@ -2366,6 +2267,11 @@ fn plan_opencode_hook_install(
                         },
                         content: OPENCODE_BROT_JS_CLI.to_owned(),
                         is_settings_json: false,
+                        receipt_op: ReceiptOp::Write(InstallReceipt::for_content(
+                            ReceiptKind::OpenCodePlugin,
+                            path,
+                            OPENCODE_BROT_JS_CLI,
+                        )),
                     }),
                 }
             }
@@ -2423,12 +2329,25 @@ fn plan_json_hook_install(
                 plan_settings_hook_merge(existing_opt, harness)
             };
             match patch {
-                JsonPatchResult::Unchanged => unchanged_target(
-                    vec![slug],
-                    "hooks",
-                    Some(path),
-                    "direct hooks are already up to date".to_owned(),
-                ),
+                JsonPatchResult::Unchanged => {
+                    let mut target = unchanged_target(
+                        vec![slug],
+                        "hooks",
+                        Some(path),
+                        "direct hooks are already up to date".to_owned(),
+                    );
+                    if let Some(text) = existing_opt {
+                        let desired =
+                            InstallReceipt::for_content(ReceiptKind::JsonHooks, path, text);
+                        if install_port.read_receipt(path).as_ref() != Some(&desired) {
+                            target.execution = Some(ExecutionSpec::BootstrapReceipt {
+                                path: path.to_path_buf(),
+                                receipt: desired,
+                            });
+                        }
+                    }
+                    target
+                }
                 JsonPatchResult::Write(rendered) => {
                     let (outcome, detail, requires_consent) = match prior_state {
                         JsonHookState::Missing => {
@@ -2444,6 +2363,8 @@ fn plan_json_hook_install(
                         ),
                         _ => (ActionOutcome::Installed, "merge brot hooks".to_owned(), false),
                     };
+                    let receipt =
+                        InstallReceipt::for_content(ReceiptKind::JsonHooks, path, &rendered);
                     PlannedTarget {
                         action: SkillAction {
                             harness: slug,
@@ -2462,6 +2383,7 @@ fn plan_json_hook_install(
                             expected,
                             content: rendered,
                             is_settings_json: true,
+                            receipt_op: ReceiptOp::Write(receipt),
                         }),
                     }
                 }
@@ -2646,6 +2568,7 @@ fn plan_opencode_hook_uninstall(
     path: &Path,
 ) -> PlannedTarget {
     let state = install_port.read_file(path);
+    let receipt = install_port.read_receipt(path);
     match &state {
         FileState::Missing => unchanged_target(
             vec![slug],
@@ -2670,7 +2593,7 @@ fn plan_opencode_hook_uninstall(
         FileState::File {
             content: existing,
             file_id,
-        } => match classify_opencode_plugin_file(&state) {
+        } => match classify_opencode_plugin_file(&state, receipt.as_ref()) {
             ItemStatus::Current | ItemStatus::Outdated => PlannedTarget {
                 action: SkillAction {
                     harness: slug,
@@ -2776,6 +2699,7 @@ fn plan_json_hook_uninstall(
                         },
                         content: updated,
                         is_settings_json: true,
+                        receipt_op: ReceiptOp::Remove,
                     }),
                 },
                 JsonPatchResult::RemoveFile => PlannedTarget {
@@ -2847,15 +2771,27 @@ pub fn execute_plan(
             continue;
         }
 
+        let is_bootstrap = matches!(exec, ExecutionSpec::BootstrapReceipt { .. });
         let res = match &exec {
             ExecutionSpec::Write {
                 path,
                 expected,
                 content,
                 is_settings_json,
-            } => install_port.commit_write(path, expected, content, *is_settings_json, signals),
+                receipt_op,
+            } => install_port.commit_write(
+                path,
+                expected,
+                content,
+                *is_settings_json,
+                receipt_op,
+                signals,
+            ),
             ExecutionSpec::Remove { path, expected } => {
                 install_port.commit_remove(path, expected, signals)
+            }
+            ExecutionSpec::BootstrapReceipt { path, receipt } => {
+                install_port.bootstrap_receipt(path, receipt, signals)
             }
         };
 
@@ -2872,6 +2808,17 @@ pub fn execute_plan(
                 skipped.outcome = ActionOutcome::Skipped;
                 skipped.detail = "skipped (interrupted by signal)".to_owned();
                 actions.push(skipped);
+            }
+            Err(err) if is_bootstrap => {
+                // Target file is already up to date and was not modified; keep a
+                // no-op install non-fatal when receipt state cannot be written
+                // while surfacing the exact reason in `detail`.
+                let mut noted = target.action;
+                noted.detail = format!(
+                    "{}; install receipt not recorded ({})",
+                    noted.detail, err.code
+                );
+                actions.push(noted);
             }
             Err(err) => {
                 let mut failed = target.action;
@@ -3033,30 +2980,31 @@ fn error_target(
     }
 }
 
+fn manual_steps(harness: Harness) -> Vec<String> {
+    find_spec(harness)
+        .map(|s| {
+            s.manual_hook_steps
+                .iter()
+                .map(|step| (*step).to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn muse_plugin_install_steps() -> Vec<String> {
-    vec![
-        "muse plugins marketplace add bitrot-sanitation-skill https://github.com/smorinlabs/bitrot-sanitation-skill.git".to_owned(),
-        "muse plugins install brot@bitrot-sanitation-skill".to_owned(),
-        "muse plugins approve brot".to_owned(),
-    ]
+    manual_steps(Harness::Muse)
 }
 
 fn borg1_manual_hook_steps() -> Vec<String> {
-    vec![
-        "Borg One: merge plugins/brot/hooks/borg1-hooks.toml from smorinlabs/bitrot-sanitation-skill into ~/.borg1/config.toml (or <repo>/.borg1/config.toml + 'borg1 trust allow')".to_owned(),
-    ]
+    manual_steps(Harness::Borg1)
 }
 
 fn pi_manual_hook_steps() -> Vec<String> {
-    vec![
-        "Pi: install the brot package from smorinlabs/bitrot-sanitation-skill via 'pi install <checkout>/plugins/brot' or symlink plugins/brot/pi/brot.ts into ~/.pi/agent/extensions/brot.ts".to_owned(),
-    ]
+    manual_steps(Harness::Pi)
 }
 
 fn dsh_manual_hook_steps() -> Vec<String> {
-    vec![
-        "DeepSeek Harness: install the brot Cordis plugin from smorinlabs/bitrot-sanitation-skill via 'dsh plugin --profile <name> add <checkout>/plugins/brot/deepseek-harness' or add it to ~/.dsh/cordis.patch.yml".to_owned(),
-    ]
+    manual_steps(Harness::DeepSeekHarness)
 }
 
 fn bare_plugin_id(plugin_id: &str) -> &str {
@@ -3114,10 +3062,14 @@ fn push_unique(list: &mut Vec<String>, item: String) {
 
 #[cfg(test)]
 mod tests {
+    use bitrot_sanitation_core::fakes::FakeSignals;
+    use bitrot_sanitation_core::harness_config::{Declaration, HookSource};
+    use bitrot_sanitation_core::skill::catalog::{
+        CLAUDE_HOOKS_JSON, OPENCODE_BROT_JS_PLUGIN, THIN_STUB_PLUGIN_MD,
+    };
+
     use super::*;
-    use crate::fakes::{FakeSignals, FakeSkillInstall};
-    use crate::harness_config::{Declaration, HookSource};
-    use crate::skill::catalog::{CLAUDE_HOOKS_JSON, OPENCODE_BROT_JS_PLUGIN};
+    use crate::fake::FakeSkillInstall;
 
     #[test]
     fn mode_c_symlinked_plugin_stub_is_never_overwritten_or_deleted() {
@@ -3585,5 +3537,210 @@ mod tests {
         assert!(fake8.file_text("/home/.codex/hooks.json").is_none());
 
         let _ = CLAUDE_HOOKS_JSON;
+    }
+
+    #[test]
+    fn receipt_enables_future_upgrade_protects_edits_and_cleans_up_on_uninstall() {
+        let fake = FakeSkillInstall::with_detected(&[Harness::ClaudeCode, Harness::OpenCode]);
+        let sig = FakeSignals::new();
+        let skill_path = Path::new("/home/.claude/skills/brot/SKILL.md");
+        let oc_path = Path::new("/home/.config/opencode/plugins/brot.js");
+
+        // Simulate a future release template that is NOT in `legacy_migrate.rs`,
+        // backed by a matching per-entry SHA-256 receipt.
+        let future_stub = "---\nname: brot\nmetadata:\n  brot-stub: \"99\"\n  brot-managed-by: \"cli\"\n---\nFuture stub content\n";
+        let future_oc = "// brot-managed: v99\nexport default {};\n";
+        fake.seed_file(skill_path, future_stub);
+        fake.seed_receipt(
+            skill_path,
+            InstallReceipt::for_content(ReceiptKind::SkillStub, skill_path, future_stub),
+        );
+        fake.seed_file(oc_path, future_oc);
+        fake.seed_receipt(
+            oc_path,
+            InstallReceipt::for_content(ReceiptKind::OpenCodePlugin, oc_path, future_oc),
+        );
+
+        let st = status(
+            &fake,
+            &fake,
+            &[Harness::ClaudeCode, Harness::OpenCode],
+            false,
+        );
+        assert_eq!(st.harnesses[0].skill_status, ItemStatus::Outdated);
+        assert_eq!(st.harnesses[1].hook_status, ItemStatus::Outdated);
+
+        // Install upgrades both without `--force` and updates receipts to current digests.
+        let rep = execute_plan(
+            plan_install(
+                &fake,
+                &fake,
+                &InstallOptions {
+                    harnesses: vec![Harness::ClaudeCode, Harness::OpenCode],
+                    ..Default::default()
+                },
+            ),
+            &fake,
+            &sig,
+        );
+        assert_eq!(rep.exit_decision(), ExitDecision::Success);
+        assert_eq!(
+            fake.file_text(skill_path).as_deref(),
+            Some(THIN_STUB_CLI_MD)
+        );
+        assert_eq!(
+            fake.file_text(oc_path).as_deref(),
+            Some(OPENCODE_BROT_JS_CLI)
+        );
+        assert!(
+            fake.receipt(skill_path)
+                .expect("skill receipt")
+                .matches(ReceiptKind::SkillStub, THIN_STUB_CLI_MD)
+        );
+        assert!(
+            fake.receipt(oc_path)
+                .expect("opencode receipt")
+                .matches(ReceiptKind::OpenCodePlugin, OPENCODE_BROT_JS_CLI)
+        );
+
+        // Hand-editing the file breaks the receipt digest -> preserved as Foreign.
+        let edited = format!("{future_stub}# user edit\n");
+        fake.seed_file(skill_path, edited.clone());
+        fake.seed_receipt(
+            skill_path,
+            InstallReceipt::for_content(ReceiptKind::SkillStub, skill_path, future_stub),
+        );
+        let st_edited = status(&fake, &fake, &[Harness::ClaudeCode], false);
+        assert_eq!(st_edited.harnesses[0].skill_status, ItemStatus::Foreign);
+
+        // Restore current stub + receipt, then uninstall removes both files AND receipts.
+        fake.seed_file(skill_path, THIN_STUB_CLI_MD);
+        fake.seed_receipt(
+            skill_path,
+            InstallReceipt::for_content(ReceiptKind::SkillStub, skill_path, THIN_STUB_CLI_MD),
+        );
+        let rep_un = execute_plan(
+            plan_uninstall(
+                &fake,
+                &fake,
+                &UninstallOptions {
+                    harnesses: vec![Harness::ClaudeCode, Harness::OpenCode],
+                    ..Default::default()
+                },
+            ),
+            &fake,
+            &sig,
+        );
+        assert_eq!(rep_un.exit_decision(), ExitDecision::Success);
+        assert!(fake.file_text(skill_path).is_none());
+        assert!(fake.receipt(skill_path).is_none());
+        assert!(fake.file_text(oc_path).is_none());
+        assert!(fake.receipt(oc_path).is_none());
+    }
+
+    #[test]
+    fn current_file_bootstraps_missing_receipt_only_on_real_install_not_dry_run_or_status() {
+        let fake = FakeSkillInstall::with_detected(&[Harness::ClaudeCode]);
+        let sig = FakeSignals::new();
+        let skill_path = Path::new("/home/.claude/skills/brot/SKILL.md");
+        fake.seed_file(skill_path, THIN_STUB_CLI_MD);
+        assert!(fake.receipt(skill_path).is_none());
+
+        // `status` writes zero receipts.
+        let st = status(&fake, &fake, &[Harness::ClaudeCode], false);
+        assert_eq!(st.harnesses[0].skill_status, ItemStatus::Current);
+        assert!(fake.receipt(skill_path).is_none());
+
+        // `--dry-run` writes zero receipts.
+        let dry = plan_install(
+            &fake,
+            &fake,
+            &InstallOptions {
+                harnesses: vec![Harness::ClaudeCode],
+                skill_only: true,
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .into_dry_run_report();
+        assert_eq!(dry.exit_decision(), ExitDecision::Success);
+        assert!(fake.receipt(skill_path).is_none());
+
+        // Real `install` bootstraps the receipt while reporting Unchanged.
+        let rep = execute_plan(
+            plan_install(
+                &fake,
+                &fake,
+                &InstallOptions {
+                    harnesses: vec![Harness::ClaudeCode],
+                    skill_only: true,
+                    ..Default::default()
+                },
+            ),
+            &fake,
+            &sig,
+        );
+        assert_eq!(rep.exit_decision(), ExitDecision::Success);
+        assert_eq!(rep.actions[0].outcome, ActionOutcome::Unchanged);
+        assert!(
+            fake.receipt(skill_path)
+                .expect("bootstrapped receipt")
+                .matches(ReceiptKind::SkillStub, THIN_STUB_CLI_MD)
+        );
+    }
+
+    #[test]
+    fn bootstrap_receipt_errors_match_real_port_and_keep_noop_install_non_fatal() {
+        let fake = FakeSkillInstall::with_detected(&[Harness::ClaudeCode]);
+        let sig = FakeSignals::new();
+        let skill_path = Path::new("/home/.claude/skills/brot/SKILL.md");
+        let receipt =
+            InstallReceipt::for_content(ReceiptKind::SkillStub, skill_path, THIN_STUB_CLI_MD);
+
+        // Missing/changed -> TargetChanged, symlink -> NotCleanable, unreadable -> Io.
+        assert_eq!(
+            fake.bootstrap_receipt(skill_path, &receipt, &sig)
+                .unwrap_err()
+                .code,
+            ErrorCode::TargetChanged
+        );
+        fake.seed_symlink(skill_path, false, Some(THIN_STUB_CLI_MD.to_owned()));
+        assert_eq!(
+            fake.bootstrap_receipt(skill_path, &receipt, &sig)
+                .unwrap_err()
+                .code,
+            ErrorCode::NotCleanable
+        );
+        fake.seed_unreadable(skill_path, "permission denied");
+        assert_eq!(
+            fake.bootstrap_receipt(skill_path, &receipt, &sig)
+                .unwrap_err()
+                .code,
+            ErrorCode::Io
+        );
+
+        // Plan against a current file, then simulate a race/failure before bootstrap executes:
+        // no-op install stays Unchanged (exit 0) and notes the unrecorded receipt.
+        fake.seed_file(skill_path, THIN_STUB_CLI_MD);
+        let plan = plan_install(
+            &fake,
+            &fake,
+            &InstallOptions {
+                harnesses: vec![Harness::ClaudeCode],
+                skill_only: true,
+                ..Default::default()
+            },
+        );
+        fake.seed_unreadable(skill_path, "state dir read-only");
+        let rep = execute_plan(plan, &fake, &sig);
+        assert_eq!(rep.exit_decision(), ExitDecision::Success);
+        assert_eq!(rep.actions[0].outcome, ActionOutcome::Unchanged);
+        assert!(
+            rep.actions[0]
+                .detail
+                .contains("install receipt not recorded (BROT101)"),
+            "expected receipt note in detail, got: {}",
+            rep.actions[0].detail
+        );
     }
 }

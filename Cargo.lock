@@ -114,6 +114,7 @@ dependencies = [
  "assert_cmd",
  "bitrot-sanitation-cli",
  "bitrot-sanitation-core",
+ "bitrot-sanitation-setup",
  "etcetera",
  "gethostname",
  "insta",
@@ -139,6 +140,7 @@ name = "bitrot-sanitation-cli"
 version = "0.12.0"
 dependencies = [
  "bitrot-sanitation-core",
+ "bitrot-sanitation-setup",
  "clap",
  "clap_complete",
  "insta",
@@ -156,6 +158,16 @@ dependencies = [
  "serde_json",
  "shell-words",
  "thiserror",
+]
+
+[[package]]
+name = "bitrot-sanitation-setup"
+version = "0.12.0"
+dependencies = [
+ "bitrot-sanitation-core",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

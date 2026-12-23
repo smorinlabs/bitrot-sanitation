@@ -435,7 +435,7 @@ pub(crate) fn caller_has_disposal_authority(
             let sid = match sref {
                 crate::context::SessionRef::Id(sid) => r.session(*sid)?.map(|s| s.id),
                 crate::context::SessionRef::Harness(h, hid) => {
-                    r.session_by_harness(&h.slug(), hid)?.map(|s| s.id)
+                    r.session_by_harness(h, hid)?.map(|s| s.id)
                 }
             };
             let Some(sid) = sid else {
@@ -468,7 +468,7 @@ pub(crate) fn caller_has_disposal_authority(
         let sid = match sref {
             crate::context::SessionRef::Id(sid) => r.session(*sid)?.map(|s| s.id),
             crate::context::SessionRef::Harness(h, hid) => {
-                r.session_by_harness(&h.slug(), hid)?.map(|s| s.id)
+                r.session_by_harness(h, hid)?.map(|s| s.id)
             }
         };
         let Some(sid) = sid else {
@@ -758,7 +758,7 @@ mod tests {
 
     fn agent(session: &str) -> Caller {
         Caller {
-            session: Some(SessionRef::Harness(Harness::ClaudeCode, session.to_owned())),
+            session: Some(SessionRef::from_harness(Harness::ClaudeCode, session)),
             source: Source::Agent,
         }
     }

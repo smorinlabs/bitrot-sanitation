@@ -31,7 +31,7 @@ mod clean_fresh;
 mod clean_tx;
 pub mod close;
 mod cloud;
-mod doctor;
+mod doctor_core;
 mod doctor_hooks;
 mod evaluate;
 pub mod fyi;
@@ -51,14 +51,15 @@ pub use clean_tx::{ClaimOp, ClaimSpec};
 pub use cloud::{
     CLEAN_SKIPS_CHECKS, Checks, NO_CHECKS, REFRESH_SKIPS_CHECKS, REPORT_ONLY_SKIPS_CHECKS, SetBy,
 };
-pub use doctor::{
+pub use doctor_core::{
     BlockerCheck, CLEANING_RECOVERY, Candidate, CleaningSection, DatabaseCheck, DiscoverSection,
-    DoctorReport, DoctorRequest, EvaluationCheck, LegacyBlocker, ObjectCheck, SchemaCheck,
+    DoctorCoreReport, DoctorCoreRequest, EvaluationCheck, LegacyBlocker, ObjectCheck, SchemaCheck,
     SchemaState, is_network_filesystem,
 };
 pub use doctor_hooks::{
-    ATTRIBUTION_WINDOW, Attribution, AttributionSection, FIRING_WINDOW, HarnessAttribution,
-    HarnessHooks, HooksSection, LastEvent, MACHINE_WIDE_NOTE, hooks_without_store,
+    ATTRIBUTION_WINDOW, Attribution, AttributionSection, DoctorReport, FIRING_WINDOW,
+    HarnessAttribution, HarnessHooks, HooksSection, LastEvent, MACHINE_WIDE_NOTE,
+    hooks_without_store, sections_for_store,
 };
 pub use evaluate::{BlockerEvaluation, blocker_hints, legacy_branch_blockers};
 pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, SessionLiveness};
@@ -847,16 +848,13 @@ impl Services<'_> {
                     .ok_or_else(|| not_found(format!("session {id}")))?;
                 Some((s.id, s.harness))
             }
-            Some(SessionRef::Harness(h, hid)) => {
-                let slug = h.slug();
-                match tx.session_by_harness(&slug, hid)? {
-                    Some(s) => Some((s.id, s.harness)),
-                    None => Some((
-                        tx.insert_session(&slug, hid, StartSource::Unknown, now)?,
-                        slug,
-                    )),
-                }
-            }
+            Some(SessionRef::Harness(h, hid)) => match tx.session_by_harness(h, hid)? {
+                Some(s) => Some((s.id, s.harness)),
+                None => Some((
+                    tx.insert_session(h, hid, StartSource::Unknown, now)?,
+                    h.clone(),
+                )),
+            },
         };
         if let Some((id, _)) = &session {
             liveness::revive(tx, *id, now)?;
@@ -2070,7 +2068,7 @@ impl Services<'_> {
                 .session(*id)?
                 .map_or(CallerScope::UnknownSession, |s| CallerScope::Session(s.id))),
             Some(SessionRef::Harness(h, hid)) => Ok(r
-                .session_by_harness(&h.slug(), hid)?
+                .session_by_harness(h, hid)?
                 .map_or(CallerScope::UnknownSession, |s| CallerScope::Session(s.id))),
             None if caller.source == Source::Human => Ok(CallerScope::All),
             None => Ok(CallerScope::UnresolvedAttribution),
@@ -2424,7 +2422,7 @@ impl Services<'_> {
         // before a check command runs: a run must always be logged
         // (FR-CLOUD-7f), and its log names the caller.
         let row = store::read(self.store, |r| {
-            doctor::observed_actor(r, caller)?;
+            doctor_core::observed_actor(r, caller)?;
             require_object(r, id)
         })?;
         // Refuse before any check command runs (FR-CLOUD-6): the write below
@@ -2808,7 +2806,7 @@ impl Services<'_> {
         store::read(self.store, |r| {
             let row = match session {
                 SessionRef::Id(id) => r.session(*id)?,
-                SessionRef::Harness(h, hid) => r.session_by_harness(&h.slug(), hid)?,
+                SessionRef::Harness(h, hid) => r.session_by_harness(h, hid)?,
             }
             .ok_or_else(|| not_found("such session"))?;
             let id = row.id;

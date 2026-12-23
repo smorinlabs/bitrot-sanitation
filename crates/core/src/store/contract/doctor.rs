@@ -4,15 +4,14 @@
 
 use super::{World, caller, file};
 use crate::dbio::Tables;
-use crate::fakes::{FakeForge, FakeHarnessConfig, FakeLiveness};
-use crate::harness_config::{Declaration, HookConfig, HookSource, Trust};
+use crate::fakes::{FakeForge, FakeLiveness};
 use crate::model::{
-    Action, BlockerState, ConditionKind, Harness, HookEventRow, HookOutcome, Liveness, ObjectId,
-    SessionProcess, Source, Status,
+    Action, BlockerState, ConditionKind, Harness, Liveness, ObjectId, SessionProcess, Source,
+    Status,
 };
 use crate::service::{
-    BlockerSpec, DEFAULT_STALE_AFTER, DatabaseCheck, DoctorReport, DoctorRequest, SchemaCheck,
-    SchemaState, Scope,
+    BlockerSpec, DEFAULT_STALE_AFTER, DatabaseCheck, DoctorCoreReport, DoctorCoreRequest,
+    SchemaCheck, SchemaState, Scope,
 };
 use crate::store::{Store, read, write};
 
@@ -104,8 +103,8 @@ fn request<'a>(
     forge: &'a FakeForge,
     live: &'a FakeLiveness,
     warn: &'a dyn Fn(&str),
-) -> DoctorRequest<'a> {
-    DoctorRequest {
+) -> DoctorCoreRequest<'a> {
+    DoctorCoreRequest {
         checks: crate::service::NO_CHECKS,
         scope: Scope::All,
         object: None,
@@ -118,48 +117,17 @@ fn request<'a>(
         liveness: live,
         warn,
         database: database(),
-        harness_config: config(),
-        scoped: false,
         clean: None,
         assume_lost: None,
         reconcile: None,
     }
 }
 
-/// A declared, trusted Claude Code hook, and nothing elsewhere (P04-T05).
-fn config() -> &'static FakeHarnessConfig {
-    static CONFIG: std::sync::OnceLock<FakeHarnessConfig> = std::sync::OnceLock::new();
-    CONFIG.get_or_init(|| {
-        let port = FakeHarnessConfig::new();
-        port.set(
-            Harness::ClaudeCode,
-            HookConfig {
-                declaration: Declaration::Declared,
-                reason: None,
-                sources: vec![HookSource {
-                    path: "/c/plugins/brot/hooks/hooks.json".to_owned(),
-                    raw_path: std::path::PathBuf::from("/c/plugins/brot/hooks/hooks.json"),
-                    scope: crate::harness_config::SourceScope::User,
-                    plugin: Some("brot@t4".to_owned()),
-                    version: Some("0.4.0".to_owned()),
-                    events: vec!["session-start".to_owned()],
-                    trust: Trust::Trusted,
-                    trust_reason: "enabled".to_owned(),
-                }],
-                read: Vec::new(),
-                plugin_files_read: 0,
-                hooks_disabled: None,
-            },
-        );
-        port
-    })
-}
-
 fn tables(store: &dyn Store) -> Tables {
     read(store, |r| r.snapshot()).expect("snapshot").tables
 }
 
-fn check(report: &DoctorReport, id: ObjectId) -> &crate::service::ObjectCheck {
+fn check(report: &DoctorCoreReport, id: ObjectId) -> &crate::service::ObjectCheck {
     report
         .objects
         .iter()
@@ -171,24 +139,10 @@ fn report_only_writes_nothing(store: &dyn Store) {
     let w = World::new();
     let (forge, live) = (FakeForge::new(), FakeLiveness::new());
     let s = seed(&w, store, &live);
-    write(store, |tx| {
-        tx.insert_hook_event(&HookEventRow {
-            id: None,
-            session_id: None,
-            harness: Harness::ClaudeCode.slug(),
-            event: "post-tool-use".to_owned(),
-            outcome: HookOutcome::Error,
-            plugin_version: Some("0.4.0".to_owned()),
-            received_at: "2026-11-14T08:59:00.000Z".to_owned(),
-            delivery_key: None,
-        })
-        .map(|_| ())
-    })
-    .expect("hook event");
     let before = tables(store);
     let report = w
         .services(store)
-        .doctor(
+        .doctor_core(
             &caller(Source::Human, None),
             &request(false, &forge, &live, &|_| {}),
         )
@@ -224,13 +178,6 @@ fn report_only_writes_nothing(store: &dyn Store) {
             .any(|x| x.computed == Liveness::PresumedDead)
     );
     assert_eq!(report.changes, 4, "three objects and one session");
-    // The hook and attribution sections are reported and change nothing.
-    let hooks = report.hooks.as_ref().expect("hooks section");
-    let claude = &hooks.harnesses[0];
-    assert_eq!(claude.harness, Harness::ClaudeCode);
-    assert_eq!(claude.declaration, Declaration::Declared);
-    assert_eq!((claude.events, claude.errors), (1, 1));
-    assert!(report.attribution.is_some(), "attribution section");
 
     // ... and wrote nothing at all (FR-STAT-9 amended by ADR-0001 Q5.A).
     let after = tables(store);
@@ -262,7 +209,7 @@ fn report_only_never_creates_or_revives_the_caller(store: &dyn Store) {
         let before = tables(store);
         let report = w
             .services(store)
-            .doctor(&who, &request(false, &forge, &live, &|_| {}))
+            .doctor_core(&who, &request(false, &forge, &live, &|_| {}))
             .expect("doctor");
         assert!(report.checked);
         let after = tables(store);
@@ -286,7 +233,7 @@ fn fix_writes_the_computed_corrections(store: &dyn Store) {
     let svc = w.services(store);
     let human = caller(Source::Human, None);
     let report = svc
-        .doctor(&human, &request(true, &forge, &live, &|_| {}))
+        .doctor_core(&human, &request(true, &forge, &live, &|_| {}))
         .expect("doctor --fix");
     assert!(report.fix);
     assert!(check(&report, s.blocked).fixed);
@@ -333,7 +280,7 @@ fn fix_writes_the_computed_corrections(store: &dyn Store) {
 
     // Once fixed, nothing is left to recommend.
     let again = svc
-        .doctor(&human, &request(false, &forge, &live, &|_| {}))
+        .doctor_core(&human, &request(false, &forge, &live, &|_| {}))
         .expect("doctor");
     assert_eq!(again.changes, 0, "{:?}", again.objects);
 }

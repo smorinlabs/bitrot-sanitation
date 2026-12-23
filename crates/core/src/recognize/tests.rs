@@ -907,7 +907,7 @@ fn cloud_patterns_match_an_argv_prefix() {
 }
 
 fn cfg(layer: Layer, table: Value) -> Result<crate::config::Config, crate::BrotError> {
-    crate::config::resolve(&[LayerTable {
+    crate::rules::resolve_config(&[LayerTable {
         layer,
         origin: "/f/brot_config.toml".into(),
         table,
@@ -1694,7 +1694,7 @@ fn layers(tables: &[(Layer, Value)]) -> Result<crate::config::Config, crate::Bro
             table: table.clone(),
         })
         .collect();
-    crate::config::resolve(&ls)
+    crate::rules::resolve_config(&ls)
 }
 
 /// R6b: exclusions concatenate across layers, so a project file cannot
@@ -2818,10 +2818,11 @@ fn pr2_filter_excludes_scratchpad_clone_repos_but_keeps_real_repo_worktrees_in_s
 
 #[test]
 fn close_recognizer_handles_plain_gh_pr_merge_skips_auto_and_evaluates_custom_close_rules() {
-    use crate::config::{Layer, LayerTable, resolve};
+    use crate::config::{Layer, LayerTable};
+    use crate::rules::resolve_config;
     use serde_json::json;
 
-    let cfg = resolve(&[LayerTable {
+    let cfg = resolve_config(&[LayerTable {
         layer: Layer::User,
         origin: "test".to_owned(),
         table: json!({

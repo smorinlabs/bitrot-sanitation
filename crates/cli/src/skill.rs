@@ -12,12 +12,13 @@ use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::skill::catalog::{
     OVERVIEW_MD, STUB_VERSION, TOPICS, TopicSummary, find_topic, render_all_static, suggest_topic,
 };
-use bitrot_sanitation_core::skill::install::{
+use bitrot_sanitation_core::{BrotError, ErrorCode};
+use bitrot_sanitation_setup::install::{
     ActionOutcome, ConsentItem, ExitDecision, HarnessSkillStatus, InstallOptions, ItemStatus,
     SkillAction, SkillMutationReport, SkillStatusReport, UninstallOptions, execute_plan,
     plan_install, plan_uninstall, status as run_status,
 };
-use bitrot_sanitation_core::{BrotError, ErrorCode};
+use bitrot_sanitation_setup::print::{SkillPrintReport, build_print_report};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -79,12 +80,19 @@ pub(crate) fn run(cmd: &SkillCmd, rt: &Runtime<'_>, no_input: bool) -> Result<Re
             harness,
             project,
             skill_only,
+            print,
             dry_run,
             force,
             yes,
         } => {
+            let harnesses = map_harnesses(harness);
+            if *print {
+                let report =
+                    build_print_report(rt.skill_install, &harnesses, *project, *skill_only);
+                return Ok(Rendered::SkillPrint(report));
+            }
             let opts = InstallOptions {
-                harnesses: map_harnesses(harness),
+                harnesses,
                 project: *project,
                 skill_only: *skill_only,
                 dry_run: *dry_run,
@@ -485,6 +493,67 @@ pub(crate) fn list_json(v: &SkillListPayload) -> Value {
     json!(v)
 }
 
+pub(crate) fn print_table(report: &SkillPrintReport, out: &mut dyn Write) -> io::Result<()> {
+    for (idx, artifact) in report.artifacts.iter().enumerate() {
+        if idx > 0 {
+            writeln!(out)?;
+        }
+        let consumers = if artifact.harnesses.len() > 1 {
+            artifact.harnesses.join(",")
+        } else {
+            artifact.harness.to_owned()
+        };
+        match &artifact.path {
+            Some(path) => row!(
+                out,
+                "=== {consumers} {} ({}) — {path} ===",
+                artifact.target,
+                artifact.format
+            )?,
+            None => row!(
+                out,
+                "=== {consumers} {} ({}) ===",
+                artifact.target,
+                artifact.format
+            )?,
+        }
+        out.write_all(artifact.content.as_bytes())?;
+        if !artifact.content.ends_with('\n') {
+            writeln!(out)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn print_names(report: &SkillPrintReport) -> Vec<String> {
+    let mut out = Vec::new();
+    for artifact in &report.artifacts {
+        let label = artifact.path.as_deref().map_or_else(
+            || format!("{}:{}", artifact.harness, artifact.target),
+            safe_text,
+        );
+        if !out.contains(&label) {
+            out.push(label);
+        }
+    }
+    out
+}
+
+pub(crate) fn print_jsonl(report: &SkillPrintReport, out: &mut dyn Write) -> io::Result<()> {
+    for artifact in &report.artifacts {
+        json_line(
+            out,
+            &json!({
+                "kind": "artifact",
+                "v": report.v,
+                "scope": report.scope,
+                "artifact": artifact,
+            }),
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use bitrot_sanitation_core::skill::catalog::{
@@ -678,7 +747,10 @@ mod tests {
             .delete
             .mode_by_type
             .insert("file".to_owned(), DeleteMode::Trash);
-        h.env.claude_code_session_id = Some("sess-1".to_owned());
+        h.env.set_harness_session(
+            bitrot_sanitation_core::model::Harness::ClaudeCode,
+            Some("sess-1"),
+        );
 
         // Overview is 100% pure static: zero DB opens, zero harness probes, line 1 points to
         // `brot session current -o json` and `brot status -o json`.
@@ -775,8 +847,8 @@ mod tests {
 
     #[test]
     fn skill_list_status_and_mutation_tables_have_clean_headings_without_question_marks() {
-        use bitrot_sanitation_core::fakes::FakeSkillInstall;
         use bitrot_sanitation_core::model::Harness;
+        use bitrot_sanitation_setup::FakeSkillInstall;
 
         let mut h = crate::tests_support::Harness::new();
         let list = h.ok(&["brot", "skill", "list"]);
@@ -814,8 +886,8 @@ mod tests {
 
     #[test]
     fn skill_install_and_uninstall_enforce_consent_and_single_failure_stderr() {
-        use bitrot_sanitation_core::fakes::FakeSkillInstall;
         use bitrot_sanitation_core::model::Harness;
+        use bitrot_sanitation_setup::FakeSkillInstall;
 
         let mut h = crate::tests_support::Harness::new();
         h.skill_install = FakeSkillInstall::with_detected(&[Harness::ClaudeCode]);
@@ -908,5 +980,107 @@ mod tests {
             "--no-input",
         ]);
         assert!(noop.contains("unchanged"));
+    }
+
+    #[test]
+    fn skill_install_print_is_read_only_across_formats_and_ignores_foreign_files() {
+        use bitrot_sanitation_core::model::Harness;
+        use bitrot_sanitation_core::skill::catalog::CLAUDE_HOOKS_JSON;
+        use bitrot_sanitation_setup::FakeSkillInstall;
+
+        let mut h = crate::tests_support::Harness::new();
+        h.skill_install = FakeSkillInstall::with_detected(&[Harness::ClaudeCode]);
+        h.skill_install
+            .seed_file("/home/.claude/skills/brot/SKILL.md", "# foreign skill\n");
+
+        // `--print` never writes, never prompts, and never fails on foreign files.
+        let table = h.ok(&[
+            "brot",
+            "skill",
+            "install",
+            "--print",
+            "--harness",
+            "claude-code",
+            "--no-input",
+        ]);
+        assert!(table.contains("=== claude-code skill (markdown)"));
+        assert!(table.contains(THIN_STUB_CLI_MD));
+        assert!(table.contains("=== claude-code hooks (json)"));
+        assert!(table.contains(CLAUDE_HOOKS_JSON));
+        assert_eq!(
+            h.skill_install
+                .file_text("/home/.claude/skills/brot/SKILL.md")
+                .as_deref(),
+            Some("# foreign skill\n"),
+            "--print must not overwrite existing files"
+        );
+        assert!(
+            h.skill_install
+                .file_text("/home/.claude/settings.json")
+                .is_none(),
+            "--print must not create hook files"
+        );
+        assert_eq!(
+            h.skill_install.receipt_count(),
+            0,
+            "--print must write zero receipts"
+        );
+        assert_eq!(h.opens.get(), 0);
+        assert_eq!(h.read_only_opens.get(), 0);
+        assert!(h.harness_config.calls().is_empty());
+
+        // JSON contract stamps `"v": 1`.
+        let doc: serde_json::Value = serde_json::from_str(&h.ok(&[
+            "brot",
+            "skill",
+            "install",
+            "--print",
+            "--harness",
+            "claude-code",
+            "-o",
+            "json",
+        ]))
+        .unwrap();
+        assert_eq!(doc["v"], 1);
+        assert_eq!(doc["scope"], "user");
+        assert_eq!(doc["artifacts"].as_array().unwrap().len(), 2);
+
+        // JSONL emits one line per artifact.
+        let jsonl = h.ok(&[
+            "brot",
+            "skill",
+            "install",
+            "--print",
+            "--harness",
+            "claude-code",
+            "-o",
+            "jsonl",
+        ]);
+        assert_eq!(jsonl.lines().count(), 2);
+
+        // Name format lists target paths.
+        let names = h.ok(&[
+            "brot",
+            "skill",
+            "install",
+            "--print",
+            "--harness",
+            "claude-code",
+            "--project",
+            "--skill-only",
+            "-o",
+            "name",
+        ]);
+        assert_eq!(names, "/repo/.claude/skills/brot/SKILL.md\n");
+
+        // Conflicting mutation flags are rejected with BROT201.
+        assert_eq!(
+            h.err(&["brot", "skill", "install", "--print", "--dry-run"]),
+            "BROT201"
+        );
+        assert_eq!(
+            h.err(&["brot", "skill", "install", "--print", "--force"]),
+            "BROT201"
+        );
     }
 }
