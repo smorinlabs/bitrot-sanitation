@@ -542,6 +542,19 @@ impl Run<'_, '_> {
     ) -> Result<(CleanResult, policy::CanonicalTarget), CleanOneErr> {
         let p = self.plan(id).map_err(CleanOneErr::from_error)?;
         let risk = p.view.risk_class;
+        if let Some(expected) = self.req.expected_sweep_target
+            && !expected.matches_sweep_approved(&p.canonical_target)
+        {
+            return Err(CleanOneErr {
+                risk,
+                error: BrotError::new(
+                    ErrorCode::TargetChanged,
+                    format!(
+                        "{id} changed since sweep plan verification (BROT509); nothing was cleaned"
+                    ),
+                ),
+            });
+        }
         if let Some(error) = p.gate.error() {
             return Err(CleanOneErr { risk, error });
         }
@@ -681,6 +694,7 @@ impl Run<'_, '_> {
         outcome_kind: &'static str,
         ignored_loss: Option<IgnoredLossReport>,
         pre_gate_refusals: Vec<PreGateRefusal>,
+        stale_unevaluated_canonical: &[String],
     ) -> Result<policy::CanonicalTarget, BrotError> {
         let mut hashed_manifests = Vec::with_capacity(manifests.len());
         for (root, manifest) in manifests {
@@ -706,37 +720,7 @@ impl Run<'_, '_> {
                 value: sha,
             });
         }
-        if let Some(p) = proof {
-            match p {
-                crate::clean::EndOfLifeProof::PrTerminal { state } => {
-                    git_shas.push(policy::CanonicalGitSha {
-                        kind: "pr-state".to_owned(),
-                        name: row.locator_key.clone(),
-                        value: format!("{state:?}"),
-                    });
-                }
-                crate::clean::EndOfLifeProof::MergedPr {
-                    url,
-                    head_ref_oid,
-                    tip_sha,
-                    ..
-                } => {
-                    git_shas.push(policy::CanonicalGitSha {
-                        kind: "pr-head".to_owned(),
-                        name: url.clone(),
-                        value: format!("{head_ref_oid}:{tip_sha}"),
-                    });
-                }
-                crate::clean::EndOfLifeProof::LocalAncestor { base, tip_sha } => {
-                    git_shas.push(policy::CanonicalGitSha {
-                        kind: "tip".to_owned(),
-                        name: base.clone(),
-                        value: tip_sha.clone(),
-                    });
-                }
-                crate::clean::EndOfLifeProof::RemoteAbsent => {}
-            }
-        }
+        git_shas.extend(policy::extract_proof_git_shas(&row.locator_key, proof));
         let mut risk_class = policy::classify_plan(plan, collected, stale_entry);
         for pg in &pre_gate_refusals {
             if pg.risk_class > risk_class {
@@ -745,12 +729,27 @@ impl Run<'_, '_> {
         }
         let refusals = collected
             .iter()
-            .map(|r| policy::CanonicalRefusal {
-                key: r.key,
-                risk_class: r.key.risk_class(stale_entry),
-                cleared: gate.cleared.contains(&r.key),
-                message: r.message.clone(),
-                evidence: r.evidence.clone(),
+            .map(|r| {
+                // ADR-0001 §3.2 item 4: exclude relative wall-clock age ("11 min ago")
+                // from `BROT503:unevaluated-blocker` fingerprint inputs; bind stable
+                // blocker ID, condition, state, absolute `last_evaluated_at`, and result.
+                if r.key == RefusalKey::UnevaluatedBlocker {
+                    policy::CanonicalRefusal {
+                        key: r.key,
+                        risk_class: r.key.risk_class(stale_entry),
+                        cleared: gate.cleared.contains(&r.key),
+                        message: String::new(),
+                        evidence: stale_unevaluated_canonical.to_vec(),
+                    }
+                } else {
+                    policy::CanonicalRefusal {
+                        key: r.key,
+                        risk_class: r.key.risk_class(stale_entry),
+                        cleared: gate.cleared.contains(&r.key),
+                        message: r.message.clone(),
+                        evidence: r.evidence.clone(),
+                    }
+                }
             })
             .collect();
         Ok(policy::CanonicalTarget {
@@ -955,6 +954,7 @@ impl Run<'_, '_> {
                     "refused",
                     None,
                     pre_gate.clone(),
+                    &[],
                 )?;
                 let mut res = CleanResult::refused_with_risk(id, policy_cfg, risk, err);
                 res.pre_gate_refusals = pre_gate;
@@ -1078,6 +1078,7 @@ impl Run<'_, '_> {
             } else {
                 "refused"
             };
+            let stale_canonical: Vec<String> = stale.iter().map(|s| s.canonical.clone()).collect();
             let target = self.build_canonical_target(
                 &row,
                 Some(&stored),
@@ -1091,6 +1092,7 @@ impl Run<'_, '_> {
                 outcome_kind,
                 None,
                 pre_gate.clone(),
+                &stale_canonical,
             )?;
             let mut res = if let Some(err) = primary_err {
                 let risk = target.risk_class;
@@ -1205,6 +1207,7 @@ impl Run<'_, '_> {
                     "refused",
                     ignored_loss.clone(),
                     pre_gate.clone(),
+                    &[],
                 )?;
                 let mut res =
                     CleanResult::refused_with_risk(id, policy_cfg, target.risk_class, err);
@@ -1385,7 +1388,8 @@ impl Run<'_, '_> {
         } else {
             "clean"
         };
-        let target = self.build_canonical_target(
+        let stale_canonical: Vec<String> = stale.iter().map(|s| s.canonical.clone()).collect();
+        let target = match self.build_canonical_target(
             &row,
             Some(&stored),
             &preview_plan,
@@ -1398,7 +1402,31 @@ impl Run<'_, '_> {
             outcome_kind,
             ignored_loss.clone(),
             pre_gate.clone(),
-        )?;
+            &stale_canonical,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                // Fail closed on this target only (e.g. mode-000 unreadable or
+                // vanished file during content hashing) without aborting other
+                // targets in a multi-object `--dry-run`.
+                record_pre_gate(&mut pre_gate, &mut primary_err, "stage-6", e);
+                self.build_canonical_target(
+                    &row,
+                    Some(&stored),
+                    &preview_plan,
+                    &[],
+                    &collected,
+                    &gate,
+                    stale_entry,
+                    false,
+                    effective_proof.as_ref(),
+                    "refused",
+                    ignored_loss.clone(),
+                    pre_gate.clone(),
+                    &stale_canonical,
+                )?
+            }
+        };
         view.risk_class = target.risk_class;
         let mut res = if let Some(err) = primary_err {
             CleanResult::new(
@@ -1638,7 +1666,7 @@ impl Run<'_, '_> {
             let collected: Vec<Refusal> = unevaluated_refusal(&stale).into_iter().collect();
             let gate = overrides::gate(&collected, self.req.overrides);
             let cleared_unevaluated = if gate.cleared.contains(&RefusalKey::UnevaluatedBlocker) {
-                stale.iter().map(|(b, _)| *b).collect()
+                stale.iter().map(|s| s.blocker).collect()
             } else {
                 Vec::new()
             };
@@ -1693,6 +1721,7 @@ impl Run<'_, '_> {
             if let Some(note) = self.batch_order_note {
                 view.notes.push(note.to_owned());
             }
+            let stale_canonical: Vec<String> = stale.iter().map(|s| s.canonical.clone()).collect();
             let canonical_target = self.build_canonical_target(
                 &row,
                 Some(&stored),
@@ -1706,6 +1735,7 @@ impl Run<'_, '_> {
                 CleanOutcomeKind::AlreadyGone.as_str(),
                 None,
                 Vec::new(),
+                &stale_canonical,
             )?;
             let machine_id = store::read(svc.store, |r| r.machine_id())?;
             return Ok(Planned {
@@ -1809,7 +1839,7 @@ impl Run<'_, '_> {
         let stage5 = plan.clone();
         let preview_plan = plan.with_cleared_variants(&gate.cleared);
         let cleared_unevaluated = if gate.cleared.contains(&RefusalKey::UnevaluatedBlocker) {
-            stale.iter().map(|(b, _)| *b).collect()
+            stale.iter().map(|s| s.blocker).collect()
         } else {
             Vec::new()
         };
@@ -1937,6 +1967,7 @@ impl Run<'_, '_> {
         } else {
             "clean"
         };
+        let stale_canonical: Vec<String> = stale.iter().map(|s| s.canonical.clone()).collect();
         let canonical_target = self.build_canonical_target(
             &row,
             Some(&stored),
@@ -1950,6 +1981,7 @@ impl Run<'_, '_> {
             outcome_kind,
             ignored_loss.clone(),
             Vec::new(),
+            &stale_canonical,
         )?;
         Ok(Planned {
             row,
@@ -2641,7 +2673,7 @@ impl Run<'_, '_> {
         &self,
         id: ObjectId,
         p: &Planned,
-    ) -> Result<Vec<(BlockerId, String)>, BrotError> {
+    ) -> Result<Vec<StaleUnevaluated>, BrotError> {
         let rows = store::read(self.svc.store, |r| r.blockers(Some(id)))?;
         let now: Vec<NotEvaluated> = p
             .view
@@ -2658,7 +2690,7 @@ impl Run<'_, '_> {
             })
             .collect();
         let mut stale = stale_unevaluated(&now, self.svc.clock.now());
-        stale.retain(|(b, _)| !p.cleared_unevaluated.contains(b));
+        stale.retain(|s| !p.cleared_unevaluated.contains(&s.blocker));
         Ok(stale)
     }
 
@@ -2897,12 +2929,20 @@ impl Run<'_, '_> {
 /// not a setting (P06 review M1, owner decision A).
 pub const UNEVALUATED_FRESH_FOR: jiff::SignedDuration = jiff::SignedDuration::from_secs(600);
 
+/// A stale `cloud-gone` blocker entry carrying both its human display text
+/// (with relative age) and its wall-clock-independent canonical key for
+/// `plan_fingerprint` hashing.
+struct StaleUnevaluated {
+    blocker: BlockerId,
+    display: String,
+    canonical: String,
+}
+
 /// Every `satisfied` blocker of `skipped` whose last evaluation is not an
 /// answer (`true`) within [`UNEVALUATED_FRESH_FOR`] of `now`: never
 /// evaluated, one that gave no answer (an `unknown` keeps the state but
-/// proves nothing), older, unreadable, or in the future (fail closed). Each
-/// with its line for [`unevaluated_refusal`].
-fn stale_unevaluated(skipped: &[NotEvaluated], now: jiff::Timestamp) -> Vec<(BlockerId, String)> {
+/// proves nothing), older, unreadable, or in the future (fail closed).
+fn stale_unevaluated(skipped: &[NotEvaluated], now: jiff::Timestamp) -> Vec<StaleUnevaluated> {
     skipped
         .iter()
         .filter(|b| b.state == BlockerState::Satisfied)
@@ -2930,19 +2970,28 @@ fn stale_unevaluated(skipped: &[NotEvaluated], now: jiff::Timestamp) -> Vec<(Blo
                     }
                 },
             };
-            Some((
+            let canonical = format!(
+                "{}|{}|{}|{}|{}",
                 b.blocker,
-                format!("{} ({}, {}, {when})", b.blocker, b.condition, b.state),
-            ))
+                b.condition,
+                b.state,
+                b.last_evaluated_at.as_deref().unwrap_or("never"),
+                b.last_result.as_deref().unwrap_or("none")
+            );
+            Some(StaleUnevaluated {
+                blocker: b.blocker,
+                display: format!("{} ({}, {}, {when})", b.blocker, b.condition, b.state),
+                canonical,
+            })
         })
         .collect()
 }
 
 /// `BROT503:unevaluated-blocker` naming every blocker of `stale`; `None`
 /// when there is none.
-fn unevaluated_refusal(stale: &[(BlockerId, String)]) -> Option<Refusal> {
+fn unevaluated_refusal(stale: &[StaleUnevaluated]) -> Option<Refusal> {
     (!stale.is_empty()).then(|| {
-        let stale: Vec<&str> = stale.iter().map(|(_, line)| line.as_str()).collect();
+        let stale: Vec<&str> = stale.iter().map(|s| s.display.as_str()).collect();
         Refusal::new(
             RefusalKey::UnevaluatedBlocker,
             format!(

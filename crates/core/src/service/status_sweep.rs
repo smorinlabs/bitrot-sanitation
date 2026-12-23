@@ -235,6 +235,10 @@ pub struct StatusSweepItem {
     /// Internal: stored locator parsed once.
     #[serde(skip)]
     stored_locator: Option<Locator>,
+    /// Internal: end-of-life proof computed during evaluation (for PR state /
+    /// merge SHA binding in `plan_fingerprint`).
+    #[serde(skip)]
+    proof: Option<EndOfLifeProof>,
     /// Internal: row snapshot for re-evaluation.
     #[serde(skip)]
     row: Option<ObjectRow>,
@@ -1252,151 +1256,261 @@ impl Services<'_> {
     /// from [`crate::clean::policy::compute_plan_fingerprint`] (including
     /// streaming SHA-256 content digests via `FsAtPort::file_digest` for
     /// ready file/directory/worktree roots).
-    fn compute_sweep_plan_fingerprint(
+    fn build_ready_sweep_target(
         &self,
         req: &SweepRequest<'_>,
-        items: &[StatusSweepItem],
+        item: &StatusSweepItem,
         cache: &ProbeCache<'_>,
-    ) -> Result<String, BrotError> {
+        mounts: &crate::clean::walk::MountTable,
+        machine_id: &str,
+    ) -> Result<crate::clean::policy::CanonicalTarget, BrotError> {
         use crate::clean::policy::{
-            CanonicalGitSha, CanonicalTarget, PlanFingerprintInput, canonical_effect,
-            compute_plan_fingerprint, encode_ignored_exact, extract_plan_git_shas,
-            hash_walk_manifest,
+            CanonicalGitSha, CanonicalTarget, canonical_effect, encode_ignored_exact,
+            extract_plan_git_shas, extract_proof_git_shas, hash_walk_manifest,
         };
-        use crate::clean::walk::{MountTable, walk};
+        use crate::clean::walk::walk;
         use crate::ports::OpenDir;
 
-        let machine_id = store::read(self.store, |r| r.machine_id())?;
-        let mounts = MountTable::read(req.status.clean.mounts);
-        let mut targets = Vec::new();
+        let row = item.row.as_ref().ok_or_else(|| {
+            BrotError::new(
+                ErrorCode::Unexpected,
+                format!(
+                    "{} missing row snapshot for sweep plan fingerprint",
+                    item.id
+                ),
+            )
+        })?;
+        let stored = item.stored_locator.as_ref().ok_or_else(|| {
+            BrotError::new(
+                ErrorCode::Unexpected,
+                format!(
+                    "{} missing stored locator for sweep plan fingerprint",
+                    item.id
+                ),
+            )
+        })?;
 
-        for item in items {
-            if item.bucket != StatusBucket::Ready {
-                continue;
-            }
-            let Some(row) = item.row.as_ref() else {
-                continue;
-            };
-            let Some(stored) = item.stored_locator.as_ref() else {
-                continue;
-            };
-            if item.planned_action == PlannedAction::Reconcile {
-                let mut git_shas = Vec::new();
-                if item.type_key == "pr" {
-                    git_shas.push(CanonicalGitSha {
-                        kind: "pr-state".to_owned(),
-                        name: row.locator_key.clone(),
-                        value: "terminal".to_owned(),
-                    });
-                } else if item.is_remote_branch {
-                    git_shas.push(CanonicalGitSha {
-                        kind: "remote-absent".to_owned(),
-                        name: row.locator_key.clone(),
-                        value: "absent".to_owned(),
-                    });
-                }
-                targets.push(CanonicalTarget {
-                    id: item.id,
-                    type_key: item.type_key.clone(),
-                    canonical_locator: row.locator_key.clone(),
-                    outcome_kind: "reconcile".to_owned(),
-                    delete_mode: None,
-                    effective_policy: req.status.config.clean.policy,
-                    risk_class: crate::clean::RiskClass::Low,
-                    effects: Vec::new(),
-                    manifests: Vec::new(),
-                    git_shas,
-                    ignored_exact_hex: Vec::new(),
-                    ignored_loss: item.ignored_loss.clone(),
-                    refusals: Vec::new(),
-                    pre_gate_refusals: Vec::new(),
-                });
-                continue;
-            }
-
-            let t = self.types.get(&row.type_key)?;
-            let effective_mode = item.mode.unwrap_or(DeleteMode::Quarantine);
-            let check_ports = CheckPorts {
-                local: self.ports,
-                at: req.status.clean.at,
-                mounts: req.status.clean.mounts,
-                git: cache,
-                forge: cache,
-                check_pr_merge: req.status.config.clean.check_pr_merge,
-                delete_mode: Some(effective_mode),
-                env: req.status.clean.env,
-            };
-            let obj_view = ObjectView {
-                id: row.id,
-                locator: stored,
-                stored: row.status,
-                commands: &row.commands,
-            };
-            let plan = t.plan_clean(
-                &obj_view,
-                effective_mode,
-                &PlanPorts {
-                    check: check_ports,
-                    forge: cache,
-                    machine_id: &machine_id,
-                },
-            )?;
-            let mut hashed_manifests = Vec::with_capacity(plan.roots.len());
-            for root in &plan.roots {
-                let manifest = if root.must_be_absent {
-                    sanity::prove_absent(req.status.clean.at, &root.path)?;
-                    None
-                } else {
-                    let parent_path = root.path.parent().ok_or_else(|| {
-                        BrotError::new(
-                            ErrorCode::DenyList,
-                            format!("{}: a root without a parent", root.path.display()),
-                        )
-                    })?;
-                    let parent = OpenDir::open(req.status.clean.at, parent_path).map_err(|e| {
-                        BrotError::new(ErrorCode::Io, format!("{}: {e}", parent_path.display()))
-                    })?;
-                    Some(walk(req.status.clean.at, &parent, &root.path, &mounts)?)
-                };
-                hashed_manifests.push(hash_walk_manifest(
-                    req.status.clean.at,
-                    &root.path,
-                    manifest.as_ref(),
-                )?);
-            }
-            let mut git_shas = extract_plan_git_shas(&plan);
-            if row.type_key == "worktree"
-                && !git_shas
-                    .iter()
-                    .any(|g| g.kind == "head" || (g.kind == "backup-ref" && g.name == "HEAD"))
-                && let Some(wt_path) = stored.fields.get("path")
-                && let Ok(Some(sha)) = self.ports.git.rev_parse(Path::new(wt_path), "HEAD")
-            {
+        if item.planned_action == PlannedAction::Reconcile {
+            let mut git_shas = extract_proof_git_shas(&row.locator_key, item.proof.as_ref());
+            if item.is_remote_branch {
                 git_shas.push(CanonicalGitSha {
-                    kind: "head".to_owned(),
-                    name: "HEAD".to_owned(),
-                    value: sha,
+                    kind: "remote-absent".to_owned(),
+                    name: row.locator_key.clone(),
+                    value: "absent".to_owned(),
                 });
             }
-            targets.push(CanonicalTarget {
+            return Ok(CanonicalTarget {
                 id: item.id,
-                type_key: item.type_key.clone(),
+                type_key: row.type_key.clone(),
                 canonical_locator: row.locator_key.clone(),
-                outcome_kind: "clean".to_owned(),
-                delete_mode: plan.mode,
+                outcome_kind: "reconcile".to_owned(),
+                delete_mode: None,
                 effective_policy: req.status.config.clean.policy,
                 risk_class: crate::clean::RiskClass::Low,
-                effects: plan.effects.iter().map(canonical_effect).collect(),
-                manifests: hashed_manifests,
+                effects: Vec::new(),
+                manifests: Vec::new(),
                 git_shas,
-                ignored_exact_hex: encode_ignored_exact(plan.ignored_exact.as_deref()),
+                ignored_exact_hex: Vec::new(),
                 ignored_loss: item.ignored_loss.clone(),
                 refusals: Vec::new(),
                 pre_gate_refusals: Vec::new(),
             });
         }
 
-        Ok(compute_plan_fingerprint(
+        let t = self.types.get(&row.type_key)?;
+        let effective_mode = item.mode.unwrap_or(DeleteMode::Quarantine);
+        let check_ports = CheckPorts {
+            local: self.ports,
+            at: req.status.clean.at,
+            mounts: req.status.clean.mounts,
+            git: cache,
+            forge: cache,
+            check_pr_merge: req.status.config.clean.check_pr_merge,
+            delete_mode: Some(effective_mode),
+            env: req.status.clean.env,
+        };
+        let obj_view = ObjectView {
+            id: row.id,
+            locator: stored,
+            stored: row.status,
+            commands: &row.commands,
+        };
+        let plan = t.plan_clean(
+            &obj_view,
+            effective_mode,
+            &PlanPorts {
+                check: check_ports,
+                forge: cache,
+                machine_id,
+            },
+        )?;
+        let mut hashed_manifests = Vec::with_capacity(plan.roots.len());
+        for root in &plan.roots {
+            if req.dry_run && cache.is_budget_exceeded() {
+                return Err(BrotError::new(
+                    ErrorCode::Io,
+                    "reporting time budget exceeded while hashing sweep plan",
+                ));
+            }
+            let manifest = if root.must_be_absent {
+                sanity::prove_absent(req.status.clean.at, &root.path)?;
+                None
+            } else {
+                let parent_path = root.path.parent().ok_or_else(|| {
+                    BrotError::new(
+                        ErrorCode::DenyList,
+                        format!("{}: a root without a parent", root.path.display()),
+                    )
+                })?;
+                let parent = OpenDir::open(req.status.clean.at, parent_path).map_err(|e| {
+                    BrotError::new(ErrorCode::Io, format!("{}: {e}", parent_path.display()))
+                })?;
+                Some(walk(req.status.clean.at, &parent, &root.path, mounts)?)
+            };
+            hashed_manifests.push(hash_walk_manifest(
+                req.status.clean.at,
+                &root.path,
+                manifest.as_ref(),
+            )?);
+        }
+        let mut git_shas = extract_plan_git_shas(&plan);
+        if row.type_key == "worktree"
+            && !git_shas
+                .iter()
+                .any(|g| g.kind == "head" || (g.kind == "backup-ref" && g.name == "HEAD"))
+            && let Some(wt_path) = stored.fields.get("path")
+            && let Ok(Some(sha)) = self.ports.git.rev_parse(Path::new(wt_path), "HEAD")
+        {
+            git_shas.push(CanonicalGitSha {
+                kind: "head".to_owned(),
+                name: "HEAD".to_owned(),
+                value: sha,
+            });
+        }
+        git_shas.extend(extract_proof_git_shas(
+            &row.locator_key,
+            item.proof.as_ref(),
+        ));
+        Ok(CanonicalTarget {
+            id: item.id,
+            type_key: row.type_key.clone(),
+            canonical_locator: row.locator_key.clone(),
+            outcome_kind: "clean".to_owned(),
+            delete_mode: plan.mode,
+            effective_policy: req.status.config.clean.policy,
+            risk_class: crate::clean::RiskClass::Low,
+            effects: plan.effects.iter().map(canonical_effect).collect(),
+            manifests: hashed_manifests,
+            git_shas,
+            ignored_exact_hex: encode_ignored_exact(plan.ignored_exact.as_deref()),
+            ignored_loss: item.ignored_loss.clone(),
+            refusals: Vec::new(),
+            pre_gate_refusals: Vec::new(),
+        })
+    }
+
+    fn compute_sweep_plan_fingerprint(
+        &self,
+        req: &SweepRequest<'_>,
+        items: &mut [StatusSweepItem],
+        cache: &ProbeCache<'_>,
+    ) -> Result<
+        (
+            Option<String>,
+            BTreeMap<ObjectId, crate::clean::policy::CanonicalTarget>,
+        ),
+        BrotError,
+    > {
+        use crate::clean::PreGateRefusal;
+        use crate::clean::policy::{
+            CanonicalTarget, PlanFingerprintInput, compute_plan_fingerprint,
+        };
+        use crate::clean::walk::MountTable;
+
+        // If the `--dry-run` reporting budget already expired, return a partial
+        // report (`plan_fingerprint: None`) rather than failing the command.
+        if req.dry_run && cache.is_budget_exceeded() {
+            return Ok((None, BTreeMap::new()));
+        }
+
+        let machine_id = store::read(self.store, |r| r.machine_id())?;
+        let mounts = MountTable::read(req.status.clean.mounts);
+        let mut targets = Vec::new();
+        let mut approved = BTreeMap::new();
+
+        for item in items.iter_mut() {
+            if item.bucket != StatusBucket::Ready {
+                continue;
+            }
+            if req.dry_run && cache.is_budget_exceeded() {
+                return Ok((None, BTreeMap::new()));
+            }
+            if item.row.is_none() || item.stored_locator.is_none() {
+                continue;
+            }
+            match self.build_ready_sweep_target(req, item, cache, &mounts, &machine_id) {
+                Ok(target) => {
+                    approved.insert(item.id, target.clone());
+                    targets.push(target);
+                }
+                Err(e) => {
+                    if req.dry_run && cache.is_budget_exceeded() {
+                        return Ok((None, BTreeMap::new()));
+                    }
+                    // Fail closed on THIS item only (e.g. mode-000 unreadable or
+                    // vanished file during content hashing) without aborting
+                    // unrelated ready items in the sweep!
+                    let detail = format!("could not hash/plan target: {}", e.message);
+                    item.bucket = StatusBucket::Unknown;
+                    item.planned_action = PlannedAction::Skip;
+                    item.verdict = SweepVerdict::Skipped;
+                    item.mode = None;
+                    item.error_code = Some(e.code.as_str());
+                    item.outcome_note = Some(format!("skipped ({}): {}", e.code, e.message));
+                    item.checks
+                        .push(CheckOutcome::unknown("K306", detail.clone(), Vec::new()));
+                    item.deciding_check = Some(DecidingCheck {
+                        code: "K306",
+                        id: "fs.target-present",
+                        state: CheckState::Unknown,
+                        detail,
+                    });
+                    let risk = crate::clean::RiskClass::for_error(e.code);
+                    let row = item.row.as_ref();
+                    targets.push(CanonicalTarget {
+                        id: item.id,
+                        type_key: row.map_or_else(|| item.type_key.clone(), |r| r.type_key.clone()),
+                        canonical_locator: row
+                            .map_or_else(|| item.locator.clone(), |r| r.locator_key.clone()),
+                        outcome_kind: "refused".to_owned(),
+                        delete_mode: None,
+                        effective_policy: req.status.config.clean.policy,
+                        risk_class: risk,
+                        effects: Vec::new(),
+                        manifests: Vec::new(),
+                        git_shas: Vec::new(),
+                        ignored_exact_hex: Vec::new(),
+                        ignored_loss: item.ignored_loss.clone(),
+                        refusals: Vec::new(),
+                        pre_gate_refusals: vec![PreGateRefusal {
+                            stage: "fingerprint",
+                            code: e.code.as_str(),
+                            key: None,
+                            risk_class: risk,
+                            message: e.message,
+                            evidence: Vec::new(),
+                            hint: e.hint,
+                        }],
+                    });
+                }
+            }
+        }
+
+        if req.dry_run && cache.is_budget_exceeded() {
+            return Ok((None, BTreeMap::new()));
+        }
+
+        let fp = compute_plan_fingerprint(
             &PlanFingerprintInput {
                 command: "sweep",
                 effective_policy: req.status.config.clean.policy,
@@ -1404,7 +1518,8 @@ impl Services<'_> {
                 targets,
             },
             req.status.clean.digest,
-        ))
+        );
+        Ok((Some(fp), approved))
     }
 
     /// Front-door `brot sweep`: evaluates via the exact same safety engine as
@@ -1441,10 +1556,16 @@ impl Services<'_> {
                 &plan.candidates,
             );
             let deny = DenyList::build(req.status.clean.env, req.status.config)?;
-            let items = self.evaluate_candidates(&req.status, &plan, &cache, &deny)?;
-            let plan_fp = self.compute_sweep_plan_fingerprint(req, &items, &cache)?;
-            let drift_err = req.expect_plan.and_then(|expected| {
-                crate::clean::policy::verify_expected_plan(expected, &plan_fp).err()
+            let mut items = self.evaluate_candidates(&req.status, &plan, &cache, &deny)?;
+            let (plan_fp, _approved) =
+                self.compute_sweep_plan_fingerprint(req, &mut items, &cache)?;
+            let drift_err = req.expect_plan.and_then(|expected| match &plan_fp {
+                Some(fp) => crate::clean::policy::verify_expected_plan(expected, fp).err(),
+                None => Some(BrotError::new(
+                    ErrorCode::TargetChanged,
+                    "reporting time budget exceeded before plan fingerprint could be computed; \
+                     re-run with a larger budget or narrower scope",
+                )),
             });
             return Ok(build_report(
                 "sweep",
@@ -1455,7 +1576,7 @@ impl Services<'_> {
                 items,
                 cache.is_rate_limited(),
                 cache.is_budget_exceeded(),
-                Some(plan_fp),
+                plan_fp,
                 drift_err,
             ));
         }
@@ -1492,7 +1613,9 @@ impl Services<'_> {
         );
         let deny = DenyList::build(req.status.clean.env, req.status.config)?;
         let mut items = self.evaluate_candidates(&req.status, &plan, &cache, &deny)?;
-        let plan_fp = self.compute_sweep_plan_fingerprint(req, &items, &cache)?;
+        let (plan_fp_opt, approved_targets) =
+            self.compute_sweep_plan_fingerprint(req, &mut items, &cache)?;
+        let plan_fp = plan_fp_opt.unwrap_or_default();
 
         // Verify `--expect-plan <fp>` BEFORE checking `ready_count == 0` so a
         // stale fingerprint still refuses `BROT509` even if every ready item
@@ -1662,7 +1785,16 @@ impl Services<'_> {
                     Some("raced: owning session became active before reconciliation".to_owned());
                 continue;
             }
-            let errored = self.execute_reconcile_item(req, &mut items[idx], &plan_fp);
+            let approved = approved_targets.get(&items[idx].id);
+            let errored = self.execute_reconcile_item(req, &mut items[idx], &plan_fp, approved);
+            if items[idx].type_key == "worktree"
+                && matches!(
+                    items[idx].verdict,
+                    SweepVerdict::Swept | SweepVerdict::Reconciled
+                )
+            {
+                cleaned_worktree_ids.insert(items[idx].id);
+            }
             if errored && req.fail_fast {
                 stop_on_error = true;
             }
@@ -1709,8 +1841,12 @@ impl Services<'_> {
                     Some("raced: owning session became active before worktree cleanup".to_owned());
                 continue;
             }
-            let errored = self.execute_clean_item(req, &mut items[idx], None, &plan_fp);
-            if items[idx].verdict == SweepVerdict::Swept {
+            let approved = approved_targets.get(&items[idx].id);
+            let errored = self.execute_clean_item(req, &mut items[idx], None, &plan_fp, approved);
+            if matches!(
+                items[idx].verdict,
+                SweepVerdict::Swept | SweepVerdict::Reconciled
+            ) {
                 cleaned_worktree_ids.insert(items[idx].id);
             }
             if errored && req.fail_fast {
@@ -1847,10 +1983,19 @@ impl Services<'_> {
                     Some("raced: owning session became active before branch cleanup".to_owned());
                 continue;
             }
+            let approved = (!newly_unblocked)
+                .then(|| approved_targets.get(&items[idx].id))
+                .flatten();
             let errored = if items[idx].planned_action == PlannedAction::Reconcile {
-                self.execute_reconcile_item(req, &mut items[idx], &plan_fp)
+                self.execute_reconcile_item(req, &mut items[idx], &plan_fp, approved)
             } else {
-                self.execute_clean_item(req, &mut items[idx], Some(DeleteMode::BackupRef), &plan_fp)
+                self.execute_clean_item(
+                    req,
+                    &mut items[idx],
+                    Some(DeleteMode::BackupRef),
+                    &plan_fp,
+                    approved,
+                )
             };
             if errored && req.fail_fast {
                 stop_on_error = true;
@@ -1891,11 +2036,13 @@ impl Services<'_> {
                 );
                 continue;
             }
+            let approved = approved_targets.get(&items[idx].id);
             let errored = self.execute_clean_item(
                 req,
                 &mut items[idx],
                 Some(DeleteMode::BackupRef),
                 &plan_fp,
+                approved,
             );
             if errored && req.fail_fast {
                 stop_on_error = true;
@@ -1936,7 +2083,9 @@ impl Services<'_> {
                 continue;
             }
             let forced_mode = items[idx].mode.filter(|m| *m != DeleteMode::Hard);
-            let errored = self.execute_clean_item(req, &mut items[idx], forced_mode, &plan_fp);
+            let approved = approved_targets.get(&items[idx].id);
+            let errored =
+                self.execute_clean_item(req, &mut items[idx], forced_mode, &plan_fp, approved);
             if errored && req.fail_fast {
                 stop_on_error = true;
             }
@@ -2556,6 +2705,7 @@ impl Services<'_> {
                 worktree_path,
                 is_remote_branch,
                 stored_locator: Some(stored),
+                proof: None,
                 row: Some(row.clone()),
             });
         }
@@ -2595,6 +2745,7 @@ impl Services<'_> {
                 worktree_path,
                 is_remote_branch,
                 stored_locator: Some(stored),
+                proof: None,
                 row: Some(row.clone()),
             });
         }
@@ -2631,6 +2782,7 @@ impl Services<'_> {
                 worktree_path,
                 is_remote_branch,
                 stored_locator: Some(stored),
+                proof: None,
                 row: Some(row.clone()),
             });
         }
@@ -2917,6 +3069,7 @@ impl Services<'_> {
             worktree_path,
             is_remote_branch,
             stored_locator: Some(stored),
+            proof,
             row: Some(row.clone()),
         })
     }
@@ -4318,11 +4471,12 @@ impl Services<'_> {
         req: &SweepRequest<'_>,
         item: &mut StatusSweepItem,
         plan_fp: &str,
+        approved_target: Option<&crate::clean::policy::CanonicalTarget>,
     ) -> bool {
         // For merged/closed PRs, run through `object_clean` (`MarkOnly`) so Step 10b
         // re-verifies live PR state and records `auto_validated_proof` in `action_log`.
         if item.type_key == "pr" {
-            let res = self.execute_clean_item(req, item, None, plan_fp);
+            let res = self.execute_clean_item(req, item, None, plan_fp, approved_target);
             if item.verdict == SweepVerdict::Swept {
                 item.verdict = SweepVerdict::Reconciled;
                 item.restore_command = None;
@@ -4680,6 +4834,7 @@ impl Services<'_> {
         item: &mut StatusSweepItem,
         forced_mode: Option<DeleteMode>,
         plan_fp: &str,
+        approved_target: Option<&crate::clean::policy::CanonicalTarget>,
     ) -> bool {
         let mut sweep_config = req.status.config.clone();
         // Clamp every configured `Hard` delete mode to its reversible equivalent
@@ -4722,6 +4877,7 @@ impl Services<'_> {
             caller_cwd: req.status.cwd,
             from_sweep: true,
             sweep_plan_fingerprint: Some(plan_fp),
+            expected_sweep_target: approved_target,
             human_tty_session_target: req.status.context.is_human_tty_session_target(),
         };
         match self.object_clean(&req.status.context.caller, &clean_req, req.status.clean) {
@@ -4763,6 +4919,9 @@ impl Services<'_> {
 fn classify_exec_failure(item: &mut StatusSweepItem, err: BrotError) -> bool {
     if is_race_error(err.code) {
         item.verdict = SweepVerdict::Raced;
+        if err.code == ErrorCode::TargetChanged {
+            item.error_code = Some(err.code.as_str());
+        }
         item.outcome_note = Some(format!("raced ({}): {}", err.code, err.message));
         false
     } else {
@@ -6001,5 +6160,334 @@ mod tests {
         assert_eq!(after.close.verified, Some(CloseVerification::Verified));
         assert!(!after.needs_validation);
         assert!(!after.needs_close_verification());
+    }
+
+    /// L2-CLEAN-PLAN (Review R1 Important #2): if a second ready target is
+    /// modified in-place (same byte length!) AFTER sweep verification succeeded
+    /// while an earlier item is executing, per-target sweep binding MUST refuse
+    /// the drifted item with `BROT509` (`verdict == Raced`), leave the edited
+    /// file untouched on disk, and record zero `Action::Clean` rows for it.
+    #[test]
+    fn l2_sweep_mid_execution_drift_refuses_target_with_brot509() {
+        use std::sync::Arc;
+
+        use crate::clean::Checkpoint;
+        use crate::clean::CleanEnv;
+        use crate::context::DetectionSource;
+        use crate::fakes::{
+            FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun,
+            FakeLiveness, FakeLocks, FakeSignals, FakeTrash, FixedClock, FixedTokens,
+        };
+        use crate::model::{NewObject, ObjectPlanes};
+        use crate::ports::{CleanPorts, Ports};
+        use crate::service::HostFacts;
+        use crate::store::InMemoryStore;
+        use crate::types::builtin_registry;
+
+        let store = InMemoryStore::new();
+        let types = builtin_registry();
+        let fs = Arc::new(FakeFs::new());
+        fs.dir("/data")
+            .file("/data/brot.db")
+            .dir("/data/quarantine")
+            .dir("/w")
+            .write("/w/first.txt", b"1111\n")
+            .write("/w/second.txt", b"aaaa\n");
+        let git = FakeGit::new();
+        let clock = FixedClock::new("2026-12-20T00:00:00Z".parse().unwrap());
+        let host = HostFacts {
+            hostname: "h".to_owned(),
+            os_user: "u".to_owned(),
+            brot_version: "0.12.0".to_owned(),
+        };
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports {
+                fs: &*fs,
+                git: &git,
+            },
+            clock: &clock,
+            host: &host,
+        };
+        let now = "2026-12-20T00:00:00Z";
+        let (id1, id2) = store::write(&store, |tx| {
+            let o1 = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/w/first.txt".to_owned(),
+                locator_json: r#"{"path":"/w/first.txt"}"#.to_owned(),
+                status: Status::Active,
+                status_reason: "registered".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes::for_initial_status(Status::Active, now),
+            })?;
+            let o2 = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/w/second.txt".to_owned(),
+                locator_json: r#"{"path":"/w/second.txt"}"#.to_owned(),
+                status: Status::Active,
+                status_reason: "registered".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes::for_initial_status(Status::Active, now),
+            })?;
+            Ok((o1, o2))
+        })
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.clean.policy = CleanPolicy::ConfirmBatch;
+        let forge = FakeForge::new();
+        let forge_effects = FakeForgeEffects::new();
+        let git_run = FakeGitRun::new();
+        let trash = FakeTrash::new();
+        let locks = FakeLocks::new();
+        let signals = FakeSignals::new();
+        let tokens = FixedTokens::new();
+        let checkpoints = FakeCheckpoints::new();
+        let liveness = FakeLiveness::new();
+        let env = CleanEnv {
+            db_dir: PathBuf::from("/data"),
+            db_file: PathBuf::from("/data/brot.db"),
+            uid: FakeFs::UID,
+            home: PathBuf::from("/home/u"),
+            data_dir: PathBuf::from("/data"),
+            config_paths: Vec::new(),
+        };
+        let clean = CleanPorts {
+            fs: &*fs,
+            at: &*fs,
+            mounts: &*fs,
+            git: &git_run,
+            forge: &forge_effects,
+            trash: &trash,
+            locks: &locks,
+            signals: &signals,
+            tokens: &tokens,
+            checkpoints: &checkpoints,
+            digest: &crate::fakes::FakeDigest,
+            env: &env,
+        };
+        let ctx = ResolvedContext {
+            caller: Caller {
+                session: None,
+                source: Source::Human,
+            },
+            via: DetectionSource::AsHumanFlag,
+            explicit_session_flag: false,
+            has_ambient_agent_env: false,
+            stdin_tty: false,
+        };
+        let confirm = |_prompt: &str| Ok(true);
+
+        // 1. Preview sweep to capture `plan_fingerprint`.
+        let dry_req = SweepRequest {
+            status: StatusRequest {
+                context: &ctx,
+                repo: None,
+                all: true,
+                offline: true,
+                local_only: true,
+                details: false,
+                explain: None,
+                cwd: None,
+                config: &cfg,
+                forge: &forge,
+                liveness: &liveness,
+                clean: &clean,
+                budget: None,
+            },
+            dry_run: true,
+            fetch: false,
+            yes: false,
+            expect_plan: None,
+            fail_fast: false,
+            no_input: true,
+            confirm: &confirm,
+        };
+        let dry_rep = svc.sweep(&dry_req).unwrap();
+        let fp = dry_rep.plan_fingerprint.as_deref().unwrap().to_owned();
+
+        // 2. While `id1` is claimed (AFTER sweep fingerprint verification passed!),
+        // edit `second.txt` in-place with the SAME 5-byte length.
+        let fs_mut = Arc::clone(&fs);
+        checkpoints.at(Checkpoint::AfterClaim, move || {
+            fs_mut.write("/w/second.txt", b"bbbb\n");
+        });
+
+        let exec_req = SweepRequest {
+            dry_run: false,
+            yes: true,
+            expect_plan: Some(&fp),
+            ..dry_req
+        };
+        let rep = svc.sweep(&exec_req).unwrap();
+        let i1 = rep.items.iter().find(|i| i.id == id1).unwrap();
+        let i2 = rep.items.iter().find(|i| i.id == id2).unwrap();
+        assert_eq!(i1.verdict, SweepVerdict::Swept, "{i1:?}");
+        assert_eq!(i2.verdict, SweepVerdict::Raced, "{i2:?}");
+        assert_eq!(i2.error_code, Some("BROT509"), "{i2:?}");
+
+        // `second.txt` stays untouched (`Active`, still on disk, zero clean actions).
+        let row2 = store::read(&store, |r| r.object(id2)).unwrap().unwrap();
+        assert_eq!(row2.status, Status::Active);
+        assert!(
+            crate::ports::FsPort::lstat(&*fs, Path::new("/w/second.txt"))
+                .unwrap()
+                .is_some()
+        );
+        let clean_logs2 = store::read(&store, |r| r.actions(Some(id2)))
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.action == Action::Clean)
+            .count();
+        assert_eq!(
+            clean_logs2, 0,
+            "drifted item must not log an approved clean"
+        );
+    }
+
+    /// L2-CLEAN-PLAN (Review R1 Important #4): when `sweep --dry-run`'s
+    /// reporting time budget expires before fingerprinting completes, it returns
+    /// a partial report (`Ok` with `budget_exceeded: true, plan_fingerprint: None`)
+    /// rather than failing outright, and fails closed (`BROT509`) if `--expect-plan`
+    /// was supplied on that expired dry-run.
+    #[test]
+    fn l2_sweep_dry_run_expired_budget_returns_partial_report_with_none_fingerprint() {
+        use crate::clean::CleanEnv;
+        use crate::context::DetectionSource;
+        use crate::fakes::{
+            FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun,
+            FakeLiveness, FakeLocks, FakeSignals, FakeTrash, FixedClock, FixedTokens,
+        };
+        use crate::model::{NewObject, ObjectPlanes};
+        use crate::ports::{CleanPorts, Ports};
+        use crate::service::HostFacts;
+        use crate::store::InMemoryStore;
+        use crate::types::builtin_registry;
+
+        let store = InMemoryStore::new();
+        let types = builtin_registry();
+        let fs = FakeFs::new();
+        fs.dir("/data")
+            .file("/data/brot.db")
+            .dir("/w")
+            .write("/w/budget.txt", b"hello\n");
+        let git = FakeGit::new();
+        let clock = FixedClock::new("2026-12-20T00:00:00Z".parse().unwrap());
+        let host = HostFacts {
+            hostname: "h".to_owned(),
+            os_user: "u".to_owned(),
+            brot_version: "0.12.0".to_owned(),
+        };
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        let now = "2026-12-20T00:00:00Z";
+        store::write(&store, |tx| {
+            tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/w/budget.txt".to_owned(),
+                locator_json: r#"{"path":"/w/budget.txt"}"#.to_owned(),
+                status: Status::Active,
+                status_reason: "registered".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes::for_initial_status(Status::Active, now),
+            })
+        })
+        .unwrap();
+
+        let cfg = Config::default();
+        let forge = FakeForge::new();
+        let forge_effects = FakeForgeEffects::new();
+        let git_run = FakeGitRun::new();
+        let trash = FakeTrash::new();
+        let locks = FakeLocks::new();
+        let signals = FakeSignals::new();
+        let tokens = FixedTokens::new();
+        let checkpoints = FakeCheckpoints::new();
+        let liveness = FakeLiveness::new();
+        let env = CleanEnv {
+            db_dir: PathBuf::from("/data"),
+            db_file: PathBuf::from("/data/brot.db"),
+            uid: FakeFs::UID,
+            home: PathBuf::from("/home/u"),
+            data_dir: PathBuf::from("/data"),
+            config_paths: Vec::new(),
+        };
+        let clean = CleanPorts {
+            fs: &fs,
+            at: &fs,
+            mounts: &fs,
+            git: &git_run,
+            forge: &forge_effects,
+            trash: &trash,
+            locks: &locks,
+            signals: &signals,
+            tokens: &tokens,
+            checkpoints: &checkpoints,
+            digest: &crate::fakes::FakeDigest,
+            env: &env,
+        };
+        let ctx = ResolvedContext {
+            caller: Caller {
+                session: None,
+                source: Source::Human,
+            },
+            via: DetectionSource::AsHumanFlag,
+            explicit_session_flag: false,
+            has_ambient_agent_env: false,
+            stdin_tty: false,
+        };
+        let confirm = |_prompt: &str| Ok(true);
+        let req = SweepRequest {
+            status: StatusRequest {
+                context: &ctx,
+                repo: None,
+                all: true,
+                offline: true,
+                local_only: true,
+                details: false,
+                explain: None,
+                cwd: None,
+                config: &cfg,
+                forge: &forge,
+                liveness: &liveness,
+                clean: &clean,
+                budget: Some(Duration::ZERO),
+            },
+            dry_run: true,
+            fetch: false,
+            yes: false,
+            expect_plan: None,
+            fail_fast: false,
+            no_input: true,
+            confirm: &confirm,
+        };
+        let rep = svc.sweep(&req).unwrap();
+        assert!(rep.budget_exceeded, "{rep:?}");
+        assert_eq!(rep.plan_fingerprint, None, "{rep:?}");
+        assert!(rep.exit_error.is_none(), "{rep:?}");
+
+        let req_with_fp = SweepRequest {
+            expect_plan: Some("sha256:0000"),
+            ..req
+        };
+        let rep_fp = svc.sweep(&req_with_fp).unwrap();
+        assert!(rep_fp.budget_exceeded);
+        assert_eq!(rep_fp.plan_fingerprint, None);
+        assert_eq!(
+            rep_fp.exit_error.as_ref().map(|e| e.code),
+            Some(ErrorCode::TargetChanged)
+        );
     }
 }

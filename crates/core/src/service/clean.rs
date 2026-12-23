@@ -76,6 +76,11 @@ pub struct CleanRequest<'a> {
     /// Sweep-level canonical `plan_fingerprint` forwarded by `brot sweep` so
     /// `action_log.detail["plan_fingerprint"]` records the approved sweep plan.
     pub sweep_plan_fingerprint: Option<&'a str>,
+    /// Per-target canonical footprint approved when `brot sweep` computed and
+    /// verified `plan_fingerprint`; `object_clean` compares its freshly planned
+    /// target against this before Stage 10 claiming and refuses `BROT509` on
+    /// mid-sweep drift (`Q3.B`).
+    pub expected_sweep_target: Option<&'a crate::clean::policy::CanonicalTarget>,
     /// True when a human at a TTY targeted an explicit `--session <id>` in
     /// `brot sweep`, granting disposal authority over that session's verified
     /// continuations alongside non-live owners (`P36` Q3).
@@ -639,12 +644,29 @@ impl Services<'_> {
         let mut executed = Vec::new();
         for item in staged {
             let result = match item {
-                Staged::Refused(r) => {
+                Staged::Refused(mut r) => {
                     executed.push(r.id);
-                    if !batch {
-                        return Err(r.error.unwrap_or_else(|| {
-                            BrotError::new(ErrorCode::Unexpected, "clean refused")
-                        }));
+                    if let Some(err) = r.error.take() {
+                        let err = if err.code == ErrorCode::StaleStatus {
+                            err.with_hint(format!(
+                                "stored status is stale and --expect-plan never mutates before \
+                                 verification; run 'brot reconcile' or 'brot object clean {}' \
+                                 without --expect-plan to refresh status first",
+                                r.id
+                            ))
+                        } else {
+                            err
+                        };
+                        if !batch {
+                            return Err(err);
+                        }
+                        r.message = Some(match &err.hint {
+                            Some(h) => format!("{} ({h})", err.message),
+                            None => err.message.clone(),
+                        });
+                        r.error = Some(err);
+                    } else if !batch {
+                        return Err(BrotError::new(ErrorCode::Unexpected, "clean refused"));
                     }
                     *r
                 }

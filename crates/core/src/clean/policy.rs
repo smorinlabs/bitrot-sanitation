@@ -348,6 +348,50 @@ pub struct CanonicalTarget {
     pub pre_gate_refusals: Vec<PreGateRefusal>,
 }
 
+impl CanonicalTarget {
+    /// Whether `actual` (re-planned by `object_clean` during `brot sweep`
+    /// execution) still matches the immutable content footprint approved when
+    /// the sweep plan was verified (`Q3.B` per-target TOCTOU binding).
+    #[must_use]
+    pub fn matches_sweep_approved(&self, actual: &Self) -> bool {
+        if self.id != actual.id
+            || self.type_key != actual.type_key
+            || self.canonical_locator != actual.canonical_locator
+            || self.ignored_loss != actual.ignored_loss
+        {
+            return false;
+        }
+        if self.outcome_kind != "reconcile"
+            && (self.delete_mode != actual.delete_mode || self.effects != actual.effects)
+        {
+            return false;
+        }
+        let mut a_manifests = self.manifests.clone();
+        let mut b_manifests = actual.manifests.clone();
+        a_manifests.sort();
+        b_manifests.sort();
+        if a_manifests != b_manifests {
+            return false;
+        }
+        let mut a_shas = self.git_shas.clone();
+        let mut b_shas = actual.git_shas.clone();
+        a_shas.sort();
+        a_shas.dedup();
+        b_shas.sort();
+        b_shas.dedup();
+        if a_shas != b_shas {
+            return false;
+        }
+        let mut a_ign = self.ignored_exact_hex.clone();
+        let mut b_ign = actual.ignored_exact_hex.clone();
+        a_ign.sort();
+        a_ign.dedup();
+        b_ign.sort();
+        b_ign.dedup();
+        a_ign == b_ign
+    }
+}
+
 /// Inputs to [`compute_plan_fingerprint`].
 #[derive(Debug, Clone)]
 pub struct PlanFingerprintInput<'a> {
@@ -619,6 +663,43 @@ pub fn extract_plan_git_shas(plan: &CleanPlan) -> Vec<CanonicalGitSha> {
     out.sort();
     out.dedup();
     out
+}
+
+/// Extract deterministic Git/PR proof anchors from an [`EndOfLifeProof`]
+/// (shared between `object clean` and `brot sweep` so both bind the exact
+/// terminal PR state (`Merged` vs `Closed`), merged-PR head OID, or local
+/// ancestor tip SHA).
+#[must_use]
+pub fn extract_proof_git_shas(
+    locator_key: &str,
+    proof: Option<&super::EndOfLifeProof>,
+) -> Vec<CanonicalGitSha> {
+    let Some(p) = proof else {
+        return Vec::new();
+    };
+    match p {
+        super::EndOfLifeProof::PrTerminal { state } => vec![CanonicalGitSha {
+            kind: "pr-state".to_owned(),
+            name: locator_key.to_owned(),
+            value: format!("{state:?}"),
+        }],
+        super::EndOfLifeProof::MergedPr {
+            url,
+            head_ref_oid,
+            tip_sha,
+            ..
+        } => vec![CanonicalGitSha {
+            kind: "pr-head".to_owned(),
+            name: url.clone(),
+            value: format!("{head_ref_oid}:{tip_sha}"),
+        }],
+        super::EndOfLifeProof::LocalAncestor { base, tip_sha } => vec![CanonicalGitSha {
+            kind: "tip".to_owned(),
+            name: base.clone(),
+            value: tip_sha.clone(),
+        }],
+        super::EndOfLifeProof::RemoteAbsent => Vec::new(),
+    }
 }
 
 /// Encode raw lossless `ignored_exact` bytes into sorted lowercase hex strings.

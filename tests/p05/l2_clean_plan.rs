@@ -1089,3 +1089,113 @@ fn l2_already_gone_e2e_paths_and_exclusions() {
         .assert_code(5, "BROT502");
     assert_eq!(lab.status(&id_back), "active");
 }
+
+/// L2-CLEAN-PLAN (Review R1 Important #3 & Minor #5):
+/// 1. One directory containing an unreadable `chmod 000` file MUST fail closed
+///    on THAT item only without aborting unrelated targets in multi-target
+///    `object clean --dry-run` or `brot sweep` / `brot sweep --dry-run`.
+/// 2. Passing `--expect-plan` with a `BROT502`-refused fingerprint reports the
+///    helpful refresh hint because `--expect-plan` stages read-only.
+#[cfg(unix)]
+#[test]
+fn l2_unreadable_file_isolates_per_target_in_sweep_and_batch_dry_run() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePerm(PathBuf);
+    impl Drop for RestorePerm {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    let lab = Lab::new("l2-unreadable-isolate");
+    write_config(&lab, "[clean]\npolicy = \"confirm-batch\"\n");
+
+    let dir_bad = lab.w.join("dir-bad");
+    let secret = dir_bad.join("unreadable.txt");
+    write_file(&secret, b"locked\n");
+    let dir_good = lab.w.join("dir-good");
+    write_file(&dir_good.join("ok.txt"), b"readable\n");
+
+    let id_bad = lab.register_path(&dir_bad, "directory");
+    let id_good = lab.register_path(&dir_good, "directory");
+
+    // Make one file inside `dir_bad` unreadable (mode 000) so Stage 6 stat succeeds
+    // while `FsAtPort::file_digest` fails with `EACCES` (`BROT101`).
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = RestorePerm(secret.clone());
+
+    // 1. Multi-target `object clean --dry-run` reports BOTH targets instead of aborting.
+    let dry_batch = lab.run(&[
+        "object",
+        "clean",
+        &id_bad,
+        &id_good,
+        "--dry-run",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(dry_batch.code, Some(1), "{}", dry_batch.text());
+    let vb = dry_batch.json();
+    let objs = vb["clean"]["objects"].as_array().unwrap();
+    assert_eq!(objs.len(), 2, "{vb}");
+    assert_eq!(objs[0]["id"], id_bad);
+    assert_eq!(objs[0]["outcome"], "refused", "{}", objs[0]);
+    assert_eq!(objs[0]["code"], "BROT101", "{}", objs[0]);
+    assert_eq!(objs[1]["id"], id_good);
+    assert_eq!(objs[1]["outcome"], "planned", "{}", objs[1]);
+
+    // 2. `brot sweep --dry-run` does NOT abort: isolates `dir_bad` as `unknown`/`skipped`
+    // and keeps `dir_good` as `ready` with a valid `plan_fingerprint`.
+    let sw_dry = lab.run(&["sweep", "--dry-run", "-o", "json"]);
+    assert_eq!(sw_dry.code, Some(0), "{}", sw_dry.text());
+    let vs = sw_dry.json();
+    let fp = vs["plan_fingerprint"].as_str().unwrap().to_owned();
+    assert!(fp.starts_with("sha256:"), "{vs}");
+    let items = vs["items"].as_array().unwrap();
+    let bad_item = items.iter().find(|i| i["id"] == id_bad).unwrap();
+    let good_item = items.iter().find(|i| i["id"] == id_good).unwrap();
+    assert_eq!(bad_item["bucket"], "unknown", "{bad_item}");
+    assert_eq!(bad_item["verdict"], "skipped", "{bad_item}");
+    assert_eq!(bad_item["error_code"], "BROT101", "{bad_item}");
+    assert_eq!(good_item["bucket"], "ready", "{good_item}");
+
+    // 3. `brot sweep --expect-plan <fp> --yes` sweeps `dir_good` and leaves `dir_bad` untouched!
+    let sw_run = lab.ok(&["sweep", "--expect-plan", &fp, "--yes", "-o", "json"]);
+    let vr = sw_run.json();
+    let run_items = vr["items"].as_array().unwrap();
+    assert_eq!(
+        run_items.iter().find(|i| i["id"] == id_good).unwrap()["verdict"],
+        "swept"
+    );
+    assert_eq!(
+        run_items.iter().find(|i| i["id"] == id_bad).unwrap()["verdict"],
+        "skipped"
+    );
+    assert!(!dir_good.exists());
+    assert!(dir_bad.is_dir());
+
+    // 4. Minor #5: `--expect-plan` on a `BROT502` target prints the refresh hint.
+    let f_stale = lab.w.join("stale-hint.txt");
+    write_file(&f_stale, b"v1\n");
+    let id_stale = lab.register_path(&f_stale, "file");
+    std::fs::remove_file(&f_stale).unwrap();
+    lab.ok(&["reconcile"]);
+    assert_eq!(lab.status(&id_stale), "gone");
+    write_file(&f_stale, b"v2\n");
+    let dry_stale = lab.run(&["object", "clean", &id_stale, "--dry-run", "-o", "json"]);
+    dry_stale.assert_code(5, "BROT502");
+    let fp_stale = dry_stale.json()["clean"]["plan_fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let exec_stale = lab.run(&[
+        "object",
+        "clean",
+        &id_stale,
+        "--expect-plan",
+        &fp_stale,
+        "--yes",
+    ]);
+    exec_stale.assert_code(5, "without --expect-plan");
+}

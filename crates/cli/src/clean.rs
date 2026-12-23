@@ -83,6 +83,7 @@ pub(crate) fn run(
             caller_cwd: rt.env.cwd.as_deref(),
             from_sweep: false,
             sweep_plan_fingerprint: None,
+            expected_sweep_target: None,
             human_tty_session_target: false,
         },
         rt.clean,

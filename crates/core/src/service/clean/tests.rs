@@ -382,6 +382,7 @@ impl World {
                 caller_cwd: None,
                 from_sweep: false,
                 sweep_plan_fingerprint: None,
+                expected_sweep_target: None,
                 human_tty_session_target: false,
             },
             &ports,
@@ -2266,6 +2267,7 @@ fn p27_ts02_open_pr_refuses_and_shares_one_view_during_plan() {
                 caller_cwd: None,
                 from_sweep: false,
                 sweep_plan_fingerprint: None,
+                expected_sweep_target: None,
                 human_tty_session_target: false,
             },
             &ports,
@@ -2403,6 +2405,7 @@ fn p27_ts02_pr_reopened_before_step_10b_refuses_brot509_and_releases() {
                 caller_cwd: None,
                 from_sweep: false,
                 sweep_plan_fingerprint: None,
+                expected_sweep_target: None,
                 human_tty_session_target: false,
             },
             &ports,
@@ -2833,4 +2836,126 @@ fn l2_expect_plan_drift_on_stage2_stale_status_writes_zero_store_mutations() {
         snap_before,
         "BROT509 drift refusal must perform zero DB mutations"
     );
+}
+
+/// L2-CLEAN-PLAN (Review R1 Important #1): advancing the wall clock between
+/// `--dry-run` and `--expect-plan <fp> --yes` must NOT cause a false `BROT509`
+/// when `BROT503:unevaluated-blocker` is overridden (normal AND `already-gone`
+/// paths), because `plan_fingerprint` binds stable blocker fields rather than
+/// relative display age (`"11 min ago"` -> `"12 min ago"`).
+#[test]
+fn l2_unevaluated_blocker_fingerprint_stable_across_clock_ticks() {
+    use crate::model::{
+        BlockerKind, BlockerState::Satisfied, ConditionKind, LedgerState, NewBlocker,
+        ObservedConfidence, ObservedState,
+    };
+
+    // 1. Active file with a stale (11-min-old) satisfied `cloud-gone` blocker.
+    let w = World::new();
+    w.cw.fs.write("/w/tick.txt", b"payload\n");
+    let id = w.insert(
+        "file",
+        "/w/tick.txt",
+        &[("path", "/w/tick.txt")],
+        Status::Active,
+    );
+    let evaluated_at = crate::model::format_ts(
+        crate::ports::Clock::now(&w.cw.clock)
+            .checked_sub(jiff::SignedDuration::from_secs(11 * 60))
+            .unwrap(),
+    );
+    store::write(&*w.store, |tx| {
+        let b = tx.insert_blocker(
+            id,
+            &NewBlocker {
+                kind: BlockerKind::Checked,
+                condition: Some(ConditionKind::CloudGone),
+                reference: Some("gcp/p/r/t/api".to_owned()),
+                text: None,
+            },
+            None,
+            "2026-01-01T00:00:00Z",
+        )?;
+        tx.record_evaluation(b, "true", Satisfied, &evaluated_at)
+    })
+    .unwrap();
+
+    let ov = [RefusalKey::UnevaluatedBlocker];
+    let dry_flags = Flags {
+        overrides: ov.to_vec(),
+        dry_run: true,
+        ..Flags::default()
+    };
+    let dry_r = w.clean(&[id], &dry_flags).unwrap();
+    assert_eq!(dry_r.objects[0].outcome, "planned");
+    let fp = dry_r.plan_fingerprint.as_deref().unwrap().to_owned();
+
+    // Advance the clock by 90 seconds so human display shifts "11 min ago" -> "12 min ago".
+    w.cw.clock.advance(jiff::SignedDuration::from_secs(90));
+
+    let exec_flags = Flags {
+        overrides: ov.to_vec(),
+        yes: true,
+        ..Flags::default()
+    };
+    let res = w
+        .clean_with_expect_plan(&[id], &exec_flags, Some(&fp))
+        .unwrap();
+    assert_eq!(res.objects[0].outcome, "quarantined");
+    assert_eq!(res.plan_fingerprint.as_deref(), Some(fp.as_str()));
+
+    // 2. Entry Path A `already-gone` file with stale (11-min-old) satisfied `cloud-gone` blocker.
+    let w2 = World::new();
+    let id2 = w2.insert(
+        "file",
+        "/w/tick-gone.txt",
+        &[("path", "/w/tick-gone.txt")],
+        Status::Gone,
+    );
+    let evaluated_at2 = crate::model::format_ts(
+        crate::ports::Clock::now(&w2.cw.clock)
+            .checked_sub(jiff::SignedDuration::from_secs(11 * 60))
+            .unwrap(),
+    );
+    store::write(&*w2.store, |tx| {
+        let mut planes =
+            crate::model::ObjectPlanes::for_initial_status(Status::Gone, "2026-01-01T00:00:00Z");
+        planes.observed_state = ObservedState::Absent;
+        planes.observed_confidence = Some(ObservedConfidence::Verified);
+        planes.ledger_state = LedgerState::None;
+        tx.set_status(
+            id2,
+            &crate::model::StatusUpdate {
+                status: Status::Gone,
+                reason: "verified gone".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-01-01T00:00:00Z".to_owned(),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+                planes,
+            },
+        )?;
+        let b = tx.insert_blocker(
+            id2,
+            &NewBlocker {
+                kind: BlockerKind::Checked,
+                condition: Some(ConditionKind::CloudGone),
+                reference: Some("gcp/p/r/t/api2".to_owned()),
+                text: None,
+            },
+            None,
+            "2026-01-01T00:00:00Z",
+        )?;
+        tx.record_evaluation(b, "true", Satisfied, &evaluated_at2)
+    })
+    .unwrap();
+
+    let dry_ag = w2.clean(&[id2], &dry_flags).unwrap();
+    assert_eq!(dry_ag.objects[0].outcome, "already-gone");
+    let fp_ag = dry_ag.plan_fingerprint.as_deref().unwrap().to_owned();
+    w2.cw.clock.advance(jiff::SignedDuration::from_secs(90));
+    let res_ag = w2
+        .clean_with_expect_plan(&[id2], &exec_flags, Some(&fp_ag))
+        .unwrap();
+    assert_eq!(res_ag.objects[0].outcome, "already-gone");
+    assert_eq!(w2.row(id2).status, Status::Cleaned);
 }
