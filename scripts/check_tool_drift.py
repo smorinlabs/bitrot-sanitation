@@ -22,19 +22,20 @@ PIN_FILES = (
     ".github/**/*.yaml",
     "scripts/install-*.sh",
 )
-VERSION = r"v?(\d+\.\d+\.\d+)"
+# Only common pre-release names count as part of a version, so `v0.5.4-x86_64-linux` is still 0.5.4.
+VERSION = r"v?(\d+\.\d+\.\d+(?:-(?:alpha|beta|dev|pre|rc)[\w.-]*|\+[\w.]+)?)"
 # An entry in the justfile's tool table, such as `lychee:ubi:lycheeverse/lychee@lychee-v0.24.2`.
 TABLE_ENTRY = re.compile(rf"(?<![\w:/.-])(?!ubi:)([a-z][\w-]*):[\w:/.-]+@(?:[a-z]+-)?{VERSION}")
 
 
 def pin_pattern(tool: str) -> re.Pattern[str]:
-    """Match `tool@1.2.3`, `tool_1.2.3`, `tool 1.2.3`, `tool_version := "1.2.3"`, `tool@<commit> # v1.2.3`,
-    and `tool/releases/download/v1.2.3`."""
+    """Match `tool@1.2.3`, `tool_1.2.3`, `tool 1.2.3`, `tool_version := "1.2.3"`, `toolVersion: v1.2.3`,
+    `tool@<commit> # v1.2.3`, and `tool/releases/download/v1.2.3`."""
     name = re.escape(tool)
     underscored = re.escape(tool.replace("-", "_"))
     return re.compile(
         rf"(?<![\w.-])(?:{name}(?:-cli)?(?:@[0-9a-f]{{40}} # |(?:[@_ ]|/releases/download/)(?:{name}-)?)"
-        rf"|{underscored}_version\W+){VERSION}",
+        rf"|{underscored}_?version\W+){VERSION}",
         re.IGNORECASE,
     )
 
@@ -49,8 +50,10 @@ def read_table(root: Path, file: str, table: str) -> dict[str, str]:
     current = ""
     for line in (root / file).read_text(encoding="utf-8").splitlines():
         line = line.strip()
-        if header := re.fullmatch(r"\[([^\[\]]+)\]", line):
+        if header := re.fullmatch(r"\[([^\[\]]+)\](?:\s*#.*)?", line):
             current = header[1]
+            if current.startswith(f"{table}."):
+                raise UnsupportedLine(f"{file} has a separate table, which this check can't read: {line}")
         elif current == table and line and not line.startswith("#"):
             entry = re.fullmatch(r'("?)([^"=\s]+)\1 = "([^"]*)"', line)
             if not entry:
@@ -75,12 +78,17 @@ def find_problems(root: Path) -> list[str]:
     if lock["manifest"]["install"] != install:
         problems.append(f"{LOCK} is older than {FLOX}: run `flox activate` once, then commit both")
         return problems
-    locked = {package["install_id"]: package["version"] for package in lock["packages"]}
-    # A flake names a recipe instead of a version, so its version is only in the lock file.
-    flox = {
-        name: locked.get(name, "") if "flake" in entry else entry.get("version", "")
-        for name, entry in install.items()
-    }
+    resolved = {(package["install_id"], package["system"]): package["version"] for package in lock["packages"]}
+    systems = sorted({system for _, system in resolved})
+    flox: dict[str, str] = {}
+    for name, entry in install.items():
+        locked = {system: resolved.get((name, system), "none") for system in systems}
+        # A flake names a recipe instead of a version, so compare its lock entries with mise.toml.
+        flox[name] = entry.get("version", mise.get(name, "") if "flake" in entry else "")
+        wrong = [f"{version} on {system}" for system, version in locked.items() if version != flox[name]]
+        if flox[name] and wrong:
+            source = MISE if "flake" in entry else FLOX
+            problems.append(f"{name} is {flox[name]} in {source} but {LOCK} has {', '.join(wrong)}")
 
     for tool in sorted(mise.keys() | flox.keys()):
         if tool not in mise or tool not in flox:

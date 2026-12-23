@@ -71,6 +71,21 @@ class ToolDriftSpec(unittest.TestCase):
         self.write_flox(INSTALL, LOCKED | {"ryl": "0.8.0"})
         self.assert_problem("ryl", "0.7.0", "0.8.0")
 
+    def test_the_lock_file_must_resolve_every_system_to_the_listed_version(self) -> None:
+        lock_file = self.root / ".flox/env/manifest.lock"
+        original = lock_file.read_text(encoding="utf-8")
+        for tool in ("just", "ryl"):
+            for change in ("different", "missing"):
+                with self.subTest(tool=tool, change=change):
+                    lock = json.loads(original)
+                    first = next(p for p in lock["packages"] if p["install_id"] == tool)
+                    if change == "different":
+                        first["version"] = "0.0.1"
+                    else:
+                        lock["packages"].remove(first)
+                    lock_file.write_text(json.dumps(lock), encoding="utf-8")
+                    self.assert_problem(tool, "manifest.lock", "aarch64-darwin")
+
     def test_a_tool_missing_from_either_side_is_reported(self) -> None:
         self.write("mise.toml", MISE.replace('just = "1.2.3"\n', ""))
         self.assert_problem("just", "mise.toml")
@@ -103,11 +118,15 @@ class ToolDriftSpec(unittest.TestCase):
             ".github/actions/get/action.yml": "curl -L https://github.com/x/typos/releases/download/v4.5.0/t.gz",
             ".github/actions/url/action.yml": 'url="https://github.com/x/typos/releases/download/typos-v4.5.0/a"',
             "scripts/install-typos.sh ": "version=4.5.0",
+            ".github/workflows/links.yml": "typosVersion: v4.5.0",
+            ".github/workflows/next.yml": "tool: typos@4.5.6-rc1",
+            ".github/workflows/build.yml": "tool: typos@4.5.6+x",
         }.items():
             with self.subTest(name=name):
                 name = name.strip()
                 self.write(name, text)
-                self.assert_problem("typos", name, "4.5.0", "4.5.6")
+                pin = next(v for v in ("4.5.6-rc1", "4.5.6+x", "4.5.0") if v in text)
+                self.assert_problem("typos", name, f"typos is {pin} in", "4.5.6")
                 (self.root / name).unlink()
 
     def test_similar_names_are_not_mixed_up(self) -> None:
@@ -124,9 +143,12 @@ class ToolDriftSpec(unittest.TestCase):
     def test_a_line_the_reader_does_not_support_is_reported(self) -> None:
         self.write("mise.toml", MISE + 'lychee = { version = "0.1.0" }\n')
         self.assert_problem("mise.toml", "lychee = {")
+        self.write("mise.toml", MISE + '[tools.lychee]\nversion = "0.1.0"\n')
+        self.assert_problem("mise.toml", "[tools.lychee]")
 
     def test_comments_and_other_tables_are_ignored(self) -> None:
-        self.write("mise.toml", '[env]\nX = { a = 1 }\n' + MISE + '# note\n\n[settings]\ny = true\n')
+        tools = MISE.replace("[tools]", "[tools] # note")
+        self.write("mise.toml", "[env] # note\nX = { a = 1 }\n" + tools + "# note\n\n[settings]\ny = true\n")
         self.assertEqual(check_tool_drift.find_problems(self.root), [])
 
     def test_an_installer_prefix_is_not_a_tool(self) -> None:
