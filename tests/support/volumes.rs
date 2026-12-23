@@ -653,6 +653,9 @@ impl Real {
                     needs_validation: false,
                     checked_at: now.clone(),
                     now: now.clone(),
+                    planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                        status, &now,
+                    ),
                 },
             )
         })

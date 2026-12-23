@@ -2,8 +2,8 @@
 //!
 //! P02 declared the "list/locate" part of the trait: `key`, `canonicalize`,
 //! `locate`, and `conditions`; P03 added `evaluate` and `discover`. P05
-//! adds `check`, `plan_clean` and `execute`, each with a default body, so
-//! the clean code of every type lives under [`crate::clean`].
+//! added `check`, `plan_clean` and `execute`, so the clean code of every
+//! built-in type lives under [`crate::clean`].
 
 mod cloud;
 pub mod contract;
@@ -406,36 +406,24 @@ pub trait ObjectType: Send + Sync {
     /// reads only, except `pr` (which reads live PR state via
     /// [`CheckPorts::forge`], P27) and local `branch` (optional fallback PR
     /// merge check when [`CheckPorts::check_pr_merge`] is `Auto`, P30; design
-    /// §9.1 "Network"). Default: not built.
+    /// §9.1 "Network").
     ///
     /// # Errors
     /// `BROT101`/`BROT103` when the check cannot run; `BROT102`/`BROT401` from
     /// a forge state read.
-    fn check(
-        &self,
-        _obj: &ObjectView<'_>,
-        _ports: &CheckPorts<'_>,
-    ) -> Result<TypeCheck, BrotError> {
-        Err(crate::clean::not_built(&format!(
-            "the {} type check",
-            self.key()
-        )))
-    }
+    fn check(&self, obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, BrotError>;
 
     /// The exact effects a clean would perform and the roots they may
-    /// touch (stage 5). Pure with respect to mutation (C5). Default: not
-    /// built.
+    /// touch (stage 5). Pure with respect to mutation (C5).
     ///
     /// # Errors
     /// `BROT101` (I/O), `BROT102` (network, PR state only), `BROT103`.
     fn plan_clean(
         &self,
-        _obj: &ObjectView<'_>,
-        _mode: DeleteMode,
-        _ports: &PlanPorts<'_>,
-    ) -> Result<CleanPlan, BrotError> {
-        Err(crate::clean::not_built(&format!("the {} plan", self.key())))
-    }
+        obj: &ObjectView<'_>,
+        mode: DeleteMode,
+        ports: &PlanPorts<'_>,
+    ) -> Result<CleanPlan, BrotError>;
 
     /// Execute an approved plan, performing only its effects (C4). Default:
     /// the shared interpreter [`crate::clean::effects::run`].

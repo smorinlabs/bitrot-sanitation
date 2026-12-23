@@ -133,6 +133,16 @@ pub struct HarnessProcess {
     pub started: String,
 }
 
+/// One accepted hook creation candidate enriched with pre-transaction probes.
+#[derive(Debug)]
+pub struct EnrichedAccepted {
+    accepted: Accepted,
+    on_disk: crate::clean::deny::OnDisk,
+    creation_sha: Option<String>,
+    repo_common_dir: Option<String>,
+    creation_proving: bool,
+}
+
 /// What [`HookHandler::gather`] found.
 #[derive(Debug)]
 pub enum HookFacts {
@@ -150,8 +160,9 @@ pub enum HookFacts {
     },
     /// A tool use: the creation candidates to register and/or close targets to record.
     Tool {
-        /// The accepted creation candidates, in command order.
-        accepted: Vec<Accepted>,
+        /// The accepted creation candidates, in command order, enriched with
+        /// gathered disk/provenance metadata.
+        accepted: Vec<EnrichedAccepted>,
         /// How many candidates the registration type check dropped (a
         /// directory written as a file, design §9.4): only those are lost;
         /// the others are recorded.
@@ -284,12 +295,12 @@ const SAME_PROCESS_CLEAR: &str = "same-process-clear";
 fn type_checked(
     candidates: Vec<Accepted>,
     ports: &crate::ports::Ports<'_>,
-) -> Result<(Vec<Accepted>, usize), BrotError> {
+) -> Result<(Vec<(Accepted, crate::clean::deny::OnDisk)>, usize), BrotError> {
     let mut accepted = Vec::new();
     let mut contradicted = 0;
     for a in candidates {
         match crate::clean::deny::check_registration_type(&a.locator, ports) {
-            Ok(_) => accepted.push(a),
+            Ok(on_disk) => accepted.push((a, on_disk)),
             Err(e) if e.code == ErrorCode::Usage => contradicted += 1,
             Err(e) => return Err(e),
         }
@@ -610,6 +621,7 @@ impl HookHandler<'_> {
                             raw: RawLocator::with_cwd(p_str, cwd.clone()),
                             rule: Rule::HarnessWorktree,
                             custom: None,
+                            exit_proved: true,
                         });
                     }
                     if let Some(br) = branch.as_deref().filter(|b| !b.is_empty()) {
@@ -625,6 +637,7 @@ impl HookHandler<'_> {
                             raw,
                             rule: Rule::HarnessWorktree,
                             custom: None,
+                            exit_proved: true,
                         });
                     }
                     out
@@ -639,6 +652,7 @@ impl HookHandler<'_> {
                         raw: RawLocator::with_cwd(url.clone(), cwd.clone()),
                         rule: Rule::McpPrCreate,
                         custom: None,
+                        exit_proved: true,
                     }]
                 }
             }
@@ -651,34 +665,175 @@ impl HookHandler<'_> {
                 closes,
             };
         }
-        // Stage 1 in-event dedup: drop exact raw duplicates before git/FS
+        // Stage 1 in-event dedup: coalesce exact raw duplicates before git/FS
         // canonicalization while preserving all RawLocator fields (including
-        // `remote` and `subtype`) and distinct origins (F08, M2).
-        let mut seen_raw = std::collections::HashSet::new();
-        let candidates: Vec<Candidate> = candidates
-            .into_iter()
-            .filter(|c| seen_raw.insert((c.type_key, c.raw.clone(), c.origin(self.event_name))))
-            .collect();
+        // `remote` and `subtype`), distinct origins (F08, M2), and preferring
+        // an exit-proved occurrence over an earlier unproved duplicate (P36-T06).
+        let mut seen_raw: std::collections::HashMap<_, usize> = std::collections::HashMap::new();
+        let mut deduped_raw: Vec<Candidate> = Vec::with_capacity(candidates.len());
+        for c in candidates {
+            let key = (c.type_key, c.raw.clone(), c.origin(self.event_name));
+            match seen_raw.entry(key) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(deduped_raw.len());
+                    deduped_raw.push(c);
+                }
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    let slot = &mut deduped_raw[*e.get()];
+                    if !slot.exit_proved && c.exit_proved {
+                        *slot = c;
+                    }
+                }
+            }
+        }
+        let candidates = deduped_raw;
         let exclusions = Exclusions::new(self.home, &rec_cfg.file_exclude_prefixes);
         let filtered = filter_candidates(candidates, self.svc.types, &self.svc.ports, &exclusions);
         match type_checked(filtered.accepted, &self.svc.ports) {
             Ok((accepted, contradicted)) => {
-                // Stage 2 in-event dedup: drop canonical duplicates produced
+                // Stage 2 in-event dedup: coalesce canonical duplicates produced
                 // by the same rule origin within one tool call (for example
-                // two URL forms of the same PR in one command's stdout).
-                let mut seen_canon = std::collections::HashSet::new();
-                let accepted: Vec<Accepted> = accepted
-                    .into_iter()
-                    .filter(|a| {
-                        seen_canon.insert((
-                            a.locator.type_key,
-                            a.locator.key.clone(),
-                            a.candidate.origin(self.event_name),
-                        ))
-                    })
-                    .collect();
+                // two URL forms of the same PR in one command's stdout, or a
+                // repeated creation using a different raw path spelling),
+                // preferring an exit-proved representative so later proved
+                // creations and paired worktrees retain proof (P36-T06).
+                let mut seen_canon: std::collections::HashMap<_, usize> =
+                    std::collections::HashMap::new();
+                let mut deduped_canon: Vec<(Accepted, crate::clean::deny::OnDisk)> =
+                    Vec::with_capacity(accepted.len());
+                for (a, on_disk) in accepted {
+                    let key = (
+                        a.locator.type_key,
+                        a.locator.key.clone(),
+                        a.candidate.origin(self.event_name),
+                    );
+                    match seen_canon.entry(key) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(deduped_canon.len());
+                            deduped_canon.push((a, on_disk));
+                        }
+                        std::collections::hash_map::Entry::Occupied(e) => {
+                            let slot = &mut deduped_canon[*e.get()];
+                            if !slot.0.candidate.exit_proved && a.candidate.exit_proved {
+                                *slot = (a, on_disk);
+                            }
+                        }
+                    }
+                }
+                let accepted = deduped_canon;
+                // P36-T06 fail-closed creation proof: for shell tool calls, the
+                // harness MUST confirm exit 0 (not pending/unknown as on Codex
+                // plain-string responses or Muse/DeepSeek background runs) AND
+                // the recognizer MUST confirm the subcommand's exit status could
+                // not be masked by compound shell syntax (`Candidate::exit_proved`).
+                let shell_exit_proved = match tool {
+                    ToolUse::Shell {
+                        failed,
+                        exit_known,
+                        pending,
+                        ..
+                    } => !failed && *exit_known && !pending,
+                    // Structured non-shell tools (`EnterWorktree`, etc.) only
+                    // emit candidates on a confirmed non-error response.
+                    _ => true,
+                };
+                // Gather creation_sha, repo_common_dir, and creation_proving outside
+                // the DB transaction. For `git worktree add -b`, the paired C102
+                // branch candidate proves ONLY the worktree at its matching canonical
+                // path created a new branch and shares its commit SHA without a
+                // second git spawn (strictly keyed by `(repo, canonical_wt_path)` so
+                // compound commands cannot taint a non-creation-proving `C101` worktree,
+                // and gated on `shell_exit_proved && exit_proved` so a masked failing
+                // `git worktree add -b <existing> <wt>; true` neither taints the
+                // worktree nor borrows an unrelated branch's SHA).
+                let canon_path = |p: &Path| {
+                    self.svc
+                        .ports
+                        .fs
+                        .realpath(p)
+                        .unwrap_or_else(|_| crate::clean::deny::normalize(p))
+                };
+                let c102_by_repo_wt: std::collections::BTreeSet<(String, std::path::PathBuf)> =
+                    accepted
+                        .iter()
+                        .filter(|(a, _)| {
+                            a.candidate.rule == Rule::GitWorktreeAddBranch
+                                && shell_exit_proved
+                                && a.candidate.exit_proved
+                        })
+                        .filter_map(|(a, _)| {
+                            let repo = a.locator.fields.get("repo")?.clone();
+                            let raw_wt = a.candidate.raw.repo.as_deref()?;
+                            Some((repo, canon_path(raw_wt)))
+                        })
+                        .collect();
+                let mut c102_branch_shas: std::collections::BTreeMap<
+                    (String, std::path::PathBuf),
+                    String,
+                > = std::collections::BTreeMap::new();
+                // Pre-gather `creation_sha` for paired exit-proved C102 branches
+                // so C101 worktrees (which appear earlier in `accepted`) can borrow
+                // ONLY their exact paired C102 branch SHA without an extra spawn.
+                let mut hints_by_idx: Vec<(Option<String>, Option<String>)> =
+                    Vec::with_capacity(accepted.len());
+                for (a, _) in &accepted {
+                    let h = super::gather_provenance_hints(
+                        &a.locator,
+                        a.candidate.raw.cwd.as_deref().or(event.cwd.as_deref()),
+                        &self.svc.ports,
+                        false,
+                    );
+                    if a.candidate.rule == Rule::GitWorktreeAddBranch
+                        && shell_exit_proved
+                        && a.candidate.exit_proved
+                        && let (Some(repo), Some(raw_wt), Some(sha)) = (
+                            a.locator.fields.get("repo"),
+                            a.candidate.raw.repo.as_deref(),
+                            h.0.as_ref(),
+                        )
+                    {
+                        c102_branch_shas.insert((repo.clone(), canon_path(raw_wt)), sha.clone());
+                    }
+                    hints_by_idx.push(h);
+                }
+                let mut enriched = Vec::with_capacity(accepted.len());
+                for ((a, on_disk), (mut creation_sha, repo_common_dir)) in
+                    accepted.into_iter().zip(hints_by_idx)
+                {
+                    let wt_key = (a.locator.type_key == "worktree")
+                        .then(|| {
+                            let repo = a.locator.fields.get("repo")?.clone();
+                            let wt_path = a.locator.fields.get("path").map(Path::new)?;
+                            Some((repo, canon_path(wt_path)))
+                        })
+                        .flatten();
+                    let creation_proving = match a.candidate.rule {
+                        Rule::GitWorktreeAddBranch
+                        | Rule::GitBranch
+                        | Rule::GitCheckoutB
+                        | Rule::GitSwitchC => shell_exit_proved && a.candidate.exit_proved,
+                        Rule::HarnessWorktree => true,
+                        Rule::GitWorktreeAdd => {
+                            wt_key.as_ref().is_some_and(|k| c102_by_repo_wt.contains(k))
+                        }
+                        _ => false,
+                    };
+                    if creation_sha.is_none()
+                        && let Some(key) = wt_key.as_ref()
+                        && let Some(sha) = c102_branch_shas.get(key)
+                    {
+                        creation_sha = Some(sha.clone());
+                    }
+                    enriched.push(EnrichedAccepted {
+                        accepted: a,
+                        on_disk,
+                        creation_sha,
+                        repo_common_dir,
+                        creation_proving,
+                    });
+                }
                 HookFacts::Tool {
-                    accepted,
+                    accepted: enriched,
                     contradicted,
                     closes,
                 }
@@ -701,14 +856,15 @@ impl HookHandler<'_> {
         keep_ended: bool,
         now: &str,
     ) -> StoreResult<SessionRow> {
-        let sid = match tx.session_by_harness(harness, id)? {
+        let slug = harness.slug();
+        let sid = match tx.session_by_harness(&slug, id)? {
             Some(s) => {
                 if s.liveness == Liveness::Ended && !keep_ended {
                     tx.set_session_end(s.id, None)?;
                 }
                 s.id
             }
-            None => tx.insert_session(harness, id, source, now)?,
+            None => tx.insert_session(&slug, id, source, now)?,
         };
         super::liveness::revive(tx, sid, now)?;
         tx.set_last_event(sid, now)?;
@@ -883,11 +1039,11 @@ impl HookHandler<'_> {
         let mut earlier = Vec::new();
         for s in tx.sessions()? {
             let ended = s.liveness == Liveness::Ended;
-            let fits = match row.harness {
-                Harness::ClaudeCode => ended && s.end_reason.as_deref() == Some("clear"),
-                Harness::Muse => ended,
-                Harness::Codex => !ended && s.start_source != Some(StartSource::Subagent),
-                Harness::Borg1 => {
+            let fits = match row.harness.known_harness() {
+                Some(Harness::ClaudeCode) => ended && s.end_reason.as_deref() == Some("clear"),
+                Some(Harness::Muse) => ended,
+                Some(Harness::Codex) => !ended && s.start_source != Some(StartSource::Subagent),
+                Some(Harness::Borg1) => {
                     ended && matches!(s.end_reason.as_deref(), Some("clear" | "new_session"))
                 }
                 _ => false,
@@ -986,9 +1142,14 @@ impl HookHandler<'_> {
                 harness_pid_started: process.map(|p| p.started.clone()),
             },
         )?;
-        // When the payload explicitly names the cleared session (`clearedFrom`
-        // on OpenCode, `cleared_from` on Borg One), record the authoritative
-        // `hook` link; otherwise fall back to the same-process `/clear` rule.
+        // When the payload names the cleared session (`cleared_from` on Borg One,
+        // `clearedFrom` on Pi / DeepSeek / OpenCode), record `continues`.
+        // OpenCode itself does not name the replaced session on `/clear`; its
+        // plugin infers `clearedFrom` heuristically from live server roots, so
+        // OpenCode's `clearedFrom` MUST be downgraded to `link_source = "inferred"`
+        // to preserve authoritative vs inferred disposal-authority separation
+        // (`SCOPE_CTE` / `inferred_only`). Harnesses whose runtime or session
+        // header explicitly names the cleared session keep `link_source = "hook"`.
         let payload_cleared = match &event.kind {
             EventKind::SessionStart {
                 cleared_from: Some(old),
@@ -997,16 +1158,21 @@ impl HookHandler<'_> {
             _ => None,
         };
         if let Some(old) = payload_cleared {
-            let dst = match tx.session_by_harness(h, old)? {
+            let slug = h.slug();
+            let dst = match tx.session_by_harness(&slug, old)? {
                 Some(s) => s.id,
-                None => tx.insert_session(h, old, StartSource::Unknown, now)?,
+                None => tx.insert_session(&slug, old, StartSource::Unknown, now)?,
+            };
+            let link_source = match h {
+                Harness::OpenCode => "inferred",
+                _ => "hook",
             };
             tx.insert_session_link(
                 &SessionLinkRow {
                     src: row.id,
                     dst,
                     kind: "continues".to_owned(),
-                    link_source: "hook".to_owned(),
+                    link_source: link_source.to_owned(),
                     rule: clear_payload_rule(h).to_owned(),
                 },
                 now,
@@ -1031,9 +1197,10 @@ impl HookHandler<'_> {
         if let Some((parent, link_source, rule)) =
             named.filter(|(p, ..)| *p != row.harness_session_id)
         {
-            let dst = match tx.session_by_harness(h, parent)? {
+            let slug = h.slug();
+            let dst = match tx.session_by_harness(&slug, parent)? {
                 Some(s) => s.id,
-                None => tx.insert_session(h, parent, StartSource::Unknown, now)?,
+                None => tx.insert_session(&slug, parent, StartSource::Unknown, now)?,
             };
             tx.insert_session_link(
                 &SessionLinkRow {
@@ -1069,20 +1236,24 @@ impl HookHandler<'_> {
             return Ok((actor_id, None));
         };
         let who = Actor {
-            session: Some((actor_id, h)),
+            session: Some((actor_id, h.slug())),
             source: Source::Hook,
         };
         let mut busy = 0;
-        for a in accepted {
+        for item in accepted {
+            let a = &item.accepted;
             let origin = a.candidate.origin(self.event_name);
             let prepared = Prepared {
                 loc: a.locator.clone(),
                 origin: &origin,
                 note: None,
                 blockers: Vec::new(),
-                missing_on_disk: false,
+                on_disk: item.on_disk,
+                creation_sha: item.creation_sha.clone(),
+                repo_common_dir: item.repo_common_dir.clone(),
+                creation_proving: item.creation_proving,
             };
-            match self.svc.record_registration(tx, who, &prepared, now) {
+            match self.svc.record_registration(tx, &who, &prepared, now) {
                 Ok(_) => {}
                 // `BROT508` (the object is being cleaned, or lies inside a
                 // claimed root) is refused before the registration writes
@@ -1093,7 +1264,7 @@ impl HookHandler<'_> {
             }
         }
         if !closes.is_empty() {
-            super::close::apply_closes(&self.svc, tx, who, closes, self.event_name, now)?;
+            super::close::apply_closes(&self.svc, tx, &who, closes, self.event_name, now)?;
         }
         // An error code and fixed text, never payload-derived (`hook.log`).
         let note = [
@@ -1243,8 +1414,9 @@ impl HookDispatcher for HookHandler<'_> {
                 // example Claude Code's spurious SessionEnd on `--resume` or
                 // `--fork-session`, P20): leave `sessions` untouched and record
                 // the audit row as `ignored`.
+                let h_slug = h.slug();
                 if let Some(child) = event.subagent.as_ref().filter(|c| **c != event.session) {
-                    let Some(existing) = tx.session_by_harness(h, child)? else {
+                    let Some(existing) = tx.session_by_harness(&h_slug, child)? else {
                         return Ok(Applied {
                             ignored: Some(IgnoreReason::UnstartedSession),
                             ..Applied::default()
@@ -1263,7 +1435,7 @@ impl HookDispatcher for HookHandler<'_> {
                     }
                     existing.id
                 } else {
-                    let Some(existing) = tx.session_by_harness(h, &event.session)? else {
+                    let Some(existing) = tx.session_by_harness(&h_slug, &event.session)? else {
                         return Ok(Applied {
                             ignored: Some(IgnoreReason::UnstartedSession),
                             ..Applied::default()
@@ -1330,7 +1502,7 @@ impl HookDispatcher for HookHandler<'_> {
                 // Ignore a SubagentStop for a child brot never saw start (for
                 // example Claude Code's internal ephemeral micro-agents that
                 // emit SubagentStop without SubagentStart).
-                if tx.session_by_harness(h, child)?.is_none() {
+                if tx.session_by_harness(&h.slug(), child)?.is_none() {
                     return Ok(Applied {
                         ignored: Some(IgnoreReason::UnstartedSession),
                         ..Applied::default()
@@ -1409,6 +1581,7 @@ mod tests {
                 raw: RawLocator::with_cwd(path, None),
                 rule: Rule::FileWrite,
                 custom: None,
+                exit_proved: true,
             },
             locator: Locator {
                 type_key: "file",
@@ -1419,10 +1592,10 @@ mod tests {
         }
     }
 
-    fn paths(accepted: &[Accepted]) -> Vec<&str> {
+    fn paths(accepted: &[(Accepted, crate::clean::deny::OnDisk)]) -> Vec<&str> {
         accepted
             .iter()
-            .map(|a| a.locator.fields["path"].as_str())
+            .map(|(a, _)| a.locator.fields["path"].as_str())
             .collect()
     }
 

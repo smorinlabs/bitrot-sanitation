@@ -21,7 +21,8 @@ use super::{Actor, Scope, Services, SessionLiveness, not_found, require_object};
 use crate::context::{Caller, SessionRef};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, BlockerId, BlockerRow, BlockerState, ConditionKind, ObjectId, ObjectRow, Status,
+    Action, BlockerId, BlockerRow, BlockerState, ConditionKind, Intent, LedgerState, ObjectId,
+    ObjectPlanes, ObjectRow, ObservedConfidence, ObservedState, Status,
 };
 use crate::ports::{ForgePort, HarnessConfigPort, LivenessPort};
 use crate::status::{StatusFacts, derive_status};
@@ -434,17 +435,39 @@ const GONE_REASON: &str = "found missing by doctor";
 /// (registering it again revives it). Everything else is
 /// [`derive_status`], the function every writer uses.
 fn compute_status(
-    stored: Status,
-    reason: &str,
+    o: &ObjectRow,
     open: usize,
     existence: &Existence,
 ) -> (Status, String, Option<String>) {
-    let requested = gone_request(stored, existence);
+    let stored = o.status;
+    let confirming_pending_close = o.needs_close_verification()
+        && matches!(existence, Existence::Gone)
+        && stored != Status::Keep;
+    let requested = if confirming_pending_close {
+        Some(Status::Cleaned)
+    } else {
+        gone_request(stored, existence)
+    };
+    let candidate_planes = match requested {
+        Some(Status::Cleaned) if confirming_pending_close => ObjectPlanes {
+            intent: Intent::Ephemeral,
+            observed_state: ObservedState::Absent,
+            observed_confidence: Some(ObservedConfidence::Verified),
+            observed_fingerprint: o.planes.observed_fingerprint.clone(),
+            observed_reason: Some(GONE_REASON.to_owned()),
+            observed_at: None,
+            ledger_state: LedgerState::Disposed,
+        },
+        Some(target) => o
+            .planes
+            .apply_status_transition(target, Some(GONE_REASON), None),
+        None => o.planes.clone(),
+    };
     let (status, why) = derive_status(&StatusFacts {
+        planes: &candidate_planes,
         current: stored,
-        current_reason: reason,
-        requested,
-        requested_reason: GONE_REASON,
+        current_reason: &o.status_reason,
+        requested_reason: requested.map(|_| GONE_REASON),
         open_blockers: open,
     });
     let note = match (stored, existence) {
@@ -494,7 +517,7 @@ pub(super) fn observed_actor(r: &dyn StoreRead, caller: &Caller) -> Result<Actor
             r.session(*id)?
                 .ok_or_else(|| not_found(format!("session {id}")))?,
         ),
-        Some(SessionRef::Harness(h, hid)) => r.session_by_harness(*h, hid)?,
+        Some(SessionRef::Harness(h, hid)) => r.session_by_harness(&h.slug(), hid)?,
     };
     Ok(Actor {
         session: session.map(|s| (s.id, s.harness)),
@@ -831,7 +854,7 @@ impl Services<'_> {
         if !req.fix {
             store::write(self.store, |tx| {
                 let actor = observed_actor(tx, caller)?;
-                self.log(tx, actor, Action::Doctor, None, &detail(&report), &now)
+                self.log(tx, &actor, Action::Doctor, None, &detail(&report), &now)
             })?;
             return Ok(report);
         }
@@ -846,7 +869,13 @@ impl Services<'_> {
         // they are written in the run's transaction, as before (P03).
         let deferred: Vec<bool> = gathered
             .iter()
-            .map(|g| req.clean.is_some() && gone_request(g.row.status, &g.existence).is_some())
+            .map(|g| {
+                req.clean.is_some()
+                    && (gone_request(g.row.status, &g.existence).is_some()
+                        || (g.row.needs_close_verification()
+                            && matches!(g.existence, Existence::Gone)
+                            && g.row.status != Status::Keep))
+            })
             .collect();
         let (flagged, written) = store::write(self.store, |tx| {
             // The objects this run flags `orphaned` (review R4-N2: only a
@@ -863,7 +892,7 @@ impl Services<'_> {
             // The objects whose blocker states this write changed: only
             // those are this run's blocker fixes (review m5, P14).
             let written: BTreeSet<ObjectId> = self
-                .record_timed(tx, actor, &timed, &now)?
+                .record_timed(tx, &actor, &timed, &now)?
                 .into_iter()
                 .filter(|e| e.changed)
                 .map(|e| e.blocker.object)
@@ -877,7 +906,7 @@ impl Services<'_> {
                         && g.row.status != Status::Cleaning
                         && self.fix_one(
                             tx,
-                            actor,
+                            &actor,
                             check,
                             g,
                             Fixes {
@@ -887,7 +916,7 @@ impl Services<'_> {
                             &now,
                         )?);
             }
-            if super::guard::has_skipped_v14_pr_collisions(tx)? {
+            if super::pr_alias::has_skipped_v14_pr_collisions(tx)? {
                 let any_non_canonical = tx.objects(None)?.into_iter().any(|o| {
                     o.type_key == "pr"
                         && crate::dbio::pr_url_from_row_v14(&o.locator_key, &o.locator_json)
@@ -902,7 +931,7 @@ impl Services<'_> {
                     tx.meta_set(crate::dbio::REKEY_V14_META_KEY, &v.to_string())?;
                 }
             }
-            self.log(tx, actor, Action::Doctor, None, &detail(&report), &now)?;
+            self.log(tx, &actor, Action::Doctor, None, &detail(&report), &now)?;
             Ok((flagged, written))
         })?;
         if let Some(ports) = req.clean {
@@ -975,7 +1004,7 @@ impl Services<'_> {
                 g.existence = Existence::Unknown("busy".to_owned());
                 return store::write(self.store, |tx| {
                     let actor = observed_actor(tx, caller)?;
-                    self.fix_one(tx, actor, check, g, fixes, now)
+                    self.fix_one(tx, &actor, check, g, fixes, now)
                 });
             }
         };
@@ -996,7 +1025,7 @@ impl Services<'_> {
         g.existence = again;
         let fixed = store::write(self.store, |tx| {
             let actor = observed_actor(tx, caller)?;
-            self.fix_one(tx, actor, check, g, fixes, now)
+            self.fix_one(tx, &actor, check, g, fixes, now)
         })?;
         // Released only after the commit.
         drop(guard);
@@ -1223,7 +1252,7 @@ impl Services<'_> {
     fn fix_one(
         &self,
         tx: &mut dyn StoreTx,
-        actor: Actor,
+        actor: &Actor,
         check: &ObjectCheck,
         g: &Gathered,
         fixes: Fixes,
@@ -1237,13 +1266,21 @@ impl Services<'_> {
             .iter()
             .filter(|b| b.state == BlockerState::Open)
             .count();
-        let (status, _, _) = compute_status(row.status, &row.status_reason, open, &g.existence);
-        if status != row.status {
+        let (status, _, _) = compute_status(&row, open, &g.existence);
+        let confirming_close = row.needs_close_verification()
+            && matches!(g.existence, Existence::Gone)
+            && row.status != Status::Keep;
+        if confirming_close {
+            Self::confirm_pending_close_tx(tx, &row, GONE_REASON, now)?;
+        } else if status != row.status {
             let requested = (status == Status::Gone).then_some((Status::Gone, GONE_REASON));
             Self::refresh(tx, row.id, requested, None, true, now)?;
         }
         let after = require_object(tx, row.id)?;
-        let changed = after.status != row.status || after.orphaned != row.orphaned || fixes.flagged;
+        let changed = confirming_close
+            || after.status != row.status
+            || after.orphaned != row.orphaned
+            || fixes.flagged;
         if !(changed || fixes.blockers) {
             return Ok(false);
         }
@@ -1310,8 +1347,7 @@ fn object_check(
             state == BlockerState::Open
         })
         .count();
-    let (computed, computed_reason, note) =
-        compute_status(o.status, &o.status_reason, open, &g.existence);
+    let (computed, computed_reason, note) = compute_status(o, open, &g.existence);
     let computed_orphaned = o.orphaned || (becomes_orphaned && o.status.is_outstanding());
     let mut changes: Vec<String> = evaluated
         .iter()
@@ -1329,6 +1365,11 @@ fn object_check(
             "status {} → {computed} ({computed_reason})",
             o.status
         ));
+    } else if o.needs_close_verification()
+        && matches!(g.existence, Existence::Gone)
+        && o.status != Status::Keep
+    {
+        changes.push("unverified close confirmed absent".to_owned());
     }
     if computed_orphaned != o.orphaned {
         changes.push("orphaned: no active session has it in scope".to_owned());
@@ -1549,6 +1590,7 @@ mod tests {
                         needs_validation: false,
                         checked_at: "t".to_owned(),
                         now: "t".to_owned(),
+                        planes: crate::model::ObjectPlanes::for_initial_status(status, "t"),
                     },
                 )
             })
@@ -1665,11 +1707,31 @@ mod tests {
     /// changes a status; a finished object found again is only reported.
     #[test]
     fn status_rules_for_every_status_and_existence() {
+        let row_for = |stored: Status| ObjectRow {
+            id: ObjectId(1),
+            type_key: "file".to_owned(),
+            subtype: None,
+            locator_key: "file:/w/x".to_owned(),
+            locator_json: r#"{"path":"/w/x"}"#.to_owned(),
+            status: stored,
+            orphaned: false,
+            needs_validation: false,
+            status_checked_at: "t".to_owned(),
+            status_reason: "old".to_owned(),
+            created_at: "t".to_owned(),
+            updated_at: "t".to_owned(),
+            commands: crate::model::ObjectCommands::NONE,
+            close: crate::model::CloseMetadata::NONE,
+            revision: 0,
+            lifetime: 0,
+            provenance: crate::model::ObjectProvenance::NONE,
+            planes: crate::model::ObjectPlanes::for_initial_status(stored, "t"),
+        };
         let unknown = Existence::Unknown("no tracking ref".to_owned());
-        for stored in Status::ALL.iter().copied() {
+        for stored in Status::ALL.iter().copied().filter(|s| *s != Status::Ready) {
             for existence in [Existence::Exists, Existence::Gone, unknown.clone()] {
-                let (computed, _, note) = compute_status(stored, "old", 0, &existence);
-                let live = matches!(stored, Status::Active | Status::Blocked | Status::Ready);
+                let (computed, _, note) = compute_status(&row_for(stored), 0, &existence);
+                let live = matches!(stored, Status::Active | Status::Blocked);
                 let want = match (&existence, live, stored) {
                     (Existence::Gone, true, _) => Status::Gone,
                     (_, true, Status::Blocked) => Status::Active,
@@ -1691,7 +1753,7 @@ mod tests {
         }
         // Open blockers still block a live object whose existence is unknown.
         assert_eq!(
-            compute_status(Status::Active, "r", 1, &unknown).0,
+            compute_status(&row_for(Status::Active), 1, &unknown).0,
             Status::Blocked
         );
     }
@@ -2018,6 +2080,7 @@ mod tests {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "t".to_owned(),
+                planes: crate::model::ObjectPlanes::ephemeral_unknown(),
             })
         })
         .unwrap();
@@ -2414,7 +2477,7 @@ mod fix_tests {
 
         fn kill(&self, harness_id: &str) {
             let id = store::read(&self.store, |r| {
-                r.session_by_harness(Harness::ClaudeCode, harness_id)
+                r.session_by_harness(&Harness::ClaudeCode.slug(), harness_id)
             })
             .unwrap()
             .unwrap()
@@ -2437,7 +2500,7 @@ mod fix_tests {
 
         fn liveness(&self, harness_id: &str) -> Liveness {
             store::read(&self.store, |r| {
-                r.session_by_harness(Harness::ClaudeCode, harness_id)
+                r.session_by_harness(&Harness::ClaudeCode.slug(), harness_id)
             })
             .unwrap()
             .unwrap()
@@ -2476,8 +2539,9 @@ mod fix_tests {
         );
         w.run(&session("first-seen"), true);
         assert!(
-            store::read(&w.store, |r| r
-                .session_by_harness(Harness::ClaudeCode, "first-seen"))
+            store::read(&w.store, |r| {
+                r.session_by_harness(&Harness::ClaudeCode.slug(), "first-seen")
+            })
             .unwrap()
             .is_none(),
             "doctor creates no session"
@@ -2507,6 +2571,7 @@ mod fix_tests {
                             needs_validation: false,
                             checked_at: "t".to_owned(),
                             now: "t".to_owned(),
+                            planes: crate::model::ObjectPlanes::for_initial_status(self.to, "t"),
                         },
                     )
                 })
@@ -2595,7 +2660,12 @@ mod fix_tests {
             source: Source::Human,
         };
         let mut seeded = Vec::new();
-        for (i, status) in Status::ALL.iter().copied().enumerate() {
+        for (i, status) in Status::ALL
+            .iter()
+            .copied()
+            .filter(|s| *s != Status::Ready)
+            .enumerate()
+        {
             let missing = w.register(&human, &format!("/w/missing-{i}"));
             let present = w.register(&human, &format!("/w/present-{i}"));
             w.fs.remove(format!("/w/missing-{i}"));
@@ -2609,6 +2679,7 @@ mod fix_tests {
                             needs_validation: false,
                             checked_at: "t".to_owned(),
                             now: "t".to_owned(),
+                            planes: crate::model::ObjectPlanes::for_initial_status(status, "t"),
                         },
                     )?;
                 }

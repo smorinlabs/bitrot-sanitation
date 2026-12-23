@@ -275,7 +275,7 @@ impl World {
             let actor = svc.actor(tx, &human(), &now)?;
             svc.claim_tx(
                 tx,
-                actor,
+                &actor,
                 &ClaimSpec {
                     leader: id,
                     members: &[],
@@ -314,7 +314,7 @@ impl World {
                 if let Some(end) = outcome.end {
                     store::write(&self.store, |tx| {
                         let actor = svc.actor(tx, &human(), &now)?;
-                        svc.finish_tx(tx, actor, id, end, &outcome.detail, &[], &now)
+                        svc.finish_tx(tx, &actor, id, end, false, &outcome.detail, &[], &now)
                     })
                     .unwrap();
                 }
@@ -322,7 +322,7 @@ impl World {
             Err(f) if !f.keep_claim => {
                 store::write(&self.store, |tx| {
                     let actor = svc.actor(tx, &human(), &now)?;
-                    svc.release_tx(tx, actor, id, f.error.code, &now)
+                    svc.release_tx(tx, &actor, id, f.error.code, &now)
                 })
                 .unwrap();
             }
@@ -344,6 +344,10 @@ impl World {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: crate::model::ObjectPlanes::for_initial_status(
+                    status,
+                    "2026-01-01T00:00:00Z",
+                ),
             })
         })
         .unwrap()
@@ -1751,6 +1755,24 @@ impl crate::types::ObjectType for Seq {
             a.remove(0)
         })
     }
+    fn check(
+        &self,
+        _: &crate::types::ObjectView<'_>,
+        _: &crate::types::CheckPorts<'_>,
+    ) -> Result<crate::clean::TypeCheck, BrotError> {
+        Ok(crate::clean::TypeCheck::pass())
+    }
+    fn plan_clean(
+        &self,
+        _: &crate::types::ObjectView<'_>,
+        _: DeleteMode,
+        _: &crate::types::PlanPorts<'_>,
+    ) -> Result<crate::clean::CleanPlan, BrotError> {
+        Err(BrotError::new(
+            ErrorCode::Unexpected,
+            "seq test double does not implement plan_clean",
+        ))
+    }
 }
 
 /// Review R2-N7: a held lock skips the `gone` correction, reports the
@@ -2151,5 +2173,613 @@ fn doctor_fix_still_corrects_a_busy_objects_blockers() {
             "a doctor-fix action for the blocker change"
         );
         assert!(checked.unlocked_gone.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn v16_doctor_confirms_pending_close_restores_migrated_restoring_and_assume_lost_respects_sibling()
+{
+    use crate::model::{
+        CloseMetadata, CloseVerification, Intent, LedgerState, NewObject, ObjectPlanes,
+        ObservedConfidence, ObservedState, QuarantineMarker, StatusUpdate,
+    };
+
+    // 1. `doctor --fix` confirms a live pending unverified close whose path is
+    //    absent to `Status::Cleaned` (`Disposed`, `close.verified = Verified`).
+    let w1 = World::new();
+    let p_id = w1.insert("file", json!({"path": "/w/pending-doc"}), Status::Active);
+    store::write(&w1.store, |tx| {
+        tx.set_status(
+            p_id,
+            &StatusUpdate {
+                status: Status::Active,
+                reason: "auto-closed by hook (X201)".to_owned(),
+                needs_validation: true,
+                checked_at: "2026-01-01T00:00:00Z".to_owned(),
+                now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Absent,
+                    observed_confidence: Some(ObservedConfidence::Unverified),
+                    observed_fingerprint: None,
+                    observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                    observed_at: Some("2026-01-01T00:00:00Z".to_owned()),
+                    ledger_state: LedgerState::None,
+                },
+            },
+        )?;
+        tx.set_close_metadata(
+            p_id,
+            &CloseMetadata {
+                verified: Some(CloseVerification::Unverified),
+                rule: Some("X201".to_owned()),
+                prior_status: Some(Status::Active),
+                bypass: false,
+            },
+        )
+    })
+    .unwrap();
+    let rep = doctor(&w1, true, None).unwrap();
+    assert!(rep.objects.iter().any(|o| o.id == p_id && o.fixed));
+    let p_after = w1.object(p_id);
+    assert_eq!(p_after.status, Status::Cleaned);
+    assert_eq!(p_after.planes.ledger_state, LedgerState::Disposed);
+    assert_eq!(p_after.planes.observed_state, ObservedState::Absent);
+    assert_eq!(
+        p_after.planes.observed_confidence,
+        Some(ObservedConfidence::Verified)
+    );
+    assert_eq!(p_after.close.verified, Some(CloseVerification::Verified));
+    assert!(!p_after.needs_validation);
+
+    // 2. `--assume-lost` on a historical `Quarantined` object A whose payload
+    //    is missing while live sibling B owns the exact same locator and B's
+    //    file exists on disk must abandon A (`Unknown`/`Abandoned`/`Gone`)
+    //    without colliding on `objects_live_locator`, leaving B untouched.
+    let w2 = World::new();
+    let hist_a = quarantined(&w2);
+    let q_row = w2.live(hist_a).unwrap();
+    w2.fs.remove(&q_row.quarantine_path);
+    // Live sibling B owns the exact same locator `/w/job` and exists on disk.
+    w2.fs.dir("/w/job").write("/w/job/live", b"live");
+    let live_b = store::write(&w2.store, |tx| {
+        tx.insert_object(&NewObject {
+            type_key: "directory".to_owned(),
+            subtype: None,
+            locator_key: "directory:/w/job".to_owned(),
+            locator_json: r#"{"path":"/w/job"}"#.to_owned(),
+            status: Status::Active,
+            status_reason: "recreated".to_owned(),
+            needs_validation: false,
+            now: "2026-01-02T00:00:00Z".to_owned(),
+            planes: ObjectPlanes::ephemeral_unknown(),
+        })
+    })
+    .unwrap();
+    let res = w2
+        .assume(hist_a)
+        .expect("--assume-lost must retire historical quarantined A despite live sibling B");
+    assert_eq!(res.action, "assumed-lost");
+    let a_after = w2.object(hist_a);
+    assert_eq!(a_after.status, Status::Gone);
+    assert_eq!(a_after.planes.ledger_state, LedgerState::Abandoned);
+    assert_eq!(a_after.planes.observed_state, ObservedState::Unknown);
+    assert!(w2.live(hist_a).is_none());
+    let b_after = w2.object(live_b);
+    assert_eq!(b_after.status, Status::Active);
+
+    // 3. Migrated `LedgerState::Restoring` (`Status::Cleaning`, no claim row,
+    //    held quarantine item with `restore_started_at`):
+    //    (a) payload still in quarantine -> `doctor --fix` clears marker AND
+    //        restores `LedgerState::Quarantined` (`Status::Quarantined`)
+    //        without incrementing `lifetime`;
+    //    (b) payload already moved back -> `doctor --fix` completes restore
+    //        to `Status::Active`.
+    let w3 = World::new();
+    let r_clear = quarantined(&w3);
+    let q_clear = w3.live(r_clear).unwrap();
+    let lifetime_before = w3.object(r_clear).lifetime;
+    store::write(&w3.store, |tx| {
+        tx.set_quarantine_marker(
+            q_clear.id,
+            QuarantineMarker::RestoreStarted,
+            Some("2026-01-02T00:00:00Z"),
+        )?;
+        tx.set_status(
+            r_clear,
+            &StatusUpdate {
+                status: Status::Cleaning,
+                reason: "restoring".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-01-02T00:00:00Z".to_owned(),
+                now: "2026-01-02T00:00:00Z".to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Unknown,
+                    observed_confidence: None,
+                    observed_fingerprint: None,
+                    observed_reason: None,
+                    observed_at: None,
+                    ledger_state: LedgerState::Restoring,
+                },
+            },
+        )
+    })
+    .unwrap();
+    let cleared = w3.fix(r_clear);
+    assert_eq!(cleared.action, "restore-marker-cleared");
+    let rc_after = w3.object(r_clear);
+    assert_eq!(rc_after.status, Status::Quarantined);
+    assert_eq!(rc_after.planes.ledger_state, LedgerState::Quarantined);
+    assert_eq!(rc_after.lifetime, lifetime_before);
+    assert!(w3.live(r_clear).unwrap().restore_started_at.is_none());
+
+    let w4 = World::new();
+    let r_done = quarantined(&w4);
+    let q_done = w4.live(r_done).unwrap();
+    w4.fs.remove(&q_done.quarantine_path);
+    // Completed file rename leaves RecordOnly in quarantine AND the file restored at original_path.
+    w4.fs.write(&q_done.original_path, b"x");
+    store::write(&w4.store, |tx| {
+        tx.set_quarantine_marker(
+            q_done.id,
+            QuarantineMarker::RestoreStarted,
+            Some("2026-01-02T00:00:00Z"),
+        )?;
+        tx.set_status(
+            r_done,
+            &StatusUpdate {
+                status: Status::Cleaning,
+                reason: "restoring".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-01-02T00:00:00Z".to_owned(),
+                now: "2026-01-02T00:00:00Z".to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Unknown,
+                    observed_confidence: None,
+                    observed_fingerprint: None,
+                    observed_reason: None,
+                    observed_at: None,
+                    ledger_state: LedgerState::Restoring,
+                },
+            },
+        )
+    })
+    .unwrap();
+    let completed = w4.fix(r_done);
+    assert_eq!(completed.action, "restore-completed");
+    let rd_after = w4.object(r_done);
+    assert_eq!(rd_after.status, Status::Active);
+    assert_eq!(rd_after.planes.ledger_state, LedgerState::None);
+    assert!(w4.live(r_done).is_none());
+
+    // Fail-closed: RecordOnly with original_path absent MUST stay in `restoring`
+    // and report `interrupted-restore` (never blindly complete).
+    let w5 = World::new();
+    let r_missing = quarantined(&w5);
+    let q_missing = w5.live(r_missing).unwrap();
+    w5.fs.remove(&q_missing.quarantine_path);
+    store::write(&w5.store, |tx| {
+        tx.set_quarantine_marker(
+            q_missing.id,
+            QuarantineMarker::RestoreStarted,
+            Some("2026-01-02T00:00:00Z"),
+        )?;
+        tx.set_status(
+            r_missing,
+            &StatusUpdate {
+                status: Status::Cleaning,
+                reason: "restoring".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-01-02T00:00:00Z".to_owned(),
+                now: "2026-01-02T00:00:00Z".to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Unknown,
+                    observed_confidence: None,
+                    observed_fingerprint: None,
+                    observed_reason: None,
+                    observed_at: None,
+                    ledger_state: LedgerState::Restoring,
+                },
+            },
+        )
+    })
+    .unwrap();
+    let stuck = w5.fix(r_missing);
+    assert_eq!(stuck.action, "interrupted-restore");
+    let rm_after = w5.object(r_missing);
+    assert_eq!(rm_after.status, Status::Cleaning);
+    assert_eq!(rm_after.planes.ledger_state, LedgerState::Restoring);
+    assert!(w5.live(r_missing).unwrap().restore_started_at.is_some());
+}
+
+/// ADR-0001 §2.2 item 5 & §2.3.3:
+/// 1. Legacy `restoring -> quarantined` rollback executes the Step 3a post-hold
+///    split once the live locator slot is freed, repointing post-hold inbound
+///    `object-cleaned` blockers while leaving pre-hold blockers on `old_id`.
+/// 2. `--assume-lost` starting from `Quarantined` ALWAYS ends `Abandoned`/`Gone`
+///    even when a recreated file exists at `original_path`.
+/// 3. `--assume-lost` on a `Quarantined` or `Restoring` worktree archive AND on
+///    a standalone `backup_refs` restore (both present -> `active` and absent ->
+///    `abandoned`) detaches held `backup_refs` onto dedicated historical
+///    `disposed` `ObjectId`s (`quarantine_item_id = NULL`, `restore_started_at = NULL`,
+///    `backup_ref_detached = true` logged) and `object restore <hist_id>` still
+///    addresses the detached backup!
+#[test]
+fn l1b_rollback_post_hold_split_and_assume_lost_backup_detachment() {
+    use crate::model::{
+        BlockerKind, BlockerState, ConditionKind, NewBackupRef, NewBlocker, NoteRow, StatusUpdate,
+    };
+
+    // --- 1. Legacy `restoring -> quarantined` rollback runs Step 3a post-hold split ---
+    let w1 = World::new();
+    let old_id = quarantined(&w1);
+    let q_row = w1.live(old_id).unwrap();
+    let life_before = w1.object(old_id).lifetime;
+    let now_post = "2026-12-20T01:00:00Z";
+    let (pre_dep, post_dep) = store::write(&w1.store, |tx| {
+        // Pre-hold dependent (must stay pointing at old_id).
+        let pre_dep = tx.insert_object(&NewObject {
+            type_key: "file".to_owned(),
+            subtype: None,
+            locator_key: "file:/w/pre-dep.txt".to_owned(),
+            locator_json: r#"{"path":"/w/pre-dep.txt"}"#.to_owned(),
+            status: Status::Blocked,
+            needs_validation: false,
+            status_reason: "1 open blocker(s)".to_owned(),
+            now: "2020-01-01T00:00:00Z".to_owned(),
+            planes: ObjectPlanes::ephemeral_unknown(),
+        })?;
+        // Insert blocker WITHOUT post-hold BlockerAdd action so it is pre-hold.
+        tx.insert_blocker(
+            pre_dep,
+            &NewBlocker {
+                kind: BlockerKind::Checked,
+                condition: Some(ConditionKind::ObjectCleaned),
+                reference: Some(old_id.to_string()),
+                text: None,
+            },
+            None,
+            "2020-01-01T00:00:00Z",
+        )?;
+
+        // Simulate un-migrated legacy post-hold registration, note, and inbound blocker on old_id.
+        let reg_id = tx.insert_registration(old_id, None, Source::Hook, "legacy-hook", now_post)?;
+        let actor = w1.svc().actor(tx, &human(), now_post)?;
+        w1.svc().log(
+            tx,
+            &actor,
+            Action::Register,
+            Some(old_id),
+            &serde_json::json!({"registration": reg_id.to_string()}),
+            now_post,
+        )?;
+        tx.insert_note(&NoteRow {
+            object_id: old_id,
+            session_id: None,
+            body: "post-hold note".to_owned(),
+            created_at: now_post.to_owned(),
+        })?;
+        let post_dep = tx.insert_object(&NewObject {
+            type_key: "file".to_owned(),
+            subtype: None,
+            locator_key: "file:/w/post-dep.txt".to_owned(),
+            locator_json: r#"{"path":"/w/post-dep.txt"}"#.to_owned(),
+            status: Status::Blocked,
+            needs_validation: false,
+            status_reason: "1 open blocker(s)".to_owned(),
+            now: now_post.to_owned(),
+            planes: ObjectPlanes::ephemeral_unknown(),
+        })?;
+        let post_bid = tx.insert_blocker(
+            post_dep,
+            &NewBlocker {
+                kind: BlockerKind::Checked,
+                condition: Some(ConditionKind::ObjectCleaned),
+                reference: Some(old_id.to_string()),
+                text: None,
+            },
+            None,
+            now_post,
+        )?;
+        w1.svc().log(
+            tx,
+            &actor,
+            Action::BlockerAdd,
+            Some(post_dep),
+            &serde_json::json!({"blocker": post_bid.to_string()}),
+            now_post,
+        )?;
+
+        // Put old_id into `Restoring` with `restore_started_at` set (item still in quarantine,
+        // original path absent -> rollback to Quarantined).
+        tx.set_quarantine_marker(q_row.id, QuarantineMarker::RestoreStarted, Some(now_post))?;
+        tx.set_status(
+            old_id,
+            &StatusUpdate {
+                status: Status::Cleaning,
+                reason: "restoring".to_owned(),
+                needs_validation: false,
+                checked_at: now_post.to_owned(),
+                now: now_post.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Unknown,
+                    observed_confidence: None,
+                    observed_fingerprint: None,
+                    observed_reason: None,
+                    observed_at: None,
+                    ledger_state: LedgerState::Restoring,
+                },
+            },
+        )?;
+        Ok((pre_dep, post_dep))
+    })
+    .unwrap();
+
+    let rb = w1.fix(old_id);
+    assert_eq!(rb.action, "restore-marker-cleared");
+    let old_after = w1.object(old_id);
+    assert_eq!(old_after.status, Status::Quarantined);
+    assert_eq!(old_after.planes.ledger_state, LedgerState::Quarantined);
+    assert_eq!(
+        old_after.lifetime, life_before,
+        "rollback must not bump lifetime"
+    );
+    // A fresh live ObjectId was split off with the post-hold registration, note, and inbound blocker!
+    let split_live = store::read(&w1.store, |r| {
+        r.object_by_locator(&old_after.type_key, &old_after.locator_key)
+    })
+    .unwrap()
+    .expect("post-hold split must create fresh live ObjectId");
+    assert_ne!(split_live.id, old_id);
+    assert_eq!(split_live.status, Status::Active);
+    assert!(split_live.needs_validation);
+    store::read(&w1.store, |r| {
+        assert_eq!(r.notes(split_live.id)?.len(), 1);
+        let pre_b = r.blockers(Some(pre_dep))?;
+        assert_eq!(
+            pre_b[0].reference.as_deref(),
+            Some(old_id.to_string().as_str())
+        );
+        let post_b = r.blockers(Some(post_dep))?;
+        assert_eq!(
+            post_b[0].reference.as_deref(),
+            Some(split_live.id.to_string().as_str()),
+            "post-hold inbound blocker must repoint to split live ObjectId"
+        );
+        assert_eq!(post_b[0].state, BlockerState::Open);
+        Ok(())
+    })
+    .unwrap();
+    // Purging `old_id` unblocks `pre_dep` (Tri::True) while `post_dep` stays blocked
+    // on `split_live.id` (Tri::False)!
+    let confirm = |_: &str| Ok(true);
+    let ids = [old_id];
+    w1.svc()
+        .quarantine_purge(
+            &human(),
+            &PurgeRequest {
+                older_than: None,
+                dry_run: false,
+                yes: true,
+                no_input: false,
+                stdin_tty: false,
+                ids: &ids,
+                retention: jiff::SignedDuration::ZERO,
+                max_size_bytes: None,
+                confirm: &confirm,
+            },
+            &w1.ports(),
+        )
+        .unwrap();
+    store::read(&w1.store, |r| {
+        assert_eq!(
+            crate::service::evaluate::object_cleaned(r, Some(&old_id.to_string()))?,
+            crate::types::Tri::True,
+            "pre-hold dependent must unblock once historical quarantined old_id is purged"
+        );
+        assert_eq!(
+            crate::service::evaluate::object_cleaned(r, Some(&split_live.id.to_string()))?,
+            crate::types::Tri::False,
+            "post-hold dependent must stay blocked on active split_live ObjectId"
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    // --- 2. `--assume-lost` from Quarantined with recreated file at original_path ---
+    let w2 = World::new();
+    let q2 = quarantined(&w2);
+    let q2_row = w2.live(q2).unwrap();
+    // Missing quarantine item -> HeldItemMissing (stuck), AND a recreated file sits at original_path!
+    w2.fs.remove(&q2_row.quarantine_path);
+    w2.fs.write(&q2_row.original_path, b"recreated-untracked");
+    let al2 = w2.assume(q2).unwrap();
+    assert_eq!(al2.action, "assumed-lost");
+    let q2_after = w2.object(q2);
+    assert_eq!(
+        q2_after.planes.ledger_state,
+        LedgerState::Abandoned,
+        "assume-lost from Quarantined must ALWAYS end Abandoned even when original_path exists"
+    );
+    assert_eq!(q2_after.status, Status::Gone);
+    assert_eq!(q2_after.planes.observed_state, ObservedState::Unknown);
+
+    // --- 3. `--assume-lost` on Quarantined worktree archive detaches linked backup_refs ---
+    let w3 = World::new();
+    let wt_id = quarantined(&w3);
+    let q3 = w3.live(wt_id).unwrap();
+    w3.fs.remove(&q3.quarantine_path);
+    let bref3 = store::write(&w3.store, |tx| {
+        tx.insert_backup_ref(&NewBackupRef {
+            object_id: wt_id,
+            quarantine_item_id: Some(q3.id),
+            repo_common_dir: "/r/.git".to_owned(),
+            ref_name: "refs/brot/backup/1/1".to_owned(),
+            sha: "3333333333333333333333333333333333333333".to_owned(),
+            now: now_post.to_owned(),
+        })
+    })
+    .unwrap();
+    let al3 = w3.assume(wt_id).unwrap();
+    assert_eq!(al3.action, "assumed-lost");
+    assert_eq!(w3.object(wt_id).planes.ledger_state, LedgerState::Abandoned);
+    store::read(&w3.store, |r| {
+        assert!(
+            r.backup_refs_for_object(wt_id, &[BackupRefState::Held])?
+                .is_empty()
+        );
+        let moved = r.backup_ref(bref3)?.unwrap();
+        assert_ne!(moved.object_id, wt_id);
+        assert_eq!(moved.quarantine_item_id, None);
+        assert_eq!(moved.restore_started_at, None);
+        let hist = r.object(moved.object_id)?.unwrap();
+        assert_eq!(hist.planes.ledger_state, LedgerState::Disposed);
+        assert_eq!(hist.status, Status::Cleaned);
+        let acts = r.actions(Some(wt_id))?;
+        assert!(acts.iter().any(|a| {
+            a.action == Action::DoctorFix && a.detail.contains("\"backup_ref_detached\":true")
+        }));
+        Ok(())
+    })
+    .unwrap();
+
+    // --- 4. `--assume-lost` on standalone `backup_refs` restore (`Restoring`):
+    //        BOTH present (-> Active) and absent (-> Abandoned) detach held backup_refs
+    //        and `brot object restore <hist_id>` still addresses the detached backup! ---
+    for branch_present in [true, false] {
+        let w4 = World::new();
+        let repo = "/r/.git";
+        let branch_ref = "refs/heads/feat/lost-test";
+        let backup_ref = "refs/brot/backup/1/1";
+        let sha = "4444444444444444444444444444444444444444";
+        let other_sha = "5555555555555555555555555555555555555555";
+        w4.fs.dir(repo);
+        let mut refs_set = std::collections::BTreeSet::new();
+        if branch_present {
+            refs_set.insert(branch_ref.to_owned());
+        }
+        w4.git.repo(crate::fakes::FakeRepo {
+            common_dir: PathBuf::from(repo),
+            refs: refs_set,
+            ..crate::fakes::FakeRepo::default()
+        });
+        // Script `git for-each-ref` so `refs::read_ref` sees `Partial` (divergent or missing backup)
+        // when normal recovery runs:
+        // - If branch_present: target points to `other_sha` (!= sha) -> Partial (`InterruptedRestore`)
+        // - If !branch_present: target absent & backup points to `other_sha` -> Partial (`InterruptedRestore`)
+        if branch_present {
+            w4.git_run.on(
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    branch_ref,
+                ],
+                GitOutput::ok(format!("{branch_ref} {other_sha}\n")),
+            );
+        } else {
+            w4.git_run.on(
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    branch_ref,
+                ],
+                GitOutput::ok(""),
+            );
+            w4.git_run.on(
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    backup_ref,
+                ],
+                GitOutput::ok(format!("{backup_ref} {other_sha}\n")),
+            );
+        }
+        let (bid, bref_id) = store::write(&w4.store, |tx| {
+            let bid = tx.insert_object(&NewObject {
+                type_key: "branch".to_owned(),
+                subtype: None,
+                locator_key: format!("branch:{branch_ref}?repo={repo}"),
+                locator_json: serde_json::json!({"repo": repo, "ref": branch_ref}).to_string(),
+                status: Status::Cleaning,
+                needs_validation: false,
+                status_reason: "restoring from backup ref".to_owned(),
+                now: now_post.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Unknown,
+                    observed_confidence: None,
+                    observed_fingerprint: None,
+                    observed_reason: None,
+                    observed_at: None,
+                    ledger_state: LedgerState::Restoring,
+                },
+            })?;
+            let bref_id = tx.insert_backup_ref(&NewBackupRef {
+                object_id: bid,
+                quarantine_item_id: None,
+                repo_common_dir: repo.to_owned(),
+                ref_name: backup_ref.to_owned(),
+                sha: sha.to_owned(),
+                now: now_post.to_owned(),
+            })?;
+            tx.set_backup_ref_restore_started(bref_id, Some(now_post))?;
+            Ok((bid, bref_id))
+        })
+        .unwrap();
+
+        let al4 = w4.assume(bid).unwrap();
+        assert_eq!(al4.action, "assumed-lost", "present={branch_present}");
+        let after = w4.object(bid);
+        if branch_present {
+            assert_eq!(after.status, Status::Active);
+            assert_eq!(after.planes.ledger_state, LedgerState::None);
+            assert!(after.needs_validation);
+        } else {
+            assert_eq!(after.status, Status::Gone);
+            assert_eq!(after.planes.ledger_state, LedgerState::Abandoned);
+        }
+        let hist_id = store::read(&w4.store, |r| {
+            assert!(
+                r.backup_refs_for_object(bid, &[BackupRefState::Held])?
+                    .is_empty(),
+                "original object must have zero held backup_refs after assume-lost"
+            );
+            let moved = r.backup_ref(bref_id)?.unwrap();
+            assert_ne!(moved.object_id, bid);
+            assert_eq!(moved.restore_started_at, None);
+            assert_eq!(moved.quarantine_item_id, None);
+            let hist = r.object(moved.object_id)?.unwrap();
+            assert_eq!(hist.planes.ledger_state, LedgerState::Disposed);
+            Ok(hist.id)
+        })
+        .unwrap();
+
+        // When !branch_present (locator slot is free), `object restore <hist_id>`
+        // addresses the detached backup directly (fails only on our scripted SHA mismatch
+        // rather than BROT301 "nothing held", proving hist_id owns the restorable backup!).
+        // When branch_present (original bid is live), `object restore <hist_id>`
+        // refuses BROT507 naming `bid`!
+        let restore_err = w4
+            .svc()
+            .restore(&human(), hist_id, &w4.ports())
+            .unwrap_err();
+        if branch_present {
+            assert_eq!(restore_err.code, ErrorCode::TargetMoved);
+            assert!(
+                restore_err.message.contains(&bid.to_string()),
+                "must name occupying live object: {restore_err:?}"
+            );
+        } else {
+            assert_eq!(
+                restore_err.code,
+                ErrorCode::TargetChanged,
+                "hist_id must address the detached backup (not BROT301): {restore_err:?}"
+            );
+            assert!(restore_err.message.contains(backup_ref), "{restore_err:?}");
+        }
     }
 }

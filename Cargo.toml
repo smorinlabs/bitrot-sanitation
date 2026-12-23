@@ -16,9 +16,8 @@ name = "brot"
 path = "src/main.rs"
 
 [dependencies]
-bitrot-sanitation-core = { path = "crates/core", version = "0.11.0" }
-bitrot-sanitation-cli = { path = "crates/cli", version = "0.11.0" }
-anyhow.workspace = true
+bitrot-sanitation-core = { path = "crates/core", version = "0.12.0" }
+bitrot-sanitation-cli = { path = "crates/cli", version = "0.12.0" }
 etcetera.workspace = true
 gethostname.workspace = true
 jiff.workspace = true
@@ -57,13 +56,12 @@ workspace = true
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.96"
 
 [workspace.dependencies]
 # Blueprint-pinned (design §16)
-anyhow = "1.0.104"
 assert_cmd = "2.2.2"
 clap = { version = "4.6.6", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4.6.9"
@@ -90,6 +88,23 @@ toml = "1.2.1"
 nix = { version = "0.31.3", default-features = false, features = ["fs"] }  # chflags on macOS (V13)
 rustix = { version = "1.1.6", features = ["fs", "process"] }  # handle-relative fs calls, exclusive rename (V10)
 trash = { version = "5.3.0", default-features = false }  # `trash` mode, macOS only (FR-DEL-12)
+
+# Everyday dev and test builds carry no debuginfo, which keeps `target/` small.
+# A panic still reports its file and line; other backtrace frames show only
+# function names.
+[profile.dev]
+debug = 0
+
+# Full debuginfo for workspace crates, for use with a debugger or for complete
+# backtraces: `cargo build --profile debugging` writes to `target/debugging/`.
+# `packed` keeps macOS from leaving a set of object files behind for every build.
+[profile.debugging]
+inherits = "dev"
+debug = "full"
+split-debuginfo = "packed"
+
+[profile.debugging.package."*"]
+debug = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -24,10 +24,19 @@ target a live session with `--session <id>` from `brot session list`.
 
 ## Validating hook captures (`needs_validation`)
 
-Hook-captured objects carry `needs_validation` until confirmed with
-`brot object validate <obj>` (accepts multiple IDs atomically; add `--keep` to
-pin). In `brot blocker list` (JSON `needs_validation[]`), identify them by
-`kind: "needs-validation"` rather than display wording:
+Hook-captured objects carry `needs_validation` and an explicit provenance reason
+(`hook-capture`, `unattributed`, `imported`, `recovered`, or `revived`). Confirm
+one or more items atomically with `brot object validate <obj>` (multi-ID
+supported; add `--keep` to pin). Creation-proving hook Git artifacts (worktrees
+and branches) can auto-qualify in `brot status`/`brot sweep`/`brot object clean`
+only when end-of-life is positively proven (exact merged PR or verified local
+merge past `creation_sha`), disposal authority holds, all checks pass at `low`
+risk, and the effect is reversible. `unattributed`, `imported`, `recovered`,
+`revived`, and all hook-captured `file`/`directory` items always require manual
+validation (no `/tmp` exemption). Zero-deletion reconciliations (merged/closed
+PRs, confirmed-absent items, already-deleted remote branches) auto-reconcile
+without validation. In `brot blocker list` (JSON `needs_validation[]`), identify
+them by `kind: "needs-validation"` rather than display wording:
 
 | Label | Origin |
 |---|---|
@@ -61,6 +70,9 @@ brot object register --type file ./scratch/out.json --note "probe output"
 ## Inspecting status
 
 ```sh
+brot status
+brot status --details
+brot status --explain <obj>
 brot object list
 brot object list --all -o json
 brot object view <obj>

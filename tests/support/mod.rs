@@ -172,22 +172,40 @@ pub fn fresh_db(label: &str) -> TempDb {
 /// regular files, directories, file permissions, and Unix symlinks without
 /// spawning a subprocess.
 pub fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
-    std::fs::create_dir_all(dst).expect("create copy dest dir");
-    for entry in std::fs::read_dir(src).expect("read template dir") {
-        let entry = entry.expect("dir entry");
+    std::fs::create_dir_all(dst)
+        .unwrap_or_else(|e| panic!("create copy dest dir {}: {e}", dst.display()));
+    for entry in std::fs::read_dir(src)
+        .unwrap_or_else(|e| panic!("read template dir {}: {e}", src.display()))
+    {
+        let entry =
+            entry.unwrap_or_else(|e| panic!("read template dir entry in {}: {e}", src.display()));
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
-        let meta = std::fs::symlink_metadata(&src_path).expect("symlink_metadata");
+        let meta = std::fs::symlink_metadata(&src_path)
+            .unwrap_or_else(|e| panic!("symlink_metadata {}: {e}", src_path.display()));
         if meta.file_type().is_symlink() {
             #[cfg(unix)]
             {
-                let target = std::fs::read_link(&src_path).expect("read_link");
-                std::os::unix::fs::symlink(target, &dst_path).expect("symlink");
+                let target = std::fs::read_link(&src_path)
+                    .unwrap_or_else(|e| panic!("read_link {}: {e}", src_path.display()));
+                std::os::unix::fs::symlink(&target, &dst_path).unwrap_or_else(|e| {
+                    panic!(
+                        "symlink {} -> {}: {e}",
+                        dst_path.display(),
+                        target.display()
+                    )
+                });
             }
         } else if meta.is_dir() {
             copy_dir_all(&src_path, &dst_path);
         } else {
-            std::fs::copy(&src_path, &dst_path).expect("copy template file");
+            std::fs::copy(&src_path, &dst_path).unwrap_or_else(|e| {
+                panic!(
+                    "copy template file {} -> {}: {e}",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            });
             #[cfg(unix)]
             {
                 let _ = std::fs::set_permissions(&dst_path, meta.permissions());
@@ -198,6 +216,68 @@ pub fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
 
 const TEMPLATE_MANIFEST_HEADER: &str = "brot-template-manifest-v1";
 const TEMPLATE_MANIFEST_FOOTER: &str = "brot-template-manifest-end";
+const TEMPLATE_CURRENT_FILE: &str = "current";
+const TEMPLATE_GEN_LOCK_FILE: &str = ".lock";
+const TEMPLATE_GEN_PREFIX: &str = "gen-";
+const TEMPLATE_TMP_PREFIX: &str = ".tmp-";
+
+/// Shared RAII lease on an immutable, manifest-verified on-disk template
+/// payload directory.
+///
+/// While this lease is held, concurrent rebuilds publish a new generation
+/// directory and atomically swap the `current` pointer without deleting this
+/// generation out from under active readers.
+#[derive(Debug)]
+#[must_use = "keep the TemplateLease alive while reading or copying from the template"]
+pub struct TemplateLease {
+    payload: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl TemplateLease {
+    /// Path to the immutable template payload directory.
+    pub fn path(&self) -> &std::path::Path {
+        &self.payload
+    }
+
+    /// Join `rel` onto the immutable template payload directory.
+    pub fn join(&self, rel: impl AsRef<std::path::Path>) -> PathBuf {
+        self.payload.join(rel)
+    }
+
+    /// Consume the lease and return the payload path, releasing the shared
+    /// lock. Callers copying from the template should prefer keeping the
+    /// [`TemplateLease`] alive across the copy.
+    pub fn into_path(self) -> PathBuf {
+        self.payload
+    }
+}
+
+struct StagingCleanupGuard(Option<PathBuf>);
+
+impl StagingCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagingCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            #[cfg(unix)]
+            make_tree_writable(&path);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
 
 fn templates_root() -> PathBuf {
     // On GitHub Actions, keep test templates in RUNNER_TEMP (outside `target/`)
@@ -217,9 +297,9 @@ fn templates_root() -> PathBuf {
         if let Ok(attempt) = std::env::var("GITHUB_RUN_ATTEMPT") {
             fnv1a_64_update(&mut h, attempt.as_bytes());
         }
-        return PathBuf::from(runner_temp).join(format!("brot-templates-{h:016x}"));
+        return PathBuf::from(runner_temp).join(format!("brot-templates-v3-{h:016x}"));
     }
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("templates-v2")
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("templates-v3")
 }
 
 fn collect_relative_paths(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
@@ -251,12 +331,15 @@ fn collect_relative_paths(root: &std::path::Path, dir: &std::path::Path, out: &m
     }
 }
 
-fn template_is_intact(entry_dir: &std::path::Path) -> bool {
-    let payload = entry_dir.join("payload");
+fn template_is_intact(gen_dir: &std::path::Path) -> bool {
+    if !gen_dir.join(TEMPLATE_GEN_LOCK_FILE).is_file() {
+        return false;
+    }
+    let payload = gen_dir.join("payload");
     if !payload.is_dir() {
         return false;
     }
-    let Ok(manifest) = std::fs::read_to_string(entry_dir.join("manifest.txt")) else {
+    let Ok(manifest) = std::fs::read_to_string(gen_dir.join("manifest.txt")) else {
         return false;
     };
     let mut parts = manifest.split('\0');
@@ -269,46 +352,152 @@ fn template_is_intact(entry_dir: &std::path::Path) -> bool {
     parts.all(|rel| !rel.is_empty() && std::fs::symlink_metadata(payload.join(rel)).is_ok())
 }
 
-/// Build or reuse a manifest-verified immutable template under `root/<name>`.
-/// If any recorded file, directory, or dotfile (such as `.git/config`) is
-/// missing, the template is rebuilt cleanly under an exclusive lock.
-pub fn ensure_template_dir_in(
+fn read_current_gen_name(entry_root: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(entry_root.join(TEMPLATE_CURRENT_FILE)).ok()?;
+    let name = raw.trim();
+    if name.is_empty()
+        || !name.starts_with(TEMPLATE_GEN_PREFIX)
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+fn try_acquire_current_lease(entry_root: &std::path::Path) -> Option<TemplateLease> {
+    // Retry briefly when a concurrent rebuild swaps `current` and GCs the
+    // previous generation between reading `current` and locking `gen/.lock`.
+    for _ in 0..8 {
+        let gen_name = read_current_gen_name(entry_root)?;
+        let gen_dir = entry_root.join(&gen_name);
+        let lock_file = match std::fs::File::open(gen_dir.join(TEMPLATE_GEN_LOCK_FILE)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if read_current_gen_name(entry_root).as_deref() == Some(gen_name.as_str()) {
+                    return None;
+                }
+                continue;
+            }
+            Err(_) => return None,
+        };
+        if lock_file.lock_shared().is_err() {
+            return None;
+        }
+        if template_is_intact(&gen_dir) {
+            return Some(TemplateLease {
+                payload: gen_dir.join("payload"),
+                _lock: lock_file,
+            });
+        }
+        // Release the shared lock before checking whether `current` moved on
+        // or falling back to an exclusive rebuild.
+        drop(lock_file);
+        if read_current_gen_name(entry_root).as_deref() == Some(gen_name.as_str()) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Remove superseded generations (when no reader holds a shared lease on them)
+/// and orphaned staging entries. Caller must hold the exclusive build lock for
+/// `entry_root`.
+fn gc_stale_generations(entry_root: &std::path::Path, active_gen_name: &str) {
+    let Ok(entries) = std::fs::read_dir(entry_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if name.starts_with(TEMPLATE_TMP_PREFIX) {
+            #[cfg(unix)]
+            make_tree_writable(&path);
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if !name.starts_with(TEMPLATE_GEN_PREFIX) || name == active_gen_name {
+            continue;
+        }
+        let Ok(lock_file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join(TEMPLATE_GEN_LOCK_FILE))
+        else {
+            continue;
+        };
+        if lock_file.try_lock().is_err() {
+            // An active reader still holds a shared lease on this generation.
+            continue;
+        }
+        #[cfg(unix)]
+        make_tree_writable(&path);
+        // Unlink the manifest first so any concurrent probe rejects this
+        // generation immediately even if cleanup is interrupted.
+        let _ = std::fs::remove_file(path.join("manifest.txt"));
+        let _ = std::fs::remove_dir_all(&path);
+        drop(lock_file);
+    }
+}
+
+/// Acquire a shared [`TemplateLease`] on a manifest-verified immutable template
+/// under `root/<name>`, building a fresh generation under an exclusive build
+/// lock if the current generation is absent or corrupted.
+///
+/// Rebuilds publish a brand-new generation directory and atomically swap
+/// `<name>/current`, never deleting an older generation while any reader holds
+/// a [`TemplateLease`] on it.
+pub fn acquire_template_dir_in(
     root: &std::path::Path,
     name: &str,
     build: impl FnOnce(&std::path::Path),
-) -> PathBuf {
-    let entry_dir = root.join(name);
-    if template_is_intact(&entry_dir) {
-        return entry_dir.join("payload");
+) -> TemplateLease {
+    let entry_root = root.join(name);
+    if let Some(lease) = try_acquire_current_lease(&entry_root) {
+        return lease;
     }
-    std::fs::create_dir_all(root).expect("create templates root");
+    std::fs::create_dir_all(&entry_root)
+        .unwrap_or_else(|e| panic!("create template entry root {}: {e}", entry_root.display()));
     let lock_path = root.join(format!(".lock-{name}"));
-    let lock_file = std::fs::OpenOptions::new()
+    let build_lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)
-        .expect("open template lock file");
-    lock_file.lock().expect("lock template build");
-    if template_is_intact(&entry_dir) {
-        return entry_dir.join("payload");
+        .unwrap_or_else(|e| panic!("open template lock file {}: {e}", lock_path.display()));
+    build_lock
+        .lock()
+        .unwrap_or_else(|e| panic!("lock template build {}: {e}", lock_path.display()));
+    if let Some(lease) = try_acquire_current_lease(&entry_root) {
+        return lease;
     }
-    if entry_dir.exists() {
-        #[cfg(unix)]
-        make_tree_writable(&entry_dir);
-        std::fs::remove_dir_all(&entry_dir).expect("remove corrupted template dir");
-    }
+
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    let tmp = root.join(format!(
-        ".tmp-{name}-{}-{n}-{}",
+    let gen_id = format!(
+        "{}-{n}-{}",
         std::process::id(),
         jiff::Timestamp::now().as_nanosecond()
-    ));
+    );
+    let tmp = entry_root.join(format!("{TEMPLATE_TMP_PREFIX}{gen_id}"));
+    let mut tmp_cleanup = StagingCleanupGuard::new(tmp.clone());
     let staging_payload = tmp.join("payload");
-    std::fs::create_dir_all(&staging_payload).expect("create template staging dir");
+    std::fs::create_dir_all(&staging_payload).unwrap_or_else(|e| {
+        panic!(
+            "create template staging dir {}: {e}",
+            staging_payload.display()
+        )
+    });
     build(&staging_payload);
+
     let mut paths = Vec::new();
     collect_relative_paths(&staging_payload, &staging_payload, &mut paths);
     paths.sort();
@@ -319,24 +508,88 @@ pub fn ensure_template_dir_in(
         manifest.push('\0');
     }
     manifest.push_str(TEMPLATE_MANIFEST_FOOTER);
-    std::fs::write(tmp.join("manifest.txt"), manifest).expect("write template manifest");
-    std::fs::rename(&tmp, &entry_dir).unwrap_or_else(|e| {
+    let manifest_path = tmp.join("manifest.txt");
+    std::fs::write(&manifest_path, manifest)
+        .unwrap_or_else(|e| panic!("write template manifest {}: {e}", manifest_path.display()));
+
+    // Acquire our shared lease on this generation before publishing it so no
+    // subsequent rebuild can GC it out from under this caller.
+    let gen_lock_path = tmp.join(TEMPLATE_GEN_LOCK_FILE);
+    let gen_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&gen_lock_path)
+        .unwrap_or_else(|e| {
+            panic!(
+                "create template generation lock {}: {e}",
+                gen_lock_path.display()
+            )
+        });
+    gen_lock
+        .lock_shared()
+        .unwrap_or_else(|e| panic!("lock template generation {}: {e}", gen_lock_path.display()));
+
+    let gen_name = format!("{TEMPLATE_GEN_PREFIX}{gen_id}");
+    let gen_dir = entry_root.join(&gen_name);
+    std::fs::rename(&tmp, &gen_dir).unwrap_or_else(|e| {
         panic!(
-            "publish template dir {} -> {}: {e}",
+            "publish template generation {} -> {}: {e}",
             tmp.display(),
-            entry_dir.display()
+            gen_dir.display()
         )
     });
-    drop(lock_file);
-    entry_dir.join("payload")
+    tmp_cleanup.disarm();
+
+    let tmp_ptr = entry_root.join(format!("{TEMPLATE_TMP_PREFIX}ptr-{gen_id}"));
+    let mut ptr_cleanup = StagingCleanupGuard::new(tmp_ptr.clone());
+    std::fs::write(&tmp_ptr, format!("{gen_name}\n"))
+        .unwrap_or_else(|e| panic!("write template pointer {}: {e}", tmp_ptr.display()));
+    let current_path = entry_root.join(TEMPLATE_CURRENT_FILE);
+    std::fs::rename(&tmp_ptr, &current_path).unwrap_or_else(|e| {
+        panic!(
+            "publish template pointer {} -> {}: {e}",
+            tmp_ptr.display(),
+            current_path.display()
+        )
+    });
+    ptr_cleanup.disarm();
+
+    gc_stale_generations(&entry_root, &gen_name);
+    drop(build_lock);
+
+    TemplateLease {
+        payload: gen_dir.join("payload"),
+        _lock: gen_lock,
+    }
+}
+
+/// Acquire a shared [`TemplateLease`] on an immutable, manifest-verified
+/// on-disk template directory, building it once atomically across parallel
+/// test processes. Keep the returned lease alive while copying or reading from
+/// the template.
+pub fn acquire_template_dir(name: &str, build: impl FnOnce(&std::path::Path)) -> TemplateLease {
+    let root = templates_root();
+    acquire_template_dir_in(&root, name, build)
+}
+
+/// Build or reuse a manifest-verified immutable template under `root/<name>`,
+/// returning its payload directory path. Prefer [`acquire_template_dir_in`]
+/// when copying from the template under concurrent rebuilds.
+pub fn ensure_template_dir_in(
+    root: &std::path::Path,
+    name: &str,
+    build: impl FnOnce(&std::path::Path),
+) -> PathBuf {
+    acquire_template_dir_in(root, name, build).into_path()
 }
 
 /// Return an immutable, manifest-verified on-disk template directory, building
-/// it once atomically across parallel test processes. Callers must treat the
-/// returned directory as read-only and copy from it into their own temp dir.
+/// it once atomically across parallel test processes. Prefer
+/// [`acquire_template_dir`] when copying from the template.
 pub fn ensure_template_dir(name: &str, build: impl FnOnce(&std::path::Path)) -> PathBuf {
-    let root = templates_root();
-    ensure_template_dir_in(&root, name, build)
+    acquire_template_dir(name, build).into_path()
 }
 
 /// Deterministic 64-bit FNV-1a update for fingerprinting on-disk test templates.
@@ -398,7 +651,7 @@ pub fn retarget_git_config_placeholder(cfg_path: &std::path::Path, placeholder: 
 /// across tests in this target dir, keyed by schema `user_version`, crate
 /// version, and a content fingerprint of `src/migrations/` + `src/sqlite.rs`).
 pub fn empty_migrated_db_template() -> PathBuf {
-    static TEMPLATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    static TEMPLATE: std::sync::OnceLock<TemplateLease> = std::sync::OnceLock::new();
     TEMPLATE
         .get_or_init(|| {
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -429,16 +682,15 @@ pub fn empty_migrated_db_template() -> PathBuf {
                 "empty-migrated-v{}-{h:016x}",
                 bitrot_sanitation::sqlite::latest_version()
             );
-            let dir = ensure_template_dir(&name, |staging| {
+            acquire_template_dir(&name, |staging| {
                 let db = staging.join("brot.db");
                 drop(
                     bitrot_sanitation::sqlite::SqliteStore::open(&db)
                         .expect("build empty migrated db template"),
                 );
-            });
-            dir.join("brot.db")
+            })
         })
-        .clone()
+        .join("brot.db")
 }
 
 /// Copy the pre-migrated empty SQLite template into `dst` (creating parent

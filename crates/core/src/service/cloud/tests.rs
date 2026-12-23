@@ -89,11 +89,13 @@ impl World {
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: false,
-                cwd: None,
                 config: &config,
                 confirm: &|_| panic!("a print-only plan never prompts"),
                 forge: &forge,
                 liveness: &live,
+                caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &ports,
         )?;
@@ -1059,6 +1061,10 @@ fn a_gone_cloud_object_whose_check_says_it_exists_is_active_again() {
                     needs_validation: false,
                     checked_at: "2026-11-12T09:00:00.000Z".to_owned(),
                     now: "2026-11-12T09:00:00.000Z".to_owned(),
+                    planes: crate::model::ObjectPlanes::for_initial_status(
+                        Status::Gone,
+                        "2026-11-12T09:00:00.000Z",
+                    ),
                 },
             )
         })
@@ -1141,6 +1147,10 @@ fn set_status(w: &World, id: ObjectId, status: Status) {
                 needs_validation: false,
                 checked_at: "2026-11-12T09:00:00.000Z".to_owned(),
                 now: "2026-11-12T09:00:00.000Z".to_owned(),
+                planes: crate::model::ObjectPlanes::for_initial_status(
+                    status,
+                    "2026-11-12T09:00:00.000Z",
+                ),
             },
         )
     })
@@ -1708,11 +1718,13 @@ fn a_cloud_gone_blocker_on_another_type_is_not_evaluated_either() {
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: false,
-                cwd: None,
                 config: &config,
                 confirm: &|_| panic!("a dry run never prompts"),
                 forge: &forge,
                 liveness: &live,
+                caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &ports,
         )
@@ -1815,11 +1827,13 @@ fn only_an_answered_evaluation_makes_an_unevaluated_blocker_fresh() {
                     fail_fast: false,
                     no_input: false,
                     stdin_tty: false,
-                    cwd: None,
                     config: &config,
                     confirm: &|_| panic!("a dry run never prompts"),
                     forge: &forge,
                     liveness: &live,
+                    caller_cwd: None,
+                    from_sweep: false,
+                    human_tty_session_target: false,
                 },
                 &ports,
             )

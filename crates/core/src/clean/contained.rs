@@ -28,16 +28,20 @@ use crate::model::{
 };
 use crate::ports::Ports;
 use crate::store::StoreRead;
-use crate::types::{Existence, Locator, TypeRegistry};
+use crate::types::TypeRegistry;
 
 /// What step 6e approved, for the step-10a re-read.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Contained {
-    /// Every registered object found inside the set, with its status text.
+    /// Every live-locator (`is_live_locator()`) object found inside the set,
+    /// with its status text.
     pub inside: Vec<(ObjectId, String)>,
-    /// The `quarantined` children that passed exception 1, with their
-    /// row's `moved_at`.
-    pub passed_quarantined: Vec<(ObjectId, String)>,
+    /// Snapshot of EVERY object matching `inside_by_fields` at step 6e
+    /// (including historical rows) so [`recheck`] detects a child that was
+    /// registered AND finished cleaning/quarantining between step 6e and
+    /// step 10a (`BROT508`) while pre-existing historical rows never block
+    /// step 6e.
+    observed_all: Vec<(ObjectId, String)>,
     /// The same-path objects of another type that exception 2 lets join
     /// the claim group.
     pub joining: Vec<ObjectId>,
@@ -94,12 +98,6 @@ fn changed(why: &str) -> BrotError {
         format!("the objects inside the set changed since step 6e: {why}"),
     )
     .with_hint("run the clean again")
-}
-
-fn locate(o: &ObjectRow, types: &TypeRegistry, ports: &Ports<'_>) -> Result<Existence, BrotError> {
-    let t = types.get(&o.type_key)?;
-    let loc = Locator::from_stored(t.key(), o.subtype.clone(), &o.locator_key, &o.locator_json)?;
-    t.locate(&loc, ports)
 }
 
 /// What was recorded about a quarantined object after its row became
@@ -173,6 +171,7 @@ pub fn recorded_after_hold(
         actions.iter().filter(|a| id(a) > watermark).collect();
     after.sort_by_key(|a| id(a));
     let rows = read.registrations(row.object_id).map_err(storage)?;
+    let blockers = read.blockers(Some(row.object_id)).map_err(storage)?;
     let mut out = AfterHold::default();
     for a in after {
         match a.action {
@@ -181,59 +180,56 @@ pub fn recorded_after_hold(
                     serde_json::from_str::<serde_json::Value>(&a.detail)
                         .ok()
                         .and_then(|d| d.get("registration")?.as_str()?.parse().ok());
-                // The registration row's own source; the action's trust
-                // level (the same actor) when the row is not named.
-                let source = reg
-                    .and_then(|id| rows.iter().find(|r| r.id == id))
-                    .map_or(a.trust, |r| r.source);
+                // ADR-0001 §2.4 Step 3a.4: if a named registration was moved to
+                // another object (e.g. Migration 16 split), ignore the historical
+                // append-only log entry on `old_id`.
+                let source = match reg {
+                    Some(id) => {
+                        let Some(found) = rows.iter().find(|r| r.id == id) else {
+                            continue;
+                        };
+                        found.source
+                    }
+                    None => a.trust,
+                };
                 out.registrations.push((reg, source));
             }
-            Action::BlockerAdd => out.blockers += 1,
+            Action::BlockerAdd => {
+                let blk: Option<crate::model::BlockerId> =
+                    serde_json::from_str::<serde_json::Value>(&a.detail)
+                        .ok()
+                        .and_then(|d| d.get("blocker")?.as_str()?.parse().ok());
+                if let Some(bid) = blk
+                    && !blockers.iter().any(|b| b.id == bid)
+                {
+                    continue;
+                }
+                out.blockers += 1;
+            }
             _ => {}
         }
     }
     Ok(out)
 }
 
-/// Exception 1: the `held` row's `moved_at` when the child passes.
-fn exception_one(
-    read: &dyn StoreRead,
-    o: &ObjectRow,
-    roots: &[Key],
-    types: &TypeRegistry,
-    ports: &Ports<'_>,
-) -> Result<Option<String>, BrotError> {
-    let Some(row) = read.live_quarantine_item(o.id).map_err(storage)? else {
-        return Ok(None);
-    };
-    let Some(moved_at) = row
-        .moved_at
-        .clone()
-        .filter(|_| row.state == QuarantineState::Held)
-    else {
-        return Ok(None);
-    };
-    if under(Path::new(&row.quarantine_path), roots) {
-        return Ok(None);
-    }
-    if locate(o, types, ports)? != Existence::Gone {
-        return Ok(None);
-    }
-    Ok(recorded_after_hold(read, &row)?
-        .is_empty()
-        .then_some(moved_at))
-}
-
-/// Step 6e for the object `object` and its plan.
+/// Step 6e for the object `object` and its plan (ADR-0001 §2.2 live-locator
+/// vs. held-`quarantine_path` separation).
+///
+/// Matches `original_path` / `repo` / manifest `file_id` **ONLY for
+/// `is_live_locator()` objects** so historical `quarantined`, `cleaned`, and
+/// `gone` rows never block cleaning a recreated object. Held quarantine
+/// payloads are protected separately by matching `quarantine_items.quarantine_path
+/// WHERE state = 'held'` against the plan's roots and manifest file IDs.
 ///
 /// # Errors
-/// `BROT503` for a live child, `BROT508` for a child in `cleaning`.
+/// `BROT503` for a live child or a held quarantine payload inside the set,
+/// `BROT508` for a child in `cleaning`.
 pub fn find(
     read: &dyn StoreRead,
     object: ObjectId,
     plan: &CleanPlan,
     sanity: &SanityReport,
-    types: &TypeRegistry,
+    _types: &TypeRegistry,
     ports: &Ports<'_>,
 ) -> Result<Contained, BrotError> {
     let leader = read
@@ -258,13 +254,19 @@ pub fn find(
         if o.id == object {
             continue;
         }
+        let by_fields = inside_by_fields(&o, &roots);
+        if by_fields {
+            out.observed_all.push((o.id, o.status.to_string()));
+        }
+        if !o.is_live_locator() {
+            continue;
+        }
         let path = field(&o, "path").filter(|_| has_path(&o));
         let identity = match &path {
             Some(p) => ports.fs.file_id(p).ok().flatten(),
             None => None,
         };
-        let inside =
-            inside_by_fields(&o, &roots) || identity.is_some_and(|i| ids.contains(&(i.dev, i.ino)));
+        let inside = by_fields || identity.is_some_and(|i| ids.contains(&(i.dev, i.ino)));
         if !inside {
             continue;
         }
@@ -278,19 +280,6 @@ pub fn find(
         let name = || format!("{} ({}, {})", o.id, o.type_key, o.status);
         match o.status {
             Status::Cleaning => cleaning.push(name()),
-            Status::Cleaned => {}
-            Status::Gone => {
-                if locate(&o, types, ports)? != Existence::Gone {
-                    refused.push(format!("{}: it exists again", name()));
-                }
-            }
-            Status::Quarantined => match exception_one(read, &o, &roots, types, ports)? {
-                Some(moved_at) => out.passed_quarantined.push((o.id, moved_at)),
-                None => refused.push(format!(
-                    "{}: its path exists again, its item is inside the set, or something newer was recorded",
-                    name()
-                )),
-            },
             Status::Active | Status::Ready
                 if same_path && o.type_key != leader.type_key && !o.needs_validation =>
             {
@@ -306,6 +295,24 @@ pub fn find(
                 }
             }
             _ => refused.push(name()),
+        }
+    }
+    // Protect held quarantine payloads separately by their `quarantine_path`
+    // (never by the historical object's `original_path`).
+    for q in read
+        .quarantine_items(&[QuarantineState::Held])
+        .map_err(storage)?
+    {
+        if q.object_id == object {
+            continue;
+        }
+        let q_path = Path::new(&q.quarantine_path);
+        let q_id = ports.fs.file_id(q_path).ok().flatten();
+        if under(q_path, &roots) || q_id.is_some_and(|i| ids.contains(&(i.dev, i.ino))) {
+            refused.push(format!(
+                "{} (quarantined): its held quarantine payload {} lies inside the set",
+                q.object_id, q.quarantine_path
+            ));
         }
     }
     if !refused.is_empty() {
@@ -336,35 +343,44 @@ pub fn recheck(
 ) -> Result<(), BrotError> {
     let roots = root_keys(plan);
     let known: BTreeSet<ObjectId> = before.inside.iter().map(|(id, _)| *id).collect();
-    let mut now: Vec<(ObjectId, String)> = read
-        .objects(None)
-        .map_err(storage)?
-        .into_iter()
-        .filter(|o| o.id != object && (known.contains(&o.id) || inside_by_fields(o, &roots)))
+    let all_objects = read.objects(None).map_err(storage)?;
+    let mut now_live: Vec<(ObjectId, String)> = all_objects
+        .iter()
+        .filter(|o| {
+            o.id != object
+                && (known.contains(&o.id) || (o.is_live_locator() && inside_by_fields(o, &roots)))
+        })
         .map(|o| (o.id, o.status.to_string()))
         .collect();
-    now.sort();
-    let mut was = before.inside.clone();
-    was.sort();
-    if now != was {
+    now_live.sort();
+    let mut was_live = before.inside.clone();
+    was_live.sort();
+    if now_live != was_live {
         return Err(changed(
             "an object was registered, removed or changed status",
         ));
     }
-    for (id, moved_at) in &before.passed_quarantined {
-        let row = read
-            .live_quarantine_item(*id)
-            .map_err(storage)?
-            .filter(|r| {
-                r.state == QuarantineState::Held && r.moved_at.as_deref() == Some(moved_at)
-            });
-        let unchanged = match row {
-            Some(r) => recorded_after_hold(read, &r)?.is_empty(),
-            None => false,
-        };
-        if !unchanged {
+    let mut now_all: Vec<(ObjectId, String)> = all_objects
+        .iter()
+        .filter(|o| o.id != object && inside_by_fields(o, &roots))
+        .map(|o| (o.id, o.status.to_string()))
+        .collect();
+    now_all.sort();
+    let mut was_all = before.observed_all.clone();
+    was_all.sort();
+    if now_all != was_all {
+        return Err(changed(
+            "an object inside the set was registered, removed or changed status",
+        ));
+    }
+    for q in read
+        .quarantine_items(&[QuarantineState::Held])
+        .map_err(storage)?
+    {
+        if q.object_id != object && under(Path::new(&q.quarantine_path), &roots) {
             return Err(changed(&format!(
-                "{id} changed since it passed exception 1"
+                "held quarantine payload for {} appeared inside the set",
+                q.object_id
             )));
         }
     }
@@ -438,7 +454,6 @@ mod tests {
 
     const T0: &str = "2026-11-14T08:00:00.000Z";
     const T1: &str = "2026-11-14T09:00:00.000Z";
-    const T2: &str = "2026-11-14T10:00:00.000Z";
 
     struct World {
         store: InMemoryStore,
@@ -489,6 +504,7 @@ mod tests {
                     needs_validation: false,
                     status_reason: "registered".to_owned(),
                     now: T0.to_owned(),
+                    planes: crate::model::ObjectPlanes::ephemeral_unknown(),
                 })?;
                 tx.insert_registration(id, None, Source::Human, "test", T0)?;
                 Self::status(tx, id, status, false)?;
@@ -511,6 +527,7 @@ mod tests {
                     needs_validation: nv,
                     checked_at: T0.to_owned(),
                     now: T0.to_owned(),
+                    planes: crate::model::ObjectPlanes::for_initial_status(status, T0),
                 },
             )
         }
@@ -663,7 +680,7 @@ mod tests {
             (Status::Keep, false),
             (Status::Blocked, false),
             (Status::Active, true),
-            (Status::Ready, false),
+            (Status::Active, false),
         ] {
             let w = World::new();
             let l = leader(&w);
@@ -683,8 +700,9 @@ mod tests {
         assert_eq!(w.find(l).unwrap_err().code, ErrorCode::NotCleanable);
     }
 
-    /// P05-TS12: `cleaned` and `gone` children pass; a `gone` child whose
-    /// path exists again refuses; a child in `cleaning` is `BROT508`.
+    /// P05-TS12 + ADR-0001 §2.2: historical `cleaned` and `gone` rows are not
+    /// live locators, so they do not occupy the path even if recreated on disk;
+    /// a live child in `cleaning` refuses `BROT508`.
     #[test]
     fn ts12_finished_and_cleaning_children() {
         let w = World::new();
@@ -692,9 +710,11 @@ mod tests {
         w.add("file", &[("path", "/w/job/old.txt")], Status::Cleaned);
         w.add("file", &[("path", "/w/job/gone.txt")], Status::Gone);
         let ok = w.find(l).unwrap();
-        assert_eq!(ok.inside.len(), 2);
+        assert!(ok.inside.is_empty());
+        // Recreating a path under a historical `gone` row does not make the
+        // historical row a live locator blocking container cleanup.
         w.fs.file("/w/job/gone.txt");
-        assert_eq!(w.find(l).unwrap_err().code, ErrorCode::NotCleanable);
+        assert!(w.find(l).unwrap().inside.is_empty());
 
         let w = World::new();
         let l = leader(&w);
@@ -702,40 +722,59 @@ mod tests {
         assert_eq!(w.find(l).unwrap_err().code, ErrorCode::CleanClaimRefused);
     }
 
-    /// P05-TS12: exception 1. A `quarantined` child whose item lies
-    /// outside the roots passes while its path is absent and nothing newer
-    /// is recorded; its item inside the roots, its path back, or a newer
-    /// blocker refuses; a change between 6e and 10a is `BROT508`.
+    /// ADR-0001 §2.2 live-locator vs held-payload separation: a `quarantined`
+    /// row is NOT a live locator, so its `original_path` does not block
+    /// container cleanup even if recreated on disk. However, a held
+    /// `quarantine_path` lying inside the roots refuses `BROT503`, and one
+    /// appearing between 6e (`find`) and 10a (`recheck`) refuses `BROT508`.
     #[test]
-    fn ts12_quarantined_children_and_exception_one() {
+    fn ts12_quarantined_children_separate_live_locator_from_held_payload() {
         let w = World::new();
         let l = leader(&w);
         let c = w.add("file", &[("path", "/w/job/moved.csv")], Status::Quarantined);
         w.held(c, "/w/job/moved.csv", "/q/m/1/1/item/moved.csv");
         let ok = w.find(l).unwrap();
-        assert_eq!(ok.passed_quarantined, vec![(c, T1.to_owned())]);
+        assert!(ok.inside.is_empty());
         assert!(w.recheck(l, &ok).is_ok());
 
-        // Registered again with a blocker after 6e: the claim refuses.
-        w.blocker(c, T2);
+        // Recreating the file at the historical original_path does not cause
+        // the quarantined row to shadow or block via original_path.
+        w.fs.file("/w/job/moved.csv");
+        assert!(w.find(l).unwrap().inside.is_empty());
+
+        // If a held quarantine payload appears inside the roots between 6e and
+        // 10a, `recheck` refuses with `BROT508`, and a fresh `find` refuses
+        // with `BROT503`.
+        let c2 = w.add("file", &[("path", "/elsewhere/a.csv")], Status::Quarantined);
+        w.held(c2, "/elsewhere/a.csv", "/w/job/.q/item");
         assert_eq!(
             w.recheck(l, &ok).unwrap_err().code,
             ErrorCode::CleanClaimRefused
         );
-        // And a fresh 6e refuses.
         assert_eq!(w.find(l).unwrap_err().code, ErrorCode::NotCleanable);
 
-        let w = World::new();
-        let l = leader(&w);
-        let c = w.add("file", &[("path", "/w/job/moved.csv")], Status::Quarantined);
-        w.held(c, "/w/job/moved.csv", "/w/job/.q/item");
-        assert_eq!(w.find(l).unwrap_err().code, ErrorCode::NotCleanable);
-
+        // A `quarantined` row whose held payload lies outside the roots does
+        // not refuse even when its `original_path` still exists on disk.
         let w = World::new();
         let l = leader(&w);
         let c = w.add("file", &[("path", "/w/job/out.csv")], Status::Quarantined);
         w.held(c, "/w/job/out.csv", "/q/item");
-        assert_eq!(w.find(l).unwrap_err().code, ErrorCode::NotCleanable);
+        let ok_pre = w.find(l).unwrap();
+        assert!(ok_pre.inside.is_empty());
+        assert!(w.recheck(l, &ok_pre).is_ok());
+
+        // Concurrent child registered AND quarantined between step 6e (`find`)
+        // and step 10a (`recheck`) MUST refuse `BROT508` (prevents racing
+        // parent clean from claiming after child mutated the directory tree).
+        let w = World::new();
+        let l = leader(&w);
+        let ok_before = w.find(l).unwrap();
+        let c_raced = w.add("file", &[("path", "/w/job/raced.csv")], Status::Quarantined);
+        w.held(c_raced, "/w/job/raced.csv", "/q/m/1/2/item/raced.csv");
+        assert_eq!(
+            w.recheck(l, &ok_before).unwrap_err().code,
+            ErrorCode::CleanClaimRefused
+        );
     }
 
     fn held_row(w: &World, id: ObjectId) -> QuarantineRow {
@@ -770,9 +809,6 @@ mod tests {
         assert_eq!(sources, [Source::Hook, Source::Agent]);
         assert!(after.registrations.iter().all(|r| r.0.is_some()));
         assert_eq!(after.blockers, 1);
-        // Exception 1 sees them too.
-        let l = leader(&w);
-        assert_eq!(w.find(l).unwrap_err().code, ErrorCode::NotCleanable);
     }
 
     /// A row that is not `held`, or a hold without its `clean` action,

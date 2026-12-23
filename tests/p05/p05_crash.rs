@@ -786,6 +786,11 @@ mod slow {
         git(&wt, &["add", "-A"]);
         git(&wt, &["commit", "-q", "-m", "t"]);
         git(&wt, &["push", "-q", "-u", "origin", "topic"]);
+        git(
+            &repo.path,
+            &["merge", "-q", "--no-ff", "-m", "merge topic", "topic"],
+        );
+        git(&repo.path, &["push", "-q", "origin", "main"]);
         (repo, wt)
     }
 

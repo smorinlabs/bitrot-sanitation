@@ -106,6 +106,13 @@ pub enum DenialKind {
         /// The `objects/info/alternates` path (or failure reason).
         detail: String,
     },
+    /// Target path equals or contains the caller's current working directory (`P36` Q2).
+    CallerCwd {
+        /// The deletion target root.
+        root: PathBuf,
+        /// The caller's current working directory.
+        cwd: PathBuf,
+    },
 }
 
 impl DenialKind {
@@ -126,6 +133,7 @@ impl DenialKind {
             Self::UnconfirmedGitFile { .. } => "unconfirmed-git-file",
             Self::RepositoryHazard { .. } => "repository-hazard",
             Self::AlternatesBorrower { .. } => "alternates-borrower",
+            Self::CallerCwd { .. } => "caller-cwd",
         }
     }
 }

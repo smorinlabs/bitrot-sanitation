@@ -11,17 +11,17 @@ use std::str::FromStr;
 use serde_json::{Value, json};
 
 use super::{State, constraint};
-use crate::dbio::{ID_FLOOR_PREFIX, Row, Snapshot, TABLES, Tables, id_floor};
+use crate::dbio::{
+    CURRENT_SCHEMA_VERSION, ID_FLOOR_PREFIX, ROWS_FIT_FROM, Row, Snapshot, TABLES, Tables, id_floor,
+};
 use crate::error::BrotError;
 use crate::model::{
     ActionId, ActionRow, BackupRefId, BackupRefRow, BlockerId, BlockerRow, ClaimRow, CloseMetadata,
-    HookEventRow, NoteRow, ObjectCommands, ObjectId, ObjectRow, QuarantineItemId, QuarantineRow,
-    RegistrationId, RegistrationRow, SessionId, SessionLinkRow, SessionRow,
+    HarnessSlug, HookEventRow, NoteRow, ObjectCommands, ObjectId, ObjectPlanes, ObjectProvenance,
+    ObjectRow, QuarantineItemId, QuarantineRow, RegistrationId, RegistrationRow, SessionId,
+    SessionLinkRow, SessionRow, Status,
 };
 use crate::store::{StoreRead, StoreResult, StoreTx};
-
-/// The schema version an `InMemoryStore` reports.
-pub(super) const SCHEMA_VERSION: i64 = 0;
 
 fn row(v: Value) -> Row {
     match v {
@@ -50,7 +50,8 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
             .map(|x| {
                 row(json!({
                     "id": x.id.0, "harness": x.harness.as_str(),
-                    "harness_session_id": x.harness_session_id, "start_cwd": x.start_cwd,
+                    "harness_session_id": x.harness_session_id, "instance_id": x.instance_id,
+                    "start_cwd": x.start_cwd,
                     "start_source": opt(x.start_source.as_ref()),
                     "transcript_path": x.transcript_path, "liveness": x.liveness.as_str(),
                     "started_at": x.started_at, "ended_at": x.ended_at,
@@ -96,6 +97,17 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                     "close_bypass": i64::from(x.close.bypass),
                     "revision": x.revision,
                     "lifetime": x.lifetime,
+                    "validation_reason": opt(x.provenance.validation_reason.as_ref()),
+                    "creation_sha": x.provenance.creation_sha,
+                    "repo_common_dir": x.provenance.repo_common_dir,
+                    "creation_proving": i64::from(x.provenance.creation_proving),
+                    "intent": x.planes.intent.as_str(),
+                    "observed_state": x.planes.observed_state.as_str(),
+                    "observed_confidence": opt(x.planes.observed_confidence.as_ref()),
+                    "observed_fingerprint": x.planes.observed_fingerprint,
+                    "observed_reason": x.planes.observed_reason,
+                    "observed_at": x.planes.observed_at,
+                    "ledger_state": x.planes.ledger_state.as_str(),
                 }))
             })
             .collect(),
@@ -187,6 +199,7 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
                     "repo_common_dir": x.repo_common_dir, "ref_name": x.ref_name,
                     "sha": x.sha, "created_at": x.created_at,
                     "state": x.state.as_str(), "closed_at": x.closed_at,
+                    "restore_started_at": x.restore_started_at,
                 }))
             })
             .collect(),
@@ -238,8 +251,8 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
             .collect(),
     );
     Ok(Snapshot {
-        schema_version: SCHEMA_VERSION,
-        rows_fit_from: SCHEMA_VERSION,
+        schema_version: CURRENT_SCHEMA_VERSION,
+        rows_fit_from: ROWS_FIT_FROM,
         tables: t,
     })
 }
@@ -355,6 +368,7 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 "id",
                 "harness",
                 "harness_session_id",
+                "instance_id",
                 "start_cwd",
                 "start_source",
                 "transcript_path",
@@ -370,18 +384,18 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
             ])?;
             let id = SessionId(c.int("id")?);
             unique(s.sessions.iter().any(|x| x.id == id), table)?;
-            let harness: crate::model::Harness = c.parsed("harness")?;
-            if s.session_by_harness(harness, &c.str("harness_session_id")?)?
-                .is_some()
-            {
+            let harness: HarnessSlug = c.parsed("harness")?;
+            let hsid = c.str("harness_session_id")?;
+            if s.session_by_harness(&harness, &hsid)?.is_some() {
                 return Err(constraint(
                     "UNIQUE constraint failed: sessions.harness, sessions.harness_session_id",
                 ));
             }
             s.sessions.push(SessionRow {
                 id,
-                harness: c.parsed("harness")?,
-                harness_session_id: c.str("harness_session_id")?,
+                harness,
+                harness_session_id: hsid,
+                instance_id: c.opt_str("instance_id")?,
                 start_cwd: c.opt_str("start_cwd")?,
                 start_source: c.opt_parsed("start_source")?,
                 transcript_path: c.opt_str("transcript_path")?,
@@ -441,12 +455,29 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 "close_bypass",
                 "revision",
                 "lifetime",
+                "validation_reason",
+                "creation_sha",
+                "repo_common_dir",
+                "creation_proving",
+                "intent",
+                "observed_state",
+                "observed_confidence",
+                "observed_fingerprint",
+                "observed_reason",
+                "observed_at",
+                "ledger_state",
             ])?;
             let id = ObjectId(c.int("id")?);
             unique(s.objects.iter().any(|x| x.id == id), table)?;
-            if s.object_by_locator(&c.str("type")?, &c.str("locator_key")?)?
-                .is_some()
-            {
+            let status: Status = c.parsed("status")?;
+            if status == Status::Ready {
+                return Err(constraint(
+                    "CHECK constraint failed: status IN ('active','blocked','cleaning','quarantined','cleaned','gone','keep')",
+                ));
+            }
+            let type_key = c.str("type")?;
+            let locator_key = c.str("locator_key")?;
+            if status.is_live_locator() && s.object_by_locator(&type_key, &locator_key)?.is_some() {
                 return Err(constraint(
                     "UNIQUE constraint failed: objects.type, objects.locator_key",
                 ));
@@ -459,13 +490,32 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
             if lifetime < 0 {
                 return Err(constraint("CHECK constraint failed: lifetime >= 0"));
             }
+            let planes = ObjectPlanes {
+                intent: c
+                    .str_or("intent", "ephemeral")?
+                    .parse()
+                    .map_err(constraint)?,
+                observed_state: c
+                    .str_or("observed_state", "unknown")?
+                    .parse()
+                    .map_err(constraint)?,
+                observed_confidence: c.opt_parsed("observed_confidence")?,
+                observed_fingerprint: c.opt_str("observed_fingerprint")?,
+                observed_reason: c.opt_str("observed_reason")?,
+                observed_at: c.opt_str("observed_at")?,
+                ledger_state: c
+                    .str_or("ledger_state", "none")?
+                    .parse()
+                    .map_err(constraint)?,
+            };
+            planes.validate().map_err(constraint)?;
             s.objects.push(ObjectRow {
                 id,
-                type_key: c.str("type")?,
+                type_key,
                 subtype: c.opt_str("subtype")?,
-                locator_key: c.str("locator_key")?,
+                locator_key,
                 locator_json: c.str("locator_json")?,
-                status: c.parsed("status")?,
+                status,
                 orphaned: c.bool_or_false("orphaned")?,
                 needs_validation: c.bool_or_false("needs_validation")?,
                 status_checked_at: c.str("status_checked_at")?,
@@ -485,6 +535,13 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 },
                 revision,
                 lifetime,
+                provenance: ObjectProvenance {
+                    validation_reason: c.opt_parsed("validation_reason")?,
+                    creation_sha: c.opt_str("creation_sha")?,
+                    repo_common_dir: c.opt_str("repo_common_dir")?,
+                    creation_proving: c.bool_or_false("creation_proving")?,
+                },
+                planes,
             });
             Ok(())
         }
@@ -528,7 +585,8 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
             Ok(())
         }
         "notes" => {
-            c.check(&["object_id", "session_id", "body", "created_at"])?;
+            c.check(&["id", "object_id", "session_id", "body", "created_at"])?;
+            let _ = c.opt_int("id")?;
             let object_id = ObjectId(c.int("object_id")?);
             let session_id = c.opt_int("session_id")?.map(SessionId);
             s.require_object(object_id)?;
@@ -762,6 +820,7 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 "created_at",
                 "state",
                 "closed_at",
+                "restore_started_at",
             ])?;
             let id = BackupRefId(c.int("id")?);
             unique(s.backup_refs.iter().any(|x| x.id == id), table)?;
@@ -779,6 +838,7 @@ fn import_row(s: &mut State, table: &str, r: &Row) -> StoreResult<()> {
                 created_at: c.str("created_at")?,
                 state: c.str_or("state", "held")?.parse().map_err(constraint)?,
                 closed_at: c.opt_str("closed_at")?,
+                restore_started_at: c.opt_str("restore_started_at")?,
             });
             Ok(())
         }
@@ -832,7 +892,7 @@ pub(super) fn import_tables(s: &mut State, tables: &Tables) -> StoreResult<()> {
 }
 
 fn import_all(s: &mut State, tables: &Tables) -> StoreResult<()> {
-    crate::dbio::validate_import_tables(tables)?;
+    crate::dbio::validate_import_tables(tables, CURRENT_SCHEMA_VERSION)?;
     if let Some(name) = tables.keys().find(|n| !TABLES.contains(&n.as_str())) {
         return Err(constraint(format!("no such table: {name}")));
     }
@@ -873,6 +933,7 @@ pub(super) fn prune_objects(s: &mut State, ids: &[ObjectId]) -> StoreResult<()> 
             "action_log",
             s.actions.iter().filter_map(|x| x.id.map(|i| i.0)).max(),
         ),
+        ("backup_refs", s.backup_refs.iter().map(|x| x.id.0).max()),
     ];
     for (table, top) in tops {
         raise_floor(s, table, top.unwrap_or(0));

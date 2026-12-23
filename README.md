@@ -249,6 +249,23 @@ brot doctor
 
 ## Common Usage
 
+### Front-Door Status, Safe Sweep & Read-Only Safety Checks (`brot status`, `brot sweep`, `brot check`)
+
+Start with `brot status` (100% strictly read-only—never creates or migrates the database, never writes Git indexes, skips cloud `--check-command`) to see every tracked item in scope grouped into `Ready to sweep`, `Not finished`, `Data at risk`, `Needs review`, `Blocked`, `Other sessions`, `Unknown`, and `Pinned` (plus a concise `Quarantined` footer) with inline `[K###]` check codes. Run `brot sweep` to auto-reconcile and safely clean every low-risk reversible item in authority with zero overrides (`brot sweep` never accepts `--force`, `--override`, or `--force-agent`).
+
+```sh
+brot status                          # compact 1-row-per-object table with Scope: header & [K###] checks
+brot status --details                # expand all 4-state safety checks (pass|block|unknown|skip)
+brot status --explain obj_1          # explain every check for one object
+brot status --offline --json         # zero-network JSON output
+brot sweep --dry-run                 # preview exactly what sweep would reconcile or clean
+brot sweep                           # reconcile + reversibly clean ready items under [clean] policy
+brot sweep --fetch                   # refresh refs/remotes/* only (non-interactive) before sweeping
+brot sweep --local-only              # read PRs but skip live remote-branch deletion
+brot check list                      # inspect the 25 fixed, non-configurable safety checks (K101-K405)
+brot check view K301                 # full 4-state semantics & RefusalKey mapping for one check
+```
+
 ### Register Objects & Blockers
 
 Use your own worktree path and pull request URL. `-o name` returns the registered object's ID so later commands in the same shell target that worktree.
@@ -371,6 +388,11 @@ Use this example in your **user configuration** (default `~/.config/brot/brot_co
 [clean]
 # confirm-each < confirm-batch < auto-low-risk < auto (default) < direct
 policy = "auto-low-risk"
+
+[sweep]
+remote-branches = "auto"          # auto (default, Rung 4 hardened backup-ref) | off (user/system only)
+# ignored-allowlist = ["target/", "node_modules/", ".venv/", "__pycache__/", ".pytest_cache/", ".hypothesis/", ".mypy_cache/", ".ruff_cache/", ".import_linter_cache/", ".build/", ".DS_Store"] # user/system only; projects may only tighten to a subset
+# protected-branches = ["develop", "staging", "production", "prod", "release/*", "hotfix/*"]
 
 [delete]
 mode = "quarantine"               # file/directory default: quarantine | trash | hard
@@ -496,3 +518,5 @@ just all         # fmt-check, clippy -D warnings, check, nextest + doctests, car
 just test-slow   # slow integration, PTY, mount, and hook latency benchmark tests
 just release     # build optimized binary at target/release/brot
 ```
+
+Everyday builds carry no debug info, to keep `target/` small. For a debugger or complete backtraces, run `cargo build --profile debugging` (binary at `target/debugging/brot`), or `cargo nextest run --cargo-profile debugging` for tests.

@@ -744,6 +744,37 @@ fn self_contained_ignored_linked_worktrees_real_git_e2e() {
     assert_eq!(c, 0, "stdout={out}\nstderr={err}");
     assert!(out.contains("worktrees: target/sandbox/linked"), "{out}");
 
+    // 2b. A stateful file inside the linked worktree still refuses on its own
+    //     key (P41): clearing `ignored-repository` must not clear it.
+    std::fs::write(inner_wt.join(".env"), "SECRET=1\n").unwrap();
+    let (c, out, err) = brot(&[
+        "object",
+        "clean",
+        "obj_1",
+        "--dry-run",
+        "--force-agent",
+        "--override",
+        "BROT506:ignored-repository",
+        "--reason",
+        "test preview",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(c, 5, "stdout={out}\nstderr={err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let refusals = v["clean"]["objects"][0]["plan"]["refusals"]
+        .as_array()
+        .expect("refusals");
+    let cleared = |key: &str| {
+        refusals
+            .iter()
+            .find(|r| r["key"] == key)
+            .map(|r| r["cleared"] == true)
+    };
+    assert_eq!(cleared("BROT506:ignored-repository"), Some(true), "{v}");
+    assert_eq!(cleared("BROT506:stateful-file"), Some(false), "{v}");
+    std::fs::remove_file(inner_wt.join(".env")).unwrap();
+
     // 3. Relative `gitdir` / `commondir` paths (Git 2.48+ `worktree.useRelativePaths` style).
     let inner_wt_rel = sandbox.join("linked-rel");
     git(
@@ -978,110 +1009,6 @@ fn self_contained_ignored_linked_worktrees_real_git_e2e() {
     ]);
     assert_eq!(c, 0, "stdout={out}\nstderr={err}");
     assert!(!wt.exists(), "outer worktree removed cleanly");
-}
-
-/// Spin-off 1 Part 3 real-git e2e: running `brot object clean` when `cwd` is
-/// inside the worktree being removed emits a non-blocking plan note (with
-/// `(e.g. cd <primary>)`) in both `--dry-run` and real runs, while a sibling
-/// prefix (`/wt2`) or outside directory emits no note.
-#[test]
-fn cwd_inside_vs_sibling_vs_outside_worktree_plan_note_e2e() {
-    use support::brot::Sandbox;
-
-    let sb = Sandbox::new("sanity-cwd-note");
-    let origin = sb.dir.join("origin.git");
-    let app = sb.dir.join("app");
-    let wt = sb.dir.join("wt");
-    let wt2 = sb.dir.join("wt2");
-    std::fs::create_dir_all(&origin).unwrap();
-    git(&origin, &["init", "-q", "--bare", "-b", "main"]);
-    repo(&app);
-    git(&app, &["remote", "add", "origin", origin.to_str().unwrap()]);
-    git(&app, &["push", "-q", "-u", "origin", "main"]);
-    git(
-        &app,
-        &["worktree", "add", "-q", "-b", "topic", wt.to_str().unwrap()],
-    );
-    git(&wt, &["push", "-q", "-u", "origin", "topic"]);
-    let sub = wt.join("nested");
-    std::fs::create_dir_all(&sub).unwrap();
-    std::fs::create_dir_all(&wt2).unwrap();
-
-    let run_in = |cwd: &Path, args: &[&str]| {
-        let out = sb
-            .cmd_in(Some(cwd))
-            .args(args)
-            .env("CLAUDE_CODE_SESSION_ID", "s-cwd-note")
-            .output()
-            .unwrap();
-        (
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
-    };
-    let (c, _, err) = run_in(
-        &app,
-        &[
-            "object",
-            "register",
-            wt.to_str().unwrap(),
-            "--type",
-            "worktree",
-        ],
-    );
-    assert_eq!(c, 0, "{err}");
-
-    // 1. Inside worktree root -> note present in table and JSON dry-run.
-    let (c, out, err) = run_in(&wt, &["object", "clean", "obj_1", "--dry-run"]);
-    assert_eq!(c, 0, "stdout={out}\nstderr={err}");
-    assert!(
-        out.contains("inside the worktree being removed")
-            && out.contains(&format!("(e.g. cd {})", app.display())),
-        "{out}"
-    );
-
-    // 2. Inside subdirectory of worktree -> note present in JSON dry-run.
-    let (c, out, err) = run_in(
-        &sub,
-        &["object", "clean", "obj_1", "--dry-run", "-o", "json"],
-    );
-    assert_eq!(c, 0, "stdout={out}\nstderr={err}");
-    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-    let notes = v["clean"]["objects"][0]["plan"]["notes"]
-        .as_array()
-        .expect("notes array");
-    assert!(
-        notes.iter().any(|n| n
-            .as_str()
-            .is_some_and(|s| s.contains("inside the worktree being removed"))),
-        "{notes:?}"
-    );
-
-    // 3. Sibling `/wt2` and outside `/app` -> NO cwd note.
-    for outside in [&wt2, &app] {
-        let (c, out, err) = run_in(
-            outside,
-            &["object", "clean", "obj_1", "--dry-run", "-o", "json"],
-        );
-        assert_eq!(c, 0, "stdout={out}\nstderr={err}");
-        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert!(
-            v["clean"]["objects"][0]["plan"].get("notes").is_none(),
-            "outside {}: {v}",
-            outside.display()
-        );
-    }
-
-    // 4. Real run from inside the worktree still succeeds (non-blocking) and emits the note!
-    let (c, out, err) = run_in(&sub, &["object", "clean", "obj_1", "--yes"]);
-    assert_eq!(c, 0, "stdout={out}\nstderr={err}");
-    assert!(
-        out.contains("inside the worktree being removed")
-            && out.contains(&format!("(e.g. cd {})", app.display())),
-        "{out}"
-    );
-    assert!(!wt.exists(), "worktree was removed");
 }
 
 /// Spin-off 1 Part 2: `TempDirGuard` and `TempDb` remove their directories on

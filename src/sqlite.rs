@@ -8,15 +8,16 @@ use std::time::{Duration, Instant};
 
 use bitrot_sanitation_core::model::{
     Action, ActionId, ActionRow, BackupRefId, BackupRefRow, BackupRefState, BlockerId, BlockerRow,
-    BlockerState, ClaimRow, CloseMetadata, Harness, HookEventRow, Liveness, NewBackupRef,
+    BlockerState, ClaimRow, CloseMetadata, HarnessSlug, HookEventRow, Liveness, NewBackupRef,
     NewBlocker, NewObject, NewQuarantineItem, NoteRow, ObjectCommands, ObjectId, ObjectLinkRow,
-    ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow, QuarantineState,
-    QuarantineSummary, RegistrationId, RegistrationRow, SessionEnd, SessionId, SessionLinkRow,
-    SessionProcess, SessionRow, Source, StartSource, StatusUpdate,
+    ObjectPlanes, ObjectProvenance, ObjectRow, QuarantineItemId, QuarantineMarker, QuarantineRow,
+    QuarantineState, QuarantineSummary, RegistrationId, RegistrationRow, ScopeProvenance,
+    SessionEnd, SessionId, SessionLinkRow, SessionProcess, SessionRow, Source, StartSource,
+    StatusUpdate,
 };
 use bitrot_sanitation_core::store::{
-    HookEventStats, RegistrationStats, Store, StoreRead, StoreResult, StoreTx, claim_taken,
-    live_row_taken, origin_names_session_flag, unverified_hold,
+    HookEventStats, PostHoldSplit, RegistrationStats, Store, StoreRead, StoreResult, StoreTx,
+    claim_taken, live_row_taken, origin_names_session_flag, unverified_hold,
 };
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 use rusqlite::config::DbConfig;
@@ -71,31 +72,25 @@ pub fn migrations() -> Migrations<'static> {
             crate::dbio::rekey_v14_sqlite,
         )
         .foreign_key_check(),
+        M::up(include_str!("migrations/015_status_sweep_provenance.sql")),
+        M::up_with_hook(
+            include_str!("migrations/016_three_plane_and_harness_text.sql"),
+            crate::dbio::migrate_v16_sqlite,
+        )
+        .foreign_key_check(),
     ])
 }
 
 /// The schema version this binary migrates to.
 #[must_use]
 pub const fn latest_version() -> usize {
-    14
+    16
 }
 
-/// The oldest schema version whose rows fit the latest unchanged:
-/// migrations 2, 3 and 5 add only a trigger and indexes, migration 4 adds a
-/// table and nullable columns, migration 6 only widens `sessions.harness`
-/// to accept `antigravity`, migration 7 only widens `clean_claims.mode`
-/// to accept `archive`, `backup-ref`, and `close`, migration 8 adds the
-/// `backup_refs` table, migration 9 adds a nullable `size_bytes` column
-/// and index on `quarantine_items`, migration 10 adds nullable/defaulted
-/// auto-close columns on `objects` and widens `action_log.action`,
-/// migration 11 widens `sessions.harness` to accept `borg1`,
-/// migration 12 widens `sessions.harness` to accept `pi`,
-/// migration 13 widens `sessions.harness` to accept `deepseek-harness`, and
-/// migration 14 adds only nullable or defaulted columns (`objects.revision`,
-/// `objects.lifetime`, `registrations.seen_count`, `registrations.last_seen_at`,
-/// `registrations.lifetime`, `hook_events.delivery_key`), so an export from
-/// v1 to v13 imports as it is (with PR keys rekeyed on import).
-pub const ROWS_FIT_FROM: i64 = 1;
+/// The oldest schema version whose rows fit the latest (with version-aware
+/// v14 PR rekeying and v16 three-plane backfill on import): `v1` through
+/// `v16` all import cleanly (`ROWS_FIT_FROM = 1`).
+pub const ROWS_FIT_FROM: i64 = bitrot_sanitation_core::dbio::ROWS_FIT_FROM;
 
 fn db_error(e: &rusqlite::Error) -> BrotError {
     BrotError::new(ErrorCode::Io, format!("database: {e}"))
@@ -618,7 +613,7 @@ fn quarantine_row(r: &Row<'_>) -> rusqlite::Result<QuarantineRow> {
 }
 
 const BACKUP_REF_COLS: &str = "id, object_id, quarantine_item_id, repo_common_dir, ref_name, sha, \
-     created_at, state, closed_at";
+     created_at, state, closed_at, restore_started_at";
 
 fn backup_ref_row(r: &Row<'_>) -> rusqlite::Result<BackupRefRow> {
     Ok(BackupRefRow {
@@ -631,6 +626,7 @@ fn backup_ref_row(r: &Row<'_>) -> rusqlite::Result<BackupRefRow> {
         created_at: r.get(6)?,
         state: parsed(r, 7)?,
         closed_at: r.get(8)?,
+        restore_started_at: r.get(9)?,
     })
 }
 
@@ -643,7 +639,10 @@ fn is_constraint(e: &rusqlite::Error, extended: std::ffi::c_int) -> bool {
 const OBJECT_COLS: &str = "id, type, subtype, locator_key, locator_json, status, orphaned, \
      needs_validation, status_checked_at, status_reason, created_at, updated_at, \
      delete_command, check_command, check_timeout_ms, \
-     close_verified, close_rule, close_prior_status, close_bypass, revision, lifetime";
+     close_verified, close_rule, close_prior_status, close_bypass, revision, lifetime, \
+     validation_reason, creation_sha, repo_common_dir, creation_proving, \
+     intent, observed_state, observed_confidence, observed_fingerprint, \
+     observed_reason, observed_at, ledger_state";
 
 fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
     Ok(ObjectRow {
@@ -672,10 +671,25 @@ fn object_row(r: &Row<'_>) -> rusqlite::Result<ObjectRow> {
         },
         revision: r.get(19)?,
         lifetime: r.get(20)?,
+        provenance: ObjectProvenance {
+            validation_reason: parsed_opt(r, 21)?,
+            creation_sha: r.get(22)?,
+            repo_common_dir: r.get(23)?,
+            creation_proving: r.get::<_, i64>(24)? != 0,
+        },
+        planes: ObjectPlanes {
+            intent: parsed(r, 25)?,
+            observed_state: parsed(r, 26)?,
+            observed_confidence: parsed_opt(r, 27)?,
+            observed_fingerprint: r.get(28)?,
+            observed_reason: r.get(29)?,
+            observed_at: r.get(30)?,
+            ledger_state: parsed(r, 31)?,
+        },
     })
 }
 
-const SESSION_COLS: &str = "id, harness, harness_session_id, start_cwd, start_source, \
+const SESSION_COLS: &str = "id, harness, harness_session_id, instance_id, start_cwd, start_source, \
      transcript_path, liveness, started_at, ended_at, harness_pid, harness_pid_started, \
      liveness_checked_at, end_reason, last_event_at, last_fyi_at";
 
@@ -684,18 +698,19 @@ fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
         id: SessionId(r.get(0)?),
         harness: parsed(r, 1)?,
         harness_session_id: r.get(2)?,
-        start_cwd: r.get(3)?,
-        start_source: parsed_opt(r, 4)?,
-        transcript_path: r.get(5)?,
-        liveness: parsed(r, 6)?,
-        started_at: r.get(7)?,
-        ended_at: r.get(8)?,
-        harness_pid: r.get(9)?,
-        harness_pid_started: r.get(10)?,
-        liveness_checked_at: r.get(11)?,
-        end_reason: r.get(12)?,
-        last_event_at: r.get(13)?,
-        last_fyi_at: r.get(14)?,
+        instance_id: r.get(3)?,
+        start_cwd: r.get(4)?,
+        start_source: parsed_opt(r, 5)?,
+        transcript_path: r.get(6)?,
+        liveness: parsed(r, 7)?,
+        started_at: r.get(8)?,
+        ended_at: r.get(9)?,
+        harness_pid: r.get(10)?,
+        harness_pid_started: r.get(11)?,
+        liveness_checked_at: r.get(12)?,
+        end_reason: r.get(13)?,
+        last_event_at: r.get(14)?,
+        last_fyi_at: r.get(15)?,
     })
 }
 
@@ -703,11 +718,15 @@ fn session_row(r: &Row<'_>) -> rusqlite::Result<SessionRow> {
 const NON_SCOPING: &str = "'blocker-evaluate', 'doctor', 'doctor-fix', 'reconcile', \
      'reconcile-verify', 'reconcile-reopen', 'check-run', 'import', 'prune'";
 
-/// The D-21 walk (design §7). `UNION`, not `UNION ALL`, so cycles end.
-const SCOPE_CTE: &str = "WITH RECURSIVE scope(sid) AS (\
-     SELECT ?1 \
+/// The D-21 walk (design §7) with authoritative vs inferred link provenance
+/// (`inferred = 0` for paths using only `hook`/`human` links; `inferred = 1`
+/// once any `inferred` link is crossed). `UNION`, not `UNION ALL`, so cycles end
+/// because the `(sid, inferred)` domain is finite (`<= 2 * |sessions|`).
+const SCOPE_CTE: &str = "WITH RECURSIVE scope(sid, inferred) AS (\
+     SELECT ?1, 0 \
      UNION \
-     SELECT l.dst FROM session_links AS l JOIN scope AS s ON l.src = s.sid \
+     SELECT l.dst, CASE WHEN s.inferred = 1 OR l.link_source = 'inferred' THEN 1 ELSE 0 END \
+     FROM session_links AS l JOIN scope AS s ON l.src = s.sid \
      WHERE l.kind IN ('continues', 'spawned'))";
 
 const BLOCKER_COLS: &str = "id, object_id, kind, condition, reference, text, state, last_result, \
@@ -830,7 +849,27 @@ impl StoreRead for Db<'_> {
         locator_key: &str,
     ) -> StoreResult<Option<ObjectRow>> {
         self.one(
-            &format!("SELECT {OBJECT_COLS} FROM objects WHERE type = ?1 AND locator_key = ?2"),
+            &format!(
+                "SELECT {OBJECT_COLS} FROM objects \
+                 WHERE type = ?1 AND locator_key = ?2 \
+                   AND status NOT IN ('cleaned', 'gone', 'quarantined')"
+            ),
+            [type_key, locator_key],
+            object_row,
+        )
+    }
+
+    fn objects_by_locator_all(
+        &self,
+        type_key: &str,
+        locator_key: &str,
+    ) -> StoreResult<Vec<ObjectRow>> {
+        self.all(
+            &format!(
+                "SELECT {OBJECT_COLS} FROM objects \
+                 WHERE type = ?1 AND locator_key = ?2 \
+                 ORDER BY id DESC"
+            ),
             [type_key, locator_key],
             object_row,
         )
@@ -965,7 +1004,7 @@ impl StoreRead for Db<'_> {
 
     fn session_by_harness(
         &self,
-        harness: Harness,
+        harness: &HarnessSlug,
         harness_session_id: &str,
     ) -> StoreResult<Option<SessionRow>> {
         self.one(
@@ -1008,9 +1047,29 @@ impl StoreRead for Db<'_> {
 
     fn related_sessions(&self, session: SessionId) -> StoreResult<Vec<SessionId>> {
         self.all(
-            &format!("{SCOPE_CTE} SELECT sid FROM scope ORDER BY sid"),
+            &format!("{SCOPE_CTE} SELECT DISTINCT sid FROM scope ORDER BY sid"),
             [session.0],
             |r| Ok(SessionId(r.get(0)?)),
+        )
+    }
+
+    fn related_session_provenance(
+        &self,
+        session: SessionId,
+    ) -> StoreResult<Vec<(SessionId, ScopeProvenance)>> {
+        self.all(
+            &format!("{SCOPE_CTE} SELECT sid, MIN(inferred) FROM scope GROUP BY sid ORDER BY sid"),
+            [session.0],
+            |r| {
+                let sid = SessionId(r.get(0)?);
+                let inf: i64 = r.get(1)?;
+                let prov = if inf == 0 {
+                    ScopeProvenance::Authoritative
+                } else {
+                    ScopeProvenance::Inferred
+                };
+                Ok((sid, prov))
+            },
         )
     }
 
@@ -1019,7 +1078,7 @@ impl StoreRead for Db<'_> {
             &format!(
                 "{SCOPE_CTE} SELECT {OBJECT_COLS} FROM objects WHERE id IN \
                  (SELECT a.object_id FROM action_log AS a \
-                  WHERE a.session_id IN (SELECT sid FROM scope) AND a.object_id IS NOT NULL \
+                  WHERE a.session_id IN (SELECT DISTINCT sid FROM scope) AND a.object_id IS NOT NULL \
                   AND a.action NOT IN ({NON_SCOPING})) \
                  ORDER BY id"
             ),
@@ -1109,7 +1168,7 @@ impl StoreRead for Db<'_> {
                     .flatten(),
             };
             out.push(HookEventStats {
-                harness: last.harness,
+                harness: last.harness.clone(),
                 last,
                 plugin_version,
                 events,
@@ -1134,9 +1193,9 @@ impl StoreRead for Db<'_> {
              WHERE r.created_at >= ?1 AND r.source IN ('agent', 'agent-requested') \
              ORDER BY s.harness",
             [since],
-            |r| Ok((parsed::<Harness>(r, 0)?, r.get::<_, String>(1)?)),
+            |r| Ok((parsed::<HarnessSlug>(r, 0)?, r.get::<_, String>(1)?)),
         )?;
-        let mut resolved: Vec<(Harness, usize)> = Vec::new();
+        let mut resolved: Vec<(HarnessSlug, usize)> = Vec::new();
         for (h, origin) in rows {
             if origin_names_session_flag(&origin) {
                 continue;
@@ -1416,8 +1475,9 @@ impl StoreTx for Db<'_> {
         self.insert(
             "INSERT INTO objects (id, type, subtype, locator_key, locator_json, status, \
              needs_validation, status_checked_at, status_reason, created_at, updated_at, \
-             lifetime) \
-             VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?7, ?10)",
+             lifetime, intent, observed_state, observed_confidence, observed_fingerprint, \
+             observed_reason, observed_at, ledger_state) \
+             VALUES (?9, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?7, ?7, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 o.type_key,
                 o.subtype,
@@ -1428,7 +1488,16 @@ impl StoreTx for Db<'_> {
                 o.now,
                 o.status_reason,
                 id,
-                lifetime
+                lifetime,
+                o.planes.intent.as_str(),
+                o.planes.observed_state.as_str(),
+                o.planes
+                    .observed_confidence
+                    .map(bitrot_sanitation_core::model::ObservedConfidence::as_str),
+                o.planes.observed_fingerprint,
+                o.planes.observed_reason,
+                o.planes.observed_at,
+                o.planes.ledger_state.as_str(),
             ],
         )
         .map(ObjectId)
@@ -1437,13 +1506,18 @@ impl StoreTx for Db<'_> {
     fn set_status(&mut self, id: ObjectId, u: &StatusUpdate) -> StoreResult<()> {
         let n = self.exec(
             "UPDATE objects SET status = ?2, status_reason = ?3, needs_validation = ?4, \
+             validation_reason = CASE WHEN ?4 = 0 THEN NULL ELSE validation_reason END, \
              status_checked_at = ?6, updated_at = ?5, revision = revision + 1, \
              lifetime = CASE \
                  WHEN status NOT IN ('cleaned', 'gone', 'quarantined') \
+                  AND ledger_state != 'restoring' \
                   AND ?2 IN ('cleaned', 'gone', 'quarantined') \
                  THEN lifetime + 1 \
                  ELSE lifetime \
-             END \
+             END, \
+             intent = ?7, observed_state = ?8, observed_confidence = ?9, \
+             observed_fingerprint = ?10, observed_reason = ?11, observed_at = ?12, \
+             ledger_state = ?13 \
              WHERE id = ?1",
             params![
                 id.0,
@@ -1451,7 +1525,16 @@ impl StoreTx for Db<'_> {
                 u.reason,
                 u.needs_validation,
                 u.now,
-                u.checked_at
+                u.checked_at,
+                u.planes.intent.as_str(),
+                u.planes.observed_state.as_str(),
+                u.planes
+                    .observed_confidence
+                    .map(bitrot_sanitation_core::model::ObservedConfidence::as_str),
+                u.planes.observed_fingerprint,
+                u.planes.observed_reason,
+                u.planes.observed_at,
+                u.planes.ledger_state.as_str(),
             ],
         )?;
         if n == 1 {
@@ -1475,6 +1558,23 @@ impl StoreTx for Db<'_> {
                     .prior_status
                     .map(bitrot_sanitation_core::model::Status::as_str),
                 i64::from(close.bypass),
+            ],
+        )?;
+        one_row(n, || format!("no object {id}"))
+    }
+
+    fn set_provenance(&mut self, id: ObjectId, provenance: &ObjectProvenance) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE objects SET validation_reason = ?2, creation_sha = ?3, \
+             repo_common_dir = ?4, creation_proving = ?5, revision = revision + 1 WHERE id = ?1",
+            params![
+                id.0,
+                provenance
+                    .validation_reason
+                    .map(bitrot_sanitation_core::model::ValidationReason::as_str),
+                provenance.creation_sha.as_deref(),
+                provenance.repo_common_dir.as_deref(),
+                i64::from(provenance.creation_proving),
             ],
         )?;
         one_row(n, || format!("no object {id}"))
@@ -1543,7 +1643,7 @@ impl StoreTx for Db<'_> {
 
     fn insert_session(
         &mut self,
-        harness: Harness,
+        harness: &HarnessSlug,
         harness_session_id: &str,
         start_source: StartSource,
         now: &str,
@@ -1561,6 +1661,18 @@ impl StoreTx for Db<'_> {
             ],
         )
         .map(SessionId)
+    }
+
+    fn set_session_instance_id(
+        &mut self,
+        id: SessionId,
+        instance_id: Option<&str>,
+    ) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE sessions SET instance_id = ?2 WHERE id = ?1",
+            params![id.0, instance_id],
+        )?;
+        one_row(n, || format!("no session {id}"))
     }
 
     fn insert_note(&mut self, n: &NoteRow) -> StoreResult<()> {
@@ -1659,7 +1771,7 @@ impl StoreTx for Db<'_> {
                 a.action.as_str(),
                 a.object_id.map(|o| o.0),
                 a.session_id.map(|s| s.0),
-                a.harness.map(|h| h.as_str()),
+                a.harness.as_ref().map(HarnessSlug::as_str),
                 a.trust.as_str(),
                 a.hostname,
                 a.machine_id,
@@ -1928,9 +2040,10 @@ impl StoreTx for Db<'_> {
     }
 
     fn insert_backup_ref(&mut self, item: &NewBackupRef) -> StoreResult<BackupRefId> {
+        let id = crate::dbio::next_id(self.conn, "backup_refs")?;
         self.insert(
-            "INSERT INTO backup_refs (object_id, quarantine_item_id, repo_common_dir, ref_name, \
-             sha, created_at, state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'held')",
+            "INSERT INTO backup_refs (id, object_id, quarantine_item_id, repo_common_dir, ref_name, \
+             sha, created_at, state) VALUES (?7, ?1, ?2, ?3, ?4, ?5, ?6, 'held')",
             params![
                 item.object_id.0,
                 item.quarantine_item_id.map(|q| q.0),
@@ -1938,6 +2051,7 @@ impl StoreTx for Db<'_> {
                 item.ref_name,
                 item.sha,
                 item.now,
+                id,
             ],
         )
         .map(BackupRefId)
@@ -1959,6 +2073,100 @@ impl StoreTx for Db<'_> {
         };
         let n = self.exec(sql, params![id.0, state.as_str(), at])?;
         one_row(n, || format!("no backup ref {id}"))
+    }
+
+    fn set_backup_ref_restore_started(
+        &mut self,
+        id: BackupRefId,
+        at: Option<&str>,
+    ) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE backup_refs SET restore_started_at = ?2 WHERE id = ?1",
+            params![id.0, at],
+        )?;
+        one_row(n, || format!("no backup ref {id}"))
+    }
+
+    fn increment_lifetime(&mut self, id: ObjectId) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE objects SET lifetime = lifetime + 1, revision = revision + 1 WHERE id = ?1",
+            params![id.0],
+        )?;
+        one_row(n, || format!("no object {id}"))
+    }
+
+    fn detach_backup_ref(&mut self, id: BackupRefId, new_object: ObjectId) -> StoreResult<()> {
+        let n = self.exec(
+            "UPDATE backup_refs SET object_id = ?2, quarantine_item_id = NULL, \
+             restore_started_at = NULL WHERE id = ?1",
+            params![id.0, new_object.0],
+        )?;
+        one_row(n, || format!("no backup ref {id}"))
+    }
+
+    fn reassign_post_hold_rows(&mut self, spec: &PostHoldSplit) -> StoreResult<()> {
+        for rid in &spec.registrations {
+            self.exec(
+                "UPDATE registrations SET object_id = ?2, lifetime = ?3 \
+                 WHERE id = ?1 AND object_id = ?4",
+                params![
+                    rid.0,
+                    spec.new_object.0,
+                    spec.new_lifetime,
+                    spec.old_object.0
+                ],
+            )?;
+        }
+        if !spec.note_indices.is_empty() {
+            let note_ids: Vec<i64> = self.all(
+                "SELECT id FROM notes WHERE object_id = ?1 ORDER BY id",
+                [spec.old_object.0],
+                |r| r.get(0),
+            )?;
+            for &idx in &spec.note_indices {
+                if let Some(&nid) = note_ids.get(idx) {
+                    self.exec(
+                        "UPDATE notes SET object_id = ?2 WHERE id = ?1",
+                        params![nid, spec.new_object.0],
+                    )?;
+                }
+            }
+        }
+        for bid in &spec.blockers {
+            self.exec(
+                "UPDATE blockers SET object_id = ?2 WHERE id = ?1 AND object_id = ?3",
+                params![bid.0, spec.new_object.0, spec.old_object.0],
+            )?;
+        }
+        let new_ref = spec.new_object.to_string();
+        for bid in &spec.inbound_blockers {
+            self.exec(
+                "UPDATE blockers SET reference = ?2 WHERE id = ?1",
+                params![bid.0, new_ref],
+            )?;
+        }
+        for src in &spec.inbound_link_srcs {
+            if *src == spec.new_object {
+                continue;
+            }
+            let exists: Option<i64> = self.one(
+                "SELECT 1 FROM object_links WHERE src = ?1 AND dst = ?2 AND kind = 'depends_on' LIMIT 1",
+                params![src.0, spec.new_object.0],
+                |r| r.get(0),
+            )?;
+            if exists.is_some() {
+                self.exec(
+                    "DELETE FROM object_links WHERE src = ?1 AND dst = ?2 AND kind = 'depends_on'",
+                    params![src.0, spec.old_object.0],
+                )?;
+            } else {
+                self.exec(
+                    "UPDATE object_links SET dst = ?3 WHERE src = ?1 AND dst = ?2 AND kind = 'depends_on'",
+                    params![src.0, spec.old_object.0, spec.new_object.0],
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2019,6 +2227,7 @@ mod tests {
                     needs_validation: false,
                     status_reason: "registered".to_owned(),
                     now: "2026-11-14T00:00:00.000Z".to_owned(),
+                    planes: bitrot_sanitation_core::model::ObjectPlanes::ephemeral_unknown(),
                 })
             })
             .unwrap();

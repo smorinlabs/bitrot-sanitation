@@ -13,7 +13,7 @@
 //! Only the roots are deletion sources. The quarantine destinations and
 //! the git footprint are not checked here (design §9.1 stage 6).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +26,7 @@ use super::git::nested::{
     resolve_deferred_linked_worktree,
 };
 use super::git::worktree_checks::dir_identity;
+use super::ignored::stateful_prefix;
 use super::model::{
     CleanPlan, Effect, NestedRepo, NestedRepoKind, Refusal, RefusalKey, Root, WalkManifest,
 };
@@ -49,11 +50,18 @@ pub struct SanityContext {
     /// Earlier batch roots assumed removed ONLY during `--dry-run` previews.
     /// MUST stay empty on real runs and in Step 10b revalidation.
     pub(crate) dry_run_assumed_removed: Vec<PathBuf>,
+    /// Caller's current working directory; any plan root equal to or containing
+    /// `caller_cwd` is refused as hard-stop `BROT505` (`P36` Q2).
+    pub caller_cwd: Option<PathBuf>,
 }
 
 /// Maximum number of escaping-symlink paths kept in `BROT506:escaping-symlink`
 /// refusal evidence before appending `(+ N more)`.
 const MAX_ESCAPING_EVIDENCE: usize = 10;
+
+/// Maximum number of paths kept in `BROT506:stateful-file` refusal evidence
+/// before appending `(+ N more)`; the message carries the full count (P41).
+const MAX_STATEFUL_EVIDENCE: usize = 20;
 
 /// What steps 6a–6d found for one plan.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -142,6 +150,13 @@ fn single_item_text(d: &FoundDenial, include_no_override: bool) -> String {
                 borrower.display()
             )
         }
+        DenialKind::CallerCwd { root, cwd } => {
+            format!(
+                "{}: contains the caller's current working directory ({}){suffix}",
+                root.display(),
+                cwd.display()
+            )
+        }
         _ => {
             if include_no_override {
                 format!(
@@ -190,6 +205,9 @@ fn category_hint(d: &FoundDenial) -> Option<&'static str> {
         DenialKind::ConfiguredPath(_) => Some(
             "remove the entry from deny.paths or add the exact path to deny.unprotect in user/system config",
         ),
+        DenialKind::CallerCwd { .. } => {
+            Some("change directory outside the target before cleaning it")
+        }
         DenialKind::ProtectedPrefix(_) | DenialKind::FixedPath(_) | DenialKind::QuarantineArea => {
             None
         }
@@ -225,6 +243,7 @@ pub(crate) fn format_denials(denials: &[FoundDenial]) -> BrotError {
                 DenialKind::UnconfirmedGitFile { dir, .. } => dir.display().to_string(),
                 DenialKind::RepositoryHazard { repo, .. } => repo.display().to_string(),
                 DenialKind::AlternatesBorrower { provider, .. } => provider.display().to_string(),
+                DenialKind::CallerCwd { root, .. } => root.display().to_string(),
                 _ => d.path.display().to_string(),
             },
             detail: d.why.clone(),
@@ -320,6 +339,24 @@ pub fn run_with_context(
     let mut manifests = Vec::with_capacity(plan.roots.len());
     let mut denials = Vec::new();
     for root in &plan.roots {
+        let mut caller_cwd_denied = false;
+        if let Some(cwd) = ctx.caller_cwd.as_deref()
+            && path_contains_cwd(&root.path, cwd, fs)
+        {
+            caller_cwd_denied = true;
+            push_unique_denial(
+                &mut denials,
+                FoundDenial {
+                    path: root.path.clone(),
+                    kind: DenialKind::CallerCwd {
+                        root: root.path.clone(),
+                        cwd: cwd.to_path_buf(),
+                    },
+                    why: format!("caller cwd {} is inside target", cwd.display()),
+                    hint_context: RepoHintContext::Generic,
+                },
+            );
+        }
         if let Some(d) = resolved.matches(&root.path, fs)? {
             push_unique_denial(
                 &mut denials,
@@ -332,8 +369,16 @@ pub fn run_with_context(
             );
             continue;
         }
-        let manifest = expand(root, ports, &mounts)?;
-        manifests.push((root.path.clone(), manifest));
+        // When `caller_cwd_denied` is already recorded, attempt expansion
+        // best-effort so child deny-list entries (such as a loaded `.brot/`
+        // config under `cwd`) are still reported alongside `caller-cwd`, while
+        // any unreadable child I/O error never masks the guaranteed `BROT505`
+        // `caller-cwd` refusal.
+        match expand(root, ports, &mounts) {
+            Ok(manifest) => manifests.push((root.path.clone(), manifest)),
+            Err(_) if caller_cwd_denied => continue,
+            Err(e) => return Err(e),
+        }
     }
     evaluate_manifests(plan, manifests, ports, &resolved, ctx, denials)
 }
@@ -355,6 +400,23 @@ pub fn reverify_with_manifests(
     let mut denials = Vec::new();
     let mut denied_roots: HashSet<&Path> = HashSet::new();
     for root in &plan.roots {
+        if let Some(cwd) = ctx.caller_cwd.as_deref()
+            && path_contains_cwd(&root.path, cwd, fs)
+        {
+            denied_roots.insert(root.path.as_path());
+            push_unique_denial(
+                &mut denials,
+                FoundDenial {
+                    path: root.path.clone(),
+                    kind: DenialKind::CallerCwd {
+                        root: root.path.clone(),
+                        cwd: cwd.to_path_buf(),
+                    },
+                    why: format!("caller cwd {} is inside target", cwd.display()),
+                    hint_context: RepoHintContext::Generic,
+                },
+            );
+        }
         if let Some(d) = resolved.matches(&root.path, fs)? {
             denied_roots.insert(root.path.as_path());
             push_unique_denial(
@@ -374,6 +436,36 @@ pub fn reverify_with_manifests(
         .cloned()
         .collect();
     evaluate_manifests(plan, remaining, ports, &resolved, ctx, denials)
+}
+
+/// Whether `root` equals or is an ancestor directory of `cwd`, checking both
+/// normalized paths, canonicalized `realpath`s, and `(dev, ino)` identities so
+/// symlinks (such as `/var` -> `/private/var` on macOS) cannot disguise `cwd`.
+pub fn path_contains_cwd(root: &Path, cwd: &Path, fs: &dyn crate::ports::FsPort) -> bool {
+    let norm_root = normalize(root);
+    let norm_cwd = normalize(cwd);
+    if norm_cwd == norm_root || norm_cwd.starts_with(&norm_root) {
+        return true;
+    }
+    let real_root = fs.realpath(&norm_root).ok();
+    let real_cwd = fs.realpath(&norm_cwd).ok();
+    if let (Some(rr), Some(rc)) = (real_root.as_deref(), real_cwd.as_deref())
+        && (rc == rr || rc.starts_with(rr))
+    {
+        return true;
+    }
+    if let Ok(Some(root_id)) = fs.file_id(&norm_root) {
+        let mut cur = Some(real_cwd.as_deref().unwrap_or(&norm_cwd));
+        while let Some(dir) = cur {
+            if let Ok(Some(cid)) = fs.file_id(dir)
+                && cid == root_id
+            {
+                return true;
+            }
+            cur = dir.parent();
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -444,6 +536,7 @@ fn evaluate_manifests(
     let mut ignored_escaping = Vec::new();
     let mut ignored_repos: Vec<NestedRepo> = Vec::new();
     let mut dir_nested_repos: Vec<NestedRepo> = Vec::new();
+    let mut stateful: BTreeSet<String> = BTreeSet::new();
     let mut realpath_cache: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
 
     for (root_path, manifest) in manifests {
@@ -523,6 +616,9 @@ fn evaluate_manifests(
                 escaping_links(root, m, ports, ignored_exact)?;
             escaping.extend(root_escaping);
             ignored_escaping.extend(root_ignored_escaping);
+            if let Some(ignored_exact) = ignored_exact {
+                stateful.extend(ignored_stateful_paths(m, ignored_exact));
+            }
         }
         report.manifests.push((root_path, manifest));
     }
@@ -588,12 +684,58 @@ fn evaluate_manifests(
         r.evidence = dir_nested_repos.iter().map(NestedRepo::summary).collect();
         report.refusals.push(r);
     }
+    if !stateful.is_empty() {
+        let mut r = Refusal::new(
+            RefusalKey::StatefulFile,
+            format!(
+                "{} gitignored stateful file(s) (.env*, *.pem, *.db, *.sqlite*) will be deleted \
+                 with the worktree",
+                stateful.len()
+            ),
+        );
+        r.evidence = cap_evidence(stateful.into_iter().collect(), MAX_STATEFUL_EVIDENCE);
+        report.refusals.push(r);
+    }
     report.nested_repos.extend(ignored_repos);
     report.nested_repos.extend(dir_nested_repos);
     report
         .nested_repos
         .sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.path.cmp(&b.path)));
     Ok(report)
+}
+
+/// Step 6 for a live worktree plan (P41): every entry of the step-6a walk
+/// that git ignores, or that lies under a directory git ignores, and has a
+/// hard-forbidden stateful component (`K301`'s rule), as the path up to that
+/// component, with a trailing `/` when that component is a directory. A
+/// symlink is skipped: brot unlinks the link and never touches its target.
+/// A non-UTF-8 path is skipped, as `enclosing_ignored_dir` cannot place it.
+fn ignored_stateful_paths(manifest: &WalkManifest, ignored_exact: &[Vec<u8>]) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in &manifest.entries {
+        if e.stat.kind == FileKind::Symlink {
+            continue;
+        }
+        let Some(rel) = e.rel.to_str() else {
+            continue;
+        };
+        let Some(prefix) = stateful_prefix(rel) else {
+            continue;
+        };
+        let ignored = enclosing_ignored_dir(&e.rel, ignored_exact).is_some()
+            || ignored_exact
+                .iter()
+                .any(|raw| raw.as_slice() == rel.as_bytes());
+        if !ignored {
+            continue;
+        }
+        if prefix.len() < rel.len() || e.stat.kind == FileKind::Dir {
+            out.push(format!("{prefix}/"));
+        } else {
+            out.push(prefix);
+        }
+    }
+    out
 }
 
 /// Step 6a for one root.
@@ -2384,6 +2526,7 @@ mod tests {
         let ctx = SanityContext {
             registered_peers: Vec::new(),
             dry_run_assumed_removed: vec![PathBuf::from("/Users/s/tmp/wt2")],
+            caller_cwd: None,
         };
         let r = run_with_context(&p, &w.ports(), &deny, &ctx).unwrap();
         assert_eq!(r.refusals[0].key, RefusalKey::IgnoredRepository);

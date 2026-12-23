@@ -1845,8 +1845,8 @@ brot skill install --dry-run        # preview thin stub + clean direct hook inst
 - [x] [P34-T01] Wave 1 plan, dual adversarial plan review (Claude + Codex), canonical PR/branch/worktree key unification, migration v14 schema + rekey/merge, exact-once `delivery_key`, narrow hook coalescing, CLI rendering `(×N, last seen <ts>)`, and doctor non-canonical PR reporting
 - [x] [P34-T02] Wave 2 dual-review hardening: `objects.lifetime` / `registrations.lifetime`, strict validation-evidence merge rules, blocker floor retirement + stale satisfied blocker reopening, three-state `GH_REPO`/`GH_HOST`, two-stage raw/canonical in-event dedup, reconcile `superseded` + cadence guard, 4,500-case PR matrix, `hook_evals` & `store/contract` regressions
 - [x] [P34-T03] Final dual-review (Claude + Codex) resolution & `origin/main` integration: preserve DeepSeek migration 13 and promote idempotency to migration 14 (`callId` on DeepSeek), tighten B02 validation predicate, MA01 unverified `CleanHook` coherence, MA02/MI01–MI04 full pre-validation & oldest-first `object_links` parity, MA03/MJ1/m4 direct-clean refusal & full recovery path, MA04/MJ2/m1/n6 standalone `GH_HOST` & unreachable-command shell fixes, MA05 legacy `lifetime = 1` boundary, MA06 hook-close revision CAS, MA07 pre-normalization invocation fingerprint, MI05 `BackoffOp` revision CAS & deferred-local classification, MI06 IPv6/MCP/hostname normalization, `proptest!`, full 3-way parity, and docs (`requirements.md`, `design.md`, `hook-contract.md`, `PROJECTS.md`)
-- [ ] [P34-T04] Follow-up (deferred from PR #82 review): per-candidate partial delivery receipts / deferred work tracking when one candidate in a multi-candidate hook event is temporarily skipped by an active claim (`BROT508`), allowing deferred retry after claim release without replaying already-committed candidates
-- [ ] [P34-T05] Follow-up (deferred from PR #82 review): deferred re-verification queue for verified local-branch hook closes refused by the pre-probe `(id, revision)` CAS guard when the tracked row mutates concurrently during gather-time probing
+- [>] [P34-T04] Follow-up (deferred from PR #82 review → moved to `P37`): per-candidate partial delivery receipts / deferred work tracking when one candidate in a multi-candidate hook event is temporarily skipped by an active claim (`BROT508`), allowing deferred retry after claim release without replaying already-committed candidates
+- [>] [P34-T05] Follow-up (deferred from PR #82 review → moved to `P37`): deferred re-verification queue for verified local-branch hook closes refused by the pre-probe `(id, revision)` CAS guard when the tracked row mutates concurrently during gather-time probing
 
 ### Automated Verification
 - `cargo fmt --all --check`, `just all`, `just check-no-sqlite`, and `just test-slow` pass across the full workspace
@@ -1859,3 +1859,213 @@ brot skill install --dry-run        # preview thin stub + clean direct hook inst
 - **Open questions:**
   - Which exact surfaces earn a pointer without adding noise (`[guard]` warn/deny → `cleanup`, `BROT502`/`BROT503`/`BROT504`/`BROT505` refusals → `cleanup`, `SessionStart`/`PostCompact` with open blockers → `blockers`, uninitialized DB → `degraded-modes`)?
   - Should pointers stay behind a short fixed footer token or only appear when `brot` detects a hook/agent context?
+
+---
+
+## [x] Project P36: Front-door `brot status`, `brot sweep`, and `brot check` registry (v0.12.0)
+**Goal/Requirement**: Ship `brot status` (strictly read-only), `brot sweep` (policy-governed safe sweep with worktree→branch live re-evaluation and Rung 4 hardened remote-branch cleanup), and `brot check list|view` (read-only safety check registry `K101`–`K405`), backed by explicit validation provenance (`validation_reason`), `creation_sha`, `repo_common_dir`, Pushed ≠ Done fixes across local branches and worktrees, `B1` recursive build-cache allow-list checks, and a single shared auto-eligibility evaluator across `status`, `sweep`, and `object clean` (Stage 3 + Step 10b).
+- **Plan:** `docs/plans/2026-12-19-p36-status-sweep.md`
+- **Schema:** Migration 15 (`src/migrations/015_status_sweep_provenance.sql`, strictly additive nullable columns on `objects` + `objects_repo_common_dir` index, stacked cleanly above P34's Migration 14).
+- **CLI Standard:** CLI Design Standard v1.4.15 (`standard` tier, Standard noun-verb profile; `CONFORMANCE.md`).
+- **Locked owner design decisions (Q1–Q4 + follow-ups):**
+  - **Provenance & Validation (`Q1 = Option 2`, amending `FR-OBJ-5b`):** explicit `validation_reason` (`hook-capture | unattributed | imported | recovered | revived`); `unattributed`, `imported`, `recovered`, `revived`, and hook-captured `file`/`directory` items (no `/tmp` exemption) stay strictly gated; zero-deletion auto-reconciliation for merged/closed PRs, confirmed-absent items, and already-deleted remote branches; 5-gate auto-eligibility for hook-captured creation-proving Git artifacts (`C102`/`C103`–`C105`/`C108`, positive end-of-life proof, disposal authority, `low` risk, reversible mode) evaluated by one shared evaluator across `status`, `sweep`, and `object clean` (Stage 3 + Step 10b), recording exact proof in `action_log` without flipping `needs_validation`.
+  - **Safety Bar (`Q2 = Rung 4 Hardened + B1 + Local Merges`):** Pushed ≠ Done (`worktree_checks.rs`, `branch.rs` extended with `BROT504:pr-open` and end-of-life proof; detached HEAD and legacy branches without `creation_sha` fail safe to `review`; local merges require `tip != creation_sha && is_ancestor(tip, base)` + no open PR); caller `cwd` hard-stop (`BROT505`); worktrees swept before branches with live branch re-evaluation (`blocked by obj_X`); `B1` recursive build-cache allow-list (`target/`, `node_modules/`, `.venv/`, `__pycache__/`, `.build/`, `.DS_Store`, project config tighten-only; `.env*`/`*.sqlite*`/`*.db`/`*.pem`/unknown always block into `Data at risk`); Rung 4 remote-branch deletion hardened with default-branch stop, `>1` merged-PR guard, GitHub branch protection/rulesets check, protected-name globs, stacked-PR check, creation-proving/explicit registration gate, same-repo head identity + paginated PR lookup (refusing truncation), single `pushurl` verification, non-interactive SSH `BatchMode=yes` without clobbering `core.sshCommand`, `--local-only`, and `[sweep] remote-branches = "off"` (`UserOrSystemOnly`).
+  - **Scope & Orphans (`Q3 = Option B + 3a`):** `Scope:` diagnostic header distinguishing `NOT REGISTERED (0 evaluated)` vs `0 outstanding`; agent sees D-21 + fork hint + same-repo footer and sweeps only own session + verified continuations + ended subagents (`scope.rs` stops incidental actions upgrading `inferred`-only links; agent `--session` is view-only, `BROT402` exit 4 on `sweep`); human TTY defaults to current Git common repo (outside Git requires `--repo`/`--session`/`--all`; `--all` sweep requires TTY confirmation) and sweeps no-live-owner objects after fresh liveness pass + in-tx recheck; `Unattributed` is report-only (`BROT402` exit 4 on `sweep`); `repo_common_dir` recorded going forward and derived for legacy rows with outside-repo count + `--all` hint.
+  - **Front-Door CLI & Check Registry (`Q4`):** strictly read-only `brot status` (missing DB → exit 0; behind-schema DB → exit 5), policy-governed `brot sweep` (no `--force`/`--override`/`--force-agent`; `--offline`, `--local-only`, opt-in `--fetch` with `git fetch --no-prune`, `--fail-fast`, `raced` verdict exits 0), 4-state safety-direction checks (`pass | block | unknown | skip`) with bounded network concurrency and rate-limit circuit breaker, read-only `brot check list|view` (`K101`–`K405`), compact LLM-friendly `table` default (`--details`/`--explain <id>`) + JSON/JSONL/Name, updated `brot skill` guide, and `CAPABILITIES` tokens (`"status-sweep"`, `"check-registry"`).
+
+**Out of Scope**
+- Auto-fast-forwarding local `main` or running `git fetch` without explicit `--fetch`.
+- Making safety checks in `brot check` configurable or disableable.
+- Running cloud `--check-command` during `brot status` or `brot sweep`.
+
+### Tests & Tasks
+- [x] [P36-T00] Write `docs/plans/2026-12-19-p36-status-sweep.md` and register `Project P36` in `PROJECTS.md`
+- [x] [P36-TS01] Wave 1 TDD tests: Migration 15 (`validation_reason`, `creation_sha`, `repo_common_dir`, `creation_proving`), store contract & export/import round-trip, `scope.rs` inferred-link non-upgrade on incidental actions, `[sweep]` config parsing & project-layer tightening guards, and `context::resolve_detailed` detection sources
+- [x] [P36-T01] Implement Migration 15, provenance/creation metadata recording, `scope.rs` fix, `[sweep]` config section + `config view`, and `context::resolve_detailed`
+- [x] [P36-TS02] Wave 2 TDD tests: `CHECKS` registry invariants (unique `K1xx`–`K4xx` codes/slugs, all 4 states documented, `RefusalKey` mapping) and `brot check list|view` (`table`/`json`/`jsonl`/`name`, zero DB open, `BROT301` on unknown ID)
+- [x] [P36-T02] Implement `crates/core/src/checks.rs` (`K101`–`K405`) and `crates/cli/src/check.rs` (`brot check list|view`)
+- [x] [P36-TS03] Wave 3 TDD tests: Pushed ≠ Done (`worktree_checks.rs`, `branch.rs` open PR & local merge past `creation_sha` & offline fail-closed), caller `cwd` hard-stop, `B1` recursive ignored-file allow-list (nested repo, unreadable entry, `.env`/`*.sqlite`/`*.db`/`*.pem`/unknown), Rung 4 remote-branch hardenings (default branch, `>1` merged PR, branch protection/rulesets, protected globs, stacked PRs, same-repo + truncation, multi-pushurl, SSH `BatchMode=yes` preserving `core.sshCommand`), and shared auto-eligibility evaluator across `status`/`sweep`/`object clean` (Stage 3 + Step 10b, proof in `action_log`, `needs_validation` preserved on restore)
+- [x] [P36-T03] Implement hardened git/forge/fs checks, `B1` verifier, Rung 4 remote hardenings, and shared auto-eligibility evaluator
+- [x] [P36-TS04] Wave 4 TDD tests: `brot status` strict read-only (missing DB exit 0, behind DB exit 5, in-memory liveness, zero DB/git writes, `--details`/`--explain`, `--offline`/`--local-only`, bounded concurrency & rate-limit circuit breaker) and `brot sweep` (agent/human/unattributed scopes, `--session` rules, `--all` TTY confirmation, `[clean] policy` matrix, `--fetch`, worktree→branch live re-evaluation + `blocked by obj_X`, `raced` exit 0, mid-exec error exit 1, `--fail-fast`, rejection of `--force`/`--override`/`--force-agent`, zero hook regression)
+- [x] [P36-T04] Implement `brot status` and `brot sweep` core engine (`crates/core/src/service/status_sweep.rs`) and CLI (`crates/cli/src/status_sweep.rs`)
+- [x] [P36-TS05] Wave 5 TDD & verification: `brot skill` guide tests (budget + clap snippet check), `CAPABILITIES` + snapshots, `CONFORMANCE.md`, `docs/design.md`, `docs/requirements.md` (§17 traceability), `README.md`, and full `make check` / `just all` / `just check-no-sqlite` / `just msrv` / targeted `just test-slow`
+- [x] [P36-T05] Update `crates/core/src/skill/`, `CAPABILITIES`, documentation, and `CONFORMANCE.md`
+- [x] [P36-T06] Follow-up (deferred from PR #86 review): require command-specific creation evidence (e.g., PreToolUse ref-existence snapshot or per-subcommand exit evidence) before setting `creation_proving = 1` on `Rule::GitBranch` (`C103`) inside compound shell commands like `git branch <existing>; true` where a trailing command masks `git branch`'s non-zero exit
+- [x] Regression Test Status
+      2026-12-19, macOS arm64 (branched from `origin/main` `73ac9bd`): `make check`, `just all` (`fmt-check`, `clippy --all-targets -- -D warnings`, `typecheck`, `nextest`, doctests, `cargo deny`, `no-tokio`), `just check-no-sqlite`, `just msrv` (Rust 1.96), `just test-slow-p05` (all 144 slow `p05` tests), and `hook_bench::slow::hook_latency_is_within_budget` all pass.
+
+### Deliverable
+```sh
+brot status                         # strictly read-only, Scope: header + compact [K###] rows
+brot status --explain obj_1         # expand all 4-state checks, evidence, and next action
+brot sweep --dry-run                # preview identically to brot status
+brot sweep                          # policy-governed safe sweep (reconcile -> worktrees -> branches -> remote)
+brot check list                     # read-only K101-K405 check registry
+brot check view K201                # full 4-state contract & RefusalKey mapping
+```
+
+### Automated Verification
+- `make check`, `just all`, `just check-no-sqlite`, `just msrv`, and targeted `just test-slow` pass
+
+---
+
+## [?] Project P37: Hook partial-delivery receipts and CAS-close deferred re-verification (version not assigned)
+**Goal/Requirement**: Preserve retryability for partially applied or revision-raced hook deliveries without double-applying already-committed work or reusing stale probe authority.
+- **Origin:** Deferred from P34 (PR #82, `P34-T04` and `P34-T05`).
+- **Scope candidates:**
+  - Track per-candidate partial delivery state (or a deferred work queue) when one candidate in a multi-candidate hook event is temporarily skipped by an active clean claim (`BROT508`), allowing retry after claim release without replaying sibling candidates that already committed (`P34-T04`).
+  - Add a deferred re-verification queue for verified local-branch hook closes refused by the pre-probe `(id, revision)` CAS guard when the tracked row mutates concurrently during gather-time probing (`P34-T05`).
+- **Open questions:**
+  - Should deferred work live in a bounded SQLite queue drained by `reconcile` / subsequent hooks, or per-candidate sub-receipts on `hook_events`?
+  - What TTL or retry cap prevents stale deferred entries from resurrecting work after an operator has already intervened?
+
+---
+
+## [?] Project P38: Evaluate narrow `K301` policy for vendored `.venv/.../certifi/cacert.pem` CA bundles (version not assigned)
+**Goal/Requirement**: Decide whether `B1` (`K301`, `fs.ignored-files-safe`) should keep `.venv/lib/python*/site-packages/certifi/cacert.pem` blocked under the hard-forbidden `*.pem` rule or add a tightly bounded regular-file exemption (analogous to `is_compiler_build_db` for SwiftPM/Xcode `.build/**/build.db` in `crates/core/src/clean/ignored.rs`).
+- **Origin:** Live P36 dogfooding follow-up from PR #89 (`crates/core/src/config.rs::is_forbidden_stateful_name` matches `lower.ends_with(".pem")`; `crates/core/src/clean/ignored.rs::is_stateful_path` currently has no `.pem` exemption inside `.venv/`).
+- **Scope candidates:**
+  - Keep global `*.pem` hard-forbidden across user files, secrets, TLS keys, and arbitrary `.venv/` entries.
+  - Evaluate whether a regular-file-only (`FileKind::File`, `O_NOFOLLOW`) path exemption for `.venv/lib/python*/site-packages/certifi/cacert.pem` (or similar well-known vendored public CA trust stores) meets `brot`'s fail-closed data-safety bar, or whether `*.pem` should stay unconditionally forbidden with an explicit user override / manual clean path.
+- **Open questions:**
+  - Is matching the path shape `.venv/lib/python*/site-packages/certifi/cacert.pem` sufficient, or should an exemption also verify file contents contain only public `BEGIN CERTIFICATE` blocks (refusing any `PRIVATE KEY` header)?
+  - Should other Python venv layouts (such as Windows `Lib/site-packages`, `venv/`, or `conda` environments) and other vendored CA bundles (`pip/_vendor/certifi/cacert.pem`) be covered or intentionally excluded?
+  - How frequently do real local Python worktrees hit `certifi/cacert.pem` in `brot status` / `brot sweep`?
+- **Evidence (2026-12-20, the run that opened P41):** in the four Python Muse-migration worktrees that had a `.venv/` (`lost-sessions`, `py-launch-blueprint`, `repo-ffwd`, `hailwire`), `K301` blocked on `cacert.pem` (for example `.venv/lib/python3.13/site-packages/certifi/cacert.pem` in the `hailwire` worktree; that worktree also had `.hypothesis/`, which the pre-upgrade allow-list lacked). A `.venv/` on this machine holds two copies, `site-packages/certifi/cacert.pem` and `site-packages/pip/_vendor/certifi/cacert.pem` (checked in the `py-launch-blueprint` and `lost-sessions` main checkouts). Since P41, an explicit `brot object clean` of such a worktree refuses too (`BROT506:stateful-file`) until this project decides; `--override BROT506:stateful-file` clears it.
+
+---
+
+## [?] Project P39: Refresh dependents' stored status when a blocker object is cleaned (version not assigned)
+**Goal/Requirement**: After `brot object clean <prereq>` succeeds, objects blocked by it through an `object-cleaned` blocker keep their stored `blocked` status, so the next `brot object clean <dependent> --dry-run` refuses with `BROT502` (stale status) until `brot blocker evaluate` runs or a real clean writes the correction. Remove that extra step without weakening FR-OBJ-4c.
+- **Origin:** L8 `S02` closeout of the brot completion chain (2026-12-17, `brot 0.9.0`). After worktree `obj_57` was cleaned, `brot object clean obj_58 --dry-run` printed `error[BROT502]: obj_58: the stored status blocked is stale; it is active (no open blockers); dry run: nothing was written`. `brot blocker evaluate && brot object clean obj_58 --yes` then succeeded.
+- **Current behavior is by design:** `docs/design.md` §9.1 ("A stale status refuses in a dry run too") and the dry-run branch of `crates/core/src/service/clean_fresh.rs`, which returns `BROT502` without writing. A code read of `origin/main` (`1e48a21`) found no step in `crates/core/src/service/clean*` that re-evaluates dependents' `object-cleaned` blockers after a clean. Not yet reproduced on `brot 0.11.0`.
+- **Scope candidates:**
+  - At the end of a successful clean, satisfy every open `object-cleaned` blocker that references the cleaned object and recompute its owner's stored status in the same transaction.
+  - Or keep the clean narrow and let `--dry-run` plan against the freshly derived status, reporting the correction a real clean would write, instead of refusing.
+- **Open questions:**
+  - Does satisfying dependents' blockers inside the clean transaction conflict with the `close_verified = 'unverified'` rule that keeps dependents blocked until background verification confirms a close?
+  - Should the fix cover only `object-cleaned` blockers, or every blocker kind the clean itself makes true (such as `path-absent`)?
+  - Is refusing a `--dry-run` with `BROT502` still the right contract when brot's own clean caused the stale status, as opposed to an outside change?
+
+---
+
+## [x] Project P40: A/B-tested skill stub description, `clean` validate hint, and release v0.12.0 (v0.12.0)
+**Goal/Requirement**: Ship the A/B-tested "Candidate v2" `description:` in both embedded skill stubs so organic cleanup requests route to brot instead of competing sibling skills, make the `object clean` local-merge refusal name its remedy, and cut `v0.12.0` (also releasing P34 schema v14 and P36 schema v15).
+- **Evidence:** `bitrot-sanitation-skill` `evals/level2/live-scorecard.md` §6, "Candidate v2 Release Gate" (claude-code with competing `pr-merge-flow` / `session-loose-ends` distractors, 3 rounds × 8 scenarios × 2 arms). On this branch's build: v2 organic hits 12/12 vs 6/12 for the v0.11.0 description; 0/12 Mode D false triggers; 0 raw deletes (current description: 3 raw `git worktree remove` takeovers on `l2-a04`).
+- **Stub description:** line 3 of `crates/core/src/skill/templates/skill_stub_cli.md` and `skill_stub_plugin.md`. Adds explicit cleanup triggers (worktree, branch, PR, cloud resource, session-created scratch file, post-merge cleanup) and excludes ordinary in-repo build/cache outputs (`dist/`, `target/`, `node_modules/`), which the rejected Candidate v1 over-triggered on.
+- **Known gap (found in review after release):** v2 does not keep every action verb that `bitrot-sanitation-skill` `docs/requirements.md` CV-03 requires. It keeps record a blocker, clean up safely, and report outstanding objects; register survives only implicitly ("Track … in the brot registry"), check status only as "checking cleanup policy", and link sessions is absent. Restoring them in a re-gated v2.1 (brot `0.12.1`, plugin `0.5.1`) is tracked in `bitrot-sanitation-skill#37`.
+- **Upgrade path:** the `v0.11.0` CLI stub's SHA-256 joins `HISTORICAL_CLI_STUB_SHA256` (`crates/core/src/skill/install.rs`), so existing `brot skill install` users upgrade without `--force` instead of getting `BROT503` "foreign or hand-edited". Plugin stubs stay recognized through `brot-managed-by: "plugin"`.
+- **Validate hint:** both `creation_sha` refusals in `verify_local_merge_q2` (`crates/core/src/service/clean/pipeline.rs`) end with `run 'brot object validate <id>'`, matching `crates/core/src/clean/eligibility.rs`. Without it, agents that skipped `validate` read the refusal as an overridable risk and stopped to ask for `--force-agent`; live `l2-a01` passed 8/15 vs 5/15 per arm before the hint and 3/3 in both arms after it.
+
+**Out of Scope**
+- `bitrot-sanitation-skill` plugin `v0.5.0` (`SKILL.md`, `compat.toml` `>=0.12.0, <0.13.0`, scorecard): separate PR, merged right after this one because its CI builds brot from this repo's `main`.
+- Sibling-skill delegation in `pr-merge-flow` / `session-loose-ends` (handled in `smorinlabs-skills`).
+
+### Tests & Tasks
+- [x] [P40-TS01] `p36_q2_clean_refusal_names_validate_for_unvalidated_hook_worktree` (`tests/p05/p36_status_sweep.rs`): a hook-captured worktree at `tip == creation_sha`, and the same row with `creation_sha` cleared, are refused with `run 'brot object validate <id>'`; validating only that worktree lets the dry-run plan it
+- [x] [P40-TS02] `skill_install_upgrades_the_v0_11_0_cli_stub_without_force` (`tests/integration/cli_skill.rs`, fixture `tests/fixtures/skill/skill_stub_cli_v0.11.0.md`): the byte-exact `v0.11.0` CLI stub upgrades to the current stub without `--force`
+- [x] [P40-T01] Add the `validate` hint to both `verify_local_merge_q2` `creation_sha` refusals
+- [x] [P40-T02] Set the v2 `description:` in both stub templates and add the `v0.11.0` CLI stub digest
+- [x] [P40-T03] Bump the workspace version to `0.12.0`
+- [x] [P40-T04] `make check` and `just all` pass; merge via `pr-merge-flow`; tag `v0.12.0`; reinstall `~/.cargo/bin/brot`
+      Merged as PR #94 (merge commit `c184805`); annotated tag `v0.12.0` on the merge commit, whose release builds passed on ubuntu and macOS; `~/.cargo/bin/brot --version` reports `0.12.0` (commit `c184805`). The companion plugin `v0.5.0` merged as `bitrot-sanitation-skill#36` (`ae422db`).
+- [x] Regression Test Status (CI green on ubuntu, macOS, and msrv-floor 1.96 for PR #94 and on `main` at `c184805`)
+
+### Automated Verification
+- `make check` and `just all` pass
+- `bitrot-sanitation-skill` `just test` (including `tests/parity.py`) passes against this build
+
+### Manual Verification
+- `brot --version` reports `0.12.0` after reinstall; `brot skill install --harness claude-code --skill-only` upgrades a `v0.11.0` CLI stub without `--force`
+  Verified 2026-12-20 with the installed `0.12.0` binary against a throwaway `HOME` holding the byte-exact `v0.11.0` stub: exit 0, reported `updated`, and the result is byte-identical to `skill_stub_cli.md`.
+
+---
+
+## [~] Project P41: Refuse gitignored stateful files in explicit worktree cleans, plus `K301` override and allow-list follow-ups (version not assigned)
+**Goal/Requirement**: An explicit `brot object clean` of a live worktree must not delete a gitignored `.env*`, `*.pem`, `*.db`, or `*.sqlite*` file silently. It raises an overridable refusal that names every such path, so the files git ignores are no longer an unconditional accepted loss when they hold state.
+- **Origin (2026-12-20, brot 0.11.0 at `1e48a21`):** during the Muse-migration cleanup, a validated worktree in a scratch repro repository was cleaned by `brot object clean` under `[clean] policy = auto` at `risk: low`, and its gitignored `.env` was deleted. The archive capture kept only `manifest.json`. The `P36` `B1` gate (`K301`) runs only for `brot sweep` and for auto-qualified `needs_validation` objects; `FR-DEL-4` exempts explicit validated cleans on purpose, and owner decision D-B lists "the files git ignores" as an accepted loss.
+- **E1 (`P41-T01`):** step 6 scans the step-6a walk of a live worktree plan for gitignored entries, and paths under gitignored directories, with a hard-forbidden stateful component (`is_forbidden_stateful_name`, the same rule and `.build/` compiler `build.db` exemption as `K301`). Any hit raises soft-risk `BROT506:stateful-file`, `selects_force = false`. Its evidence lists each path, cut at the first stateful component (a `.env/` folder is one entry). Symlinks are skipped, because brot unlinks only the link. A stateful file written after the plan is approved changes the walk, so step 10b already stops the clean with `BROT509` (`P41-TS05`).
+- **E2 (`P41-T01`):** `K301` maps `BROT506:stateful-file`, so `brot check view K301` names a key that `--override` accepts. The `brot sweep` / auto-qualification hard `BROT506` (no override, first finding only) is unchanged.
+- **E3 (`P41-T01`, `P41-T05`):** `brot status` and an explicit clean now agree on stateful files. They still differ on ignored entries that are only missing from `[sweep] ignored-allowlist`: status says `Data at risk`, while an explicit clean deletes them per D-B. That stays as designed until the owner decides `P41-T05`.
+- **Blast radius (measured 2026-12-20, read-only `find`):** a Python `.venv/` holds two `cacert.pem` copies; the `node_modules/` folders sampled held almost none (one `.env.sample`); this repository's own `target/tmp/sandbox` held about 2,900 test `brot.db` files, so an explicit clean of a brot development worktree with a build in it now refuses. Whether the scan should skip allow-listed caches is `P41-T06`.
+- **E5 (partly done on `main` already):** `DEFAULT_IGNORED_ALLOWLIST` already includes `.pytest_cache/`, `.hypothesis/`, `.mypy_cache/`, `.ruff_cache/`, and `.import_linter_cache/`. What remains is `P41-T03` and `P41-T04`.
+- **Owner decision D-I** (confirmed 2026-12-20, `docs/design.md` §9.0): a D-B departure. Gitignored stateful files in a live worktree become overridable `BROT506:stateful-file`; ordinary ignored files remain an accepted loss.
+
+**Out of Scope**
+- Refusing explicit cleans on ignored entries that are merely missing from the allow-list (owner decision, `P41-T05`).
+- The `certifi/cacert.pem` exemption (`P38`).
+- Listing every finding in the `brot sweep` / auto-qualification hard error.
+- The other checks that advertise a bare overridable code with no `--override` key: `K302` (`BROT505`), `K306` (`BROT509`), `K403` (`BROT503`).
+
+### Tests & Tasks
+- [x] [P41-TS01] An ignored `.env` in a validated worktree refuses with `BROT506:stateful-file` and stays on disk (`tests/p05/p41_stateful_ignored.rs`; failed on `main`)
+- [x] [P41-TS02] A stateful file inside an ignored folder that is not on the allow-list is found, and the evidence lists every stateful path (failed on `main`)
+- [x] [P41-TS03] `--force-agent --override BROT506:stateful-file --reason` clears the refusal and removes the worktree (failed on `main`)
+- [x] [P41-TS04] Ordinary ignored files (`dist/`, `node_modules/`) still go with the worktree under D-B (passed on `main`; pins kept behavior)
+- [x] [P41-TS05] A `.env` written after the claim stops the clean at step 10b with `BROT509` (passed on `main`; pins kept behavior)
+- [x] [P41-TS06] `K301` maps a parseable, overridable key (`crates/core/src/checks.rs`; failed on `main`)
+- [x] [P41-T01] Implement the step-6 scan (`crates/core/src/clean/sanity.rs`, `crates/core/src/clean/ignored.rs::stateful_prefix`), `RefusalKey::StatefulFile`, and the `K301` mapping
+- [x] [P41-T02] Amend `FR-DEL-4`, `docs/design.md` (§6.2, §9.0 D-I, §9.2, the `BROT506` error row, traceability), the skill `cleanup` topic, and the P05 Deliverable slow test, which cleaned a worktree's ignored `.env` as the example of an accepted loss
+- [ ] [P41-TS07] Tests for an additive allow-list key: a user `[sweep] ignored-allowlist` currently replaces the defaults, so a user who adds one cache silently drops the others
+- [ ] [P41-T03] Add `[sweep] ignored-allowlist-extra` (extends the effective list; project layer stays tighten-only)
+- [ ] [P41-T04] Decide and implement the `.hypothesis/` split: `.hypothesis/examples/` is Hypothesis's saved database of failing examples, not a pure cache. Also consider treating folders that carry a valid `CACHEDIR.TAG` as caches
+- [ ] [P41-T05] Owner decision: should explicit cleans also refuse on ignored entries missing from the allow-list (full `status`/`clean` parity, reversing D-B for ordinary ignored files)?
+- [ ] [P41-T06] Owner decision: should the step-6 scan skip allow-listed caches (`target/`, `node_modules/`, `.venv/`, …)? Skipping removes the `target/` test-database and `cacert.pem` refusals, but misses a real secret dropped inside a cache, which `K301` in `brot status` still flags
+- [~] Regression Test Status
+      2026-12-20, macOS arm64, re-run after merging `v0.12.0` (`c184805`): `make check`, `just all` (1601 tests), `just check-no-sqlite`, and `just msrv` (Rust 1.96) pass; `just test-slow-p05` passes 142 of 144. The two failures, `clean_pipeline::slow::r2n4_sigint_at_the_prompt_exits_130_at_once` and `r3_an_answer_that_is_not_yes_is_declined_and_writes_nothing` (Python pseudo-terminal prompt tests), also fail with the P41 source changes stashed. Open until `P41-T03`–`T06` land.
+
+### Deliverable
+```sh
+brot object clean obj_1 --dry-run   # refusal: BROT506:stateful-file — .env, local/.env.production
+brot object clean obj_1 --force-agent --override BROT506:stateful-file --reason "owner approved"
+brot check view K301                # maps BROT506:stateful-file (overridable) and BROT506
+```
+
+### Automated Verification
+- `make check`, `just all`, and `just test-slow-p05` pass
+
+### Manual Verification
+- On a scratch worktree with an ignored `.env`, `brot object clean <id> --dry-run` shows the refusal and `risk: soft-risk`, and the `.env` survives a clean without the override
+
+---
+
+## [?] Project P42: Phase 2 external `ObjectType` Provider Protocol and external `libbrot` C-ABI/FFI (version not assigned)
+**Goal/Requirement**: Expose an external out-of-process `ObjectType` Provider Protocol (`brot-provider-*` binaries / JSON-RPC / WASM) and an external `libbrot` C-ABI/FFI stability guarantee, strictly gated behind concrete Phase 1 evidence per `docs/adr/0001-three-plane-state-and-libbrot-boundary.md` §4.
+- **Origin:** Gated from Phase 1 (`Q1.A` / ADR-0001 §4, "The Otto Lesson" — no speculative plugin IPC or external FFI before concrete demand and in-tree trait proof). `P35` and `P37` remain separate `[?]` ideas.
+- **Mandatory trigger gates before scoping:**
+  1. **External `ObjectType` Provider Protocol:** At least **1 completed in-tree non-Git, non-filesystem `ObjectType` implementation** (for example, Lima sandbox VMs or Docker containers/volumes) MUST first ship and pass end-to-end tests, with verified evidence proving all six lifecycle verbs (`Discover`, `Fingerprint`, `CheckSafety`, `Snapshot`, `Delete`, `Restore`) inside the `ObjectType` trait boundary (after consolidating `Discover`, `Snapshot`, and `Restore` into `crates/core/src/types/mod.rs`).
+  2. **External `libbrot` ABI:** Triggered ONLY once a concrete second embedder outside the `brot` CLI exists.
+- **Open questions:**
+  - Which transport and capability-handshake format (length-prefixed JSON-RPC over stdio vs. WASM component model) best preserves `brot`'s fail-closed safety guarantees without introducing a resident daemon?
+  - Which subset of `libbrot` types should form the versioned C-ABI surface once a concrete second embedder arrives?
+
+---
+
+## [x] Project P43: Light everyday builds and a `debugging` Cargo profile (version not assigned)
+**Goal/Requirement**: Keep `target/` small in everyday local builds, and keep full debug info one command away.
+- **`dev`:** `debug = 0`. The cost is that backtrace frames show function names without file and line. The panic message itself still names the file and line.
+- **`debugging`:** inherits `dev` and adds full debug info for this workspace's crates only. `split-debuginfo = "packed"` writes one `.dSYM` on macOS instead of leaving object files in `target/`.
+- **CI does not change:** `.github/workflows/ci.yml` sets `CARGO_PROFILE_DEV_DEBUG: line-tables-only`, which overrides `dev`, so a green CI run does not cover `debug = 0`.
+- **Measured (2026-12-22, macOS arm64, Rust 1.100.1, clean checkouts at `e64c792`):** `cargo nextest run --workspace --locked --no-run` leaves 1,433 MiB in `target/`, down from 2,247 MiB. `cargo build --profile debugging` leaves 1,120 MiB after 15 s.
+
+**Out of Scope**
+- New `just` recipes, a `profiling` profile, a pinned Rust version, and automatic cleanup of old builds.
+- `packed` on Linux, which has not been tried here.
+
+### Tests & Tasks
+- [x] [P43-TS01] `dev_profile_is_light_and_debugging_profile_is_full` (`tests/integration/workspace_edges.rs`) pins both profiles; it failed before `P43-T01`
+- [x] [P43-T01] Add the two profiles to the root `Cargo.toml`
+- [x] [P43-T02] Document `--profile debugging` in the README's Development section
+- [x] Regression Test Status
+      2026-12-22, macOS arm64, Rust 1.100.1: `make check`, `just all` (1627 tests), and `just check-no-sqlite` pass. `just test-slow-p05` was not run.
+
+### Deliverable
+```sh
+cargo build --profile debugging   # target/debugging/brot and brot.dSYM
+```
+
+### Automated Verification
+- `make check` and `just all` pass
+
+### Manual Verification
+- `lldb target/debugging/brot` resolves functions in this workspace to source files and lines

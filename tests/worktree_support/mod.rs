@@ -61,6 +61,12 @@ pub fn git_cmd(dir: &Path) -> Command {
         "protocol.file.allow=always",
         "-c",
         "advice.detachedHead=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
     ])
     .current_dir(dir);
     for v in [
@@ -131,7 +137,7 @@ impl Repo {
     /// its own copied bare `origin.git` to avoid 6 git spawns per test).
     pub fn new(label: &str) -> Self {
         const PLACEHOLDER: &str = "__BROT_TEMPLATE_ORIGIN_URL__";
-        let template = crate::support::ensure_template_dir("wts-repo-v1", |staging| {
+        let template = crate::support::acquire_template_dir("wts-repo-v1", |staging| {
             git(staging, &["init", "-q", "--bare", "origin.git"]);
             git(staging, &["clone", "-q", "origin.git", "main"]);
             let main = staging.join("main");
@@ -183,6 +189,19 @@ impl Repo {
         write(&wt, &format!("{name}.txt"), "work\n");
         commit_all(&wt, name);
         git(&wt, &["push", "-q", "-u", "origin", name]);
+        // P36 Q2 (Pushed != Done): a cleanable worktree fixture is merged into `main`.
+        git(
+            &self.main,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                &format!("merge {name}"),
+                name,
+            ],
+        );
+        git(&self.main, &["push", "-q", "origin", "main"]);
         wt
     }
 
@@ -226,6 +245,12 @@ impl Repo {
         );
         commit_all(wt, "add sub");
         git(wt, &["push", "-q"]);
+        let sha = git(wt, &["rev-parse", "HEAD"]);
+        git(
+            &self.main,
+            &["merge", "-q", "--no-ff", "-m", "merge sub", &sha],
+        );
+        git(&self.main, &["push", "-q", "origin", "main"]);
         wt.join("sub")
     }
 

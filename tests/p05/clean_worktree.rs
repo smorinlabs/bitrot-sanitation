@@ -113,6 +113,11 @@ mod slow {
         write(&wt, "dir1/x.txt", "x\n");
         commit_all(&wt, "dir1");
         git(&wt, &["push", "-q"]);
+        git(
+            &repo.main,
+            &["merge", "-q", "--no-ff", "-m", "merge sparse", "sparse"],
+        );
+        git(&repo.main, &["push", "-q", "origin", "main"]);
         git(&wt, &["sparse-checkout", "set", "--no-cone", "/dir1/"]);
         assert!(!wt.join("a.txt").exists());
         assert!(keys(&w, &wt).is_empty());

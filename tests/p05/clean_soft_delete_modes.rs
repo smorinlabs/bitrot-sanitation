@@ -39,7 +39,7 @@ struct GitFixture {
 
 fn init_repo(label: &str) -> GitFixture {
     const PLACEHOLDER: &str = "__BROT_P23_ORIGIN__";
-    let template = support::ensure_template_dir("p23-soft-delete-repo-v1", |staging| {
+    let template = support::acquire_template_dir("p23-soft-delete-repo-v1", |staging| {
         git(
             staging,
             &["init", "-q", "--bare", "-b", "main", "origin.git"],
@@ -632,6 +632,18 @@ mod slow {
         git(&wt, &["add", "committed.txt"]);
         git(&wt, &["commit", "-q", "-m", "feat commit"]);
         git(&wt, &["push", "-q", "-u", "origin", "feat-archive"]);
+        git(
+            &f.repo,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "merge feat-archive",
+                "feat-archive",
+            ],
+        );
+        git(&f.repo, &["push", "-q", "origin", "main"]);
         let head = git(&wt, &["rev-parse", "HEAD"]);
 
         // Create dirty state: staged edit + staged new file + unstaged edit +

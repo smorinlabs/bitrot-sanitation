@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use crate::clean::{Checkpoint, PhaseMarker, TypeCheck};
 use crate::error::{BrotError, ErrorCode};
 use crate::ports::{
-    BranchPrInfo, CheckpointPort, ForgeEffects, ForgeFailure, LockGuard, LockMode, LockName,
-    LockPort, PrInfo, PrState, SignalDeferral, SignalPort, TokenPort, TrashPort,
+    BranchPrInfo, BranchProtection, CheckpointPort, ForgeEffects, ForgeFailure, LockGuard,
+    LockMode, LockName, LockPort, PrInfo, PrState, RepoPrBatch, SignalDeferral, SignalPort,
+    TokenPort, TrashPort,
 };
 use crate::types::ExecHost;
 
@@ -316,6 +317,9 @@ pub struct FakeForgeEffects {
     states: Mutex<BTreeMap<String, PrState>>,
     head_refs: Mutex<BTreeMap<String, String>>,
     branch_prs: Mutex<BTreeMap<(String, String), Vec<BranchPrInfo>>>,
+    repo_batches: Mutex<BTreeMap<String, RepoPrBatch>>,
+    base_prs: Mutex<BTreeMap<(String, String), Vec<BranchPrInfo>>>,
+    protections: Mutex<BTreeMap<(String, String), Result<BranchProtection, ForgeFailure>>>,
     failure: Mutex<Option<ForgeFailure>>,
     calls: Mutex<Vec<(String, String)>>,
 }
@@ -378,6 +382,38 @@ impl FakeForgeEffects {
         self
     }
 
+    /// Record a repository-wide PR batch returned by [`ForgeEffects::repo_prs`].
+    pub fn repo_prs_batch(&self, repo_slug: &str, batch: RepoPrBatch) -> &Self {
+        self.repo_batches
+            .lock()
+            .expect("fake forge effects")
+            .insert(repo_slug.to_owned(), batch);
+        self
+    }
+
+    /// Record open stacked PRs targeting `base_branch` in `repo_slug`.
+    pub fn base_prs(&self, repo_slug: &str, base_branch: &str, prs: Vec<BranchPrInfo>) -> &Self {
+        self.base_prs
+            .lock()
+            .expect("fake forge effects")
+            .insert((repo_slug.to_owned(), base_branch.to_owned()), prs);
+        self
+    }
+
+    /// Record GitHub branch protection/ruleset state for `(repo_slug, branch)`.
+    pub fn branch_protection_result(
+        &self,
+        repo_slug: &str,
+        branch: &str,
+        result: Result<BranchProtection, ForgeFailure>,
+    ) -> &Self {
+        self.protections
+            .lock()
+            .expect("fake forge effects")
+            .insert((repo_slug.to_owned(), branch.to_owned()), result);
+        self
+    }
+
     /// Make every later call fail with `failure`.
     pub fn fail(&self, failure: ForgeFailure) -> &Self {
         *self.failure.lock().expect("fake forge effects") = Some(failure);
@@ -432,6 +468,49 @@ impl ForgeEffects for FakeForgeEffects {
             .get(&(repo_slug.to_owned(), branch.to_owned()))
             .cloned()
             .unwrap_or_default())
+    }
+
+    fn open_prs_by_base(
+        &self,
+        repo_slug: &str,
+        base_branch: &str,
+    ) -> Result<Vec<BranchPrInfo>, ForgeFailure> {
+        self.enter("list-base-prs", &format!("{repo_slug}:{base_branch}"))?;
+        Ok(self
+            .base_prs
+            .lock()
+            .expect("fake forge effects")
+            .get(&(repo_slug.to_owned(), base_branch.to_owned()))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn branch_protection(
+        &self,
+        repo_slug: &str,
+        branch: &str,
+    ) -> Result<BranchProtection, ForgeFailure> {
+        self.enter("branch-protection", &format!("{repo_slug}:{branch}"))?;
+        match self
+            .protections
+            .lock()
+            .expect("fake forge effects")
+            .get(&(repo_slug.to_owned(), branch.to_owned()))
+            .cloned()
+        {
+            Some(res) => res,
+            None => Ok(BranchProtection::default()),
+        }
+    }
+
+    fn repo_prs(&self, repo_slug: &str) -> Option<Result<RepoPrBatch, ForgeFailure>> {
+        let batch = self
+            .repo_batches
+            .lock()
+            .expect("fake forge effects")
+            .get(repo_slug)
+            .cloned()?;
+        Some(self.enter("list-repo-prs", repo_slug).map(|()| batch))
     }
 
     fn pr_close(&self, url: &str) -> Result<(), ForgeFailure> {

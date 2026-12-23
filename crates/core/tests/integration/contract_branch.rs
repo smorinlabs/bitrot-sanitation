@@ -137,6 +137,10 @@ fn gh_remote_world(present: bool) -> ContractWorld {
         ],
         GitOutput::ok(""),
     );
+    w.git_run.on(
+        &["remote", "get-url", "--push", "--all", "--", "origin"],
+        GitOutput::ok("https://github.com/o/r.git\n"),
+    );
     w.git_run.on(&["rev-parse", "--verify", "--quiet"], exit(1));
     w.git_run.on(&["fetch"], GitOutput::ok(""));
     w.git_run.on(&["push"], GitOutput::ok(""));
@@ -149,6 +153,8 @@ fn gh_remote_world(present: bool) -> ContractWorld {
             state: PrState::Merged,
             head_ref_oid: tip,
             merged_at: Some("2026-12-17T00:00:00Z".into()),
+            is_cross_repository: Some(false),
+            head_repo_owner: Some("o".into()),
         }],
     );
     w

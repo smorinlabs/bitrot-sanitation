@@ -571,7 +571,7 @@ For a worktree, `<sha>` is the HEAD checked in stage 4 and re-checked in step 10
    - Git no longer lists it: the removal is past its point of no return, and step 10d marks the object `cleaned`. Git deletes the directory first and its administrative entry last, and it drops the entry even when it could not delete every file; it then exits non-zero. In that case the `clean` action records the directory that is left, the command exits with `BROT103` after step 10d, and the leftover is a plain directory that a person removes.
 
 **What the plan shows for a worktree,** in `--dry-run` output and in the output of a real run, in every output format that carries more than IDs (`table`, `json`, `jsonl`):
-- **The files git ignores,** from `git status --porcelain=v2 --ignored=matching --untracked-files=all` (the lines that start with `!`). A directory that an ignore pattern matches is one line ending in `/` and stands for everything under it; the full path set of step 6a is printed as for every type. Ordinary ignored files raise no refusal: they are deleted with the worktree (owner decision D-B). When an ignored directory contains nested checkouts or bare repositories (and any initialized nested submodules under them), step 6d inventories them and raises `BROT506:ignored-repository` (owner decision D-F, P25), listing each repository's relative path, kind (`checkout` or `bare`), enclosing ignored directory, and nested submodules in the plan, `--dry-run`, JSON (`nested_repositories`), confirmation prompt, and `override` action log.
+- **The files git ignores,** from `git status --porcelain=v2 --ignored=matching --untracked-files=all` (the lines that start with `!`). A directory that an ignore pattern matches is one line ending in `/` and stands for everything under it; the full path set of step 6a is printed as for every type. Ordinary ignored files raise no refusal: they are deleted with the worktree (owner decision D-B). Gitignored stateful files are the exception (P41, D-I): when a gitignored entry, or a path under a gitignored directory, has a component that matches `K301`'s hard-forbidden names (`.env*`, `*.pem`, `*.db`, `*.sqlite*`), step 6 raises overridable `BROT506:stateful-file` (§9.2) for every explicit `brot object clean`, validated or not. When an ignored directory contains nested checkouts or bare repositories (and any initialized nested submodules under them), step 6d inventories them and raises `BROT506:ignored-repository` (owner decision D-F, P25), listing each repository's relative path, kind (`checkout` or `bare`), enclosing ignored directory, and nested submodules in the plan, `--dry-run`, JSON (`nested_repositories`), confirmation prompt, and `override` action log.
 - **Multi-worktree batch order (P25):** when `brot object clean` receives multiple `worktree` IDs in one invocation and one worktree borrows objects (`objects/info/alternates`) from a nested repository inside another worktree in the same batch, brot topologically orders borrowers before providers and notes the reordered sequence in `--dry-run`, confirmation, and JSON (`reordered`). Live Stage 6 and Step 10b still run for every object after predecessors finish, so if a borrower fails to clean or is outside the batch, the provider still refuses with hard `BROT505`.
 - **The modified and untracked files,** from the other lines of the same command, when there are any. They are the evidence of the `dirty-tree` refusal, and they are exactly what a cleared `dirty-tree` deletes. A caller who names that override has seen this list; that is the owner's "explicitly abandoned" case.
 - **The commits a submodule holds on no remote-tracking branch,** per submodule, from `git -C <submodule> rev-list --all --not --remotes`, when there are any. They are the evidence of the `submodule-unpushed-commits` refusal, and they are what clearing it abandons: git keeps a linked worktree's submodule repositories under the worktree's administrative entry and deletes them with it. A caller who names that override has seen this list.
@@ -950,6 +950,7 @@ As built (P05-T06): `paths::db_dir` resolves `<db-dir>` from the database path a
 | D-F | *(2026-12-15, P25)* `FR-DEL-3`/`FR-DEL-3a` departure: eligible gitignored nested/bare repositories (and their initialized nested submodules) inside a live `worktree` plan become overridable `BROT506:ignored-repository` (`selects_force = false`); eligible nested/bare repositories strictly below the root of a reversible (`quarantine` or `trash`) `directory` plan become overridable `BROT506:nested-repository` (`selects_force = false`). `--mode hard`, root-level repositories, non-ignored worktree repositories, all repository hazards, and surviving `alternates` borrowers stay hard `BROT505` | §6.2, §9.1, §9.2, §9.6, §9.7 |
 | D-G | *(2026-12-15, P25)* Both `BROT506:ignored-repository` and `BROT506:nested-repository` use standard `--force` (human TTY) / `--force-agent --override <key> --reason "..."` authorization out of the box, recording the exact repository inventory in the plan, `--dry-run`, JSON, confirmation prompt, and `override` action log | §9.2 |
 | D-H | *(2026-12-15, P25)* External `objects/info/alternates` borrower scan searches sibling worktrees of the outer repository (both `git worktree list` entries and brot-registered peers) and refuses with hard `BROT505` naming surviving borrowers; multi-worktree batches order borrowers before providers | §6.2, §9.1, §9.6 |
+| D-I | *(2026-12-20, P41; confirmed by the owner 2026-12-20)* D-B departure: gitignored stateful files (`K301`'s names `.env*`, `*.pem`, `*.db`, `*.sqlite*`) in a live `worktree` plan are no longer an accepted loss. Step 6 raises overridable soft-risk `BROT506:stateful-file` (`selects_force = false`) listing them. Ordinary ignored files stay an accepted loss. Whether ignored entries missing from `[sweep] ignored-allowlist` should also refuse is open (`P41-T05`), and so is whether the scan should skip allow-listed caches (`P41-T06`) | §6.2, §9.2 |
 
 As built (P05): the decisions above are built as written, with D-C deferred (§9.7). Where the text left a case open, the build took the reading that deletes less, and the coordinator recorded each such choice in the "As built (P05)" note of the section it concerns. Two of them add refusals the text does not name: a bare repository and a `--separate-git-dir` work tree are repository roots for the deny list (§9.1 "As built (P05)", stage 6). Two were open questions for the owner, both answered on 2026-11-15 and built in P14: only the project `.brot/` directory a run loaded is protected (same note), and claim recovery is machine-wide (§8.3 "As built (P05)"). P25 (`v0.8.7`) implements decisions `D-F`, `D-G`, and `D-H`.
 
@@ -1109,6 +1110,7 @@ An override clears only the refusals it names (owner decision D-D). This departs
 | `BROT506:escaping-symlink` | 6b | a symlink in a recursive delete points outside the root (for live `worktree` plans, symlinks strictly inside gitignored directories — e.g. `.venv/bin/python*` — are surfaced in `plan.notes` instead of refusing; evidence is capped at 10 + `(+ N more)`) | yes | none: the link is removed or moved, never its target |
 | `BROT506:ignored-repository` | 6d | a live `worktree` plan contains one or more gitignored nested checkouts or bare repositories (and their initialized nested submodules) with zero hard hazards and zero surviving external `alternates` borrowers (P25, D-F/D-G/D-H) | yes | none: plain `git worktree remove` deletes ignored nested repositories without `--force`; post-backup step 10b still revalidates before `effect_started_at` |
 | `BROT506:nested-repository` | 6d | a reversible (`quarantine` or `trash`) `directory` plan contains one or more nested checkouts or bare repositories strictly below the directory root (and their initialized nested submodules) with zero hard hazards and zero surviving external `alternates` borrowers (P25, D-F/D-G/D-H). `--mode hard` and root-level repositories stay hard `BROT505` | yes | none: `quarantine` keeps the directory restorable with `brot object restore <id>`; `trash` sends it to the platform Trash, and recovery uses the Trash, not `brot object restore` |
+| `BROT506:stateful-file` | 6 | a live `worktree` plan would delete gitignored stateful files: a gitignored entry, or a path under a gitignored directory, with a component that matches `K301`'s hard-forbidden names (`.env*`, `*.pem`, `*.db`, `*.sqlite*`; the `.build/` compiler `build.db` exemption applies). The evidence lists each path cut at its first stateful component, capped at 20 + `(+ N more)`; the message carries the full count. Symlinks are skipped, because only the link is removed (P41, D-I) | yes | none: plain `git worktree remove` deletes the files. A stateful file written after approval changes the step-6a walk, so step 10b releases with `BROT509` |
 | `BROT503:unevaluated-blocker` | 3, collected after stage 5 (only stage 5 says whether the plan claims) | a plan that claims (anything but a print-only plan) has a `satisfied` blocker that step 2c did not evaluate (a `cloud-gone` one: `object clean` runs no check command), and its stored answer is not fresh: it was last evaluated `UNEVALUATED_FRESH_FOR` (10 minutes, a fixed window and not a setting) or longer ago, never (a state set by hand or an import), at a time that cannot be read, in the future, or with no answer (last result not `true`). The window exists because the resource may exist again; a fresh `brot blocker evaluate --all` refreshes the answer | yes (P06 review M1, owner decision A). The message names each blocker (ID, condition and reference, state, and its age, for example `evaluated 2 h ago at …; … a clean trusts an answer for 10 minutes`); the hint gives both ways out: `brot blocker evaluate --all`, then clean again, or `--override BROT503:unevaluated-blocker` with the usual `--force-agent --reason` rule | none |
 | `BROT504:locked` | 4 | worktree is locked | **no**: run `git worktree unlock` first; brot never passes `--force` twice | — |
 | `BROT504:hidden-changes` | 4 | worktree has an `assume-unchanged` entry, or a `skip-worktree` entry whose path exists on disk | **no**: clear the bits first | — |
@@ -1778,6 +1780,7 @@ R2.1 allows a domain verb when no core verb fits. Each verb below is either indu
 | `register` | `create` would imply `brot` makes the thing; `brot` records an existing thing. |
 | `clean` | **Waived R2.1** in favor of `delete`. Cleaning a PR closes it, cleaning a cloud object prints a command, and cleaning a file may quarantine it. `delete` would misdescribe three of the seven types. |
 | `mark-cleaned`, `validate`, `adopt`, `resolve`, `evaluate`, `note`, `link` | Domain actions with no core equivalent. |
+| `status`, `sweep`, `check` | Front-door read-only evaluation (`status`), zero-override safe batch cleanup (`sweep`), and read-only safety-check registry (`check list\|view`) (P36). |
 | `restore`, `purge`, `prune`, `export`, `import` | Established verbs (R2.1 names `export`/`import`). |
 
 ---
@@ -1835,11 +1838,22 @@ As built (P30): `[clean] check-pr-merge` (`auto`, `never`; default `auto`) is pa
 
 As built (P29): `delete.auto-purge` (`background` default, `notify`, `off`), `delete.quarantine-max-size` (`10GiB` default; parses `B`, `KiB`/`KB`, `MiB`/`MB`, `GiB`/`GB`, `TiB`/`TB`, decimals, `0`, and `unlimited`), and `delete.notify-when-non-tty` (`false` default) are parsed in `crates/core/src/config.rs`, forbidden in project `.brot/brot_config.toml` with `BROT203`, and exposed in `brot config view [--show-origin]`.
 
+As built (P36):
+- **Migration 15** (`src/migrations/015_status_sweep_provenance.sql`) adds `validation_reason`, `creation_sha`, `repo_common_dir`, and `creation_proving` to `objects` (strictly additive, default `NULL`/`0`).
+- **Fail-closed `creation_proving` exit proof (`P36-T06`)**: for shell-recognized Git creation rules (`C102` `git worktree add -b` and its paired `C101` worktree, `C103` `git branch`, `C104` `git checkout -b`, `C105` `git switch -c`), `HookHandler` sets `creation_proving = 1` (and borrows paired `C102` branch SHAs) ONLY when both (a) the harness confirmed overall exit 0 (`!failed && exit_known && !pending`, excluding Codex unknown-exit plain responses and Muse/DeepSeek background executions) and (b) the shell recognizer proved the subcommand's exit status could not be masked (`Candidate::exit_proved`: final command list, no `||`/`&`, not inside a `|`/`|&` pipeline, propagated across nested `sh -c` wrappers, and no earlier exit-hijacking/noexec command such as `set -n`/`set -o noexec`, `trap`, `exec`, `source`, `.`, `eval`, `builtin`, `alias`, or unstripped `command`). Force-recreate flags (`git branch -f`, `git checkout -B`, `git switch -C`/`--force-create`, `git worktree add -B`), conflicting `git worktree add` `-b`/`-B`/`-d` flags, and non-executing wrapper flags (`command -pv`, `env --split-string=...`/`-S...`, `sudo -ll`/`-V`/`-v`/`-K`/`-e`, `--version`, etc.) never grant `creation_proving = 1`. In-event deduplication retains exit-proved representatives over earlier unproved duplicates of the same creation. Masked commands stay fail-closed (`creation_proving = 0`, `needs-review` / `K402`).
+- **Config `[sweep]`** adds `remote-branches` (`"auto"` default, `"off"`; user/system-only), `ignored-allowlist` (default `["target/", "node_modules/", ".venv/", "__pycache__/", ".pytest_cache/", ".hypothesis/", ".mypy_cache/", ".ruff_cache/", ".import_linter_cache/", ".build/", ".DS_Store"]`; forbids stateful patterns like `.env*`, `*.sqlite*`, `*.db`, `*.pem` while allowing compiler-owned SwiftPM/Xcode `build.db` under `.build/`; project configs may only tighten by supplying a subset of the inherited allow-list, never adding patterns), and `protected-branches` (globs such as `develop`, `staging`, `release/*`; additive across layers).
+- **Read-only Check Registry (`K101`–`K405`)** lives in `crates/core/src/checks.rs` (`brot check list|view <code|id>`), never configurable and never under `brot rule`, pairing fixed codes with safety-direction slugs, 4-state semantics (`pass | block | unknown | skip`), and `RefusalKey` mappings.
+- **Shared evaluator & front-door engine** (`crates/core/src/clean/{eligibility,ignored}.rs`, `crates/core/src/service/status_sweep.rs`, `crates/cli/src/status_sweep.rs`) powers `brot status`, `brot sweep`, and `object clean` Stage 3 / Step 10b from one provenance/eligibility evaluator, bounded `std::thread::scope` concurrency (zero `tokio`), `ProbeCache` deduplication + GitHub rate-limit circuit breaker, B1 recursive gitignored cache verification, Rung 4 remote-branch hardenings, and Q3 session/repo scope diagnostics. Capabilities `"status-sweep"` and `"check-registry"` are advertised by `brot --version -o json`.
+
 ```toml
 # ~/.config/brot/brot_config.toml — every key with its default
 [clean]
 policy = "auto"                     # confirm-each | confirm-batch | auto-low-risk | auto | direct
 check-pr-merge = "auto"             # auto | never (project config may tighten auto -> never, never loosen)
+[sweep]
+remote-branches = "auto"            # auto | off (user/system config only)
+ignored-allowlist = ["target/", "node_modules/", ".venv/", "__pycache__/", ".pytest_cache/", ".hypothesis/", ".mypy_cache/", ".ruff_cache/", ".import_linter_cache/", ".build/", ".DS_Store"] # projects may only tighten to a subset of the inherited list
+protected-branches = ["develop", "staging", "production", "prod", "release/*", "hotfix/*"] # additive globs
 [guard]
 mode = "off"                        # off | warn | block (project config may tighten, never weaken)
 [delete]
@@ -1888,7 +1902,7 @@ stale-after = "6h"
 | `BROT503` | 5 | Not cleanable: blockers, `needs_validation`, or `keep`; also `object mark-cleaned` finding the object still present (the check is recorded), a pin or unpin from a status that does not allow it (§2), and `object mark-cleaned` on a `keep` object (unpin it first). From P05: a clean of a `quarantined`, `cleaned` or `gone` object and a `mark-cleaned` of a `quarantined` one (§9.4), a clean whose path set holds another registered object that is not `cleaned` or `gone` (§9 step 6e), and `doctor --fix --assume-lost` on an object that normal recovery can end (§8.3). From P06: `object clean` of a cloud object with no delete command (§11), and the overridable refusal `BROT503:unevaluated-blocker` of a claiming plan whose `satisfied` blocker step 2c did not evaluate and whose stored answer is not fresh (§9.1 step 2c, §9.2; P06 review M1) |
 | `BROT504` | 5 | Type check refused. Each refusal carries a key (`BROT504:<reason>`); §9.2 lists which keys an override can clear |
 | `BROT505` | 5 | Deny list, including a mount point (by the mount table, `st_dev` or mount ID), an unreadable mount table under a recursive effect, a linked worktree below a plan's root, a brot-owned path, and (from P25) nested-repository hazards or surviving sibling `objects/info/alternates` borrowers (never overridable; grouped with structured `details` in JSON) |
-| `BROT506` | 5 | Sanity pass refused: an escaping symlink (`BROT506:escaping-symlink`), an eligible gitignored nested repository in a live worktree (`BROT506:ignored-repository`, P25), or an eligible strictly-nested repository in a reversible `directory` plan (`BROT506:nested-repository`, P25), each overridable by key (§9.2) |
+| `BROT506` | 5 | Sanity pass refused: an escaping symlink (`BROT506:escaping-symlink`), an eligible gitignored nested repository in a live worktree (`BROT506:ignored-repository`, P25), an eligible strictly-nested repository in a reversible `directory` plan (`BROT506:nested-repository`, P25), or gitignored stateful files in a live `worktree` plan (`BROT506:stateful-file`, P41), each overridable by key (§9.2) |
 | `BROT507` | 5 | Restore target occupied (including a dangling symlink or existing local/remote branch), restore parent directory missing, or (from P31) a remote branch's configured remote URL moved/removed since registration |
 | `BROT508` | 5 | Object is being cleaned, restored or purged (its lock is held, or it is `cleaning`), or its cleanability changed between check and claim, or an overlapping object is `cleaning` or being restored, or step 10d found its claim or `pending` row missing (§9 steps 6e, 10a, 10d, §9.4, §9.5) |
 | `BROT509` | 5 | Target changed, or could not be bound to its record, between check and act: locator form (step 2a), path set or walk manifest (step 10b), identity after capture (step 10c), a backup ref, HEAD or private ref that moved, something present at a stale worktree entry's path, a quarantine directory that is not brot's or an attempt directory that already exists, a quarantine directory that fails the identity check, a quarantined item with an unfinished restore or deletion, a quarantined item that is not in its attempt directory, a restore whose original path is no longer on the item's volume, or a filesystem without an exclusive rename (§9) |
@@ -1954,7 +1968,7 @@ T4 is owned by its own session and is not edited here. These are the points its 
 
 ---
 
-## 17. Traceability (all 99 FR/NFR rows)
+## 17. Traceability (all 101 FR/NFR rows)
 
 Milestones: **P01** scaffold · **P02** core registry · **P03** status, blockers, doctor · **P04** harness hooks · **P05** safe delete · **P06** cloud checks. Where two are listed, the first delivers the requirement and the second extends it.
 
@@ -1970,7 +1984,7 @@ Milestones: **P01** scaffold · **P02** core registry · **P03** status, blocker
 | FR-OBJ-4d | §10.4 | P03 |
 | FR-OBJ-5 | §3.2 `registrations` | P02 |
 | FR-OBJ-5a | §3.4 | P02 |
-| FR-OBJ-5b | §3.4, §12 `validate` | P02 |
+| FR-OBJ-5b | §3.4, §12 `validate`, §13 (P36 migration 15 & shared eligibility evaluator) | P02, P36 |
 | FR-OBJ-5c | §8.1, §12 | P03 |
 | FR-OBJ-5d | §5, §10.1 | P04 |
 | FR-OBJ-6 | §3.2 `object_links`, `blockers` | P02 |
@@ -2015,7 +2029,7 @@ Milestones: **P01** scaffold · **P02** core registry · **P03** status, blocker
 | FR-HOOK-17 | §10.5 | P04 |
 | FR-HOOK-18 | §8.3 `--discover`, §10.1 | P03, P04 |
 | FR-HOOK-19 | §10.3 | P04 |
-| FR-STAT-1 | §8.1, §12 | P03 |
+| FR-STAT-1 | §8.1, §12, §13 (P36 strictly read-only front-door `status`) | P03, P36 |
 | FR-STAT-2 | §8.1 | P03 |
 | FR-STAT-3 | §6.1 `discover`, §8.3 | P03 |
 | FR-STAT-4 | §12.1 | P02 (every command as built) |
@@ -2025,11 +2039,13 @@ Milestones: **P01** scaffold · **P02** core registry · **P03** status, blocker
 | FR-STAT-8 | §8.2 | P03 |
 | FR-STAT-9 | §8.3 | P03 |
 | FR-STAT-10 | §8.3 | P03 |
+| FR-STAT-11 | §12, §13 (P36 zero-override front-door `sweep`) | P36 |
+| FR-STAT-12 | §12, §13 (P36 read-only `brot check` registry `K101`–`K405`) | P36 |
 | FR-DEL-1 | §9 stage 6 (steps 6a–6e), step 10b | P05 |
 | FR-DEL-2 | §9 step 6b | P05 |
 | FR-DEL-3 | §9 step 6d, §13 | P05 |
 | FR-DEL-3a | §9 steps 6c–6d, §13 | P05 |
-| FR-DEL-4 | §6.2, §9 stage 4, §9.2 | P05, P27, P30, P31 |
+| FR-DEL-4 | §6.2, §9 stage 4, §9.2, §13 (P36 Pushed≠Done, B1 ignored check, Rung 4 guards; P41 step-6 `BROT506:stateful-file`) | P05, P27, P30, P31, P36, P41 |
 | FR-DEL-5 | §9 stage 8, §9.3, §6.3 C5 | P05 |
 | FR-DEL-6 | §9 stage 1 | P05 |
 | FR-DEL-7 | §6.2: closing a PR; backup refs for local branches, worktrees, and (P31) GitHub remote branches with repo completeness checks, leased full-ref delete (`:refs/heads/<name>`), `object restore`, and `print` mode fallback | P05; remote-branch delete restored & scoped in P31 (supersedes retired P11) |
@@ -2056,11 +2072,11 @@ Milestones: **P01** scaffold · **P02** core registry · **P03** status, blocker
 | NFR-STO-7 | §12 `db prune`, §3.2 trigger | P03 |
 | NFR-1 | §1.1 | P01 |
 | NFR-1a | §0, §16 | P01 (`bundled` build check), P02 |
-| NFR-2 | §1.2, §5, §9 "Network (NFR-2)" | P03, P05, P30, P31 (enforced by C2, hook tests, P05-TS21, P30, and P31) |
+| NFR-2 | §1.2, §5, §9 "Network (NFR-2)", §13 | P03, P05, P30, P31, P36 (enforced by C2, hook tests, P05-TS21, P30, P31, and P36) |
 | NFR-3 | §12, §13, §14, `CONFORMANCE.md` | P01 (global flags), every milestone |
 | NFR-4 | §16 | P01 |
 
-Row count check: 27 FR-OBJ + 7 FR-SES + 21 FR-HOOK + 10 FR-STAT + 15 FR-DEL + 7 FR-CLOUD + 7 NFR-STO + 5 NFR = 99. P01's automated verification runs a check that every `FR-`/`NFR-` ID in `docs/requirements.md` appears in this table.
+Row count check: 27 FR-OBJ + 7 FR-SES + 21 FR-HOOK + 12 FR-STAT + 15 FR-DEL + 7 FR-CLOUD + 7 NFR-STO + 5 NFR = 101. P01's automated verification runs a check that every `FR-`/`NFR-` ID in `docs/requirements.md` appears in this table.
 
 ---
 

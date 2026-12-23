@@ -775,6 +775,9 @@ pub trait GitRunPort: Send + Sync {
 pub enum ForgeFailure {
     /// `gh` is not authenticated (`BROT401`).
     Unauthenticated(String),
+    /// GitHub API rate limit or secondary rate limit exceeded (`BROT102`; trips
+    /// the status/sweep rate-limit circuit breaker).
+    RateLimited(String),
     /// A network or transport failure (`BROT102`).
     Network(String),
     /// The tool failed otherwise (`BROT103`).
@@ -787,18 +790,25 @@ impl ForgeFailure {
     pub const fn code(&self) -> crate::ErrorCode {
         match self {
             ForgeFailure::Unauthenticated(_) => crate::ErrorCode::GhUnauthenticated,
-            ForgeFailure::Network(_) => crate::ErrorCode::Transport,
+            ForgeFailure::RateLimited(_) | ForgeFailure::Network(_) => crate::ErrorCode::Transport,
             ForgeFailure::Tool(_) => crate::ErrorCode::ExternalTool,
         }
+    }
+
+    /// Whether this failure represents a GitHub rate-limit response.
+    #[must_use]
+    pub const fn is_rate_limited(&self) -> bool {
+        matches!(self, ForgeFailure::RateLimited(_))
     }
 
     /// The message.
     #[must_use]
     pub fn message(&self) -> &str {
         match self {
-            ForgeFailure::Unauthenticated(m) | ForgeFailure::Network(m) | ForgeFailure::Tool(m) => {
-                m
-            }
+            ForgeFailure::Unauthenticated(m)
+            | ForgeFailure::RateLimited(m)
+            | ForgeFailure::Network(m)
+            | ForgeFailure::Tool(m) => m,
         }
     }
 }
@@ -812,11 +822,11 @@ pub struct PrInfo {
     pub head_ref: Option<String>,
 }
 
-/// One pull request associated with a branch head, read from the forge (`P30`, `P31`).
+/// One pull request associated with a branch head, read from the forge (`P30`, `P31`, `P36`).
 ///
 /// Returned by [`ForgeEffects::prs_for_branch`] across all PR states so local-branch
-/// merge checks (`P30`) can match `PrState::Merged` while remote-branch cleanup (`P31`)
-/// can distinguish `Merged`, `Closed`, and `Open` PRs using the same lookup.
+/// merge checks (`P30`) can match `PrState::Merged` while remote-branch cleanup (`P31`, `P36`)
+/// can distinguish `Merged`, `Closed`, and `Open` PRs and filter out cross-repository fork PRs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchPrInfo {
     /// Pull request number.
@@ -829,6 +839,72 @@ pub struct BranchPrInfo {
     pub head_ref_oid: String,
     /// RFC 3339 merge timestamp (`mergedAt`), when merged.
     pub merged_at: Option<String>,
+    /// Whether the PR head comes from a fork (`isCrossRepository`), when reported.
+    pub is_cross_repository: Option<bool>,
+    /// Login of the head repository owner (`headRepositoryOwner.login`), when reported.
+    pub head_repo_owner: Option<String>,
+}
+
+impl BranchPrInfo {
+    /// Whether this PR's head branch belongs to the same repository as `repo_slug`
+    /// (`<owner>/<repo>`), failing closed when `isCrossRepository` is missing or
+    /// `true`, or when `headRepositoryOwner` disagrees with `repo_slug` (`P36`).
+    #[must_use]
+    pub fn is_same_repo(&self, repo_slug: &str) -> bool {
+        if self.is_cross_repository != Some(false) {
+            return false;
+        }
+        if let Some(head_owner) = self.head_repo_owner.as_deref()
+            && let Some((repo_owner, _)) = repo_slug.split_once('/')
+            && !head_owner.eq_ignore_ascii_case(repo_owner)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// One pull request returned by a repository-wide batch query
+/// ([`ForgeEffects::repo_prs`]), pairing [`BranchPrInfo`] with its head and
+/// base branch names so `brot status` can serve many branches and PRs in one
+/// repository from a single `gh pr list` subprocess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoPrEntry {
+    /// Same-schema branch PR metadata.
+    pub pr: BranchPrInfo,
+    /// Head branch name (`headRefName`).
+    pub head_ref_name: String,
+    /// Base branch name (`baseRefName`).
+    pub base_ref_name: String,
+}
+
+/// Result of a repository-wide pull request batch query ([`ForgeEffects::repo_prs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoPrBatch {
+    /// Pull requests returned (newest first).
+    pub prs: Vec<RepoPrEntry>,
+    /// `true` when the repository had at most the batch limit of PRs so `prs`
+    /// is complete; `false` when truncated (callers must fall back to
+    /// per-branch queries when completeness is required).
+    pub complete: bool,
+}
+
+/// GitHub branch-protection and active repository-ruleset state (`P36` Rung 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BranchProtection {
+    /// Classic branch protection flag from `repos/<o>/<r>/branches/<branch>`.
+    pub protected: bool,
+    /// Count of active repository ruleset rules targeting `<branch>` from
+    /// `repos/<o>/<r>/rules/branches/<branch>`.
+    pub active_rulesets: usize,
+}
+
+impl BranchProtection {
+    /// Whether any GitHub protection or ruleset applies to the branch.
+    #[must_use]
+    pub const fn is_protected(&self) -> bool {
+        self.protected || self.active_rulesets > 0
+    }
 }
 
 /// The forge calls of the clean pipeline (design §9.1 "Network").
@@ -867,6 +943,43 @@ pub trait ForgeEffects: Send + Sync {
         _branch: &str,
     ) -> Result<Vec<BranchPrInfo>, ForgeFailure> {
         Ok(Vec::new())
+    }
+
+    /// Open pull requests targeting `base_branch` as their base in `repo_slug`
+    /// (`gh pr list --repo <o/r> --base <branch> --state open`; `P36` stacked-PR check).
+    ///
+    /// # Errors
+    /// As [`ForgeFailure`].
+    fn open_prs_by_base(
+        &self,
+        _repo_slug: &str,
+        _base_branch: &str,
+    ) -> Result<Vec<BranchPrInfo>, ForgeFailure> {
+        Ok(Vec::new())
+    }
+
+    /// GitHub branch-protection and active repository-ruleset state for `branch`
+    /// in `repo_slug` (`P36` Rung 4). Callers must fail closed on error.
+    ///
+    /// # Errors
+    /// As [`ForgeFailure`].
+    fn branch_protection(
+        &self,
+        _repo_slug: &str,
+        _branch: &str,
+    ) -> Result<BranchProtection, ForgeFailure> {
+        Ok(BranchProtection::default())
+    }
+
+    /// Optional repository-wide batch pull request query (`gh pr list --repo
+    /// <o/r> --state all --limit 101`) used by `brot status` to collapse N
+    /// per-branch / per-PR `gh` calls in one repository into one subprocess.
+    ///
+    /// Returns `None` when unsupported so callers fall back transparently to
+    /// [`prs_for_branch`](Self::prs_for_branch), [`pr_info`](Self::pr_info),
+    /// and [`open_prs_by_base`](Self::open_prs_by_base).
+    fn repo_prs(&self, _repo_slug: &str) -> Option<Result<RepoPrBatch, ForgeFailure>> {
+        None
     }
 
     /// Close the PR, the one network effect of step 10c (`gh pr close`, without

@@ -234,7 +234,7 @@ pub const INFO: BuildInfo = BuildInfo {
     version: "0.2.0",
     commit: "abc1234",
     built: "2026-11-13T00:00:00Z",
-    schema_version: 13,
+    schema_version: 16,
     capabilities: crate::CAPABILITIES,
 };
 
@@ -942,7 +942,7 @@ fn fork_hint_and_inferred_marker() {
     }
     let b = store::write(h.store.as_ref(), |tx| {
         let b = tx.insert_session(
-            bitrot_sanitation_core::model::Harness::ClaudeCode,
+            &bitrot_sanitation_core::model::Harness::ClaudeCode.slug(),
             "B-7f3e9a",
             bitrot_sanitation_core::model::StartSource::Clear,
             "2026-11-12T09:00:00.000Z",
@@ -1427,16 +1427,17 @@ fn hook_states(h: &Harness) {
         );
     bitrot_sanitation_core::store::write(h.store.as_ref(), |tx| {
         use bitrot_sanitation_core::model::{HookEventRow, HookOutcome};
-        let row = |harness, event: &str, outcome, version: Option<&str>, at: &str| HookEventRow {
-            id: None,
-            session_id: None,
-            harness,
-            event: event.to_owned(),
-            outcome,
-            plugin_version: version.map(str::to_owned),
-            received_at: at.to_owned(),
-            delivery_key: None,
-        };
+        let row =
+            |harness: H, event: &str, outcome, version: Option<&str>, at: &str| HookEventRow {
+                id: None,
+                session_id: None,
+                harness: harness.slug(),
+                event: event.to_owned(),
+                outcome,
+                plugin_version: version.map(str::to_owned),
+                received_at: at.to_owned(),
+                delivery_key: None,
+            };
         for r in [
             row(
                 H::ClaudeCode,
@@ -1604,7 +1605,7 @@ fn doctor_table_prints_no_control_characters() {
         tx.insert_hook_event(&HookEventRow {
             id: None,
             session_id: None,
-            harness: H::ClaudeCode,
+            harness: H::ClaudeCode.slug(),
             event: "post\u{1b}]0;pwned\u{7}-tool".to_owned(),
             outcome: HookOutcome::Ok,
             plugin_version: Some("0.4\u{1b}[31m".to_owned()),
@@ -1786,6 +1787,10 @@ fn doctor_sessions_cleaning_and_discover_sections() {
                 needs_validation: false,
                 checked_at: "t".to_owned(),
                 now: "t".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    Status::Cleaning,
+                    "t",
+                ),
             },
         )
     })

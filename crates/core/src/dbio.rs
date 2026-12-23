@@ -11,8 +11,28 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod v16;
+
+pub use v16::{
+    BackfillV16Report, IMPORTED_MIGRATION_16_MACHINE_ID, V16ActionInput, V16BackupRefInput,
+    V16BlockerInput, V16ClaimInput, V16Input, V16MigrationPlan, V16MoveBlocker, V16MoveNote,
+    V16MoveRegistration, V16NewAction, V16NewObject, V16NoteInput, V16ObjectInput,
+    V16ObjectLinkInput, V16ObjectUpdate, V16QuarantineInput, V16RegistrationInput,
+    V16RepointBlocker, V16RepointLink, V16SessionInput, V16UpdateBackupRef, backfill_v16_tables,
+    plan_v16_backfill, reconstruct_rekey_v14_collisions, validate_v16_semantic_integrity,
+};
+
+pub(crate) use v16::backup_generation_base;
+
 use crate::error::{BrotError, ErrorCode};
-use crate::model::ObjectId;
+use crate::model::{Action, HarnessSlug, ObjectId, ObjectPlanes, ObjectRow, Status};
+use crate::store::{StoreRead, StoreResult};
+
+/// Current SQLite & `InMemoryStore` schema version (`Migration 16`).
+pub const CURRENT_SCHEMA_VERSION: i64 = 16;
+
+/// Oldest exported schema version supported by `db import` (`v1`–`v16`).
+pub const ROWS_FIT_FROM: i64 = 1;
 
 /// `format` in every export.
 pub const FORMAT: &str = "brot-export";
@@ -46,14 +66,16 @@ pub const PRUNE_IN_PROGRESS: &str = "prune_in_progress";
 /// an ID is never assigned twice (design §3.2, as built P03).
 pub const ID_FLOOR_PREFIX: &str = "id_floor.";
 
-/// The tables whose IDs carry a floor.
-pub const ID_TABLES: [&str; 6] = [
+/// The tables whose IDs carry a floor (`backup_refs` added in Migration 16 to
+/// prevent ABA ID reuse across detach -> purge -> `db prune`, ADR-0001 §2.3).
+pub const ID_TABLES: [&str; 7] = [
     "objects",
     "blockers",
     "sessions",
     "registrations",
     "notes",
     "action_log",
+    "backup_refs",
 ];
 
 /// The largest ID `brot` assigns: 2^53, the largest integer every JSON
@@ -332,6 +354,142 @@ struct Index<'t> {
     names: HashMap<i64, Vec<i64>>,
 }
 
+/// Extract `(backup_ref, sha)` from the `detail` JSON of a completed local-branch
+/// `Action::Clean`. Returns `None` if the clean had no backup ref (for example
+/// `--mode hard`). Shared across `quarantine.rs`, `service.rs`, and `db prune`.
+#[must_use]
+pub(crate) fn extract_branch_backup_ref(detail: &str) -> Option<(String, String)> {
+    let v: Value = serde_json::from_str(detail).ok()?;
+    if let Some(first) = v
+        .get("backup_refs")
+        .and_then(|b| b.as_array())
+        .and_then(|a| a.first())
+    {
+        let name = first
+            .get("name")
+            .or_else(|| first.get("ref"))
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty());
+        let sha = first
+            .get("sha")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty());
+        if let (Some(name), Some(sha)) = (name, sha) {
+            return Some((name.to_owned(), sha.to_owned()));
+        }
+    }
+    if let Some(effects) = v.get("effects").and_then(|e| e.as_array()) {
+        for e in effects {
+            if e.get("effect").and_then(|s| s.as_str()) == Some("GitBranchDeleteLocal")
+                && let Some(d) = e.get("detail")
+            {
+                let name = d
+                    .get("backup_ref")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty());
+                let sha = d
+                    .get("sha")
+                    .and_then(|s| s.as_str())
+                    .filter(|s| !s.is_empty());
+                if let (Some(name), Some(sha)) = (name, sha) {
+                    return Some((name.to_owned(), sha.to_owned()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether an `Action::Clean` detail JSON represents a released claim attempt.
+#[must_use]
+pub(crate) fn is_released_clean(detail: &str) -> bool {
+    serde_json::from_str::<Value>(detail)
+        .ok()
+        .is_some_and(|v| v.get("outcome").and_then(|o| o.as_str()) == Some("released"))
+}
+
+/// Whether an `action_log` detail JSON records Step 3b detachment of
+/// `(repo_common_dir, ref_name)` (`detail.backup_ref_detached == true`).
+#[must_use]
+pub(crate) fn is_backup_ref_detached_for(
+    detail: &str,
+    repo_common_dir: &str,
+    ref_name: &str,
+) -> bool {
+    serde_json::from_str::<Value>(detail).ok().is_some_and(|v| {
+        v.get("backup_ref_detached").and_then(Value::as_bool) == Some(true)
+            && v.get("repo_common_dir").and_then(Value::as_str) == Some(repo_common_dir)
+            && v.get("ref_name").and_then(Value::as_str) == Some(ref_name)
+    })
+}
+
+/// Two-part pre-v8 local-branch backup-ref eligibility guard shared across
+/// `record_registration` Case B, `restore_local_branch` Phase R1, and `db prune`
+/// (ADR-0001 §2.3.2, §2.3.3, §2.3.4).
+///
+/// Returns `Ok(Some((repo_common_dir, ref_name, sha)))` ONLY when:
+/// 1. `obj` is a local `branch` (has `repo`, no `remote`) with ZERO tracked
+///    `backup_refs` rows of its own in any state,
+/// 2. Its newest completed (non-released) `Action::Clean` carries a backup ref,
+/// 3. Guard (a): NO `backup_refs` row on **any** object in **any** state
+///    already tracks the same `(repo_common_dir, ref_name)`, AND
+/// 4. Guard (b): NO `action_log` entry on `obj.id` with `id > clean_action.id`
+///    carries `detail.backup_ref_detached == true` for that `(repo_common_dir, ref_name)`.
+///
+/// # Errors
+/// Storage read failure.
+pub(crate) fn eligible_pre_v8_branch_backup(
+    r: &dyn StoreRead,
+    obj: &ObjectRow,
+) -> StoreResult<Option<(String, String, String)>> {
+    if obj.type_key != "branch" {
+        return Ok(None);
+    }
+    let Ok(loc) = serde_json::from_str::<Value>(&obj.locator_json) else {
+        return Ok(None);
+    };
+    if loc.get("remote").and_then(Value::as_str).is_some() {
+        return Ok(None);
+    }
+    let Some(repo) = loc
+        .get("repo")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    if !r.backup_refs_for_object(obj.id, &[])?.is_empty() {
+        return Ok(None);
+    }
+    let actions = r.actions(Some(obj.id))?;
+    let Some(newest_clean) = actions
+        .iter()
+        .rev()
+        .find(|a| a.action == Action::Clean && !is_released_clean(&a.detail))
+    else {
+        return Ok(None);
+    };
+    let Some((ref_name, sha)) = extract_branch_backup_ref(&newest_clean.detail) else {
+        return Ok(None);
+    };
+    let clean_id = newest_clean.id.map_or(i64::MIN, |i| i.0);
+    // Guard (a): no `backup_refs` row on any object in any state tracks `(repo, ref_name)`.
+    if r.backup_refs(&[])?
+        .iter()
+        .any(|b| b.repo_common_dir == repo && b.ref_name == ref_name)
+    {
+        return Ok(None);
+    }
+    // Guard (b): no later action on `obj.id` records detachment of `(repo, ref_name)`.
+    if actions.iter().any(|a| {
+        a.id.map_or(i64::MIN, |i| i.0) > clean_id
+            && is_backup_ref_detached_for(&a.detail, repo, &ref_name)
+    }) {
+        return Ok(None);
+    }
+    Ok(Some((repo.to_owned(), ref_name, sha)))
+}
+
 fn rows_of<'t>(tables: &'t Tables, name: &str) -> &'t [Row] {
     tables.get(name).map_or(&[][..], Vec::as_slice)
 }
@@ -376,12 +534,89 @@ impl<'t> Index<'t> {
                 ix.quarantined.insert(o);
             }
         }
+        let mut tracked_bref_objs: HashSet<i64> = HashSet::new();
+        let mut tracked_bref_keys: HashSet<(String, String)> = HashSet::new();
         for b in rows_of(tables, "backup_refs") {
             *visits += 1;
-            if text(b, "state") == Some("held")
-                && let Some(o) = int(b, "object_id")
+            if let Some(o) = int(b, "object_id") {
+                tracked_bref_objs.insert(o);
+                if text(b, "state") == Some("held") {
+                    ix.held_backup_refs.insert(o);
+                }
+            }
+            if let (Some(repo), Some(rname)) = (text(b, "repo_common_dir"), text(b, "ref_name")) {
+                tracked_bref_keys.insert((repo.to_owned(), rname.to_owned()));
+            }
+        }
+        // ADR-0001 §2.3.4: protect unpurged pre-v8 local-branch backup refs
+        // using the exact same two-part eligibility guard alongside tracked
+        // `held` `backup_refs`, so `db prune` never orphans a genuine pre-v8 backup.
+        let mut candidate_pre_v8: HashMap<i64, String> = HashMap::new();
+        for o in rows_of(tables, "objects") {
+            let (Some(id), Some("branch"), Some("cleaned")) =
+                (int(o, "id"), text(o, "type"), text(o, "status"))
+            else {
+                continue;
+            };
+            if tracked_bref_objs.contains(&id) {
+                continue;
+            }
+            let Some(loc_raw) = text(o, "locator_json") else {
+                continue;
+            };
+            let Ok(loc) = serde_json::from_str::<Value>(loc_raw) else {
+                continue;
+            };
+            if loc.get("remote").and_then(Value::as_str).is_some() {
+                continue;
+            }
+            if let Some(repo) = loc
+                .get("repo")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
             {
-                ix.held_backup_refs.insert(o);
+                candidate_pre_v8.insert(id, repo.to_owned());
+            }
+        }
+        if !candidate_pre_v8.is_empty() {
+            let mut acts_by_obj: HashMap<i64, Vec<(i64, &str, &str)>> = HashMap::new();
+            for a in rows_of(tables, "action_log") {
+                if let (Some(oid), Some(aid), Some(kind), Some(detail)) = (
+                    int(a, "object_id"),
+                    int(a, "id"),
+                    text(a, "action"),
+                    text(a, "detail"),
+                ) && candidate_pre_v8.contains_key(&oid)
+                {
+                    acts_by_obj
+                        .entry(oid)
+                        .or_default()
+                        .push((aid, kind, detail));
+                }
+            }
+            for (oid, repo) in candidate_pre_v8 {
+                let Some(mut acts) = acts_by_obj.remove(&oid) else {
+                    continue;
+                };
+                acts.sort_by_key(|(aid, _, _)| *aid);
+                let Some((clean_id, _, clean_detail)) = acts
+                    .iter()
+                    .rev()
+                    .find(|(_, kind, detail)| *kind == "clean" && !is_released_clean(detail))
+                else {
+                    continue;
+                };
+                let Some((ref_name, _sha)) = extract_branch_backup_ref(clean_detail) else {
+                    continue;
+                };
+                let tracked_anywhere =
+                    tracked_bref_keys.contains(&(repo.clone(), ref_name.clone()));
+                let detached_later = acts.iter().any(|(aid, _, detail)| {
+                    *aid > *clean_id && is_backup_ref_detached_for(detail, &repo, &ref_name)
+                });
+                if !tracked_anywhere && !detached_later {
+                    ix.held_backup_refs.insert(oid);
+                }
             }
         }
         for c in rows_of(tables, "clean_claims") {
@@ -566,9 +801,11 @@ pub fn delete_plan(
         *visits += 1;
         let same = before.get(&id.0) == after.get(&id.0);
         // Unchanged rows mean unchanged status, actions, and quarantine;
-        // the cutoff check is repeated only as a guard.
+        // the cutoff and backup-ref checks are repeated as a guard (a concurrent
+        // change on another object could affect pre-v8 backup-ref tracking).
         let qualifies = ix.last.get(&id.0).is_some_and(|ts| *ts < cutoff)
-            && !ix.unverified_closes.contains(&id.0);
+            && !ix.unverified_closes.contains(&id.0)
+            && !ix.held_backup_refs.contains(&id.0);
         if same && qualifies && after.contains_key(&id.0) {
             set.insert(id.0);
         } else {
@@ -1017,20 +1254,27 @@ fn member_from_row(
     })
 }
 
-/// Shared strict pre-validation of an import's rows across both SQLite and
-/// `InMemoryStore` BEFORE [`rekey_v14_tables`] transforms or merges any rows
-/// (MA02, MI01, MI03, MI04).
+/// Shared strict version-aware pre-validation of an import's rows across both
+/// SQLite and `InMemoryStore` (ADR-0001 §2.4 item 5).
 ///
-/// Rejects unknown tables/columns, wrong JSON types (such as `"2"` for an
-/// integer column), invalid enum strings, negative counters, duplicate primary
-/// keys (including composite `object_links` / `session_links` keys), original
-/// self-links, explicit `null` on `NOT NULL` columns, and `hook_events` rows
-/// carrying a `delivery_key` when `outcome != 'ok'`.
+/// - Across all versions (`v1`–`v16`): validates `sessions.harness`,
+///   `hook_events.harness`, and `action_log.harness` via [`HarnessSlug`],
+///   rejects unknown tables/columns, wrong JSON types, invalid enum strings,
+///   negative counters, duplicate primary keys, self-links, explicit `null` on
+///   `NOT NULL` columns, and `hook_events.delivery_key` with `outcome != 'ok'`.
+/// - For `schema_version < 16`: enforces table-wide `UNIQUE(type, locator_key)`
+///   and accepts historical `'ready'` in `objects.status`.
+/// - For `schema_version >= 16`: accepts the 7 three-plane columns (enforcing
+///   the M6 three-valued-logic CHECK), `sessions.instance_id`, and
+///   `backup_refs.restore_started_at`; forbids persisted `'ready'` in
+///   `objects.status`; and allows multi-lifetime duplicate `(type, locator_key)`
+///   while requiring at most one live row (`status NOT IN ('cleaned', 'gone',
+///   'quarantined')`) per `(type, locator_key)` independent of JSON row order.
 ///
 /// # Errors
 /// `BROT201` describing the first failing table/column/constraint.
 #[expect(clippy::too_many_lines, reason = "validates all 13 schema tables")]
-pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
+pub fn validate_import_tables(tables: &Tables, schema_version: i64) -> Result<(), BrotError> {
     let bad = |what: String| {
         BrotError::new(
             ErrorCode::Usage,
@@ -1109,7 +1353,7 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
             }
         };
 
-    const STATUSES: &[&str] = &[
+    const LEGACY_STATUSES: &[&str] = &[
         "active",
         "blocked",
         "ready",
@@ -1119,17 +1363,21 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
         "gone",
         "keep",
     ];
-    const HARNESSES: &[&str] = &[
-        "claude-code",
-        "codex",
-        "opencode",
-        "muse",
-        "antigravity",
-        "borg1",
-        "pi",
-        "deepseek-harness",
-        "other",
+    const V16_STATUSES: &[&str] = &[
+        "active",
+        "blocked",
+        "cleaning",
+        "quarantined",
+        "cleaned",
+        "gone",
+        "keep",
     ];
+    let is_v16 = schema_version >= 16;
+    let allowed_object_statuses = if is_v16 {
+        V16_STATUSES
+    } else {
+        LEGACY_STATUSES
+    };
     const START_SOURCES: &[&str] = &[
         "startup", "resume", "clear", "compact", "fork", "subagent", "unknown",
     ];
@@ -1169,39 +1417,62 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
     // sessions
     let mut session_ids: HashSet<i64> = HashSet::new();
     let mut session_keys: HashSet<(&str, &str)> = HashSet::new();
+    let session_cols: &[&str] = if is_v16 {
+        &[
+            "id",
+            "harness",
+            "harness_session_id",
+            "instance_id",
+            "start_cwd",
+            "start_source",
+            "transcript_path",
+            "harness_pid",
+            "harness_pid_started",
+            "liveness",
+            "liveness_checked_at",
+            "end_reason",
+            "started_at",
+            "ended_at",
+            "last_event_at",
+            "last_fyi_at",
+        ]
+    } else {
+        &[
+            "id",
+            "harness",
+            "harness_session_id",
+            "start_cwd",
+            "start_source",
+            "transcript_path",
+            "harness_pid",
+            "harness_pid_started",
+            "liveness",
+            "liveness_checked_at",
+            "end_reason",
+            "started_at",
+            "ended_at",
+            "last_event_at",
+            "last_fyi_at",
+        ]
+    };
     for row in rows_of(tables, "sessions") {
-        check_cols(
-            "sessions",
-            row,
-            &[
-                "id",
-                "harness",
-                "harness_session_id",
-                "start_cwd",
-                "start_source",
-                "transcript_path",
-                "harness_pid",
-                "harness_pid_started",
-                "liveness",
-                "liveness_checked_at",
-                "end_reason",
-                "started_at",
-                "ended_at",
-                "last_event_at",
-                "last_fyi_at",
-            ],
-        )?;
+        check_cols("sessions", row, session_cols)?;
         let id = req_int("sessions", row, "id")?;
         if !session_ids.insert(id) {
             return Err(bad(format!("duplicate sessions.id {id}")));
         }
         let harness = req_str("sessions", row, "harness")?;
-        check_enum("sessions", "harness", harness, HARNESSES)?;
+        harness
+            .parse::<HarnessSlug>()
+            .map_err(|e| bad(format!("sessions.harness: {e}")))?;
         let hsid = req_str("sessions", row, "harness_session_id")?;
         if !session_keys.insert((harness, hsid)) {
             return Err(bad(format!(
                 "duplicate sessions (harness, harness_session_id): ({harness}, {hsid})"
             )));
+        }
+        if is_v16 {
+            opt_str("sessions", row, "instance_id")?;
         }
         opt_str("sessions", row, "start_cwd")?;
         if let Some(ss) = opt_str("sessions", row, "start_source")? {
@@ -1259,34 +1530,72 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
     // objects
     let mut object_ids: HashSet<i64> = HashSet::new();
     let mut object_locators: HashSet<(&str, &str)> = HashSet::new();
+    let object_cols: &[&str] = if is_v16 {
+        &[
+            "id",
+            "type",
+            "subtype",
+            "locator_key",
+            "locator_json",
+            "status",
+            "orphaned",
+            "needs_validation",
+            "status_checked_at",
+            "status_reason",
+            "delete_command",
+            "check_command",
+            "check_timeout_ms",
+            "created_at",
+            "updated_at",
+            "close_verified",
+            "close_rule",
+            "close_prior_status",
+            "close_bypass",
+            "revision",
+            "lifetime",
+            "validation_reason",
+            "creation_sha",
+            "repo_common_dir",
+            "creation_proving",
+            "intent",
+            "observed_state",
+            "observed_confidence",
+            "observed_fingerprint",
+            "observed_reason",
+            "observed_at",
+            "ledger_state",
+        ]
+    } else {
+        &[
+            "id",
+            "type",
+            "subtype",
+            "locator_key",
+            "locator_json",
+            "status",
+            "orphaned",
+            "needs_validation",
+            "status_checked_at",
+            "status_reason",
+            "delete_command",
+            "check_command",
+            "check_timeout_ms",
+            "created_at",
+            "updated_at",
+            "close_verified",
+            "close_rule",
+            "close_prior_status",
+            "close_bypass",
+            "revision",
+            "lifetime",
+            "validation_reason",
+            "creation_sha",
+            "repo_common_dir",
+            "creation_proving",
+        ]
+    };
     for row in rows_of(tables, "objects") {
-        check_cols(
-            "objects",
-            row,
-            &[
-                "id",
-                "type",
-                "subtype",
-                "locator_key",
-                "locator_json",
-                "status",
-                "orphaned",
-                "needs_validation",
-                "status_checked_at",
-                "status_reason",
-                "delete_command",
-                "check_command",
-                "check_timeout_ms",
-                "created_at",
-                "updated_at",
-                "close_verified",
-                "close_rule",
-                "close_prior_status",
-                "close_bypass",
-                "revision",
-                "lifetime",
-            ],
-        )?;
+        check_cols("objects", row, object_cols)?;
         let id = req_int("objects", row, "id")?;
         if !object_ids.insert(id) {
             return Err(bad(format!("duplicate objects.id {id}")));
@@ -1295,13 +1604,22 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
         opt_str("objects", row, "subtype")?;
         let key = req_str("objects", row, "locator_key")?;
         req_str("objects", row, "locator_json")?;
-        if !object_locators.insert((ty, key)) {
+        let status = req_str("objects", row, "status")?;
+        check_enum("objects", "status", status, allowed_object_statuses)?;
+        let parsed_status: Status = status
+            .parse()
+            .map_err(|e: String| bad(format!("objects.status: {e}")))?;
+        if !is_v16 {
+            if !object_locators.insert((ty, key)) {
+                return Err(bad(format!(
+                    "duplicate objects (type, locator_key): ({ty}, {key})"
+                )));
+            }
+        } else if parsed_status.is_live_locator() && !object_locators.insert((ty, key)) {
             return Err(bad(format!(
-                "duplicate objects (type, locator_key): ({ty}, {key})"
+                "duplicate live objects (type, locator_key): ({ty}, {key})"
             )));
         }
-        let status = req_str("objects", row, "status")?;
-        check_enum("objects", "status", status, STATUSES)?;
         bool_or_zero("objects", row, "orphaned")?;
         bool_or_zero("objects", row, "needs_validation")?;
         req_str("objects", row, "status_checked_at")?;
@@ -1313,7 +1631,7 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
         }
         opt_str("objects", row, "close_rule")?;
         if let Some(cps) = opt_str("objects", row, "close_prior_status")? {
-            check_enum("objects", "close_prior_status", cps, STATUSES)?;
+            check_enum("objects", "close_prior_status", cps, LEGACY_STATUSES)?;
         }
         bool_or_zero("objects", row, "close_bypass")?;
         if int_or("objects", row, "revision", 0)? < 0 {
@@ -1321,6 +1639,83 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
         }
         if int_or("objects", row, "lifetime", 0)? < 0 {
             return Err(bad("objects.lifetime must be >= 0".to_owned()));
+        }
+        if let Some(vr) = opt_str("objects", row, "validation_reason")? {
+            check_enum(
+                "objects",
+                "validation_reason",
+                vr,
+                &[
+                    "hook-capture",
+                    "unattributed",
+                    "imported",
+                    "recovered",
+                    "revived",
+                ],
+            )?;
+        }
+        opt_str("objects", row, "creation_sha")?;
+        opt_str("objects", row, "repo_common_dir")?;
+        bool_or_zero("objects", row, "creation_proving")?;
+        if is_v16 {
+            let intent = str_or("objects", row, "intent", "ephemeral")?;
+            check_enum("objects", "intent", &intent, &["ephemeral", "pinned"])?;
+            let obs_state = str_or("objects", row, "observed_state", "unknown")?;
+            check_enum(
+                "objects",
+                "observed_state",
+                &obs_state,
+                &["exists", "absent", "unknown"],
+            )?;
+            let obs_conf = opt_str("objects", row, "observed_confidence")?;
+            if let Some(c) = obs_conf {
+                check_enum(
+                    "objects",
+                    "observed_confidence",
+                    c,
+                    &["verified", "unverified"],
+                )?;
+            }
+            let obs_fp = opt_str("objects", row, "observed_fingerprint")?;
+            let obs_reason = opt_str("objects", row, "observed_reason")?;
+            let obs_at = opt_str("objects", row, "observed_at")?;
+            let ledger = str_or("objects", row, "ledger_state", "none")?;
+            check_enum(
+                "objects",
+                "ledger_state",
+                &ledger,
+                &[
+                    "none",
+                    "claiming",
+                    "restoring",
+                    "quarantined",
+                    "disposed",
+                    "abandoned",
+                ],
+            )?;
+            let planes = ObjectPlanes {
+                intent: intent
+                    .parse()
+                    .map_err(|e: String| bad(format!("objects.intent: {e}")))?,
+                observed_state: obs_state
+                    .parse()
+                    .map_err(|e: String| bad(format!("objects.observed_state: {e}")))?,
+                observed_confidence: obs_conf
+                    .map(|c| {
+                        c.parse()
+                            .map_err(|e: String| bad(format!("objects.observed_confidence: {e}")))
+                    })
+                    .transpose()?,
+                observed_fingerprint: obs_fp.map(str::to_owned),
+                observed_reason: obs_reason.map(str::to_owned),
+                observed_at: obs_at.map(str::to_owned),
+                ledger_state: ledger
+                    .parse()
+                    .map_err(|e: String| bad(format!("objects.ledger_state: {e}")))?,
+            };
+            planes
+                .validate()
+                .map_err(|e| bad(format!("objects {id}: {e}")))?;
         }
     }
 
@@ -1530,22 +1925,34 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
 
     // backup_refs
     let mut b_ids: HashSet<i64> = HashSet::new();
+    let backup_ref_cols: &[&str] = if is_v16 {
+        &[
+            "id",
+            "object_id",
+            "quarantine_item_id",
+            "repo_common_dir",
+            "ref_name",
+            "sha",
+            "created_at",
+            "state",
+            "closed_at",
+            "restore_started_at",
+        ]
+    } else {
+        &[
+            "id",
+            "object_id",
+            "quarantine_item_id",
+            "repo_common_dir",
+            "ref_name",
+            "sha",
+            "created_at",
+            "state",
+            "closed_at",
+        ]
+    };
     for row in rows_of(tables, "backup_refs") {
-        check_cols(
-            "backup_refs",
-            row,
-            &[
-                "id",
-                "object_id",
-                "quarantine_item_id",
-                "repo_common_dir",
-                "ref_name",
-                "sha",
-                "created_at",
-                "state",
-                "closed_at",
-            ],
-        )?;
+        check_cols("backup_refs", row, backup_ref_cols)?;
         let id = req_int("backup_refs", row, "id")?;
         if !b_ids.insert(id) {
             return Err(bad(format!("duplicate backup_refs.id {id}")));
@@ -1564,6 +1971,9 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
             &["held", "restored", "purged"],
         )?;
         opt_str("backup_refs", row, "closed_at")?;
+        if is_v16 {
+            opt_str("backup_refs", row, "restore_started_at")?;
+        }
     }
 
     // clean_claims
@@ -1641,7 +2051,10 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
             return Err(bad(format!("duplicate hook_events.id {id}")));
         }
         opt_int("hook_events", row, "session_id")?;
-        req_str("hook_events", row, "harness")?;
+        let he_harness = req_str("hook_events", row, "harness")?;
+        he_harness
+            .parse::<HarnessSlug>()
+            .map_err(|e| bad(format!("hook_events.harness: {e}")))?;
         req_str("hook_events", row, "event")?;
         let outcome = req_str("hook_events", row, "outcome")?;
         check_enum(
@@ -1694,7 +2107,10 @@ pub fn validate_import_tables(tables: &Tables) -> Result<(), BrotError> {
         check_enum("action_log", "action", action, ACTIONS)?;
         opt_int("action_log", row, "object_id")?;
         opt_int("action_log", row, "session_id")?;
-        opt_str("action_log", row, "harness")?;
+        if let Some(h) = opt_str("action_log", row, "harness")? {
+            h.parse::<HarnessSlug>()
+                .map_err(|e| bad(format!("action_log.harness: {e}")))?;
+        }
         req_str("action_log", row, "trust")?;
         req_str("action_log", row, "hostname")?;
         req_str("action_log", row, "machine_id")?;
@@ -1739,7 +2155,7 @@ fn raise_table_floor(tables: &mut Tables, table: &str, floor: i64) {
 /// overflow.
 #[expect(clippy::too_many_lines, reason = "full v14 rekey and merge parity")]
 pub fn rekey_v14_tables(tables: &mut Tables) -> Result<RekeyV14Report, BrotError> {
-    validate_import_tables(tables)?;
+    validate_import_tables(tables, 13)?;
 
     // Backfill legacy (pre-v14) object rows lacking `lifetime` to 1, matching
     // migration 14 SQL (`UPDATE objects SET lifetime = 1;`) so pre-upgrade
@@ -2018,6 +2434,9 @@ pub fn rekey_v14_tables(tables: &mut Tables) -> Result<RekeyV14Report, BrotError
                     "needs_validation".to_owned(),
                     Value::from(i64::from(merged.needs_validation)),
                 );
+                if !merged.needs_validation && row.contains_key("validation_reason") {
+                    row.insert("validation_reason".to_owned(), Value::Null);
+                }
                 row.insert(
                     "status_checked_at".to_owned(),
                     Value::String(merged.status_checked_at.clone()),

@@ -8,12 +8,14 @@ use std::path::{Path, PathBuf};
 use std::io::{Read, Write};
 
 use bitrot_sanitation_core::dbio::{
-    ID_FLOOR_PREFIX, ID_TABLES, MAX_ID, PRUNE_IN_PROGRESS, PrMergeMember, REKEY_V14_META_KEY,
-    RekeyV14Report, Row, Snapshot, TABLES, Tables, canonical_pr_url_v14, id_floor,
-    merge_pr_members_v14, pr_locator_pair_v14, pr_url_from_row_v14,
-    winner_satisfies_object_cleaned,
+    CURRENT_SCHEMA_VERSION, ID_FLOOR_PREFIX, ID_TABLES, MAX_ID, PRUNE_IN_PROGRESS, PrMergeMember,
+    REKEY_V14_META_KEY, RekeyV14Report, Row, Snapshot, TABLES, Tables, V16ActionInput,
+    V16BackupRefInput, V16BlockerInput, V16ClaimInput, V16Input, V16NoteInput, V16ObjectInput,
+    V16ObjectLinkInput, V16QuarantineInput, V16RegistrationInput, V16SessionInput,
+    canonical_pr_url_v14, id_floor, merge_pr_members_v14, plan_v16_backfill, pr_locator_pair_v14,
+    pr_url_from_row_v14, winner_satisfies_object_cleaned,
 };
-use bitrot_sanitation_core::model::ObjectId;
+use bitrot_sanitation_core::model::{ObjectId, Source, ValidationReason, format_ts};
 use bitrot_sanitation_core::ports::DumpFiles;
 use bitrot_sanitation_core::store::StoreResult;
 use bitrot_sanitation_core::{BrotError, ErrorCode};
@@ -181,7 +183,7 @@ pub(crate) fn snapshot(conn: &Connection) -> StoreResult<Snapshot> {
 }
 
 pub(crate) fn import_tables(conn: &Connection, tables: &Tables) -> StoreResult<()> {
-    bitrot_sanitation_core::dbio::validate_import_tables(tables)?;
+    bitrot_sanitation_core::dbio::validate_import_tables(tables, CURRENT_SCHEMA_VERSION)?;
     if let Some(name) = tables.keys().find(|n| !TABLES.contains(&n.as_str())) {
         return Err(bad_row(format!("no such table: {name}")));
     }
@@ -656,6 +658,384 @@ pub(crate) fn rekey_v14_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_migra
             "INSERT INTO meta (key, value) VALUES (?1, ?2) \
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             rusqlite::params![REKEY_V14_META_KEY, summary],
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Schema migration 16 hook (ADR-0001 §2.4): executes the shared
+/// [`plan_v16_backfill`] planner (Steps 1–4) and applies all plane updates,
+/// Step 3a post-hold quarantine splits, Step 3b held backup-ref generation
+/// detachments, synthetic append-only `action_log` rows, and Step 4 derived
+/// status projections inside the migration transaction.
+#[expect(
+    clippy::too_many_lines,
+    reason = "loads tables into shared V16Input and executes V16MigrationPlan"
+)]
+pub(crate) fn migrate_v16_sqlite(tx: &rusqlite::Transaction<'_>) -> rusqlite_migration::HookResult {
+    let machine_id: Option<String> =
+        match tx.query_row("SELECT value FROM meta WHERE key = 'machine_id'", [], |r| {
+            r.get(0)
+        }) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+    let floor = |table: &str| -> rusqlite::Result<i64> {
+        let key = format!("{ID_FLOOR_PREFIX}{table}");
+        let val: Option<String> = tx
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .ok();
+        Ok(val.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))
+    };
+    let id_floor_objects = floor("objects")?;
+    let id_floor_action_log = floor("action_log")?;
+
+    let objects: Vec<V16ObjectInput> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, type, subtype, locator_key, locator_json, status, needs_validation, \
+             validation_reason, status_checked_at, status_reason, created_at, updated_at, \
+             close_verified, close_prior_status, repo_common_dir \
+             FROM objects ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let vr: Option<String> = r.get(7)?;
+            Ok(V16ObjectInput {
+                id: r.get(0)?,
+                type_key: r.get(1)?,
+                subtype: r.get(2)?,
+                locator_key: r.get(3)?,
+                locator_json: r.get(4)?,
+                status: r.get(5)?,
+                needs_validation: r.get::<_, i64>(6)? != 0,
+                validation_reason: vr.and_then(|s| s.parse::<ValidationReason>().ok()),
+                status_checked_at: r.get(8)?,
+                status_reason: r.get(9)?,
+                created_at: r.get(10)?,
+                updated_at: r.get(11)?,
+                close_verified: r.get(12)?,
+                close_prior_status: r.get(13)?,
+                repo_common_dir: r.get(14)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let sessions: Vec<V16SessionInput> = {
+        let mut stmt = tx.prepare("SELECT id, harness FROM sessions ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(V16SessionInput {
+                id: r.get(0)?,
+                harness: r.get(1)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let registrations: Vec<V16RegistrationInput> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, object_id, session_id, source, created_at, last_seen_at, lifetime \
+             FROM registrations ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let src: String = r.get(3)?;
+            Ok(V16RegistrationInput {
+                id: r.get(0)?,
+                object_id: r.get(1)?,
+                session_id: r.get(2)?,
+                source: src.parse::<Source>().unwrap_or(Source::Unattributed),
+                created_at: r.get(4)?,
+                last_seen_at: r.get(5)?,
+                lifetime: r.get(6)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let notes: Vec<V16NoteInput> = {
+        let mut stmt = tx.prepare("SELECT id, object_id, created_at FROM notes ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(V16NoteInput {
+                key: r.get(0)?,
+                object_id: r.get(1)?,
+                created_at: r.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let blockers: Vec<V16BlockerInput> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, object_id, condition, reference, state FROM blockers ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(V16BlockerInput {
+                id: r.get(0)?,
+                object_id: r.get(1)?,
+                condition: r.get(2)?,
+                reference: r.get(3)?,
+                state: r.get(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let object_links: Vec<V16ObjectLinkInput> = {
+        let mut stmt =
+            tx.prepare("SELECT src, dst, kind, created_at FROM object_links ORDER BY rowid")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(V16ObjectLinkInput {
+                src: r.get(0)?,
+                dst: r.get(1)?,
+                kind: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let claims: Vec<V16ClaimInput> = {
+        let mut stmt = tx.prepare(
+            "SELECT object_id, prior_status, prior_reason FROM clean_claims ORDER BY object_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(V16ClaimInput {
+                object_id: r.get(0)?,
+                prior_status: r.get(1)?,
+                prior_reason: r.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let quarantine_items: Vec<V16QuarantineInput> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, object_id, state, restore_started_at FROM quarantine_items ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(V16QuarantineInput {
+                id: r.get(0)?,
+                object_id: r.get(1)?,
+                state: r.get(2)?,
+                restore_started_at: r.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let backup_refs: Vec<V16BackupRefInput> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, object_id, quarantine_item_id, repo_common_dir, ref_name, created_at, \
+             state, restore_started_at FROM backup_refs ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(V16BackupRefInput {
+                id: r.get(0)?,
+                object_id: r.get(1)?,
+                quarantine_item_id: r.get(2)?,
+                repo_common_dir: r.get(3)?,
+                ref_name: r.get(4)?,
+                created_at: r.get(5)?,
+                state: r.get(6)?,
+                restore_started_at: r.get(7)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let action_log: Vec<V16ActionInput> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, ts, action, object_id, session_id, harness, trust, hostname, \
+             machine_id, os_user, detail FROM action_log ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(V16ActionInput {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                action: r.get(2)?,
+                object_id: r.get(3)?,
+                session_id: r.get(4)?,
+                harness: r.get(5)?,
+                trust: r.get(6)?,
+                hostname: r.get(7)?,
+                machine_id: r.get(8)?,
+                os_user: r.get(9)?,
+                detail: r.get(10)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let now = format_ts(jiff::Timestamp::now());
+    if objects.is_empty() {
+        return Ok(());
+    }
+    let machine_id = machine_id.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        rusqlite_migration::HookError::Hook(
+            "migration 16 requires non-empty meta['machine_id'] for non-empty databases".to_owned(),
+        )
+    })?;
+    let input = V16Input {
+        machine_id,
+        is_import: false,
+        brot_version: env!("CARGO_PKG_VERSION").to_owned(),
+        now,
+        id_floor_objects,
+        id_floor_action_log,
+        objects,
+        sessions,
+        registrations,
+        notes,
+        blockers,
+        object_links,
+        claims,
+        quarantine_items,
+        backup_refs,
+        action_log,
+    };
+
+    let plan =
+        plan_v16_backfill(&input).map_err(|e| rusqlite_migration::HookError::Hook(e.message))?;
+
+    // 1. Update existing objects first (so quarantined rows remain non-live
+    //    before Step 3a inserts fresh live rows on the same `(type, locator_key)`).
+    for u in &plan.object_updates {
+        tx.execute(
+            "UPDATE objects \
+             SET status = ?2, status_reason = ?3, needs_validation = ?4, \
+                 validation_reason = ?5, intent = ?6, observed_state = ?7, \
+                 observed_confidence = ?8, observed_fingerprint = ?9, \
+                 observed_reason = ?10, observed_at = ?11, ledger_state = ?12 \
+             WHERE id = ?1",
+            rusqlite::params![
+                u.id,
+                u.status.as_str(),
+                u.status_reason,
+                i64::from(u.needs_validation),
+                u.validation_reason.map(ValidationReason::as_str),
+                u.planes.intent.as_str(),
+                u.planes.observed_state.as_str(),
+                u.planes
+                    .observed_confidence
+                    .map(bitrot_sanitation_core::model::ObservedConfidence::as_str),
+                u.planes.observed_fingerprint,
+                u.planes.observed_reason,
+                u.planes.observed_at,
+                u.planes.ledger_state.as_str(),
+            ],
+        )?;
+    }
+
+    // 2. Insert newly allocated Step 3a / Step 3b objects.
+    for o in &plan.new_objects {
+        tx.execute(
+            "INSERT INTO objects ( \
+               id, type, subtype, locator_key, locator_json, status, orphaned, \
+               needs_validation, status_checked_at, status_reason, created_at, updated_at, \
+               revision, lifetime, validation_reason, repo_common_dir, creation_proving, \
+               intent, observed_state, observed_confidence, observed_fingerprint, \
+               observed_reason, observed_at, ledger_state \
+             ) VALUES ( \
+               ?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, 0, ?12, ?13, ?14, 0, \
+               ?15, ?16, ?17, ?18, ?19, ?20, ?21 \
+             )",
+            rusqlite::params![
+                o.id,
+                o.type_key,
+                o.subtype,
+                o.locator_key,
+                o.locator_json,
+                o.status.as_str(),
+                i64::from(o.needs_validation),
+                o.status_checked_at,
+                o.status_reason,
+                o.created_at,
+                o.updated_at,
+                o.lifetime,
+                o.validation_reason.map(ValidationReason::as_str),
+                o.repo_common_dir,
+                o.planes.intent.as_str(),
+                o.planes.observed_state.as_str(),
+                o.planes
+                    .observed_confidence
+                    .map(bitrot_sanitation_core::model::ObservedConfidence::as_str),
+                o.planes.observed_fingerprint,
+                o.planes.observed_reason,
+                o.planes.observed_at,
+                o.planes.ledger_state.as_str(),
+            ],
+        )?;
+    }
+
+    // 3. Apply Step 3a registration, note, blocker, and link reassignments.
+    for m in &plan.move_registrations {
+        tx.execute(
+            "UPDATE registrations SET object_id = ?2, lifetime = ?3 WHERE id = ?1",
+            rusqlite::params![m.id, m.new_object_id, m.new_lifetime],
+        )?;
+    }
+    for m in &plan.move_notes {
+        tx.execute(
+            "UPDATE notes SET object_id = ?2 WHERE id = ?1",
+            rusqlite::params![m.key, m.new_object_id],
+        )?;
+    }
+    for m in &plan.move_blockers {
+        tx.execute(
+            "UPDATE blockers SET object_id = ?2 WHERE id = ?1",
+            rusqlite::params![m.id, m.new_object_id],
+        )?;
+    }
+    for r in &plan.repoint_blockers {
+        tx.execute(
+            "UPDATE blockers SET reference = ?2 WHERE id = ?1",
+            rusqlite::params![r.id, r.new_reference],
+        )?;
+    }
+    for l in &plan.repoint_links {
+        tx.execute(
+            "UPDATE object_links SET dst = ?4 WHERE src = ?1 AND dst = ?2 AND kind = ?3",
+            rusqlite::params![l.src, l.old_dst, l.kind, l.new_dst],
+        )?;
+    }
+
+    // 4. Apply Step 3b backup_refs reassignments / stale quarantine_item_id clears.
+    for b in &plan.update_backup_refs {
+        if b.clear_quarantine_item_id {
+            tx.execute(
+                "UPDATE backup_refs SET object_id = ?2, quarantine_item_id = NULL WHERE id = ?1",
+                rusqlite::params![b.id, b.new_object_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE backup_refs SET object_id = ?2 WHERE id = ?1",
+                rusqlite::params![b.id, b.new_object_id],
+            )?;
+        }
+    }
+
+    // 5. Append synthetic append-only `action_log` rows (Step 3a & Step 3b).
+    for a in &plan.new_actions {
+        tx.execute(
+            "INSERT INTO action_log ( \
+               id, ts, action, object_id, session_id, harness, trust, \
+               hostname, machine_id, os_user, brot_version, detail \
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            rusqlite::params![
+                a.id,
+                a.ts,
+                a.action.as_str(),
+                a.object_id,
+                a.session_id,
+                a.harness,
+                a.trust.as_str(),
+                a.hostname,
+                a.machine_id,
+                a.os_user,
+                a.brot_version,
+                a.detail,
+            ],
         )?;
     }
 

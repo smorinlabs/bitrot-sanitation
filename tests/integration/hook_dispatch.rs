@@ -182,7 +182,7 @@ impl World {
     }
 
     fn session(&self, harness: Harness, id: &str) -> SessionRow {
-        read(&self.store, |r| r.session_by_harness(harness, id))
+        read(&self.store, |r| r.session_by_harness(&harness.slug(), id))
             .unwrap()
             .unwrap_or_else(|| panic!("no session {id}"))
     }
@@ -303,8 +303,12 @@ fn muse_session_start_records_the_versioned_muse_binary() {
     w.fixture(Harness::Muse, "session-start", "muse/SessionStart.json");
     let s = &w.sessions()[0];
     assert_eq!(
-        (s.harness, s.start_source, s.harness_pid),
-        (Harness::Muse, Some(StartSource::Startup), Some(59430))
+        (&s.harness, s.start_source, s.harness_pid),
+        (
+            &Harness::Muse.slug(),
+            Some(StartSource::Startup),
+            Some(59430)
+        )
     );
     assert_eq!(s.start_cwd.as_deref(), Some(DEMO));
     assert_eq!(s.transcript_path, None, "Muse sends null (D6)");
@@ -637,6 +641,10 @@ fn a_hook_revival_of_a_cleaned_object_needs_validation_again() {
                 needs_validation: false,
                 checked_at: "2026-11-14T09:30:00.000Z".to_owned(),
                 now: "2026-11-14T09:30:00.000Z".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    Status::Cleaned,
+                    "2026-11-14T09:30:00.000Z",
+                ),
             },
         )
     })
@@ -800,6 +808,10 @@ fn a_candidate_being_cleaned_drops_only_that_candidate() {
                 needs_validation: true,
                 checked_at: "2026-11-14T09:30:00.000Z".to_owned(),
                 now: "2026-11-14T09:30:00.000Z".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    Status::Cleaning,
+                    "2026-11-14T09:30:00.000Z",
+                ),
             },
         )
     })
@@ -1938,7 +1950,7 @@ fn missed_session_start_backfills_transcript_and_start_cwd_without_overwriting()
     let w_pre = World::new();
     write(&w_pre.store, |tx| {
         tx.insert_session(
-            Harness::Antigravity,
+            &Harness::Antigravity.slug(),
             CC_ID,
             StartSource::Unknown,
             "2026-11-14T08:00:00.000Z",
@@ -2591,7 +2603,7 @@ fn p18_opencode_cleared_from_links_continues() {
             "ses_NEW",
             "continues",
             "ses_OLD",
-            "hook",
+            "inferred",
             "payload.clearedFrom"
         )]
     );
@@ -2951,6 +2963,10 @@ fn p24_ts03_pre_tool_dispatcher_matches_tracked_objects_deny_list_and_ignores_sa
                 needs_validation: false,
                 checked_at: "t".to_owned(),
                 now: "t".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    Status::Cleaned,
+                    "t",
+                ),
             },
         )
     })
@@ -3007,6 +3023,8 @@ fn p24_guard_message_sanitizes_control_and_bidi_chars_and_bounds_length() {
             close: bitrot_sanitation_core::model::CloseMetadata::NONE,
             revision: 0,
             lifetime: 0,
+            provenance: bitrot_sanitation_core::model::ObjectProvenance::NONE,
+            planes: bitrot_sanitation_core::model::ObjectPlanes::ephemeral_unknown(),
         });
     }
     let found = GuardMatch {
@@ -4191,6 +4209,10 @@ fn v13_delivery_key_muse_stability_pending_exclusion_and_call_id_reuse() {
                 needs_validation: false,
                 checked_at: "2026-11-14T10:00:00.000Z".to_owned(),
                 now: "2026-11-14T10:00:00.000Z".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    Status::Cleaned,
+                    "2026-11-14T10:00:00.000Z",
+                ),
             },
         )
     })
@@ -4245,7 +4267,7 @@ fn v13_duplicate_delivery_suppresses_after_commit_on_both_fast_and_in_tx_paths()
                     tx.insert_hook_event(&HookEventRow {
                         id: None,
                         session_id: None,
-                        harness: Harness::ClaudeCode,
+                        harness: Harness::ClaudeCode.slug(),
                         event: "post-tool-use".to_owned(),
                         outcome: HookOutcome::Ok,
                         plugin_version: None,
@@ -4469,8 +4491,13 @@ fn v13_register_guard_close_three_way_key_agreement() {
         let after = read(&w.store, |r| r.object(objs[0].id)).unwrap().unwrap();
         assert_eq!(
             after.status,
-            Status::Cleaned,
-            "auto-close MUST close the registered PR for case {idx} (`{close_cmd}`)"
+            Status::Active,
+            "unverified PR auto-close MUST stay live until verified for case {idx} (`{close_cmd}`)"
+        );
+        assert!(
+            after.is_pending_unverified_close(),
+            "unverified PR auto-close MUST record pending unverified close for case {idx} (`{close_cmd}`): {:?}",
+            after.planes
         );
     }
 
@@ -4593,9 +4620,973 @@ fn v13_register_guard_close_three_way_key_agreement() {
         .outcome,
         HookOutcome::Ok
     );
+    let after = read(&w.store, |r| r.object(pr_id)).unwrap().unwrap();
     assert_eq!(
-        read(&w.store, |r| r.object(pr_id)).unwrap().unwrap().status,
-        Status::Cleaned,
-        "auto-close must close origin PR after unreachable export"
+        after.status,
+        Status::Active,
+        "unverified PR auto-close must keep PR live until verified after unreachable export"
     );
+    assert!(
+        after.is_pending_unverified_close(),
+        "auto-close must record pending unverified close on origin PR after unreachable export: {:?}",
+        after.planes
+    );
+}
+
+/// P36-T06: compound shell commands whose trailing command/pipe/background/prefix
+/// can mask a non-zero exit (plus force flags and harnesses without confirmed exit
+/// status) MUST fail closed with `creation_proving = false`, while clean single
+/// commands and `&&`-only chains still set `creation_proving = true`.
+#[test]
+fn p36_t06_compound_shell_creation_proving_hardening() {
+    let w = World::new();
+    let repo = PathBuf::from(DEMO);
+    let git_dir = repo.join(".git");
+    w.fs.dir(&repo).dir(&git_dir);
+
+    let wt_masked = PathBuf::from("/r/wt-masked");
+    let wt_force_b = PathBuf::from("/r/wt-force-b");
+    let wt_conflict = PathBuf::from("/r/wt-conflict");
+    let wt_detach_conflict = PathBuf::from("/r/wt-detach-conflict");
+    let wt_clean = PathBuf::from("/r/wt-clean");
+    let wt_pair_new = PathBuf::from("/r/wt-pair-new");
+    let wt_pair_plain = PathBuf::from("/r/wt-pair-plain");
+    let wt_dup_stage1 = PathBuf::from("/r/wt-dup-stage1");
+    let wt_dup_stage2 = PathBuf::from("/r/wt-dup-stage2");
+    let wt_dup_old = PathBuf::from("/r/wt-dup-old");
+    let wt_dup_new = PathBuf::from("/r/wt-dup-new");
+    for (idx, wt) in [
+        &wt_masked,
+        &wt_force_b,
+        &wt_conflict,
+        &wt_detach_conflict,
+        &wt_clean,
+        &wt_pair_new,
+        &wt_pair_plain,
+        &wt_dup_stage1,
+        &wt_dup_stage2,
+        &wt_dup_old,
+        &wt_dup_new,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let admin = git_dir.join(format!("worktrees/wt-{idx}"));
+        w.fs.dir(wt).file(wt.join(".git")).dir(&admin);
+    }
+
+    let all_branches = [
+        "existing-seq",
+        "existing-nl",
+        "existing-and-seq",
+        "existing-or",
+        "existing-pipe",
+        "existing-pipe-amp",
+        "existing-pipe-and",
+        "existing-bg",
+        "existing-and-bg",
+        "existing-force-f",
+        "existing-force-long",
+        "existing-co-seq",
+        "existing-co-or",
+        "existing-co-bigb",
+        "existing-sw-seq",
+        "existing-sw-or",
+        "existing-sw-bigc",
+        "existing-sw-force-create",
+        "existing-wt-seq",
+        "existing-wt-bigb",
+        "existing-wt-conflict",
+        "existing-wt-detach",
+        "existing-wrap-inner",
+        "existing-wrap-outer",
+        "existing-wrap-pipe",
+        "existing-trap-seq",
+        "existing-trap-and",
+        "existing-exec",
+        "existing-source",
+        "existing-dot",
+        "existing-eval",
+        "existing-builtin",
+        "existing-alias",
+        "existing-sete-and-seq",
+        "existing-sete-seq",
+        "existing-mixed-first",
+        "new-mixed-last",
+        "new-single",
+        "new-trailing-semi",
+        "new-and-ok",
+        "new-cd-and",
+        "new-cd-nl",
+        "new-co-and",
+        "new-sw-and",
+        "new-wt-clean",
+        "new-wt-pair",
+        "existing-plain-base",
+        "new-after-pipe",
+        "new-wrapped",
+        "codex-unknown",
+        "codex-known",
+        "muse-bg",
+        "muse-ok",
+        "dsh-bg",
+        "dsh-ok",
+        "existing-noexec",
+        "existing-noexec-opt",
+        "existing-env-split-eq",
+        "existing-env-split-short",
+        "existing-sudo-ll",
+        "new-sudo-k",
+        "new-sudo-uvagrant",
+        "dup-stage1-proved",
+        "dup-stage1-unproved",
+        "dup-stage2-proved",
+        "dup-wt-stage1",
+        "dup-wt-stage2",
+        "dup-wt-switched",
+    ];
+    let refs: std::collections::BTreeSet<String> = all_branches
+        .iter()
+        .map(|b| format!("refs/heads/{b}"))
+        .chain(std::iter::once("refs/heads/main".to_owned()))
+        .collect();
+    w.git.repo(FakeRepo {
+        common_dir: git_dir,
+        worktrees: vec![
+            repo.clone(),
+            wt_masked.clone(),
+            wt_force_b.clone(),
+            wt_conflict.clone(),
+            wt_detach_conflict.clone(),
+            wt_clean.clone(),
+            wt_pair_new.clone(),
+            wt_pair_plain.clone(),
+            wt_dup_stage1.clone(),
+            wt_dup_stage2.clone(),
+            wt_dup_old.clone(),
+            wt_dup_new.clone(),
+        ],
+        remotes: Default::default(),
+        refs,
+    });
+
+    let env = HookEnv::default();
+    let mut seq = 0usize;
+    let mut send_claude = |cmd: &str| {
+        seq += 1;
+        let payload = serde_json::json!({
+            "session_id": "s-p36-t06",
+            "tool_use_id": format!("toolu_p36_t06_{seq}"),
+            "cwd": DEMO,
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd },
+            "tool_response": { "stdout": "", "stderr": "", "interrupted": false }
+        })
+        .to_string();
+        assert_eq!(
+            w.hook(
+                Harness::ClaudeCode,
+                "post-tool-use",
+                payload.as_bytes(),
+                &env
+            )
+            .outcome,
+            HookOutcome::Ok,
+            "cmd={cmd}"
+        );
+    };
+
+    // 1. Masking compound commands & exit-hijacking prefixes -> captured but creation_proving == false.
+    let masked_registered: Vec<(String, &str)> = vec![
+        ("git branch existing-seq; true".into(), "existing-seq"),
+        ("git branch existing-nl\ntrue".into(), "existing-nl"),
+        (
+            "git branch existing-and-seq && echo ok; true".into(),
+            "existing-and-seq",
+        ),
+        ("git branch existing-pipe | cat".into(), "existing-pipe"),
+        (
+            "git branch existing-pipe-amp |& cat".into(),
+            "existing-pipe-amp",
+        ),
+        (
+            "git branch existing-pipe-and | cat && echo ok".into(),
+            "existing-pipe-and",
+        ),
+        ("git branch existing-bg &".into(), "existing-bg"),
+        (
+            "git branch existing-and-bg && echo ok &".into(),
+            "existing-and-bg",
+        ),
+        (
+            "git checkout -b existing-co-seq; true".into(),
+            "existing-co-seq",
+        ),
+        (
+            "git switch -c existing-sw-seq; true".into(),
+            "existing-sw-seq",
+        ),
+        (
+            format!(
+                "git worktree add -b existing-wt-seq {}; true",
+                wt_masked.display()
+            ),
+            "existing-wt-seq",
+        ),
+        (
+            "bash -c 'git branch existing-wrap-inner; true'".into(),
+            "existing-wrap-inner",
+        ),
+        (
+            "bash -c 'git branch existing-wrap-outer'; true".into(),
+            "existing-wrap-outer",
+        ),
+        (
+            "bash -c 'git branch existing-wrap-pipe' | cat".into(),
+            "existing-wrap-pipe",
+        ),
+        (
+            "trap 'exit 0' EXIT; git branch existing-trap-seq".into(),
+            "existing-trap-seq",
+        ),
+        (
+            "trap 'exit 0' EXIT && git branch existing-trap-and".into(),
+            "existing-trap-and",
+        ),
+        (
+            format!("exec true; git -C {DEMO} branch existing-exec"),
+            "existing-exec",
+        ),
+        (
+            format!("source helper.sh; git -C {DEMO} branch existing-source"),
+            "existing-source",
+        ),
+        (
+            format!(". helper.sh; git -C {DEMO} branch existing-dot"),
+            "existing-dot",
+        ),
+        (
+            format!("eval 'exit 0'; git -C {DEMO} branch existing-eval"),
+            "existing-eval",
+        ),
+        (
+            format!("builtin exit 0; git -C {DEMO} branch existing-builtin"),
+            "existing-builtin",
+        ),
+        (
+            "alias git=true; git branch existing-alias".into(),
+            "existing-alias",
+        ),
+        (
+            "set -e; git branch existing-sete-and-seq && echo ok; true".into(),
+            "existing-sete-and-seq",
+        ),
+        (
+            "set -e; git branch existing-sete-seq; true".into(),
+            "existing-sete-seq",
+        ),
+        (
+            "set -n; git branch existing-noexec".into(),
+            "existing-noexec",
+        ),
+        (
+            "set -o noexec; git branch existing-noexec-opt".into(),
+            "existing-noexec-opt",
+        ),
+        (
+            "git branch dup-stage1-unproved; git branch dup-stage1-unproved; true".into(),
+            "dup-stage1-unproved",
+        ),
+    ];
+    for (cmd, _) in &masked_registered {
+        send_claude(cmd);
+    }
+
+    // 2. `||` lists, force-recreate flags, and conflicting worktree flags -> NOT registered as creation-proving branches.
+    let uncaptured_branches: Vec<(String, &str)> = vec![
+        ("git branch existing-or || true".into(), "existing-or"),
+        ("git branch -f existing-force-f".into(), "existing-force-f"),
+        (
+            "git branch --force existing-force-long".into(),
+            "existing-force-long",
+        ),
+        (
+            "git checkout -b existing-co-or || true".into(),
+            "existing-co-or",
+        ),
+        (
+            "git checkout -B existing-co-bigb".into(),
+            "existing-co-bigb",
+        ),
+        (
+            "git switch -c existing-sw-or || true".into(),
+            "existing-sw-or",
+        ),
+        ("git switch -C existing-sw-bigc".into(), "existing-sw-bigc"),
+        (
+            "git switch --force-create existing-sw-force-create".into(),
+            "existing-sw-force-create",
+        ),
+        (
+            format!(
+                "git worktree add -B existing-wt-bigb {}",
+                wt_force_b.display()
+            ),
+            "existing-wt-bigb",
+        ),
+        (
+            format!(
+                "git worktree add -b existing-wt-conflict -B existing-wt-conflict {}; true",
+                wt_conflict.display()
+            ),
+            "existing-wt-conflict",
+        ),
+        (
+            format!(
+                "git worktree add -d -b existing-wt-detach {}; true",
+                wt_detach_conflict.display()
+            ),
+            "existing-wt-detach",
+        ),
+        (
+            "env --split-string=true git branch existing-env-split-eq".into(),
+            "existing-env-split-eq",
+        ),
+        (
+            "env -Strue git branch existing-env-split-short".into(),
+            "existing-env-split-short",
+        ),
+        (
+            "sudo -ll git branch existing-sudo-ll".into(),
+            "existing-sudo-ll",
+        ),
+    ];
+    for (cmd, _) in &uncaptured_branches {
+        send_claude(cmd);
+    }
+
+    // 3. Positive exit-proved single commands and `&&`-only chains -> creation_proving == true.
+    let proved_branches: Vec<(String, &str)> = vec![
+        ("git branch new-single".into(), "new-single"),
+        ("git branch new-trailing-semi;".into(), "new-trailing-semi"),
+        ("git branch new-and-ok && echo ok".into(), "new-and-ok"),
+        (
+            format!("cd {DEMO} && git branch new-cd-and && echo ok"),
+            "new-cd-and",
+        ),
+        (format!("cd {DEMO}\ngit branch new-cd-nl"), "new-cd-nl"),
+        ("git checkout -b new-co-and && echo ok".into(), "new-co-and"),
+        ("git switch -c new-sw-and && echo ok".into(), "new-sw-and"),
+        (
+            format!(
+                "git worktree add -b new-wt-clean {} && echo ok",
+                wt_clean.display()
+            ),
+            "new-wt-clean",
+        ),
+        (
+            format!(
+                "git worktree add -b new-wt-pair {} && git worktree add {} existing-plain-base",
+                wt_pair_new.display(),
+                wt_pair_plain.display()
+            ),
+            "new-wt-pair",
+        ),
+        (
+            "git fetch | tail -n 5 && git checkout -b new-after-pipe".into(),
+            "new-after-pipe",
+        ),
+        (
+            "bash -c 'git branch new-wrapped && echo ok'".into(),
+            "new-wrapped",
+        ),
+        (
+            format!("sudo -k git -C {DEMO} branch new-sudo-k"),
+            "new-sudo-k",
+        ),
+        (
+            "sudo -uvagrant git branch new-sudo-uvagrant".into(),
+            "new-sudo-uvagrant",
+        ),
+        (
+            "false && git branch dup-stage1-proved; git branch dup-stage1-proved".into(),
+            "dup-stage1-proved",
+        ),
+        (
+            format!(
+                "false && git -C {DEMO} branch dup-stage2-proved; git -C {DEMO}/. branch dup-stage2-proved"
+            ),
+            "dup-stage2-proved",
+        ),
+        (
+            format!(
+                "false && git worktree add -b dup-wt-stage1 {0}; git worktree add -b dup-wt-stage1 {0}",
+                wt_dup_stage1.display()
+            ),
+            "dup-wt-stage1",
+        ),
+        (
+            format!(
+                "false && git worktree add -b dup-wt-stage2 {0}; git worktree add -b dup-wt-stage2 {0}/.",
+                wt_dup_stage2.display()
+            ),
+            "dup-wt-stage2",
+        ),
+        (
+            format!(
+                "false && git worktree add -b dup-wt-switched {}; git worktree add -b dup-wt-switched {}",
+                wt_dup_old.display(),
+                wt_dup_new.display()
+            ),
+            "dup-wt-switched",
+        ),
+    ];
+    for (cmd, _) in &proved_branches {
+        send_claude(cmd);
+    }
+
+    // Mixed sequential command: first list is masked (`false`), final list is exit-proved (`true`).
+    send_claude("git branch existing-mixed-first; git branch new-mixed-last");
+
+    // 4. Harness-level exit certainty: Codex unknown exit, Muse background_running, DeepSeek background.
+    let codex_unknown = serde_json::json!({
+        "session_id": "s-codex",
+        "tool_use_id": "toolu_codex_unknown",
+        "cwd": DEMO,
+        "tool_name": "Bash",
+        "tool_input": { "command": "git branch codex-unknown" },
+        "tool_response": "fatal: a branch named 'codex-unknown' already exists"
+    })
+    .to_string();
+    assert_eq!(
+        w.hook(
+            Harness::Codex,
+            "post-tool-use",
+            codex_unknown.as_bytes(),
+            &env
+        )
+        .outcome,
+        HookOutcome::Ok
+    );
+    let codex_known = serde_json::json!({
+        "session_id": "s-codex",
+        "tool_use_id": "toolu_codex_known",
+        "cwd": DEMO,
+        "tool_name": "Bash",
+        "tool_input": { "command": "git branch codex-known" },
+        "tool_response": { "stdout": "", "exit_code": 0 }
+    })
+    .to_string();
+    assert_eq!(
+        w.hook(
+            Harness::Codex,
+            "post-tool-use",
+            codex_known.as_bytes(),
+            &env
+        )
+        .outcome,
+        HookOutcome::Ok
+    );
+
+    let muse_bg = serde_json::json!({
+        "session_id": "s-muse",
+        "tool_use_id": "toolu_muse_bg",
+        "cwd": DEMO,
+        "tool_name": "bash",
+        "tool_input": { "command": "git branch muse-bg" },
+        "tool_response": { "execution_state": "background_running", "output": "" }
+    })
+    .to_string();
+    assert_eq!(
+        w.hook(Harness::Muse, "post-tool-use", muse_bg.as_bytes(), &env)
+            .outcome,
+        HookOutcome::Ok
+    );
+    let muse_ok = serde_json::json!({
+        "session_id": "s-muse",
+        "tool_use_id": "toolu_muse_ok",
+        "cwd": DEMO,
+        "tool_name": "bash",
+        "tool_input": { "command": "git branch muse-ok" },
+        "tool_response": { "exit_code": 0, "output": "" }
+    })
+    .to_string();
+    assert_eq!(
+        w.hook(Harness::Muse, "post-tool-use", muse_ok.as_bytes(), &env)
+            .outcome,
+        HookOutcome::Ok
+    );
+
+    let dsh_bg = serde_json::json!({
+        "sessionId": "s-dsh",
+        "cwd": DEMO,
+        "tool": "bash",
+        "callId": "call_dsh_bg",
+        "input": { "command": "git branch dsh-bg" },
+        "result": { "isError": false, "value": { "kind": "background" } }
+    })
+    .to_string();
+    assert_eq!(
+        w.hook(
+            Harness::DeepSeekHarness,
+            "tool-after",
+            dsh_bg.as_bytes(),
+            &env
+        )
+        .outcome,
+        HookOutcome::Ok
+    );
+    let dsh_ok = serde_json::json!({
+        "sessionId": "s-dsh",
+        "cwd": DEMO,
+        "tool": "bash",
+        "callId": "call_dsh_ok",
+        "input": { "command": "git branch dsh-ok" },
+        "result": { "isError": false, "value": { "exitCode": 0, "output": "" } }
+    })
+    .to_string();
+    assert_eq!(
+        w.hook(
+            Harness::DeepSeekHarness,
+            "tool-after",
+            dsh_ok.as_bytes(),
+            &env
+        )
+        .outcome,
+        HookOutcome::Ok
+    );
+
+    // Inspect all stored objects.
+    let objs = read(&w.store, |r| r.objects(None)).unwrap();
+    let find_branch = |name: &str| {
+        let suffix = format!("#refs/heads/{name}");
+        objs.iter()
+            .find(|o| o.type_key == "branch" && o.locator_key.ends_with(&suffix))
+    };
+    let find_wt = |p: &Path| {
+        let prefix = format!("worktree:{}?repo=", p.display());
+        objs.iter()
+            .find(|o| o.type_key == "worktree" && o.locator_key.starts_with(&prefix))
+    };
+
+    for (cmd, br) in &masked_registered {
+        let row = find_branch(br).unwrap_or_else(|| panic!("expected branch {br} for `{cmd}`"));
+        assert!(
+            !row.provenance.creation_proving,
+            "masked command `{cmd}` MUST NOT set creation_proving=true on branch `{br}`"
+        );
+    }
+    for (cmd, br) in &uncaptured_branches {
+        assert!(
+            find_branch(br).is_none(),
+            "uncaptured/force command `{cmd}` MUST NOT register branch `{br}`"
+        );
+    }
+    for (cmd, br) in &proved_branches {
+        let row = find_branch(br).unwrap_or_else(|| panic!("expected branch {br} for `{cmd}`"));
+        assert!(
+            row.provenance.creation_proving,
+            "exit-proved command `{cmd}` MUST set creation_proving=true on branch `{br}`"
+        );
+    }
+
+    assert!(
+        !find_branch("existing-mixed-first")
+            .expect("existing-mixed-first")
+            .provenance
+            .creation_proving,
+        "non-last sequential branch must have creation_proving=false"
+    );
+    assert!(
+        find_branch("new-mixed-last")
+            .expect("new-mixed-last")
+            .provenance
+            .creation_proving,
+        "final sequential branch must have creation_proving=true"
+    );
+
+    // Worktree pairing checks.
+    assert!(
+        !find_wt(&wt_masked)
+            .expect("wt_masked")
+            .provenance
+            .creation_proving,
+        "masked `git worktree add -b ...; true` MUST NOT mark paired worktree creation_proving=true"
+    );
+    assert!(
+        !find_wt(&wt_force_b)
+            .expect("wt_force_b")
+            .provenance
+            .creation_proving,
+        "`git worktree add -B` MUST NOT mark worktree creation_proving=true"
+    );
+    assert!(
+        find_wt(&wt_conflict).is_none(),
+        "conflicting `-b` + `-B` worktree add must not register"
+    );
+    assert!(
+        find_wt(&wt_detach_conflict).is_none(),
+        "conflicting `-d` + `-b` worktree add must not register"
+    );
+    assert!(
+        find_wt(&wt_clean)
+            .expect("wt_clean")
+            .provenance
+            .creation_proving,
+        "clean `git worktree add -b ... && echo ok` MUST mark worktree creation_proving=true"
+    );
+    assert!(
+        find_wt(&wt_pair_new)
+            .expect("wt_pair_new")
+            .provenance
+            .creation_proving,
+        "paired C102 worktree in `&&` chain MUST be creation_proving=true"
+    );
+    assert!(
+        !find_wt(&wt_pair_plain)
+            .expect("wt_pair_plain")
+            .provenance
+            .creation_proving,
+        "unpaired C101 worktree in `&&` chain MUST stay creation_proving=false"
+    );
+    assert!(
+        find_wt(&wt_dup_stage1)
+            .expect("wt_dup_stage1")
+            .provenance
+            .creation_proving,
+        "Stage 1 dedup must keep proved C102/C101 pair creation_proving=true"
+    );
+    assert!(
+        find_wt(&wt_dup_stage2)
+            .expect("wt_dup_stage2")
+            .provenance
+            .creation_proving,
+        "Stage 2 canonical dedup must keep proved C102/C101 pair creation_proving=true"
+    );
+    assert!(
+        !find_wt(&wt_dup_old)
+            .expect("wt_dup_old")
+            .provenance
+            .creation_proving,
+        "earlier unproved worktree must stay creation_proving=false when later proved branch uses a different worktree"
+    );
+    assert!(
+        find_wt(&wt_dup_new)
+            .expect("wt_dup_new")
+            .provenance
+            .creation_proving,
+        "later proved worktree must become creation_proving=true after Stage 2 canonical dedup replaces unproved C102"
+    );
+
+    // Harness exit certainty checks.
+    assert!(
+        !find_branch("codex-unknown")
+            .expect("codex-unknown")
+            .provenance
+            .creation_proving,
+        "Codex plain-string response without exit code must stay creation_proving=false"
+    );
+    assert!(
+        find_branch("codex-known")
+            .expect("codex-known")
+            .provenance
+            .creation_proving,
+        "Codex response with exit_code=0 must set creation_proving=true"
+    );
+    assert!(
+        !find_branch("muse-bg")
+            .expect("muse-bg")
+            .provenance
+            .creation_proving,
+        "Muse background_running must stay creation_proving=false"
+    );
+    assert!(
+        find_branch("muse-ok")
+            .expect("muse-ok")
+            .provenance
+            .creation_proving,
+        "Muse exit_code=0 must set creation_proving=true"
+    );
+    assert!(
+        find_branch("dsh-bg").is_none(),
+        "DeepSeek background command fails closed (must not register or mark creation_proving)"
+    );
+    assert!(
+        find_branch("dsh-ok")
+            .expect("dsh-ok")
+            .provenance
+            .creation_proving,
+        "DeepSeek exitCode=0 must set creation_proving=true"
+    );
+}
+
+/// L1B-LIFECYCLE: OpenCode `clearedFrom` is downgraded to `link_source = "inferred"`
+/// and classified as `ScopeProvenance::Inferred` by `SCOPE_CTE`, setting
+/// `via_inferred_link = Some("payload.clearedFrom")` in `object list` and denying
+/// agent disposal authority (`K401` / `OtherSessions`), whereas Borg1 `cleared_from`
+/// and Pi `clearedFrom` remain `link_source = "hook"` (`ScopeProvenance::Authoritative`)
+/// with full disposal authority.
+#[test]
+fn l1b_opencode_cleared_from_inferred_provenance_vs_borg1_and_pi_authoritative() {
+    use bitrot_sanitation_core::context::{Caller, SessionRef};
+    use bitrot_sanitation_core::fakes::{
+        FakeCheckpoints, FakeForge, FakeForgeEffects, FakeGitRun, FakeLocks, FakeSignals,
+        FakeTrash, FixedTokens,
+    };
+    use bitrot_sanitation_core::model::{ScopeProvenance, Source};
+    use bitrot_sanitation_core::ports::CleanPorts;
+    use bitrot_sanitation_core::service::{
+        CleanRequest, ListQuery, RegisterRequest, Scope, Services,
+    };
+    use bitrot_sanitation_core::types::RawLocator;
+
+    fn make_svc(w: &World) -> Services<'_> {
+        Services {
+            store: &w.store,
+            types: &w.types,
+            ports: Ports {
+                fs: &w.fs,
+                git: &w.git,
+            },
+            clock: &w.clock,
+            host: &w.host,
+        }
+    }
+
+    // 1. OpenCode: inferred `clearedFrom` -> `ScopeProvenance::Inferred`,
+    //    `via_inferred_link = Some("payload.clearedFrom")`, disposal authority denied (K401).
+    let w = World::new();
+    w.fs.dir("/w").file("/w/oc.txt");
+    w.hook(
+        Harness::OpenCode,
+        "session-created",
+        br#"{"data":{"sessionID":"oc_OLD"}}"#,
+        &HookEnv::default(),
+    );
+    let oc_old = w.session(Harness::OpenCode, "oc_OLD").id;
+    let obj_id = make_svc(&w)
+        .register(
+            &Caller {
+                session: Some(SessionRef::Id(oc_old)),
+                source: Source::Agent,
+            },
+            &RegisterRequest {
+                type_key: "file".into(),
+                raw: RawLocator::new("/w/oc.txt", "/w"),
+                origin: "test".into(),
+                note: None,
+                blockers: Vec::new(),
+            },
+        )
+        .unwrap()
+        .object
+        .id;
+    w.hook(
+        Harness::OpenCode,
+        "session-created",
+        br#"{"data":{"sessionID":"oc_NEW"},"clearedFrom":"oc_OLD"}"#,
+        &HookEnv::default(),
+    );
+    let oc_new = w.session(Harness::OpenCode, "oc_NEW").id;
+
+    let prov = read(&w.store, |r| r.related_session_provenance(oc_new)).unwrap();
+    assert!(
+        prov.contains(&(oc_new, ScopeProvenance::Authoritative)),
+        "self must be authoritative: {prov:?}"
+    );
+    assert!(
+        prov.contains(&(oc_old, ScopeProvenance::Inferred)),
+        "OpenCode clearedFrom target must be Inferred: {prov:?}"
+    );
+    let oc_caller = Caller {
+        session: Some(SessionRef::Id(oc_new)),
+        source: Source::Agent,
+    };
+    let listed = make_svc(&w)
+        .object_list(
+            &oc_caller,
+            &ListQuery {
+                scope: Scope::Caller,
+                ..ListQuery::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, obj_id);
+    assert_eq!(
+        listed[0].via_inferred_link.as_deref(),
+        Some("payload.clearedFrom")
+    );
+
+    // Agent disposal attempt via `object_clean` from `oc_new` MUST refuse (K401 / OtherSessions).
+    let git_run = FakeGitRun::new();
+    let forge = FakeForge::new();
+    let forge_fx = FakeForgeEffects::new();
+    let trash = FakeTrash::new();
+    let locks = FakeLocks::new();
+    let signals = FakeSignals::new();
+    let tokens = FixedTokens::new();
+    let checkpoints = FakeCheckpoints::new();
+    let clean_env = w.clean_env.clone().unwrap();
+    let clean_ports = CleanPorts {
+        at: &w.fs,
+        fs: &w.fs,
+        mounts: &w.fs,
+        git: &git_run,
+        forge: &forge_fx,
+        trash: &trash,
+        locks: &locks,
+        signals: &signals,
+        tokens: &tokens,
+        checkpoints: &checkpoints,
+        env: &clean_env,
+    };
+    let confirm = |_: &str| Ok(true);
+    let clean_err = make_svc(&w)
+        .object_clean(
+            &oc_caller,
+            &CleanRequest {
+                ids: &[obj_id],
+                mode: None,
+                dry_run: true,
+                force: false,
+                force_agent: false,
+                overrides: &[],
+                reason: None,
+                yes: true,
+                fail_fast: false,
+                no_input: true,
+                stdin_tty: false,
+                config: &w.config,
+                confirm: &confirm,
+                forge: &forge,
+                liveness: &w.live,
+                caller_cwd: None,
+                from_sweep: true,
+                human_tty_session_target: false,
+            },
+            &clean_ports,
+        )
+        .expect_err("OpenCode clearedFrom inferred link must deny agent disposal authority");
+    assert_eq!(
+        clean_err.code,
+        bitrot_sanitation_core::ErrorCode::TargetChanged,
+        "{clean_err:?}"
+    );
+    assert!(
+        clean_err
+            .message
+            .contains("outside caller disposal authority"),
+        "expected disposal-authority refusal, got: {clean_err:?}"
+    );
+
+    // 2. Contrast with Borg1 `cleared_from` and Pi `clearedFrom` -> Authoritative!
+    for (harness, event, p_old, p_new, old_sid_str, new_sid_str) in [
+        (
+            Harness::Borg1,
+            "session-start",
+            br#"{"session_id":"b1_OLD","source":"startup"}"#.as_slice(),
+            br#"{"session_id":"b1_NEW","source":"clear","cleared_from":"b1_OLD"}"#.as_slice(),
+            "b1_OLD",
+            "b1_NEW",
+        ),
+        (
+            Harness::Pi,
+            "session-start",
+            br#"{"type":"session_start","reason":"startup","sessionId":"pi_OLD"}"#.as_slice(),
+            br#"{"type":"session_start","reason":"new","sessionId":"pi_NEW","clearedFrom":"pi_OLD"}"#
+                .as_slice(),
+            "pi_OLD",
+            "pi_NEW",
+        ),
+    ] {
+        let w2 = World::new();
+        w2.fs.dir("/w").file("/w/auth.txt");
+        w2.hook(harness, event, p_old, &HookEnv::default());
+        let old_id = w2.session(harness, old_sid_str).id;
+        let oid = make_svc(&w2)
+            .register(
+                &Caller {
+                    session: Some(SessionRef::Id(old_id)),
+                    source: Source::Agent,
+                },
+                &RegisterRequest {
+                    type_key: "file".into(),
+                    raw: RawLocator::new("/w/auth.txt", "/w"),
+                    origin: "test".into(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id;
+        w2.hook(harness, event, p_new, &HookEnv::default());
+        let new_id = w2.session(harness, new_sid_str).id;
+        let prov2 = read(&w2.store, |r| r.related_session_provenance(new_id)).unwrap();
+        assert!(
+            prov2.contains(&(old_id, ScopeProvenance::Authoritative)),
+            "{harness} clearedFrom must stay Authoritative: {prov2:?}"
+        );
+        let new_caller = Caller {
+            session: Some(SessionRef::Id(new_id)),
+            source: Source::Agent,
+        };
+        let listed2 = make_svc(&w2)
+            .object_list(
+                &new_caller,
+                &ListQuery {
+                    scope: Scope::Caller,
+                    ..ListQuery::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(listed2.len(), 1);
+        assert_eq!(listed2[0].id, oid);
+        assert_eq!(
+            listed2[0].via_inferred_link, None,
+            "{harness} clearedFrom must NOT mark via_inferred_link"
+        );
+        // Authoritative clearedFrom retains agent disposal authority (`dry_run` clean succeeds)!
+        let env2 = w2.clean_env.clone().unwrap();
+        let cp2 = CleanPorts {
+            at: &w2.fs,
+            fs: &w2.fs,
+            mounts: &w2.fs,
+            git: &git_run,
+            forge: &forge_fx,
+            trash: &trash,
+            locks: &locks,
+            signals: &signals,
+            tokens: &tokens,
+            checkpoints: &checkpoints,
+            env: &env2,
+        };
+        make_svc(&w2)
+            .object_clean(
+                &new_caller,
+                &CleanRequest {
+                    ids: &[oid],
+                    mode: None,
+                    dry_run: true,
+                    force: false,
+                    force_agent: false,
+                    overrides: &[],
+                    reason: None,
+                    yes: true,
+                    fail_fast: false,
+                    no_input: true,
+                    stdin_tty: false,
+                    config: &w2.config,
+                    confirm: &confirm,
+                    forge: &forge,
+                    liveness: &w2.live,
+                    caller_cwd: None,
+                    from_sweep: true,
+                    human_tty_session_target: false,
+                },
+                &cp2,
+            )
+            .unwrap_or_else(|e| panic!("{harness} authoritative clearedFrom must retain disposal authority: {e:?}"));
+    }
 }

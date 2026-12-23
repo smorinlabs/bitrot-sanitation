@@ -94,8 +94,7 @@ impl ObjectType for Scripted {
                 .into_iter()
                 .map(|k| Refusal::new(k, "scripted"))
                 .collect(),
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         })
     }
     fn plan_clean(
@@ -203,7 +202,6 @@ struct Flags {
     no_input: bool,
     tty: bool,
     reason: Option<&'static str>,
-    cwd: Option<PathBuf>,
 }
 
 impl Default for Flags {
@@ -215,7 +213,6 @@ impl Default for Flags {
             no_input: false,
             tty: false,
             reason: Some("finished"),
-            cwd: None,
         }
     }
 }
@@ -304,6 +301,10 @@ impl World {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: crate::model::ObjectPlanes::for_initial_status(
+                    status,
+                    "2026-01-01T00:00:00Z",
+                ),
             })
         })
         .unwrap()
@@ -364,11 +365,13 @@ impl World {
                 fail_fast: false,
                 no_input: f.no_input,
                 stdin_tty: f.tty,
-                cwd: f.cwd.as_deref(),
                 config: &self.config,
                 confirm: &confirm,
                 forge: &self.cw.forge,
                 liveness: &self.live,
+                caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &ports,
         )
@@ -517,6 +520,7 @@ fn ts04_stages_1_and_3_refuse_and_write_nothing() {
                 needs_validation: true,
                 checked_at: o.status_checked_at,
                 now: "2026-01-01T00:00:01Z".to_owned(),
+                planes: o.planes,
             },
         )
     })
@@ -555,6 +559,7 @@ fn stage3_names_blocker_and_validation_together() {
                 needs_validation: true,
                 checked_at: o.status_checked_at,
                 now: "2026-01-01T00:00:01Z".to_owned(),
+                planes: o.planes,
             },
         )
     })
@@ -665,6 +670,7 @@ fn ts09_a_registration_under_the_roots_after_6e_refuses_the_claim() {
                 needs_validation: false,
                 status_reason: "late".to_owned(),
                 now: "2026-01-01T00:00:02Z".to_owned(),
+                planes: crate::model::ObjectPlanes::ephemeral_unknown(),
             })
             .map(drop)
         })
@@ -688,7 +694,7 @@ fn ts09_the_claim_group_is_cleaning_together_and_ends_together() {
             "directory",
             "/w/tree",
             &[("path", "/w/tree")],
-            Status::Ready,
+            Status::Active,
         );
         w.plan_with_root(Effect::MarkOnly, false);
         if fail {
@@ -705,7 +711,7 @@ fn ts09_the_claim_group_is_cleaning_together_and_ends_together() {
         let m = w.row(member);
         if fail {
             assert_eq!(code(r), "BROT103");
-            assert_eq!(m.status, Status::Ready, "its own prior status");
+            assert_eq!(m.status, Status::Active, "its own prior status");
             assert_eq!(w.row(id).status, Status::Active);
         } else {
             r.unwrap();
@@ -729,11 +735,11 @@ fn ts14_an_effect_failure_releases() {
         ErrorCode::GhUnauthenticated,
     ] {
         let w = World::new();
-        let id = w.scripted(Status::Ready);
+        let id = w.scripted(Status::Active);
         w.plan_with_root(Effect::MarkOnly, true);
         w.script().exec = Exec::Fail(BrotError::new(c, "the effect failed"), false);
         assert_eq!(code(w.clean_one(id, &Flags::default())), c.as_str());
-        assert_eq!(w.row(id).status, Status::Ready, "{c:?}");
+        assert_eq!(w.row(id).status, Status::Active, "{c:?}");
         assert_eq!(w.claims(), 0);
         let rows = store::read(&*w.store, |r| r.quarantine_items(&[])).unwrap();
         assert_eq!(rows.len(), 1);
@@ -1338,7 +1344,7 @@ fn ts09_a_claimed_member_refuses_writers_with_brot508() {
         "directory",
         "/w/tree",
         &[("path", "/w/tree")],
-        Status::Ready,
+        Status::Active,
     );
     w.plan_with_root(Effect::MarkOnly, false);
     w.script().exec = Exec::Fail(BrotError::new(ErrorCode::TargetChanged, "stuck"), true);
@@ -1375,6 +1381,10 @@ fn cleaning_elsewhere(w: &World, type_key: &str, path: &str) -> ObjectId {
                 needs_validation: false,
                 checked_at: o.status_checked_at,
                 now: "2026-01-01T00:00:01Z".to_owned(),
+                planes: crate::model::ObjectPlanes::for_initial_status(
+                    Status::Cleaning,
+                    "2026-01-01T00:00:01Z",
+                ),
             },
         )
     })
@@ -1421,6 +1431,10 @@ fn ts12_another_cleaning_object_at_or_under_a_root_refuses_the_claim() {
                     needs_validation: false,
                     status_reason: "cleaning".to_owned(),
                     now: "2026-01-01T00:00:02Z".to_owned(),
+                    planes: crate::model::ObjectPlanes::for_initial_status(
+                        Status::Cleaning,
+                        "2026-01-01T00:00:02Z",
+                    ),
                 })?;
                 let _ = other;
                 Ok(())
@@ -1582,6 +1596,7 @@ fn unevaluated(state: crate::model::BlockerState, age: Option<i64>) -> (World, O
             needs_validation: false,
             status_reason: "seeded".to_owned(),
             now: "2026-01-01T00:00:00Z".to_owned(),
+            planes: crate::model::ObjectPlanes::ephemeral_unknown(),
         })?;
         let b = tx.insert_blocker(
             id,
@@ -2012,6 +2027,10 @@ impl World {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: crate::model::ObjectPlanes::for_initial_status(
+                    status,
+                    "2026-01-01T00:00:00Z",
+                ),
             })
         })
         .unwrap()
@@ -2186,11 +2205,13 @@ fn p27_ts02_open_pr_refuses_and_shares_one_view_during_plan() {
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: true,
-                cwd: None,
                 config: &human_world.config,
                 confirm: &confirm,
                 forge: &human_world.cw.forge,
                 liveness: &human_world.live,
+                caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &ports,
         )
@@ -2243,14 +2264,14 @@ fn p27_ts02_open_pr_refuses_and_shares_one_view_during_plan() {
         );
     }
 
-    // A `ready` open PR demotes to `active` in stage 2 (`BROT502`) because
-    // `check()` now refuses with `BROT504:pr-open`.
+    // An `active` open PR refuses directly with `BROT504:pr-open` in stage 4
+    // (in v16 `ready` is retired as a persisted status).
     let w = World::new();
-    let ready_id = w.insert_canonical("pr", READY_URL, Status::Ready);
+    let ready_id = w.insert_canonical("pr", READY_URL, Status::Active);
     w.cw.forge_effects
         .pr(READY_URL, crate::ports::PrState::Open);
     let e = w.clean_one(ready_id, &Flags::default()).unwrap_err();
-    assert_eq!(e.code, ErrorCode::StaleStatus);
+    assert_eq!(e.code, ErrorCode::TypeCheckRefused);
     assert!(e.message.contains("BROT504:pr-open"), "{}", e.message);
     assert_eq!(w.row(ready_id).status, Status::Active);
 }
@@ -2319,11 +2340,13 @@ fn p27_ts02_pr_reopened_before_step_10b_refuses_brot509_and_releases() {
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: false,
-                cwd: None,
                 config: &w.config,
                 confirm: &confirm,
                 forge: &w.cw.forge,
                 liveness: &w.live,
+                caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &ports,
         )
@@ -2337,148 +2360,4 @@ fn p27_ts02_pr_reopened_before_step_10b_refuses_brot509_and_releases() {
     assert_eq!(w.row(id).status, Status::Active);
     assert_eq!(*forge.closes.lock().unwrap(), 0);
     assert_eq!(w.claims(), 0, "claim must be released");
-}
-
-#[test]
-fn cwd_inside_live_worktree_adds_non_blocking_plan_note() {
-    let w = World::new();
-    w.cw.fs
-        .dir("/w/repo/.git")
-        .dir("/w/wt/sub")
-        .dir("/w/wt2")
-        .symlink("/w/alias", "/w/wt");
-    let id = w.scripted(Status::Active);
-
-    let set_plan = |common_dir: &str, stale_entry: bool| {
-        let mut plan = CleanPlan::only(Effect::GitWorktreeRemove {
-            common_dir: PathBuf::from(common_dir),
-            path: PathBuf::from("/w/wt"),
-            force: false,
-            stale_entry,
-        });
-        plan.roots = vec![Root {
-            path: PathBuf::from("/w/wt"),
-            must_be_absent: stale_entry,
-        }];
-        w.script().plan = plan;
-    };
-
-    // 1. cwd == worktree root, standard `.git` common_dir -> note with `cd <primary>`.
-    set_plan("/w/repo/.git", false);
-    let r = w
-        .clean_one(
-            id,
-            &Flags {
-                dry_run: true,
-                cwd: Some(PathBuf::from("/w/wt")),
-                ..Flags::default()
-            },
-        )
-        .unwrap();
-    assert!(r.error.is_none());
-    let notes = &r.plan.as_ref().unwrap().notes;
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(
-        notes[0].contains("inside the worktree being removed")
-            && notes[0].contains("(e.g. cd /w/repo)"),
-        "{}",
-        notes[0]
-    );
-
-    // 2. cwd inside subdirectory of worktree -> emits note.
-    let r = w
-        .clean_one(
-            id,
-            &Flags {
-                dry_run: true,
-                cwd: Some(PathBuf::from("/w/wt/sub")),
-                ..Flags::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(r.plan.as_ref().unwrap().notes.len(), 1);
-
-    // 3. cwd reached through a symlink pointing into worktree -> emits note.
-    let r = w
-        .clean_one(
-            id,
-            &Flags {
-                dry_run: true,
-                cwd: Some(PathBuf::from("/w/alias/sub")),
-                ..Flags::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(r.plan.as_ref().unwrap().notes.len(), 1);
-
-    // 4. Sibling prefix `/w/wt2` and outside `/w/repo` -> NO note.
-    for outside in ["/w/wt2", "/w/repo", "/"] {
-        let r = w
-            .clean_one(
-                id,
-                &Flags {
-                    dry_run: true,
-                    cwd: Some(PathBuf::from(outside)),
-                    ..Flags::default()
-                },
-            )
-            .unwrap();
-        assert!(
-            r.plan.as_ref().unwrap().notes.is_empty(),
-            "outside {outside}: {:?}",
-            r.plan.as_ref().unwrap().notes
-        );
-    }
-
-    // 5. Bare common_dir (not ending in `.git`) -> omits `(e.g. cd ...)`.
-    set_plan("/w/bare.git", false);
-    let r = w
-        .clean_one(
-            id,
-            &Flags {
-                dry_run: true,
-                cwd: Some(PathBuf::from("/w/wt")),
-                ..Flags::default()
-            },
-        )
-        .unwrap();
-    let notes = &r.plan.as_ref().unwrap().notes;
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].contains("inside the worktree being removed"));
-    assert!(!notes[0].contains("e.g. cd"), "{}", notes[0]);
-
-    // 6. Stale entry (`stale_entry: true`) -> NO note.
-    w.cw.fs.remove("/w/wt");
-    set_plan("/w/repo/.git", true);
-    let r = w
-        .clean_one(
-            id,
-            &Flags {
-                dry_run: true,
-                cwd: Some(PathBuf::from("/w/wt")),
-                ..Flags::default()
-            },
-        )
-        .unwrap();
-    assert!(r.plan.as_ref().unwrap().notes.is_empty());
-
-    // 7. Non-blocking on a real run: clean still succeeds AND plan carries the note!
-    w.cw.fs.dir("/w/wt/sub");
-    set_plan("/w/repo/.git", false);
-    w.script().exec = Exec::End(End::Cleaned);
-    let r = w
-        .clean_one(
-            id,
-            &Flags {
-                yes: true,
-                cwd: Some(PathBuf::from("/w/wt/sub")),
-                ..Flags::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(r.outcome, "cleaned");
-    assert!(r.error.is_none());
-    let notes = &r.plan.as_ref().unwrap().notes;
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].contains("(e.g. cd /w/repo)"), "{}", notes[0]);
 }

@@ -15,9 +15,11 @@ expression: value
     "reconcile",
     "ignored-nested-repositories",
     "cli-skill-guide",
-    "skill-setup"
+    "skill-setup",
+    "status-sweep",
+    "check-registry"
   ],
   "commit": "abc1234",
-  "schema_version": 13,
+  "schema_version": 16,
   "version": "0.1.0"
 }

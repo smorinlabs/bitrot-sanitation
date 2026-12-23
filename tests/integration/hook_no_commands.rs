@@ -75,7 +75,10 @@ const FORBIDDEN: &[&str] = &[
     "stored_argv",
     "ForgeEffects",
     "BranchPrInfo",
+    "BranchProtection",
     "prs_for_branch",
+    "open_prs_by_base",
+    "branch_protection",
 ];
 
 /// Also forbidden, except in the two facade files that legitimately name

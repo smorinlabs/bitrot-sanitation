@@ -54,7 +54,7 @@ impl GhRemoteFixture {
     /// Cloned from an immutable template to avoid 10 git spawns per test.
     fn new(label: &str) -> Self {
         const SSH_PLACEHOLDER: &str = "__BROT_P31_SSH_SHIM__";
-        let template = support::ensure_template_dir("p31-gh-remote-v1", |staging| {
+        let template = support::acquire_template_dir("p31-gh-remote-v1", |staging| {
             let bare = staging.join("origin.git");
             git(
                 staging,
@@ -433,7 +433,8 @@ fn p31_merged_pr_backup_ref_leased_delete_restore_and_purge() {
         "url": "https://github.com/o/r/pull/42",
         "state": "MERGED",
         "headRefOid": sha,
-        "mergedAt": "2026-12-17T10:00:00Z"
+        "mergedAt": "2026-12-17T10:00:00Z",
+        "isCrossRepository": false
     }])
     .to_string();
 
@@ -577,7 +578,8 @@ fn p31_post_merge_commits_on_remote_refuse_unmerged() {
         "url": "https://github.com/o/r/pull/12",
         "state": "MERGED",
         "headRefOid": sha1,
-        "mergedAt": "2026-12-17T08:00:00Z"
+        "mergedAt": "2026-12-17T08:00:00Z",
+        "isCrossRepository": false
     }])
     .to_string();
 
@@ -618,7 +620,8 @@ fn p31_closed_unmerged_pr_refuses_and_succeeds_on_override() {
         "url": "https://github.com/o/r/pull/55",
         "state": "CLOSED",
         "headRefOid": sha,
-        "mergedAt": null
+        "mergedAt": null,
+        "isCrossRepository": false
     }])
     .to_string();
 
@@ -694,14 +697,16 @@ fn p31_open_pr_refuses_pr_open_even_with_older_merged_pr_and_succeeds_on_overrid
             "url": "https://github.com/o/r/pull/10",
             "state": "MERGED",
             "headRefOid": sha,
-            "mergedAt": "2026-12-01T00:00:00Z"
+            "mergedAt": "2026-12-01T00:00:00Z",
+            "isCrossRepository": false
         },
         {
             "number": 77,
             "url": "https://github.com/o/r/pull/77",
             "state": "OPEN",
             "headRefOid": sha,
-            "mergedAt": null
+            "mergedAt": null,
+            "isCrossRepository": false
         }
     ])
     .to_string();
@@ -837,7 +842,8 @@ fn p31_moved_remote_sha_rejects_lease_cleanly_without_leaving_backup_ref() {
         "url": "https://github.com/o/r/pull/99",
         "state": "MERGED",
         "headRefOid": sha1,
-        "mergedAt": "2026-12-17T10:00:00Z"
+        "mergedAt": "2026-12-17T10:00:00Z",
+        "isCrossRepository": false
     }])
     .to_string();
 
@@ -890,7 +896,8 @@ fn p31_modes_hard_print_config_and_non_github_fallback() {
         "url": "https://github.com/o/r/pull/101",
         "state": "MERGED",
         "headRefOid": sha_hard,
-        "mergedAt": "2026-12-17T10:00:00Z"
+        "mergedAt": "2026-12-17T10:00:00Z",
+        "isCrossRepository": false
     }])
     .to_string();
     let (hard_out, _) = run_with_gh_stub(
@@ -1067,7 +1074,8 @@ fn p31_crash_recovery_before_and_after_remote_push() {
             "url": format!("https://github.com/o/r/pull/{num}"),
             "state": "MERGED",
             "headRefOid": sha,
-            "mergedAt": "2026-12-17T10:00:00Z"
+            "mergedAt": "2026-12-17T10:00:00Z",
+            "isCrossRepository": false
         }])
         .to_string()
     };

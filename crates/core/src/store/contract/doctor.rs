@@ -72,10 +72,12 @@ fn seed(w: &World, store: &dyn Store, live: &FakeLiveness) -> Seeded {
     let agent = caller(Source::Agent, Some("dead"));
     w.fs.file("/w/orphan");
     let orphan = svc.register(&agent, &file("orphan")).expect("orphan");
-    let dead = read(store, |r| r.session_by_harness(Harness::ClaudeCode, "dead"))
-        .expect("read")
-        .expect("session")
-        .id;
+    let dead = read(store, |r| {
+        r.session_by_harness(&Harness::ClaudeCode.slug(), "dead")
+    })
+    .expect("read")
+    .expect("session")
+    .id;
     write(store, |tx| {
         tx.set_session_process(
             dead,
@@ -173,7 +175,7 @@ fn report_only_appends_one_action_and_nothing_else(store: &dyn Store) {
         tx.insert_hook_event(&HookEventRow {
             id: None,
             session_id: None,
-            harness: Harness::ClaudeCode,
+            harness: Harness::ClaudeCode.slug(),
             event: "post-tool-use".to_owned(),
             outcome: HookOutcome::Error,
             plugin_version: Some("0.4.0".to_owned()),
@@ -278,9 +280,11 @@ fn report_only_never_creates_or_revives_the_caller(store: &dyn Store) {
         }
         assert_eq!(after["action_log"].len(), before["action_log"].len() + 1);
     }
-    let dead = read(store, |r| r.session_by_harness(Harness::ClaudeCode, "dead"))
-        .expect("read")
-        .expect("session");
+    let dead = read(store, |r| {
+        r.session_by_harness(&Harness::ClaudeCode.slug(), "dead")
+    })
+    .expect("read")
+    .expect("session");
     assert_eq!(dead.liveness, Liveness::PresumedDead, "never revived");
 }
 
@@ -315,9 +319,11 @@ fn fix_writes_the_computed_corrections(store: &dyn Store) {
     assert_eq!(blocker.state, BlockerState::Satisfied);
     assert_eq!(blocker.last_result.as_deref(), Some("true"));
     assert!(blocker.last_evaluated_at.is_some());
-    let dead = read(store, |r| r.session_by_harness(Harness::ClaudeCode, "dead"))
-        .expect("read")
-        .expect("session");
+    let dead = read(store, |r| {
+        r.session_by_harness(&Harness::ClaudeCode.slug(), "dead")
+    })
+    .expect("read")
+    .expect("session");
     assert_eq!(dead.liveness, Liveness::PresumedDead);
 
     let actions = read(store, |r| r.actions(None)).expect("actions");

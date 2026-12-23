@@ -1155,6 +1155,7 @@ fn cand(type_key: &'static str, input: &str, rule: Rule) -> Candidate {
         raw: RawLocator::new(input, CWD),
         rule,
         custom: None,
+        exit_proved: true,
     }
 }
 
@@ -2793,6 +2794,7 @@ fn pr2_filter_excludes_scratchpad_clone_repos_but_keeps_real_repo_worktrees_in_s
                 raw: RawLocator::with_cwd("refs/heads/feat/temp", Some(oc_repo)),
                 rule: Rule::GitBranch,
                 custom: None,
+                exit_proved: true,
             },
             Candidate {
                 type_key: "worktree",
@@ -2802,6 +2804,7 @@ fn pr2_filter_excludes_scratchpad_clone_repos_but_keeps_real_repo_worktrees_in_s
                 ),
                 rule: Rule::GitWorktreeAdd,
                 custom: None,
+                exit_proved: true,
             },
         ],
         &builtin_registry(),
@@ -2913,4 +2916,258 @@ fn close_recognizer_handles_plain_gh_pr_merge_skips_auto_and_evaluates_custom_cl
         recognize_closes_with_config(&call("limactl delete --dry-run sandbox-01"), &cfg).is_empty()
     );
     assert!(recognize_closes_with_config(&call("wt drop --path /tmp/wt-a"), &cfg).is_empty());
+}
+
+/// P36-T06: pure recognizer verification of `Candidate::exit_proved` across
+/// single commands, `&&`-only chains, masking lists (`;`, newline, `|`, `|&`,
+/// `&`), nested `sh -c`, exit-hijacking prefixes (`trap`, `exec`, `source`,
+/// `.`, `eval`, `builtin`, `alias`, unstripped `command`), and `git worktree
+/// add` mutually-exclusive flag conflicts (`-b`/`-B`/`-d`).
+#[test]
+fn p36_t06_exit_proved_and_worktree_flag_conflicts() {
+    let default_cfg = RecognizeConfig::default();
+    let strict_cfg = RecognizeConfig {
+        parse: ParseConfig::strict(),
+        ..RecognizeConfig::default()
+    };
+    let flags = |cmd: &str, cfg: &RecognizeConfig| -> Vec<(Rule, bool)> {
+        recognize_command_with_config(&call(cmd), cfg)
+            .candidates
+            .into_iter()
+            .map(|c| (c.rule, c.exit_proved))
+            .collect()
+    };
+
+    // Proved: single commands, trailing `;`/newline, `&&`-only chains, final list after harmless prefix.
+    for (cmd, want) in [
+        ("git branch feat", vec![(Rule::GitBranch, true)]),
+        ("git branch feat;", vec![(Rule::GitBranch, true)]),
+        ("git branch feat\n", vec![(Rule::GitBranch, true)]),
+        ("git branch feat && echo ok", vec![(Rule::GitBranch, true)]),
+        (
+            "git branch a && git branch b",
+            vec![(Rule::GitBranch, true), (Rule::GitBranch, true)],
+        ),
+        (
+            "cd /r/demo && git checkout -b feat && echo ok",
+            vec![(Rule::GitCheckoutB, true)],
+        ),
+        (
+            "cd /r/demo\ngit switch -c feat",
+            vec![(Rule::GitSwitchC, true)],
+        ),
+        (
+            "git worktree add -bdev ../wt && echo ok",
+            vec![
+                (Rule::GitWorktreeAdd, true),
+                (Rule::GitWorktreeAddBranch, true),
+            ],
+        ),
+        (
+            "git fetch | tail -n 5 && git checkout -b feat",
+            vec![(Rule::GitCheckoutB, true)],
+        ),
+        (
+            "bash -c 'git branch feat && echo ok'",
+            vec![(Rule::GitBranch, true)],
+        ),
+    ] {
+        assert_eq!(flags(cmd, &default_cfg), want, "cmd={cmd}");
+    }
+
+    // Masked: non-last sequential lists, pipes, background `&`, nested wrapper masking, exit-hijack prefixes.
+    for (cmd, want) in [
+        ("git branch existing; true", vec![(Rule::GitBranch, false)]),
+        ("git branch existing\ntrue", vec![(Rule::GitBranch, false)]),
+        (
+            "git branch existing && echo ok; true",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "git branch existing; git branch fresh",
+            vec![(Rule::GitBranch, false), (Rule::GitBranch, true)],
+        ),
+        ("git branch existing | cat", vec![(Rule::GitBranch, false)]),
+        ("git branch existing |& cat", vec![(Rule::GitBranch, false)]),
+        (
+            "git branch existing | cat && echo ok",
+            vec![(Rule::GitBranch, false)],
+        ),
+        ("git branch existing &", vec![(Rule::GitBranch, false)]),
+        (
+            "git branch existing && echo ok &",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "git checkout -b existing; true",
+            vec![(Rule::GitCheckoutB, false)],
+        ),
+        (
+            "git switch -c existing; true",
+            vec![(Rule::GitSwitchC, false)],
+        ),
+        (
+            "git worktree add -b existing ../wt; true",
+            vec![
+                (Rule::GitWorktreeAdd, false),
+                (Rule::GitWorktreeAddBranch, false),
+            ],
+        ),
+        (
+            "bash -c 'git branch existing; true'",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "bash -c 'git branch existing'; true",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "bash -c 'git branch existing' | cat",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "trap 'exit 0' EXIT; git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "trap 'exit 0' EXIT && git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "false || trap 'exit 0' EXIT; git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "command trap 'exit 0' EXIT; git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "exec true; git -C /r/demo branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "source f.sh; git -C /r/demo branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            ". f.sh; git -C /r/demo branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "eval 'exit 0'; git -C /r/demo branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "builtin exit 0; git -C /r/demo branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "alias git=true; git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "set -e; git branch existing && echo ok; true",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "set -n; git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "set -en; git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "set -o noexec; git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        (
+            "set -eo noexec; git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+        ("set -e; git branch fresh", vec![(Rule::GitBranch, true)]),
+        (
+            "set -euo pipefail; git branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        ("set -- -n; git branch fresh", vec![(Rule::GitBranch, true)]),
+        ("set - -n; git branch fresh", vec![(Rule::GitBranch, true)]),
+        ("env -uS git branch fresh", vec![(Rule::GitBranch, true)]),
+        (
+            "sudo -k git -C /r/demo branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        (
+            "sudo --reset-timestamp git -C /r/demo branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        (
+            "sudo -uvagrant git branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        (
+            "sudo -kuvagrant git branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        (
+            "sudo -ku vagrant git branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        (
+            "sudo -gwheel git branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        (
+            "sudo -D/var/lib git branch fresh",
+            vec![(Rule::GitBranch, true)],
+        ),
+        (
+            "sudo -b git branch existing",
+            vec![(Rule::GitBranch, false)],
+        ),
+    ] {
+        assert_eq!(flags(cmd, &default_cfg), want, "cmd={cmd}");
+    }
+
+    // Strict mode (without `cmd_wrappers`): unstripped `command` also marks exit untrusted.
+    assert_eq!(
+        flags(
+            "command exec true; git -C /r/demo branch existing",
+            &strict_cfg
+        ),
+        vec![(Rule::GitBranch, false)]
+    );
+
+    // Mutually exclusive / duplicate `git worktree add` branch flags and
+    // non-executing wrapper inspection flags register nothing.
+    check_none(&[
+        "git worktree add -b a -b b ../wt",
+        "git worktree add -b a -B b ../wt",
+        "git worktree add -B b -b a ../wt",
+        "git worktree add -d -b a ../wt",
+        "git worktree add --detach -b a ../wt",
+        "git worktree add -db a ../wt",
+        "git worktree add -d -B a ../wt",
+    ]);
+    for non_exec in [
+        "command -pv git branch existing",
+        "command -pV git branch existing",
+        "env --version git branch existing",
+        "env --split-string=true git branch existing",
+        "env -Strue git branch existing",
+        "env -iStrue git branch existing",
+        "sudo -V git branch existing",
+        "sudo -ll git branch existing",
+        "sudo -nl git branch existing",
+        "sudo -kl git branch existing",
+        "sudo -e git branch existing",
+        "sudo -k",
+        "timeout --version git branch existing",
+        "nice --version git branch existing",
+    ] {
+        assert!(
+            flags(non_exec, &default_cfg).is_empty(),
+            "non-executing wrapper `{non_exec}` must register nothing"
+        );
+    }
 }

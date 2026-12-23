@@ -9,7 +9,7 @@ use std::io::{self, Write};
 
 use bitrot_sanitation_core::config::{
     AutoPurgeMode, CheckPrMerge, CleanPolicy, CloudRecognizer, Config, DeleteMode, GuardMode,
-    Layer, ParseConfig, ReconcileMode, Trigger,
+    Layer, ParseConfig, ReconcileMode, SweepRemoteBranches, Trigger,
 };
 use bitrot_sanitation_core::rules::{
     CaptureRuleAction, CloseRuleAction, CustomCaptureRule, CustomCloseRule, CustomGuardRule,
@@ -68,6 +68,17 @@ pub struct CleanSection {
     pub policy: CleanPolicy,
     /// Effective `clean.check-pr-merge`.
     pub check_pr_merge: CheckPrMerge,
+}
+
+/// `[sweep]` section in `config view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SweepSection {
+    /// Effective `sweep.remote-branches`.
+    pub remote_branches: SweepRemoteBranches,
+    /// Effective `sweep.ignored-allowlist`.
+    pub ignored_allowlist: Vec<String>,
+    /// Effective `sweep.protected-branches`.
+    pub protected_branches: Vec<String>,
 }
 
 /// `[delete]` section in `config view`.
@@ -186,6 +197,8 @@ pub struct LivenessSection {
 pub struct ConfigView {
     /// `[clean]`.
     pub clean: CleanSection,
+    /// `[sweep]`.
+    pub sweep: SweepSection,
     /// `[delete]`.
     pub delete: DeleteSection,
     /// `[deny]`.
@@ -245,6 +258,9 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
     for key in [
         "clean.policy",
         "clean.check-pr-merge",
+        "sweep.remote-branches",
+        "sweep.ignored-allowlist",
+        "sweep.protected-branches",
         "delete.mode",
         "delete.quarantine-retention",
         "delete.quarantine-max-size",
@@ -322,6 +338,11 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
         clean: CleanSection {
             policy: config.clean.policy,
             check_pr_merge: config.clean.check_pr_merge,
+        },
+        sweep: SweepSection {
+            remote_branches: config.sweep.remote_branches,
+            ignored_allowlist: config.sweep.ignored_allowlist.clone(),
+            protected_branches: config.sweep.protected_branches.clone(),
         },
         delete: DeleteSection {
             mode: config.delete.mode,
@@ -430,6 +451,24 @@ pub(crate) fn view_table(v: &ConfigView, out: &mut dyn Write) -> io::Result<()> 
         "clean.check-pr-merge = {}  {}",
         v.clean.check_pr_merge,
         origin_tag(v, "clean.check-pr-merge")
+    )?;
+    row!(
+        out,
+        "sweep.remote-branches = {}  {}",
+        v.sweep.remote_branches,
+        origin_tag(v, "sweep.remote-branches")
+    )?;
+    row!(
+        out,
+        "sweep.ignored-allowlist = {}  {}",
+        json_array(&v.sweep.ignored_allowlist),
+        origin_tag(v, "sweep.ignored-allowlist")
+    )?;
+    row!(
+        out,
+        "sweep.protected-branches = {}  {}",
+        json_array(&v.sweep.protected_branches),
+        origin_tag(v, "sweep.protected-branches")
     )?;
     row!(
         out,

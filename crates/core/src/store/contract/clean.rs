@@ -75,7 +75,12 @@ fn claim_rows_round_trip(store: &dyn Store) {
     let ids = objects(store, 3);
     let (a, b, c) = (ids[0], ids[1], ids[2]);
     let session = write(store, |tx| {
-        tx.insert_session(crate::model::Harness::Codex, "t-1", StartSource::Unknown, T)
+        tx.insert_session(
+            &crate::model::Harness::Codex.slug(),
+            "t-1",
+            StartSource::Unknown,
+            T,
+        )
     })
     .expect("session");
     write(store, |tx| {

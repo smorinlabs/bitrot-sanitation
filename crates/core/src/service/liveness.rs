@@ -6,7 +6,7 @@
 //! A session is presumed dead only when every check positively says so; a
 //! check that cannot run keeps it alive.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
@@ -78,6 +78,59 @@ impl LinkKind {
 /// The `rule` recorded on a `session link` row.
 const HUMAN_LINK_RULE: &str = "brot session link";
 
+/// Per-pass memoizing wrapper over [`LivenessPort`] so multiple active sessions
+/// sharing the same harness PID (for example subagents or resumed tabs) invoke
+/// `ps` at most once per distinct PID during a single `judge_all` pass.
+struct CachedLiveness<'a> {
+    inner: &'a dyn LivenessPort,
+    pids: std::sync::Mutex<BTreeMap<i64, Result<Option<String>, String>>>,
+}
+
+impl<'a> CachedLiveness<'a> {
+    fn new(inner: &'a dyn LivenessPort) -> Self {
+        Self {
+            inner,
+            pids: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl LivenessPort for CachedLiveness<'_> {
+    fn process_started(&self, pid: i64) -> std::io::Result<Option<String>> {
+        if let Some(res) = self
+            .pids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&pid)
+            .cloned()
+        {
+            return res.map_err(std::io::Error::other);
+        }
+        let res = self.inner.process_started(pid);
+        let stored = match &res {
+            Ok(v) => Ok(v.clone()),
+            Err(e) => Err(e.to_string()),
+        };
+        self.pids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(pid, stored);
+        res
+    }
+
+    fn modified(&self, path: &Path) -> std::io::Result<Option<jiff::Timestamp>> {
+        self.inner.modified(path)
+    }
+
+    fn natively_listed(
+        &self,
+        harness: crate::model::Harness,
+        harness_session_id: &str,
+    ) -> std::io::Result<Option<bool>> {
+        self.inner.natively_listed(harness, harness_session_id)
+    }
+}
+
 /// Judge one `active` session (design §10.4). Dead needs all of: the PID
 /// gone or reused (or never recorded), the transcript older than
 /// `stale_after`, and no native list naming the session.
@@ -112,15 +165,17 @@ fn judge(
     if age <= stale_after {
         return alive(format!("{pid}; transcript written {}s ago", age.as_secs()));
     }
-    match port.natively_listed(s.harness, &s.harness_session_id) {
-        Err(e) => {
-            return alive(format!(
-                "{pid}; cannot read the {} session list: {e}",
-                s.harness
-            ));
+    if let Some(known) = s.harness.known_harness() {
+        match port.natively_listed(known, &s.harness_session_id) {
+            Err(e) => {
+                return alive(format!(
+                    "{pid}; cannot read the {} session list: {e}",
+                    s.harness
+                ));
+            }
+            Ok(Some(true)) => return alive(format!("{pid}; listed by {}", s.harness)),
+            Ok(Some(false) | None) => {}
         }
-        Ok(Some(true)) => return alive(format!("{pid}; listed by {}", s.harness)),
-        Ok(Some(false) | None) => {}
     }
     (
         Liveness::PresumedDead,
@@ -202,7 +257,7 @@ pub(super) fn revive(tx: &mut dyn StoreTx, session: SessionId, now: &str) -> Res
 fn resolve_session(r: &dyn StoreRead, s: &SessionRef) -> Result<SessionRow, BrotError> {
     match s {
         SessionRef::Id(id) => r.session(*id)?,
-        SessionRef::Harness(h, hid) => r.session_by_harness(*h, hid)?,
+        SessionRef::Harness(h, hid) => r.session_by_harness(&h.slug(), hid)?,
     }
     .ok_or_else(|| not_found("such session"))
 }
@@ -225,11 +280,12 @@ impl Services<'_> {
     ) -> Result<Vec<SessionLiveness>, BrotError> {
         let now = self.clock.now();
         let sessions = store::read(self.store, |r| r.sessions())?;
+        let cached = CachedLiveness::new(port);
         Ok(sessions
             .iter()
             .filter(|s| s.liveness == Liveness::Active)
             .map(|s| {
-                let (computed, reason) = judge(port, s, now, stale_after);
+                let (computed, reason) = judge(&cached, s, now, stale_after);
                 SessionLiveness {
                     session: s.id,
                     stored: s.liveness,
@@ -282,7 +338,7 @@ impl Services<'_> {
     fn adopt_one(
         &self,
         tx: &mut dyn StoreTx,
-        actor: super::Actor,
+        actor: &super::Actor,
         id: ObjectId,
         from: Option<SessionId>,
         now: &str,
@@ -312,7 +368,7 @@ impl Services<'_> {
         store::write(self.store, |tx| {
             require_object(tx, id)?;
             let actor = self.actor(tx, caller, &now)?;
-            self.adopt_one(tx, actor, id, None, &now)
+            self.adopt_one(tx, &actor, id, None, &now)
         })
     }
 
@@ -334,7 +390,7 @@ impl Services<'_> {
             let ids: Vec<ObjectId> = tx.related_objects(from)?.iter().map(|o| o.id).collect();
             let objects = ids
                 .into_iter()
-                .map(|id| self.adopt_one(tx, actor, id, Some(from), &now))
+                .map(|id| self.adopt_one(tx, &actor, id, Some(from), &now))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Adopted { from, objects })
         })
@@ -381,7 +437,7 @@ impl Services<'_> {
             let actor = self.actor(tx, caller, &now)?;
             self.log(
                 tx,
-                actor,
+                &actor,
                 Action::Link,
                 None,
                 &json!({"src": s, "dst": d, "kind": row.kind, "added": added}),
@@ -467,7 +523,7 @@ mod tests {
         fn session(&self, name: &str, pid: Option<i64>, transcript: bool) -> (SessionId, ObjectId) {
             let o = self.register(name, name);
             let s = store::read(&self.store, |r| {
-                r.session_by_harness(Harness::ClaudeCode, name)
+                r.session_by_harness(&Harness::ClaudeCode.slug(), name)
             })
             .unwrap()
             .unwrap()
@@ -572,7 +628,7 @@ mod tests {
         assert!(!adopted.objects[0].orphaned);
         assert!(!w.orphaned(o));
         let heir = store::read(&w.store, |r| {
-            r.session_by_harness(Harness::ClaudeCode, "heir")
+            r.session_by_harness(&Harness::ClaudeCode.slug(), "heir")
         })
         .unwrap()
         .unwrap();

@@ -16,8 +16,7 @@ use crate::fakes::{
     FakeCheckpoints, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun, FakeLocks, FakeSignals,
     FakeTrash, FixedClock, FixedTokens, FsCall, FsOp,
 };
-use crate::model::ObjectRow;
-use crate::model::{NewQuarantineItem, format_ts};
+use crate::model::{NewQuarantineItem, ObjectRow, Source, format_ts};
 use crate::ports::{CheckpointPort, Clock, Ports, SignalPort, UF_IMMUTABLE};
 use crate::service::clean_tx::ClaimSpec;
 use crate::service::{HostFacts, RegisterRequest};
@@ -269,7 +268,7 @@ impl World {
             let actor = svc.actor(tx, &human(), &now)?;
             svc.claim_tx(
                 tx,
-                actor,
+                &actor,
                 &ClaimSpec {
                     leader: id,
                     members: &[],
@@ -310,7 +309,7 @@ impl World {
                 if let Some(end) = outcome.end {
                     store::write(&self.store, |tx| {
                         let actor = svc.actor(tx, &human(), &now)?;
-                        svc.finish_tx(tx, actor, id, end, &outcome.detail, &[], &now)
+                        svc.finish_tx(tx, &actor, id, end, false, &outcome.detail, &[], &now)
                     })
                     .unwrap();
                 }
@@ -318,7 +317,7 @@ impl World {
             Err(f) if !f.keep_claim => {
                 store::write(&self.store, |tx| {
                     let actor = svc.actor(tx, &human(), &now)?;
-                    svc.release_tx(tx, actor, id, f.error.code, &now)
+                    svc.release_tx(tx, &actor, id, f.error.code, &now)
                 })
                 .unwrap();
             }
@@ -995,7 +994,7 @@ fn ts05_restore_refuses_under_a_cleaning_object() {
         let actor = svc.actor(tx, &human(), &now)?;
         svc.claim_tx(
             tx,
-            actor,
+            &actor,
             &ClaimSpec {
                 leader: parent,
                 members: &[],
@@ -1213,8 +1212,13 @@ fn ts05_a_bind_mount_inside_a_held_item_stops_the_purge() {
 /// after `moved_at`; then the revival rule applies, with `needs_validation`
 /// for a hook registration. A re-created path without a registration
 /// stays `cleaned`.
+/// ADR-0001 §2.2 item 2 & §2.3.3: `purged_tx` NEVER reactivates a quarantined
+/// `ObjectId`. Re-registering a recreated path while an older row is
+/// `quarantined` allocates a fresh live `ObjectId`; purging the historical
+/// `quarantined` row ends it `cleaned`/`disposed` and leaves the fresh live
+/// `ObjectId` untouched.
 #[test]
-fn ts05_purge_revives_an_object_registered_again() {
+fn ts05_purge_never_reactivates_historical_id_and_preserves_fresh_live_id() {
     let w = World::new();
     let id = quarantined_file(&w, "/w/f.txt");
     w.fs.write("/w/f.txt", b"new");
@@ -1229,7 +1233,8 @@ fn ts05_purge_revives_an_object_registered_again() {
         let w = World::new();
         let id = quarantined_file(&w, "/w/f.txt");
         w.fs.write("/w/f.txt", b"new");
-        w.svc()
+        let reg = w
+            .svc()
             .register(
                 &Caller {
                     session: None,
@@ -1244,51 +1249,51 @@ fn ts05_purge_revives_an_object_registered_again() {
                 },
             )
             .unwrap();
+        let fresh_id = reg.object.id;
+        assert_ne!(
+            fresh_id, id,
+            "re-registering quarantined path allocates fresh ID"
+        );
         assert_eq!(w.object(id).status, Status::Quarantined);
+        assert_eq!(w.object(fresh_id).status, Status::Active);
+        assert_eq!(w.object(fresh_id).needs_validation, hook, "hook {hook}");
+
         w.purge(&[id], None);
-        let o = w.object(id);
-        assert_eq!(o.status, Status::Active, "hook {hook}");
-        assert_eq!(o.needs_validation, hook, "hook {hook}");
+        let hist = w.object(id);
+        assert_eq!(
+            hist.status,
+            Status::Cleaned,
+            "historical row never reactivates (hook {hook})"
+        );
+        assert_eq!(hist.planes.ledger_state, LedgerState::Disposed);
+        let live = w.object(fresh_id);
+        assert_eq!(
+            live.status,
+            Status::Active,
+            "fresh live row untouched (hook {hook})"
+        );
+        assert_eq!(live.needs_validation, hook, "hook {hook}");
     }
 }
 
-/// Review finding: "registered again after the hold" is decided by the
-/// action log, not the clock. A registration recorded after the hold but
-/// stamped equal to `moved_at`, or earlier, still revives the object.
+/// Even if a legacy DB row has a post-hold registration directly attached to
+/// the `quarantined` `ObjectId`, `purged_tx` NEVER reactivates it: it always
+/// transitions to `cleaned` (`LedgerState::Disposed`).
 #[test]
-fn ts05_purge_revival_is_ordered_by_the_log_not_the_clock() {
-    for earlier_ms in [0_i64, 5_000] {
-        let w = World::new();
-        let id = quarantined_file(&w, "/w/f.txt");
-        let moved: jiff::Timestamp = w.live(id).unwrap().moved_at.unwrap().parse().unwrap();
-        let clock = FixedClock::new(moved - jiff::SignedDuration::from_millis(earlier_ms));
-        let svc = Services {
-            clock: &clock,
-            ..w.svc()
-        };
-        svc.register(
-            &Caller {
-                session: None,
-                source: Source::Hook,
-            },
-            &RegisterRequest {
-                type_key: "file".into(),
-                raw: RawLocator::new("/w/f.txt", "/w"),
-                origin: "test".into(),
-                note: None,
-                blockers: Vec::new(),
-            },
-        )
-        .unwrap();
-        w.purge(&[id], None);
-        let o = w.object(id);
-        assert_eq!(
-            o.status,
-            Status::Active,
-            "stamped {earlier_ms} ms before the hold"
-        );
-        assert!(o.needs_validation);
-    }
+fn ts05_purge_never_reactivates_legacy_post_hold_registration() {
+    let w = World::new();
+    let id = quarantined_file(&w, "/w/f.txt");
+    let moved: jiff::Timestamp = w.live(id).unwrap().moved_at.unwrap().parse().unwrap();
+    let ts = format_ts(moved);
+    store::write(&w.store, |tx| {
+        tx.insert_registration(id, None, Source::Hook, "legacy", &ts)?;
+        Ok(())
+    })
+    .unwrap();
+    w.purge(&[id], None);
+    let o = w.object(id);
+    assert_eq!(o.status, Status::Cleaned);
+    assert_eq!(o.planes.ledger_state, LedgerState::Disposed);
 }
 
 /// Review finding / design §9.4: `quarantine purge <id>` on a `cleaning`
@@ -2906,4 +2911,111 @@ fn p29_ts05_evaluate_auto_purge_and_notify_formatting() {
             && ref_msg.contains("brot quarantine purge --dry-run"),
         "{ref_msg}"
     );
+}
+
+/// ADR-0001 §2.3.4: 4-part `backup_refs` purge guard under `LockName::Object(id)`
+/// skips rows that are restoring (`restore_started_at IS NOT NULL`), detached
+/// onto another `ObjectId`, or whose identity (`sha`/`ref_name`/`repo`) no
+/// longer matches.
+#[test]
+fn l1b_backup_ref_purge_four_part_guard_skips_restoring_or_detached() {
+    use crate::model::{BackupRefState, NewBackupRef};
+    use crate::service::quarantine::verify_backup_ref_purgeable;
+
+    let w = World::new();
+    let now = format_ts(w.clock.now());
+    let (obj_a, obj_b, restoring_bref_id) = store::write(&w.store, |tx| {
+        let a = tx.insert_object(&crate::model::NewObject {
+            type_key: "branch".to_owned(),
+            subtype: None,
+            locator_key: "branch:refs/heads/a?repo=/r/.git".to_owned(),
+            locator_json: r#"{"repo":"/r/.git","ref":"refs/heads/a"}"#.to_owned(),
+            status: Status::Cleaning,
+            needs_validation: false,
+            status_reason: "restoring".to_owned(),
+            now: now.clone(),
+            planes: ObjectPlanes {
+                ledger_state: LedgerState::Restoring,
+                ..ObjectPlanes::ephemeral_unknown()
+            },
+        })?;
+        let b = tx.insert_object(&crate::model::NewObject {
+            type_key: "branch".to_owned(),
+            subtype: None,
+            locator_key: "branch:refs/heads/b?repo=/r/.git".to_owned(),
+            locator_json: r#"{"repo":"/r/.git","ref":"refs/heads/b"}"#.to_owned(),
+            status: Status::Cleaned,
+            needs_validation: false,
+            status_reason: "cleaned".to_owned(),
+            now: now.clone(),
+            planes: ObjectPlanes {
+                ledger_state: LedgerState::Disposed,
+                ..ObjectPlanes::ephemeral_unknown()
+            },
+        })?;
+        let bid = tx.insert_backup_ref(&NewBackupRef {
+            object_id: a,
+            quarantine_item_id: None,
+            repo_common_dir: "/r/.git".to_owned(),
+            ref_name: "refs/brot/backup/1/1".to_owned(),
+            sha: "1111111111111111111111111111111111111111".to_owned(),
+            now: now.clone(),
+        })?;
+        tx.set_backup_ref_restore_started(bid, Some(&now))?;
+        Ok((a, b, bid))
+    })
+    .unwrap();
+
+    // 1. `quarantine purge` on a `Restoring` object with `restore_started_at`:
+    //    - Batch purge (`ids = []`) skips it in `report.skipped` (BROT508).
+    //    - Single-target purge (`ids = [obj_a]`) refuses directly with `BROT508`.
+    w.clock.advance(jiff::SignedDuration::from_hours(20 * 24));
+    let rep = w.purge(&[], Some(jiff::SignedDuration::ZERO));
+    assert!(rep.purged_backup_refs.is_empty());
+    assert_eq!(rep.skipped.len(), 1);
+    assert_eq!(rep.skipped[0].0, obj_a);
+    assert_eq!(rep.skipped[0].1, "BROT508");
+    let confirm = |_: &str| Ok(true);
+    let ids = [obj_a];
+    let single_err = w
+        .svc()
+        .quarantine_purge(
+            &human(),
+            &PurgeRequest {
+                older_than: None,
+                dry_run: false,
+                yes: true,
+                no_input: false,
+                stdin_tty: false,
+                ids: &ids,
+                retention: jiff::SignedDuration::ZERO,
+                max_size_bytes: None,
+                confirm: &confirm,
+            },
+            &w.ports(),
+        )
+        .unwrap_err();
+    assert_eq!(single_err.code, ErrorCode::CleanClaimRefused);
+
+    // 2. Unit-check all 4 parts of `verify_backup_ref_purgeable`:
+    let row = store::read(&w.store, |r| r.backup_ref(restoring_bref_id))
+        .unwrap()
+        .unwrap();
+    // (d) restore_started_at IS NOT NULL -> refuses
+    assert!(verify_backup_ref_purgeable(&row, &row, obj_a).is_err());
+    let mut clean_row = row.clone();
+    clean_row.restore_started_at = None;
+    assert!(verify_backup_ref_purgeable(&clean_row, &clean_row, obj_a).is_ok());
+    // (a) detached onto another object -> refuses
+    let mut detached = clean_row.clone();
+    detached.object_id = obj_b;
+    assert!(verify_backup_ref_purgeable(&detached, &clean_row, obj_a).is_err());
+    // (b) immutable identity mismatch -> refuses
+    let mut changed_sha = clean_row.clone();
+    changed_sha.sha = "9999999999999999999999999999999999999999".to_owned();
+    assert!(verify_backup_ref_purgeable(&changed_sha, &clean_row, obj_a).is_err());
+    // (c) state != Held -> refuses
+    let mut purged = clean_row.clone();
+    purged.state = BackupRefState::Purged;
+    assert!(verify_backup_ref_purgeable(&purged, &clean_row, obj_a).is_err());
 }

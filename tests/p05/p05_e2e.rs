@@ -20,9 +20,11 @@ use p05::{Lab, Out, StubCall};
 use support::repo::git;
 
 /// The transcript's repository: a bare `origin`, a clone `x` whose
-/// `.gitignore` names `.env` and `target/`, and a linked worktree `x-fix`
+/// `.gitignore` names `debug.log` and `target/`, and a linked worktree `x-fix`
 /// on branch `fix` with one commit pushed with an upstream, holding an
-/// ignored `.env` and `target/`.
+/// ignored `debug.log` and `target/`. (Before P41 the ignored file was a
+/// `.env`; a gitignored stateful file now raises `BROT506:stateful-file`,
+/// which `p41_stateful_ignored.rs` covers.)
 struct Fixture {
     root: support::TempDirGuard,
     origin: PathBuf,
@@ -37,7 +39,7 @@ fn fixture(label: &str) -> Fixture {
     let origin = root.join("origin.git");
     git(&root, &["clone", "-q", "origin.git", "x"]);
     let x = root.join("x");
-    std::fs::write(x.join(".gitignore"), ".env\ntarget/\n").unwrap();
+    std::fs::write(x.join(".gitignore"), "debug.log\ntarget/\n").unwrap();
     std::fs::write(x.join("a.txt"), "a\n").unwrap();
     git(&x, &["add", "-A"]);
     git(&x, &["commit", "-q", "-m", "base"]);
@@ -51,7 +53,9 @@ fn fixture(label: &str) -> Fixture {
     git(&wt, &["add", "-A"]);
     git(&wt, &["commit", "-q", "-m", "fix"]);
     git(&wt, &["push", "-q", "-u", "origin", "fix"]);
-    std::fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
+    git(&x, &["merge", "-q", "--no-ff", "-m", "merge fix", "fix"]);
+    git(&x, &["push", "-q", "origin", "main"]);
+    std::fs::write(wt.join("debug.log"), "log\n").unwrap();
     std::fs::create_dir_all(wt.join("target")).unwrap();
     std::fs::write(wt.join("target/out"), "o\n").unwrap();
     let head = git(&wt, &["rev-parse", "HEAD"]);
@@ -205,7 +209,7 @@ mod slow {
         );
         assert_eq!(
             plan["ignored"],
-            serde_json::json!([".env", "target/"]),
+            serde_json::json!(["debug.log", "target/"]),
             "{plan}"
         );
         assert_eq!(
@@ -230,7 +234,7 @@ mod slow {
         for needle in [
             format!("{id} planned"),
             format!("backup ref: {backup} -> {}", f.head),
-            "ignored, deleted: .env".to_owned(),
+            "ignored, deleted: debug.log".to_owned(),
             "ignored, deleted: target/".to_owned(),
             format!("undo: brot object restore {id}"),
         ] {
@@ -238,7 +242,7 @@ mod slow {
         }
         lab.snapshot().assert_same(&before, "the dry run");
         assert_eq!(refs(&f.x), refs_before, "the dry run wrote no ref");
-        assert!(f.wt.join(".env").is_file() && f.wt.join("target/out").is_file());
+        assert!(f.wt.join("debug.log").is_file() && f.wt.join("target/out").is_file());
         let dry_calls = commands(&dry_log);
         assert!(!dry_calls.is_empty(), "the dry run went through the stub");
         assert!(
@@ -482,9 +486,9 @@ mod slow {
         let lab = Lab::new("e2e-dry");
         let id = lab.register_path(&f.wt, "worktree");
         std::fs::write(f.wt.join("untracked.txt"), "u\n").unwrap();
-        // A stale stored status: `ready` while the check now refuses
-        // (dirty-tree), so stage 2 would correct it to `active`.
-        lab.set_status(&id, "ready");
+        // A stale stored status: `gone` while the worktree exists on disk,
+        // so stage 2 would correct it to `active` (needs validation).
+        lab.set_status(&id, "gone");
         let check = |what: &str, o: &Out, before: &(p05::Snapshot, GitState)| {
             lab.snapshot().assert_same(&before.0, what);
             assert_eq!(git_state(&lab, &f), before.1, "{what}\n{}", o.text());
@@ -640,6 +644,11 @@ mod slow {
         git(&f.wt, &["add", "-A"]);
         git(&f.wt, &["commit", "-q", "-m", "check in .brot"]);
         git(&f.wt, &["push", "-q", "origin", "fix"]);
+        git(
+            &f.x,
+            &["merge", "-q", "--no-ff", "-m", "merge dot-brot", "fix"],
+        );
+        git(&f.x, &["push", "-q", "origin", "main"]);
         let id = lab.register_path(&f.wt, "worktree");
         // From inside the worktree: the run loads its project config.
         let before = lab.snapshot();
@@ -1021,11 +1030,17 @@ mod slow {
     #[test]
     #[ignore = "slow: real git with submodules"]
     fn r3m1_a_submodule_commit_on_no_remote_needs_its_own_key() {
-        let (_r, wt) = submodule_fixture("e2e-sub-unpushed", false);
+        let (r, wt) = submodule_fixture("e2e-sub-unpushed", false);
         let lib = wt.join("lib");
         wts::git(&lib, &["commit", "-q", "--allow-empty", "-m", "only here"]);
         wts::commit_all(&wt, "move lib");
         wts::git(&wt, &["push", "-q"]);
+        let sha = wts::git(&wt, &["rev-parse", "HEAD"]);
+        wts::git(
+            &r.main,
+            &["merge", "-q", "--no-ff", "-m", "merge move lib", &sha],
+        );
+        wts::git(&r.main, &["push", "-q", "origin", "main"]);
         let lab = Lab::new("e2e-sub-unpushed");
         let id = lab.register_path(&wt, "worktree");
         let before = lab.snapshot();
@@ -1277,6 +1292,11 @@ mod slow {
             git(&wt, &["add", "-A"]);
             git(&wt, &["commit", "-q", "-m", &format!("work {i}")]);
             git(&wt, &["push", "-q", "-u", "origin", &br]);
+            git(
+                &app,
+                &["merge", "-q", "--no-ff", "-m", &format!("merge {br}"), &br],
+            );
+            git(&app, &["push", "-q", "origin", "main"]);
             wts.push((wt, br));
         }
 
@@ -1507,6 +1527,8 @@ mod slow {
         git(&wt, &["add", "-A"]);
         git(&wt, &["commit", "-q", "-m", "rt"]);
         git(&wt, &["push", "-q", "-u", "origin", "rt"]);
+        git(&app, &["merge", "-q", "--no-ff", "-m", "merge rt", "rt"]);
+        git(&app, &["push", "-q", "origin", "main"]);
 
         // Create a real reftable nested repository inside `.build/rt-pkg`.
         let nested = wt.join(".build/rt-pkg");

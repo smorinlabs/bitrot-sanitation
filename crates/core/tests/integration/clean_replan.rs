@@ -127,7 +127,18 @@ fn world(
     g.on(&["diff"], GitOutput::ok(""));
     g.on(&["ls-files", "--others"], GitOutput::ok(""));
     g.on(&["config", "--get", "extensions.partialclone"], exit(1, ""));
+    g.on(&["config", "--get"], exit(1, ""));
     g.on(&["config", "--type=bool"], exit(1, ""));
+    g.on(&["remote", "get-url"], exit(2, ""));
+    g.on(
+        &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
+        exit(1, ""),
+    );
+    g.on(
+        &["symbolic-ref", "-q", "HEAD"],
+        GitOutput::ok("refs/heads/main\n"),
+    );
+    g.on(&["merge-base", "--is-ancestor"], GitOutput::ok(""));
     g.on(
         &["rev-parse", "--is-shallow-repository"],
         GitOutput::ok("false\n"),
@@ -188,6 +199,10 @@ impl Run {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    if live { Status::Active } else { Status::Gone },
+                    "2026-01-01T00:00:00Z",
+                ),
             })
         })
         .expect("insert");
@@ -228,11 +243,13 @@ impl Run {
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: false,
-                cwd: None,
                 config: &config,
                 confirm: &confirm,
                 forge: &self.cw.forge,
                 liveness: &live,
+                caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &self.cw.clean_ports(),
         )
@@ -852,7 +869,18 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
         g.on(&["rev-list", "HEAD"], GitOutput::ok(""));
         g.on(&["rev-list", "--all"], GitOutput::ok(""));
         g.on(&["config", "--get", "extensions.partialclone"], exit(1, ""));
+        g.on(&["config", "--get"], exit(1, ""));
         g.on(&["config", "--type=bool"], exit(1, ""));
+        g.on(&["remote", "get-url"], exit(2, ""));
+        g.on(
+            &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
+            exit(1, ""),
+        );
+        g.on(
+            &["symbolic-ref", "-q", "HEAD"],
+            GitOutput::ok("refs/heads/main\n"),
+        );
+        g.on(&["merge-base", "--is-ancestor"], GitOutput::ok(""));
         g.on(
             &["rev-parse", "--is-shallow-repository"],
             GitOutput::ok("false\n"),
@@ -879,6 +907,7 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::ephemeral_unknown(),
             })
         })
         .unwrap();
@@ -892,6 +921,10 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
                 needs_validation: false,
                 status_reason: "seeded".to_owned(),
                 now: "2026-01-01T00:00:00Z".to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    borrower_status,
+                    "2026-01-01T00:00:00Z",
+                ),
             })
         })
         .unwrap();
@@ -936,11 +969,13 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: false,
-                cwd: None,
                 config: &config,
                 confirm: &confirm,
                 forge: &cw.forge,
                 liveness: &live,
+                caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &cw.clean_ports(),
         )
@@ -1087,11 +1122,13 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: true,
-                cwd: None,
                 config: &config,
                 confirm: &confirm,
                 forge: &cw.forge,
                 liveness: &live,
+                caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &cw.clean_ports(),
         )
@@ -1169,6 +1206,7 @@ fn p25_review_quarantined_borrower_directory_blocks_provider_clean() {
             needs_validation: false,
             status_reason: "seeded".to_owned(),
             now: "2026-01-01T00:00:00Z".to_owned(),
+            planes: bitrot_sanitation_core::model::ObjectPlanes::ephemeral_unknown(),
         })
     })
     .unwrap();
@@ -1182,6 +1220,7 @@ fn p25_review_quarantined_borrower_directory_blocks_provider_clean() {
             needs_validation: false,
             status_reason: "seeded".to_owned(),
             now: "2026-01-01T00:00:00Z".to_owned(),
+            planes: bitrot_sanitation_core::model::ObjectPlanes::ephemeral_unknown(),
         })
     })
     .unwrap();
@@ -1220,11 +1259,13 @@ fn p25_review_quarantined_borrower_directory_blocks_provider_clean() {
                 fail_fast: false,
                 no_input: false,
                 stdin_tty: false,
-                cwd: None,
                 config: &config,
                 confirm: &confirm,
                 forge: &cw.forge,
                 liveness: &live,
+                caller_cwd: None,
+                from_sweep: false,
+                human_tty_session_target: false,
             },
             &cw.clean_ports(),
         )

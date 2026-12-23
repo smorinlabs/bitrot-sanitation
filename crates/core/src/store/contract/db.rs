@@ -227,7 +227,7 @@ fn session_links_sort_by_their_full_key(store: &dyn Store) {
         let mut ids = Vec::new();
         for n in ["p", "c", "b", "a"] {
             ids.push(tx.insert_session(
-                Harness::Codex,
+                &Harness::Codex.slug(),
                 n,
                 StartSource::Startup,
                 "2026-11-12T09:00:00.000Z",
@@ -325,11 +325,11 @@ fn seed(store: &dyn Store) -> (ObjectId, ObjectId, ObjectId) {
     // Session columns and links that only the liveness and link primitives write.
     write(store, |tx| {
         let parent = tx
-            .session_by_harness(Harness::ClaudeCode, "s-1")?
+            .session_by_harness(&Harness::ClaudeCode.slug(), "s-1")?
             .map(|s| s.id)
             .expect("the agent's session");
         let child = tx.insert_session(
-            Harness::Codex,
+            &Harness::Codex.slug(),
             "t-2",
             StartSource::Fork,
             "2026-11-12T09:00:00.000Z",

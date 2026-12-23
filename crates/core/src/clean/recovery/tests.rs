@@ -8,17 +8,28 @@ use super::*;
 const O: ObjectId = ObjectId(9);
 
 fn facts(status: Status) -> Facts {
+    let ledger_state = match status {
+        Status::Cleaning => LedgerState::Claiming,
+        Status::Quarantined => LedgerState::Quarantined,
+        Status::Cleaned => LedgerState::Disposed,
+        _ => LedgerState::None,
+    };
     Facts {
         object: O,
         status,
+        ledger_state,
         lock_free: true,
         claim: None,
         row: None,
+        held_backup_refs: BackupRefFacts::default(),
+        restore_kind: None,
         evidence: None,
         worktree_listed: None,
         backup_ref: None,
         remote_branch_exists: None,
         located: None,
+        target_presence: None,
+        backup_restore_state: None,
     }
 }
 
@@ -876,4 +887,88 @@ fn p31_remote_branch_recovery() {
             Decision::Act(Action::Report(Stuck::RepositoryUnreadable))
         );
     }
+}
+
+/// `LedgerState::Restoring` objects project `Status::Cleaning` with no claim
+/// row and dispatch to per-variant `restoring()` BEFORE `cleaning()`.
+#[test]
+fn v16_restoring_ledger_state_dispatches_per_variant_before_cleaning() {
+    // 1. FileOrDir restore
+    let mut file_restore = facts(Status::Cleaning);
+    file_restore.ledger_state = LedgerState::Restoring;
+    file_restore.restore_kind = Some(RestoreKind::FileOrDir);
+    file_restore.row = Some(held_restoring());
+
+    assert_eq!(decide(&file_restore), Decision::Need(Probe::Evidence));
+    let mut with_item = with_evidence(file_restore.clone(), Evidence::ItemPresent);
+    assert_eq!(decide(&with_item), Decision::Need(Probe::TargetPresence));
+    with_item.target_presence = Some(TargetPresence::Absent);
+    assert_eq!(act(&with_item), Action::ClearRestoreMarker);
+    // Partial/ambiguous: item still in quarantine AND target exists -> fail closed
+    with_item.target_presence = Some(TargetPresence::Present);
+    assert_eq!(act(&with_item), Action::Report(Stuck::InterruptedRestore));
+    assert_eq!(
+        assume_lost(act(&with_item)),
+        AssumeLost::Applies(Stuck::InterruptedRestore)
+    );
+    // Complete: RecordOnly + TargetPresence::Present -> CompleteRestore
+    let mut with_rec = with_evidence(file_restore.clone(), Evidence::RecordOnly);
+    with_rec.target_presence = Some(TargetPresence::Present);
+    assert_eq!(act(&with_rec), Action::CompleteRestore);
+    // RecordOnly + Absent or Absent + Present -> fail closed
+    with_rec.target_presence = Some(TargetPresence::Absent);
+    assert_eq!(act(&with_rec), Action::Report(Stuck::InterruptedRestore));
+    let mut with_abs = with_evidence(file_restore, Evidence::Absent);
+    with_abs.target_presence = Some(TargetPresence::Present);
+    assert_eq!(act(&with_abs), Action::Report(Stuck::InterruptedRestore));
+
+    // 2. WorktreeArchive restore: never auto-finalizes on HEAD alone; rolls back
+    // only when archive intact + target absent + worktree not listed.
+    let mut wt_arch = facts(Status::Cleaning);
+    wt_arch.ledger_state = LedgerState::Restoring;
+    wt_arch.restore_kind = Some(RestoreKind::WorktreeArchive);
+    wt_arch.row = Some(held_restoring());
+    wt_arch.evidence = Some(Evidence::ItemPresent);
+    wt_arch.target_presence = Some(TargetPresence::Absent);
+    assert_eq!(decide(&wt_arch), Decision::Need(Probe::WorktreeListed));
+    wt_arch.worktree_listed = Some(RepoProbe::No);
+    assert_eq!(act(&wt_arch), Action::ClearRestoreMarker);
+    wt_arch.worktree_listed = Some(RepoProbe::Yes);
+    assert_eq!(act(&wt_arch), Action::Report(Stuck::InterruptedRestore));
+    wt_arch.worktree_listed = Some(RepoProbe::Unreadable);
+    assert_eq!(act(&wt_arch), Action::Report(Stuck::RepositoryUnreadable));
+    wt_arch.worktree_listed = Some(RepoProbe::No);
+    wt_arch.target_presence = Some(TargetPresence::Present);
+    assert_eq!(act(&wt_arch), Action::Report(Stuck::InterruptedRestore));
+
+    // 3-5. Standalone backup_refs restores (WorktreeBackupRef, LocalBranchBackupRef,
+    // RemoteBranchBackupRef).
+    for kind in [
+        RestoreKind::WorktreeBackupRef,
+        RestoreKind::LocalBranchBackupRef,
+        RestoreKind::RemoteBranchBackupRef,
+    ] {
+        let mut br = facts(Status::Cleaning);
+        br.ledger_state = LedgerState::Restoring;
+        br.restore_kind = Some(kind);
+        br.held_backup_refs = BackupRefFacts {
+            held_count: 1,
+            restore_started: true,
+        };
+        assert_eq!(decide(&br), Decision::Need(Probe::BackupRestoreState));
+        br.backup_restore_state = Some(BackupRestoreState::RollbackSafe);
+        assert_eq!(act(&br), Action::RollbackBackupRefRestore);
+        br.backup_restore_state = Some(BackupRestoreState::Complete);
+        assert_eq!(act(&br), Action::CompleteBackupRefRestore);
+        br.backup_restore_state = Some(BackupRestoreState::Partial);
+        assert_eq!(act(&br), Action::Report(Stuck::InterruptedRestore));
+        br.backup_restore_state = Some(BackupRestoreState::Unreadable);
+        assert_eq!(act(&br), Action::Report(Stuck::RepositoryUnreadable));
+    }
+
+    // A held row on a genuine `Claiming` object remains an anomaly.
+    let mut claiming = facts(Status::Cleaning);
+    claiming.ledger_state = LedgerState::Claiming;
+    claiming.row = Some(held_restoring());
+    assert!(matches!(act(&claiming), Action::Anomaly(_)));
 }

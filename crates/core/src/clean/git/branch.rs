@@ -11,9 +11,10 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{call, completeness, parse, refs, worktree_checks};
+use super::{call, completeness, refs, worktree_checks};
 use crate::clean::model::{
-    BackupRef, CleanPlan, Effect, GitFootprint, PlanLists, Refusal, RefusalKey, TypeCheck,
+    BackupRef, CleanPlan, Effect, EndOfLifeProof, GitFootprint, PlanLists, Refusal, RefusalKey,
+    TypeCheck,
 };
 use crate::config::CheckPrMerge;
 use crate::error::{BrotError, ErrorCode};
@@ -128,13 +129,15 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
                 ),
                 evidence: vec![target],
             }],
-            stale_entry: false,
-            notes: Vec::new(),
+            ..TypeCheck::default()
         });
     }
     let sha = tip(&b.common_dir, &b.full_ref, git)?.ok_or_else(|| gone(&b))?;
     let mut refusals = Vec::new();
     let mut notes = Vec::new();
+    let mut proof = None;
+    let mut forge_unknown = None;
+    let mut rate_limited = false;
     if let Some(r) = completeness::check(&b.common_dir, &[&sha], ports)? {
         refusals.push(r);
     }
@@ -142,16 +145,42 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
         refusals.push(r);
     }
     match unmerged(&b, &sha, ports)? {
-        UnmergedResult::MergedLocally => {}
-        UnmergedResult::MergedViaPr(pr) => {
-            notes.push(format!("merged via PR #{} ({})", pr.number, pr.url));
+        UnmergedResult::MergedLocally { base } => {
+            proof = Some(EndOfLifeProof::LocalAncestor {
+                base,
+                tip_sha: sha.clone(),
+            });
         }
-        UnmergedResult::Refused(r) => refusals.push(r),
+        UnmergedResult::MergedViaPr {
+            pr,
+            exact_sha_match,
+        } => {
+            notes.push(format!("merged via PR #{} ({})", pr.number, pr.url));
+            proof = Some(EndOfLifeProof::MergedPr {
+                number: pr.number,
+                url: pr.url,
+                head_ref_oid: pr.head_ref_oid,
+                tip_sha: sha.clone(),
+                exact_sha_match,
+            });
+        }
+        UnmergedResult::Refused {
+            refusal,
+            forge_unknown: fu,
+            rate_limited: rl,
+        } => {
+            refusals.push(refusal);
+            forge_unknown = fu;
+            rate_limited = rl;
+        }
     }
     Ok(TypeCheck {
         refusals,
         stale_entry: false,
         notes,
+        proof,
+        forge_unknown,
+        rate_limited,
     })
 }
 
@@ -399,6 +428,101 @@ fn remote_url(dir: &Path, remote: &str, git: &dyn GitRunPort) -> Result<Option<S
     }
 }
 
+/// Configured `init.defaultBranch` (short branch name without `refs/heads/`), if set.
+fn init_default_branch(dir: &Path, git: &dyn GitRunPort) -> Result<Option<String>, BrotError> {
+    let args = ["config", "--get", "init.defaultBranch"];
+    let c = call::plain(dir, GitClass::Read, &args);
+    let out = call::finished(git, &c)?;
+    match out.end {
+        GitEnd::Exit(0) => {
+            let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let short = raw.strip_prefix("refs/heads/").unwrap_or(&raw).trim();
+            Ok((!short.is_empty()).then(|| short.to_owned()))
+        }
+        GitEnd::Exit(1) => Ok(None),
+        _ => Err(call::failure(&c, &out)),
+    }
+}
+
+/// Whether local branch `full_ref` (`refs/heads/<name>`) is the repository's
+/// default branch (`P36` `K106`).
+///
+/// Resolution order:
+/// 1. `refs/remotes/<upstream>/HEAD` or `refs/remotes/origin/HEAD` when any
+///    remote HEAD symref exists (authoritative — never mislabels a checked-out
+///    feature branch in the primary worktree as the default branch).
+/// 2. Only when no remote HEAD symref exists: `init.defaultBranch` or the
+///    conventional `main` / `master` names. Checked-out feature branches in
+///    the primary worktree are protected by `K103` (`BROT504:checked-out`).
+pub(crate) fn is_default_branch(
+    common_dir: &Path,
+    full_ref: &str,
+    git: &dyn GitRunPort,
+) -> Result<Option<String>, BrotError> {
+    let Some(name) = full_ref.strip_prefix("refs/heads/") else {
+        return Ok(None);
+    };
+    let b = LocalBranch {
+        common_dir: common_dir.to_path_buf(),
+        full_ref: full_ref.to_owned(),
+        name: name.to_owned(),
+    };
+    let upstream = upstream_remote(&b, git)?;
+    let mut remotes: Vec<&str> = Vec::new();
+    if let Some(r) = upstream.as_deref() {
+        remotes.push(r);
+    }
+    if !remotes.contains(&"origin") {
+        remotes.push("origin");
+    }
+    let mut saw_remote_head = false;
+    for remote in remotes {
+        let remote_head = format!("refs/remotes/{remote}/HEAD");
+        let tracking = format!("refs/remotes/{remote}/{name}");
+        if let Some(target) = is_symbolic(common_dir, &remote_head, git)? {
+            saw_remote_head = true;
+            if target == tracking {
+                return Ok(Some(format!(
+                    "remote default branch ({remote_head} -> {target})"
+                )));
+            }
+        }
+    }
+    if saw_remote_head {
+        return Ok(None);
+    }
+    if let Some(configured) = init_default_branch(common_dir, git)?
+        && configured == name
+    {
+        return Ok(Some(format!(
+            "default branch (init.defaultBranch = {configured})"
+        )));
+    }
+    if matches!(name, "main" | "master") {
+        return Ok(Some(format!("default branch ({full_ref})")));
+    }
+    Ok(None)
+}
+
+/// Resolve the GitHub `<owner>/<repo>` slug for local branch `full_ref`
+/// (`refs/heads/<name>`) in `common_dir`.
+pub(crate) fn github_slug_for_ref(
+    common_dir: &Path,
+    full_ref: &str,
+    git: &dyn GitRunPort,
+) -> Result<Option<String>, BrotError> {
+    let Some(name) = full_ref.strip_prefix("refs/heads/") else {
+        return Ok(None);
+    };
+    let b = LocalBranch {
+        common_dir: common_dir.to_path_buf(),
+        full_ref: full_ref.to_owned(),
+        name: name.to_owned(),
+    };
+    let remote = upstream_remote(&b, git)?;
+    github_slug(&b, remote.as_deref(), git)
+}
+
 /// Resolve the GitHub `<owner>/<repo>` slug from `upstream` (falling back to
 /// `origin` when the branch has no upstream remote or the upstream remote no
 /// longer exists). An explicit upstream remote pointing to a non-GitHub host
@@ -443,45 +567,86 @@ pub(crate) fn base(b: &LocalBranch, git: &dyn GitRunPort) -> Result<Option<Strin
     base_with_remote(b, remote.as_deref(), git)
 }
 
-enum UnmergedResult {
-    MergedLocally,
-    MergedViaPr(BranchPrInfo),
-    Refused(Refusal),
+pub(crate) enum UnmergedResult {
+    MergedLocally {
+        base: String,
+    },
+    MergedViaPr {
+        pr: BranchPrInfo,
+        exact_sha_match: bool,
+    },
+    Refused {
+        refusal: Refusal,
+        forge_unknown: Option<String>,
+        rate_limited: bool,
+    },
+}
+
+/// Shared end-of-life check for a named branch (`refs/heads/<name>`) checked
+/// out in a linked worktree (`P36` Q2: Pushed != Done).
+pub(crate) fn check_branch_eol(
+    common_dir: &Path,
+    full_ref: &str,
+    sha: &str,
+    ports: &CheckPorts<'_>,
+) -> Result<UnmergedResult, BrotError> {
+    let Some(name) = full_ref.strip_prefix("refs/heads/") else {
+        return Ok(UnmergedResult::Refused {
+            refusal: Refusal {
+                key: RefusalKey::Unmerged,
+                message: format!("{full_ref} at {sha} is not a local branch ref"),
+                evidence: vec![sha.to_owned()],
+            },
+            forge_unknown: None,
+            rate_limited: false,
+        });
+    };
+    let b = LocalBranch {
+        common_dir: common_dir.to_path_buf(),
+        full_ref: full_ref.to_owned(),
+        name: name.to_owned(),
+    };
+    unmerged(&b, sha, ports)
 }
 
 /// Whether `local_sha` deterministically matches a merged PR's head commit:
-/// exact SHA equality (`local_sha == pr.head_ref_oid`), or `pr.head_ref_oid`
-/// exists locally and `git merge-base --is-ancestor local_sha pr.head_ref_oid`
-/// exits 0 (`P30`).
+/// returns `Some(true)` on exact SHA equality (`local_sha == pr.head_ref_oid`),
+/// `Some(false)` when `pr.head_ref_oid` exists locally and contains `local_sha`,
+/// or `None` when it does not match (`P30`, `P36`).
 fn matches_merged_pr(
     common_dir: &Path,
     local_sha: &str,
     pr: &BranchPrInfo,
     git: &dyn GitRunPort,
-) -> Result<bool, BrotError> {
+) -> Result<Option<bool>, BrotError> {
     let pr_sha = pr.head_ref_oid.to_ascii_lowercase();
     if !call::is_object_name(&pr_sha) {
-        return Ok(false);
+        return Ok(None);
     }
     if local_sha == pr_sha {
-        return Ok(true);
+        return Ok(Some(true));
     }
     if tip(common_dir, &pr_sha, git)?.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     let args = ["merge-base", "--is-ancestor", local_sha, &pr_sha];
     let c = call::plain(common_dir, GitClass::Read, &args);
     let out = call::finished(git, &c)?;
     match out.end {
-        GitEnd::Exit(0) => Ok(true),
-        GitEnd::Exit(1) => Ok(false),
+        GitEnd::Exit(0) => Ok(Some(false)),
+        GitEnd::Exit(1) => Ok(None),
         _ => Err(call::failure(&c, &out)),
     }
 }
 
-/// `unmerged`: the tip is neither merged into the base nor on a
-/// remote-tracking ref, nor matched deterministically by a merged GitHub PR
-/// when `[clean] check-pr-merge = "auto"` (`P30`).
+/// `unmerged` / `pr-open` (`P30`, `P36` Q2 — Pushed != Done):
+/// - Locally merged into `base` passes with `MergedLocally { base }`.
+/// - Pushed commits on a remote-tracking ref NO LONGER bypass the merge check:
+///   pushed != done.
+/// - On GitHub repos with `[clean] check-pr-merge = "auto"`, queries same-repo
+///   PRs: an OPEN PR refuses with `BROT504:pr-open`, a matching MERGED PR
+///   passes with `MergedViaPr`, and offline/auth/rate-limit failures fail closed
+///   with `forge_unknown` set.
 fn unmerged(
     b: &LocalBranch,
     sha: &str,
@@ -495,39 +660,26 @@ fn unmerged(
         let c = call::plain(&b.common_dir, GitClass::Read, &args);
         let out = call::finished(git, &c)?;
         match out.end {
-            GitEnd::Exit(0) => return Ok(UnmergedResult::MergedLocally),
+            GitEnd::Exit(0) => {
+                return Ok(UnmergedResult::MergedLocally { base: base.clone() });
+            }
             GitEnd::Exit(1) => {}
             _ => return Err(call::failure(&c, &out)),
         }
-    }
-    let on_remote = call::read(
-        git,
-        &b.common_dir,
-        &[
-            "for-each-ref",
-            "--format=%(refname)",
-            "--contains",
-            sha,
-            "refs/remotes/",
-        ],
-    )?;
-    if !parse::ref_names(&on_remote).is_empty() {
-        return Ok(UnmergedResult::MergedLocally);
     }
     let into = base.map_or_else(
         || "merged into no base (no upstream remote HEAD and no primary HEAD branch)".to_owned(),
         |b| format!("not merged into {b}"),
     );
-    let base_message = format!(
-        "{} at {sha} is {into} and on no remote-tracking branch",
-        b.full_ref
-    );
-    let plain_refusal = || {
-        UnmergedResult::Refused(Refusal {
+    let base_message = format!("{} at {sha} is {into}", b.full_ref);
+    let plain_refusal = || UnmergedResult::Refused {
+        refusal: Refusal {
             key: RefusalKey::Unmerged,
             message: base_message.clone(),
             evidence: vec![sha.to_owned()],
-        })
+        },
+        forge_unknown: None,
+        rate_limited: false,
     };
     if ports.check_pr_merge == CheckPrMerge::Never {
         return Ok(plain_refusal());
@@ -537,9 +689,15 @@ fn unmerged(
     };
     match ports.forge.prs_for_branch(&slug, &b.name) {
         Err(failure) => {
+            let rate_limited = failure.is_rate_limited();
+            let detail = failure.message().to_owned();
             let hint = match &failure {
                 ForgeFailure::Unauthenticated(m) => format!(
                     "GitHub PR merge check skipped ({m}); run 'gh auth login', or pass \
+                     --override BROT504:unmerged"
+                ),
+                ForgeFailure::RateLimited(m) => format!(
+                    "GitHub PR merge check rate-limited ({m}); retry later, or pass \
                      --override BROT504:unmerged"
                 ),
                 ForgeFailure::Network(m) => format!(
@@ -551,14 +709,45 @@ fn unmerged(
                      --override BROT504:unmerged"
                 ),
             };
-            Ok(UnmergedResult::Refused(Refusal {
-                key: RefusalKey::Unmerged,
-                message: format!("{base_message}; {hint}"),
-                evidence: vec![sha.to_owned()],
-            }))
+            Ok(UnmergedResult::Refused {
+                refusal: Refusal {
+                    key: RefusalKey::Unmerged,
+                    message: format!("{base_message}; {hint}"),
+                    evidence: vec![sha.to_owned()],
+                },
+                forge_unknown: Some(detail),
+                rate_limited,
+            })
         }
         Ok(prs) => {
-            let mut merged: Vec<BranchPrInfo> = prs
+            let same_repo: Vec<BranchPrInfo> =
+                prs.into_iter().filter(|p| p.is_same_repo(&slug)).collect();
+            // 1. Open PR always blocks with `BROT504:pr-open` (Pushed != Done).
+            let mut open: Vec<&BranchPrInfo> = same_repo
+                .iter()
+                .filter(|p| p.state == PrState::Open)
+                .collect();
+            open.sort_by_key(|p| std::cmp::Reverse(p.number));
+            if let Some(pr) = open.first() {
+                return Ok(UnmergedResult::Refused {
+                    refusal: Refusal {
+                        key: RefusalKey::PrOpen,
+                        message: format!(
+                            "{} at {sha} has open PR #{} ({}); merge or close the PR first, or \
+                             pass --override BROT504:pr-open",
+                            b.full_ref, pr.number, pr.url
+                        ),
+                        evidence: vec![
+                            sha.to_owned(),
+                            format!("PR #{} ({}) state=open", pr.number, pr.url),
+                        ],
+                    },
+                    forge_unknown: None,
+                    rate_limited: false,
+                });
+            }
+            // 2. Same-repo merged PR matching local SHA passes with positive proof.
+            let mut merged: Vec<BranchPrInfo> = same_repo
                 .into_iter()
                 .filter(|p| p.state == PrState::Merged)
                 .collect();
@@ -567,10 +756,25 @@ fn unmerged(
                     .cmp(&a.merged_at)
                     .then_with(|| b.number.cmp(&a.number))
             });
+            let mut ancestor_match: Option<BranchPrInfo> = None;
             for pr in &merged {
-                if matches_merged_pr(&b.common_dir, sha, pr, git)? {
-                    return Ok(UnmergedResult::MergedViaPr(pr.clone()));
+                if let Some(exact_sha_match) = matches_merged_pr(&b.common_dir, sha, pr, git)? {
+                    if exact_sha_match {
+                        return Ok(UnmergedResult::MergedViaPr {
+                            pr: pr.clone(),
+                            exact_sha_match: true,
+                        });
+                    }
+                    if ancestor_match.is_none() {
+                        ancestor_match = Some(pr.clone());
+                    }
                 }
+            }
+            if let Some(pr) = ancestor_match {
+                return Ok(UnmergedResult::MergedViaPr {
+                    pr,
+                    exact_sha_match: false,
+                });
             }
             if let Some(pr) = merged.first() {
                 let pr_sha = if pr.head_ref_oid.is_empty() {
@@ -578,18 +782,22 @@ fn unmerged(
                 } else {
                     pr.head_ref_oid.as_str()
                 };
-                return Ok(UnmergedResult::Refused(Refusal {
-                    key: RefusalKey::Unmerged,
-                    message: format!(
-                        "{base_message}; merged PR #{} ({}) had head {pr_sha}, which does not \
-                         contain local tip {sha}",
-                        pr.number, pr.url
-                    ),
-                    evidence: vec![
-                        sha.to_owned(),
-                        format!("PR #{} ({}) head {pr_sha}", pr.number, pr.url),
-                    ],
-                }));
+                return Ok(UnmergedResult::Refused {
+                    refusal: Refusal {
+                        key: RefusalKey::Unmerged,
+                        message: format!(
+                            "{base_message}; merged PR #{} ({}) had head {pr_sha}, which does not \
+                             contain local tip {sha}",
+                            pr.number, pr.url
+                        ),
+                        evidence: vec![
+                            sha.to_owned(),
+                            format!("PR #{} ({}) head {pr_sha}", pr.number, pr.url),
+                        ],
+                    },
+                    forge_unknown: None,
+                    rate_limited: false,
+                });
             }
             Ok(plain_refusal())
         }
@@ -1001,30 +1209,23 @@ mod tests {
         assert!(run_check(&w).passes());
     }
 
-    /// P05-TS17: not merged and on no remote-tracking ref refuses with
-    /// `unmerged`; a branch pushed without an upstream and not merged
-    /// passes.
+    /// P05-TS17 + P36 Q2 (Pushed != Done): not merged refuses with `unmerged`
+    /// even when pushed to a remote-tracking ref; an open PR refuses `pr-open`.
     #[test]
     fn ts17_unmerged_unless_on_a_remote() {
         let w = base_world();
         w.git_run.on(&["merge-base", "--is-ancestor"], exit(1));
-        w.git_run.on(
-            &["for-each-ref", "--format=%(refname)", "--contains"],
-            GitOutput::ok(""),
-        );
         w.git_run.on(&["remote", "get-url"], exit(2));
         assert_eq!(run_check(&w).keys(), [RefusalKey::Unmerged]);
 
+        // Even when pushed to refs/remotes/origin/topic, Pushed != Done: still refuses `unmerged`.
         let w = base_world();
         w.git_run.on(&["merge-base", "--is-ancestor"], exit(1));
-        w.git_run.on(
-            &["for-each-ref", "--format=%(refname)", "--contains"],
-            GitOutput::ok("refs/remotes/origin/topic\n"),
-        );
-        assert!(run_check(&w).passes());
+        w.git_run.on(&["remote", "get-url"], exit(2));
+        assert_eq!(run_check(&w).keys(), [RefusalKey::Unmerged]);
         assert!(
             w.forge_effects.calls().is_empty(),
-            "remote-tracking match makes zero gh calls"
+            "non-GitHub remote makes zero gh calls"
         );
     }
 
@@ -1590,6 +1791,8 @@ mod tests {
             state: PrState::Merged,
             head_ref_oid,
             merged_at: Some("2026-12-17T10:00:00Z".to_owned()),
+            is_cross_repository: Some(false),
+            head_repo_owner: Some("o".to_owned()),
         }
     }
 
@@ -1688,8 +1891,11 @@ mod tests {
                 .contains("https://github.com/o/r/pull/42")
         );
 
-        // 5. Only Open or Closed (unmerged) PRs -> still refuses `BROT504:unmerged`.
-        for state in [PrState::Open, PrState::Closed] {
+        // 5. Open PR refuses `BROT504:pr-open` (P36 Q2); Closed (unmerged) PR refuses `BROT504:unmerged`.
+        for (state, expected_key) in [
+            (PrState::Open, RefusalKey::PrOpen),
+            (PrState::Closed, RefusalKey::Unmerged),
+        ] {
             let w = unmerged_world(&sha('a'), None, Some("https://github.com/o/r.git"));
             w.forge_effects.add_branch_pr(
                 "o/r",
@@ -1700,10 +1906,12 @@ mod tests {
                     state,
                     head_ref_oid: sha('a'),
                     merged_at: None,
+                    is_cross_repository: Some(false),
+                    head_repo_owner: Some("o".to_owned()),
                 },
             );
             let c = run_check(&w);
-            assert_eq!(c.keys(), [RefusalKey::Unmerged], "state={state:?}");
+            assert_eq!(c.keys(), [expected_key], "state={state:?}");
         }
 
         // 6. Offline / unauthenticated / missing `gh` -> fails SAFE with `BROT504:unmerged` + hint.
@@ -1765,6 +1973,8 @@ mod tests {
                 state: PrState::Merged,
                 head_ref_oid: sha('a'),
                 merged_at: Some("2026-12-17T10:00:00Z".to_owned()),
+                is_cross_repository: Some(false),
+                head_repo_owner: Some("org".to_owned()),
             },
         );
         let c = run_check(&w);
@@ -1808,6 +2018,8 @@ mod tests {
                     state: PrState::Merged,
                     head_ref_oid: sha('e'),
                     merged_at: Some("2026-11-01T10:00:00Z".to_owned()),
+                    is_cross_repository: Some(false),
+                    head_repo_owner: Some("o".to_owned()),
                 },
                 BranchPrInfo {
                     number: 50,
@@ -1815,6 +2027,8 @@ mod tests {
                     state: PrState::Merged,
                     head_ref_oid: sha('f'),
                     merged_at: Some("2026-12-17T10:00:00Z".to_owned()),
+                    is_cross_repository: Some(false),
+                    head_repo_owner: Some("o".to_owned()),
                 },
             ],
         );
@@ -1823,6 +2037,91 @@ mod tests {
         assert_eq!(
             c.notes,
             ["merged via PR #10 (https://github.com/o/r/pull/10)"]
+        );
+    }
+
+    #[test]
+    fn k106_is_default_branch_never_mislabels_checked_out_feature_branch() {
+        // 1. Primary HEAD is on `feat/p04-embedded-liquid-runtime`, while `origin/HEAD`
+        //    points to `refs/remotes/origin/main`: the feature branch MUST NOT be labeled
+        //    default branch (`K106`), while `main` MUST be.
+        let w = ContractWorld::default();
+        w.git_run.on(
+            &[
+                "config",
+                "--get",
+                "branch.feat/p04-embedded-liquid-runtime.remote",
+            ],
+            GitOutput::ok("origin\n"),
+        );
+        w.git_run
+            .on(&["config", "--get", "branch.main.remote"], exit(1));
+        w.git_run.on(
+            &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
+            GitOutput::ok("refs/remotes/origin/main\n"),
+        );
+        assert_eq!(
+            is_default_branch(
+                Path::new(COMMON),
+                "refs/heads/feat/p04-embedded-liquid-runtime",
+                &w.git_run,
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            is_default_branch(Path::new(COMMON), "refs/heads/main", &w.git_run)
+                .unwrap()
+                .is_some()
+        );
+
+        // 2. No remote HEAD exists: arbitrary feature/docs branches MUST NOT be labeled
+        //    default branch even if checked out on primary HEAD, while `init.defaultBranch`,
+        //    `main`, and `master` ARE detected.
+        let w2 = ContractWorld::default();
+        w2.git_run.on(
+            &[
+                "config",
+                "--get",
+                "branch.docs/p37-p34-deferred-followups.remote",
+            ],
+            exit(1),
+        );
+        w2.git_run
+            .on(&["config", "--get", "branch.trunk.remote"], exit(1));
+        w2.git_run
+            .on(&["config", "--get", "branch.main.remote"], exit(1));
+        w2.git_run
+            .on(&["config", "--get", "branch.master.remote"], exit(1));
+        w2.git_run
+            .on(&["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], exit(1));
+        w2.git_run.on(
+            &["config", "--get", "init.defaultBranch"],
+            GitOutput::ok("trunk\n"),
+        );
+        assert_eq!(
+            is_default_branch(
+                Path::new(COMMON),
+                "refs/heads/docs/p37-p34-deferred-followups",
+                &w2.git_run,
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            is_default_branch(Path::new(COMMON), "refs/heads/trunk", &w2.git_run)
+                .unwrap()
+                .is_some_and(|m| m.contains("init.defaultBranch"))
+        );
+        assert!(
+            is_default_branch(Path::new(COMMON), "refs/heads/main", &w2.git_run)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            is_default_branch(Path::new(COMMON), "refs/heads/master", &w2.git_run)
+                .unwrap()
+                .is_some()
         );
     }
 }

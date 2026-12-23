@@ -14,7 +14,7 @@
 //! nothing changed.
 
 use crate::config::DeleteMode;
-use crate::model::{ObjectId, Status};
+use crate::model::{LedgerState, ObjectId, Status};
 
 pub use super::quarantine::identity::Evidence;
 
@@ -126,6 +126,57 @@ pub enum RepoProbe {
     Unreadable,
 }
 
+/// Which of the 5 restore variants an in-flight `LedgerState::Restoring`
+/// object represents (ADR-0001 §2.3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreKind {
+    /// File or directory restored from a `held` `quarantine_items` row.
+    FileOrDir,
+    /// Worktree restored from a `held` archive `quarantine_items` row (+ linked `backup_refs`).
+    WorktreeArchive,
+    /// Worktree restored from standalone `held` `backup_refs` rows.
+    WorktreeBackupRef,
+    /// Local branch restored from a standalone `held` `backup_refs` row.
+    LocalBranchBackupRef,
+    /// Remote branch restored from a standalone `held` `backup_refs` row.
+    RemoteBranchBackupRef,
+}
+
+/// Summary of `held` `backup_refs` rows attached to the object.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackupRefFacts {
+    /// Count of `held` `backup_refs` rows on the object.
+    pub held_count: usize,
+    /// Whether at least one `held` `backup_refs` row has `restore_started_at` set.
+    pub restore_started: bool,
+}
+
+/// Presence of a restore target on disk (for file/dir and worktree archive recovery).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetPresence {
+    /// The target exists at its original path.
+    Present,
+    /// The target is absent from its original path.
+    Absent,
+    /// Existence at the original path could not be determined.
+    Unknown,
+}
+
+/// Result of probing external state for a standalone `backup_refs` restore
+/// (worktree backup-ref, local branch, or remote branch; ADR-0001 §2.3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupRestoreState {
+    /// The target exists cleanly at the exact recorded SHA(s): safe to finish Phase R3.
+    Complete,
+    /// The target is absent and all held `backup_refs` still point at their recorded SHA(s):
+    /// safe to roll back to `disposed`.
+    RollbackSafe,
+    /// Partial, divergent, or ambiguous state: fail closed in `restoring`.
+    Partial,
+    /// Repository or remote cannot be read: fail closed in `restoring`.
+    Unreadable,
+}
+
 /// `locate` on the original path, reduced to what the `trash` row asks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Located {
@@ -142,12 +193,18 @@ pub struct Facts {
     pub object: ObjectId,
     /// Its stored status.
     pub status: Status,
+    /// Its Plane 3 ledger state (ADR-0001 §2.1).
+    pub ledger_state: LedgerState,
     /// `try_lock` on its lock file succeeded.
     pub lock_free: bool,
     /// Its claim row.
     pub claim: Option<ClaimFacts>,
     /// Its live quarantine row.
     pub row: Option<RowFacts>,
+    /// Summary of `held` `backup_refs` rows on the object (ADR-0001 §2.2 item 5).
+    pub held_backup_refs: BackupRefFacts,
+    /// Which of the 5 restore variants applies when `ledger_state == Restoring`.
+    pub restore_kind: Option<RestoreKind>,
     /// The identity check (design §9.5), once gathered.
     pub evidence: Option<Evidence>,
     /// Whether git still lists the worktree, once gathered.
@@ -159,6 +216,10 @@ pub struct Facts {
     pub remote_branch_exists: Option<RepoProbe>,
     /// `locate`, once gathered.
     pub located: Option<Located>,
+    /// Whether the target path exists on disk (for `restoring` file/dir & worktree archive).
+    pub target_presence: Option<TargetPresence>,
+    /// External probe result for a standalone `backup_refs` restore.
+    pub backup_restore_state: Option<BackupRestoreState>,
 }
 
 /// A fact [`decide`] needs before it can choose.
@@ -174,6 +235,10 @@ pub enum Probe {
     RemoteBranchExists,
     /// `locate` on the original path.
     Locate,
+    /// Exact disk presence of `original_path` (for `restoring` quarantine items).
+    TargetPresence,
+    /// External verification of a standalone `backup_refs` restore.
+    BackupRestoreState,
 }
 
 /// Where a release ends each member.
@@ -211,6 +276,9 @@ pub enum Stuck {
     /// A local-branch claim, or a worktree claim with `effect_started_at`,
     /// whose repository cannot be read.
     RepositoryUnreadable,
+    /// An interrupted restore whose external state is partial or ambiguous
+    /// (fails closed in `restoring` until operator resolves or uses `--assume-lost`).
+    InterruptedRestore,
 }
 
 /// What recovery does for one object.
@@ -263,11 +331,19 @@ pub enum Action {
     /// action.
     FinishHeldPurge,
     /// Nothing was restored: clear `restore_started_at`; the row stays
-    /// `held`.
+    /// `held` and the object rolls back to `quarantined` without incrementing `lifetime`.
     ClearRestoreMarker,
     /// The restore rename completed: row `restored`, object `active`
     /// re-derived, `restore` action.
     CompleteRestore,
+    /// Nothing was restored for a standalone `backup_refs` restore: clear
+    /// `restore_started_at` on held backup refs and roll back to `disposed`
+    /// without incrementing `lifetime`.
+    RollbackBackupRefRestore,
+    /// Standalone `backup_refs` restore completed externally: mark held backup
+    /// refs `restored`, object `active` (`Exists(Verified)`), `restore` action,
+    /// then best-effort delete local backup refs.
+    CompleteBackupRefRestore,
 }
 
 impl Action {
@@ -319,6 +395,9 @@ pub fn decide(f: &Facts) -> Decision {
     {
         return Act(Action::NotLeader(c.leader));
     }
+    if f.ledger_state == LedgerState::Restoring {
+        return restoring(f);
+    }
     match f.status {
         Status::Cleaning => cleaning(f),
         Status::Quarantined => match (f.claim, f.row) {
@@ -331,6 +410,119 @@ pub fn decide(f: &Facts) -> Decision {
             "a live quarantine row on an object neither cleaning nor quarantined",
         )),
         _ => Act(Action::Nothing),
+    }
+}
+
+/// Per-variant crash recovery for `LedgerState::Restoring` (ADR-0001 §2.3.3),
+/// dispatched BEFORE `Status::Cleaning` so restoring objects are never treated
+/// as cleaning anomalies or sent down `EndNeedsValidation`.
+fn restoring(f: &Facts) -> Decision {
+    if f.claim.is_some() {
+        return Act(Action::Anomaly("a restoring object with a claim row"));
+    }
+    match f.restore_kind {
+        Some(RestoreKind::FileOrDir) => {
+            let Some(r) = f.row else {
+                return Act(Action::Anomaly(
+                    "a restoring file/directory without a held quarantine row",
+                ));
+            };
+            if r.state != RowState::Held || !r.restore_started {
+                return Act(Action::Anomaly(
+                    "a restoring object whose quarantine row is not a held restore",
+                ));
+            }
+            if r.destroy_started {
+                return Act(Action::Anomaly(
+                    "a held row with both a deletion and a restore started",
+                ));
+            }
+            let Some(evidence) = &f.evidence else {
+                return Need(Probe::Evidence);
+            };
+            if matches!(evidence, Evidence::Unavailable(_)) {
+                return Act(Action::Report(Stuck::EvidenceUnavailable));
+            }
+            let Some(presence) = f.target_presence else {
+                return Need(Probe::TargetPresence);
+            };
+            match (evidence, presence) {
+                (Evidence::ItemPresent, TargetPresence::Absent) => Act(Action::ClearRestoreMarker),
+                (Evidence::RecordOnly, TargetPresence::Present) => Act(Action::CompleteRestore),
+                _ => Act(Action::Report(Stuck::InterruptedRestore)),
+            }
+        }
+        Some(RestoreKind::WorktreeArchive) => {
+            let Some(r) = f.row else {
+                return Act(Action::Anomaly(
+                    "a restoring worktree archive without a held quarantine row",
+                ));
+            };
+            if r.state != RowState::Held || !r.restore_started {
+                return Act(Action::Anomaly(
+                    "a restoring worktree archive whose quarantine row is not a held restore",
+                ));
+            }
+            if r.destroy_started {
+                return Act(Action::Anomaly(
+                    "a held row with both a deletion and a restore started",
+                ));
+            }
+            let Some(evidence) = &f.evidence else {
+                return Need(Probe::Evidence);
+            };
+            if matches!(evidence, Evidence::Unavailable(_)) {
+                return Act(Action::Report(Stuck::EvidenceUnavailable));
+            }
+            let Some(presence) = f.target_presence else {
+                return Need(Probe::TargetPresence);
+            };
+            let Some(listed) = f.worktree_listed else {
+                return Need(Probe::WorktreeListed);
+            };
+            if listed == RepoProbe::Unreadable {
+                return Act(Action::Report(Stuck::RepositoryUnreadable));
+            }
+            // Worktree archive restore runs 5 non-atomic steps: NEVER auto-finalize
+            // on `HEAD` alone. Roll back only when the worktree is absent from BOTH
+            // disk and `git worktree list` while the archive bundle is intact.
+            if *evidence == Evidence::ItemPresent
+                && presence == TargetPresence::Absent
+                && listed == RepoProbe::No
+            {
+                Act(Action::ClearRestoreMarker)
+            } else {
+                Act(Action::Report(Stuck::InterruptedRestore))
+            }
+        }
+        Some(
+            RestoreKind::WorktreeBackupRef
+            | RestoreKind::LocalBranchBackupRef
+            | RestoreKind::RemoteBranchBackupRef,
+        ) => {
+            if f.row.is_some() {
+                return Act(Action::Anomaly(
+                    "a standalone backup-ref restore with a live quarantine row",
+                ));
+            }
+            if f.held_backup_refs.held_count == 0 || !f.held_backup_refs.restore_started {
+                return Act(Action::Anomaly(
+                    "a restoring object without a restoring backup_refs row",
+                ));
+            }
+            match f.backup_restore_state {
+                None => Need(Probe::BackupRestoreState),
+                Some(BackupRestoreState::Complete) => Act(Action::CompleteBackupRefRestore),
+                Some(BackupRestoreState::RollbackSafe) => Act(Action::RollbackBackupRefRestore),
+                Some(BackupRestoreState::Unreadable) => {
+                    Act(Action::Report(Stuck::RepositoryUnreadable))
+                }
+                Some(BackupRestoreState::Partial) => Act(Action::Report(Stuck::InterruptedRestore)),
+            }
+        }
+        None => Act(Action::Anomaly(
+            "a restoring object without a held quarantine row or backup ref",
+        )),
     }
 }
 

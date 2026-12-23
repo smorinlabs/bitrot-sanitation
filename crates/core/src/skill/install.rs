@@ -59,6 +59,8 @@ const HISTORICAL_CLI_STUB_SHA256: &[&str] = &[
     "258a4df280ec977144a521aed10ab2d18ea363d9553c339262906b2578843e1a",
     // P32 commit 0c87d29
     "73444818865e389038c5ea142ee3afc67ae951d1b019fd0f5de1e8f509d0c4b7",
+    // v0.11.0 (commit d9e7a9c)
+    "69a35581b11ec096482c1609a0840f5dfe63c59c74b174c354b153500b44a7f6",
 ];
 
 /// Exact plugin-owned `SKILL.md` templates (external; never overwritten or

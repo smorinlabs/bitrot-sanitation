@@ -3,6 +3,7 @@
 //! This crate writes to no process stream, installs no signal handler, and
 //! reads no environment (R67 layering; design §1.3).
 
+pub mod checks;
 pub mod clean;
 pub mod cloud;
 pub mod config;

@@ -37,6 +37,8 @@ pub fn git_cmd(dir: &Path) -> Command {
         "-c",
         "protocol.file.allow=always",
         "-c",
+        "core.fsmonitor=false",
+        "-c",
         "gc.auto=0",
         "-c",
         "maintenance.auto=false",
@@ -112,7 +114,7 @@ impl Repo {
     /// A new repository `<root>/repo` on `main`, with `README` committed.
     /// Copied from an immutable on-disk template to avoid 3 git spawns per test.
     pub fn init(label: &str) -> Self {
-        let template = super::ensure_template_dir("repo-init-v1", |staging| {
+        let template = super::acquire_template_dir("repo-init-v1", |staging| {
             let repo = staging.join("repo");
             std::fs::create_dir(&repo).expect("create template repo dir");
             git(&repo, &["init", "-q", "-b", "main"]);

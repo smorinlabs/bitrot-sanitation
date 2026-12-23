@@ -26,7 +26,7 @@ struct GitFixture {
 
 fn init_repo(label: &str) -> GitFixture {
     const PLACEHOLDER: &str = "__BROT_P28_ORIGIN__";
-    let template = support::ensure_template_dir("p28-backup-repo-v1", |staging| {
+    let template = support::acquire_template_dir("p28-backup-repo-v1", |staging| {
         git(
             staging,
             &["init", "-q", "--bare", "-b", "main", "origin.git"],
@@ -326,6 +326,18 @@ mod slow {
         git(&wt, &["add", "work.txt"]);
         git(&wt, &["commit", "-q", "-m", "work"]);
         git(&wt, &["push", "-q", "-u", "origin", "feat-default"]);
+        git(
+            &f.repo,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "merge feat-default",
+                "feat-default",
+            ],
+        );
+        git(&f.repo, &["push", "-q", "origin", "main"]);
         let head = git(&wt, &["rev-parse", "HEAD"]);
         // Also attach a private worktree ref to verify `.private/...` tracking.
         git(&wt, &["update-ref", "refs/worktree/saved", &head]);

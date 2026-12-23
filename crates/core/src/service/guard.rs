@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use crate::clean::CleanEnv;
 use crate::clean::deny::{self, DenyList};
 use crate::config::{Config, GuardMode};
-use crate::model::ObjectRow;
+use crate::model::{ObjectRow, QuarantineState};
 use crate::ports::Ports;
 use crate::recognize::DeleteTarget;
 use crate::rules::GuardRuleAction;
@@ -536,8 +536,12 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
     };
 
     if !prepared.paths.is_empty() || !prepared.worktrees.is_empty() {
+        // ADR-0001 §2.2: match `original_path` ONLY for `is_live_locator()`
+        // objects so historical `quarantined`/`cleaned`/`gone` rows never shadow
+        // a recreated object's path. Held quarantine payloads are matched
+        // separately by `quarantine_items.quarantine_path WHERE state = 'held'`.
         for obj in r.objects(None)? {
-            if !obj.status.is_outstanding() {
+            if !obj.is_live_locator() {
                 continue;
             }
             let Some(obj_path_str) = stored_object_path(&obj) else {
@@ -572,11 +576,30 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
                 objects.push(obj);
             }
         }
+        if !prepared.paths.is_empty() {
+            for q in r.quarantine_items(&[QuarantineState::Held])? {
+                let q_path = Path::new(&q.quarantine_path);
+                let mut matched = false;
+                for t in &prepared.paths {
+                    if t.forms.iter().any(|f| {
+                        f == q_path
+                            || (t.recursive && q_path.starts_with(f))
+                            || f.starts_with(q_path)
+                    }) {
+                        record_hit(t.action, &t.rule_id, t.custom_code.as_deref());
+                        matched = true;
+                    }
+                }
+                if matched && let Some(obj) = r.object(q.object_id)? {
+                    objects.push(obj);
+                }
+            }
+        }
     }
 
     for entry in &prepared.branches {
         if let Some(obj) = r.object_by_locator("branch", &entry.key)?
-            && obj.status.is_outstanding()
+            && obj.is_live_locator()
         {
             for &rid in &entry.rule_ids {
                 record_hit(entry.action, rid, None);
@@ -586,8 +609,8 @@ pub fn match_store(r: &dyn StoreRead, prepared: &PreparedGuard) -> StoreResult<G
     }
 
     for entry in &prepared.prs {
-        for obj in matching_pr_objects(r, &entry.key)? {
-            if obj.status.is_outstanding() {
+        for obj in super::pr_alias::live_pr_aliases(r, &entry.key)? {
+            if obj.is_live_locator() {
                 for &rid in &entry.rule_ids {
                     record_hit(entry.action, rid, None);
                 }
@@ -821,50 +844,6 @@ pub(super) fn resolve_pr_number(
     let remote_url = ports.git.remote_url(&common, "origin").ok()?;
     let (host, owner, repo) = parse_remote_repo_url(&remote_url)?;
     canonical_pr_url(&format!("https://{host}/{owner}/{repo}/pull/{number}")).ok()
-}
-
-/// True when `meta['rekey.v14']` records at least one skipped PR collision,
-/// meaning non-canonical duplicate `pr` rows may still exist in `objects`.
-/// Returns `false` immediately on clean databases with zero table scans.
-pub(super) fn has_skipped_v14_pr_collisions(r: &dyn StoreRead) -> StoreResult<bool> {
-    let Some(raw) = r.meta_get(crate::dbio::REKEY_V14_META_KEY)? else {
-        return Ok(false);
-    };
-    let count = serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| v.get("skipped_collisions")?.as_u64())
-        .unwrap_or(0);
-    Ok(count > 0)
-}
-
-/// Return all `pr` rows whose canonical v14 key equals `canonical_key`.
-///
-/// On clean databases (`skipped_collisions == 0`), performs a single O(1)
-/// `object_by_locator` lookup. When v14 skipped a protected PR collision,
-/// scans `pr` rows so `guard`, `close`, `clean`, and `register` still see every
-/// non-canonical alias safely (F04, MA03).
-pub(super) fn matching_pr_objects(
-    r: &dyn StoreRead,
-    canonical_key: &str,
-) -> StoreResult<Vec<ObjectRow>> {
-    if !has_skipped_v14_pr_collisions(r)? {
-        return Ok(r
-            .object_by_locator("pr", canonical_key)?
-            .into_iter()
-            .collect());
-    }
-    let mut matches: Vec<ObjectRow> = r
-        .objects(None)?
-        .into_iter()
-        .filter(|o| {
-            o.type_key == "pr"
-                && (o.locator_key == canonical_key
-                    || crate::dbio::pr_url_from_row_v14(&o.locator_key, &o.locator_json)
-                        .is_some_and(|u| pr_locator_key(&u) == canonical_key))
-        })
-        .collect();
-    matches.sort_by_key(|o| o.id);
-    Ok(matches)
 }
 
 fn collapse_forge_host(host: &str) -> &str {
@@ -1279,5 +1258,104 @@ mod tests {
             msg.contains("[rules: G304 (guard.deny-list)]"),
             "suffix lost in truncated message: {msg}"
         );
+    }
+
+    /// ADR-0001 §2.2 live-locator vs held-payload separation in `guard::match_store`:
+    /// a historical `Quarantined` row's `original_path` does NOT match (so recreating
+    /// an untracked or new live object at `original_path` is never shadowed by the
+    /// historical row), whereas deleting the held `quarantine_path` payload IS matched!
+    #[test]
+    fn l1b_guard_matches_live_locators_and_held_quarantine_payload_separately() {
+        use crate::fakes::{FakeFs, FakeGit};
+        use crate::model::{
+            LedgerState, NewObject, NewQuarantineItem, ObjectPlanes, QuarantineState, Status,
+        };
+        use crate::recognize::{DeleteRule, DeleteTarget};
+        use crate::store::{self, InMemoryStore};
+        use crate::types::builtin_registry;
+
+        let store = InMemoryStore::new();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        fs.dir("/w").file("/w/recreated.txt");
+        fs.dir("/q/m/1/1/item").file("/q/m/1/1/item/recreated.txt");
+        let now = "2026-12-20T00:00:00Z";
+
+        let q_id = store::write(&store, |tx| {
+            let id = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/w/recreated.txt".to_owned(),
+                locator_json: r#"{"path":"/w/recreated.txt"}"#.to_owned(),
+                status: Status::Quarantined,
+                needs_validation: false,
+                status_reason: "quarantined".to_owned(),
+                now: now.to_owned(),
+                planes: ObjectPlanes {
+                    ledger_state: LedgerState::Quarantined,
+                    ..ObjectPlanes::ephemeral_unknown()
+                },
+            })?;
+            let qid = tx.insert_quarantine_item(&NewQuarantineItem {
+                object_id: id,
+                original_path: "/w/recreated.txt".to_owned(),
+                quarantine_path: "/q/m/1/1/item/recreated.txt".to_owned(),
+                attempt_token: "tok".to_owned(),
+                now: now.to_owned(),
+            })?;
+            tx.set_quarantine_marker(qid, crate::model::QuarantineMarker::Verified, Some(now))?;
+            tx.set_quarantine_state(qid, QuarantineState::Held, now)?;
+            Ok(id)
+        })
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.guard.mode = GuardMode::Block;
+        cfg.guard
+            .rules
+            .insert("rm".to_owned(), GuardRuleAction::Block);
+        let types = builtin_registry();
+        let ports = Ports { fs: &fs, git: &git };
+
+        // 1. Deleting recreated file at `original_path` MUST NOT match historical `Quarantined` row.
+        let prep_orig = prepare(
+            &[DeleteTarget::Path {
+                path: PathBuf::from("/w/recreated.txt"),
+                cwd: Some(PathBuf::from("/w")),
+                recursive: false,
+                rule: DeleteRule::Rm,
+            }],
+            &cfg,
+            None,
+            &types,
+            &ports,
+        );
+        assert!(
+            !prep_orig.paths.is_empty(),
+            "rm rule must be active so match_store negative check is non-vacuous"
+        );
+        let hit_orig = store::read(&store, |r| match_store(r, &prep_orig)).unwrap();
+        assert!(
+            hit_orig.objects.is_empty(),
+            "historical Quarantined row must not shadow recreated original_path: {:?}",
+            hit_orig.objects
+        );
+
+        // 2. Deleting the held `quarantine_path` payload MUST match `q_id`!
+        let prep_q = prepare(
+            &[DeleteTarget::Path {
+                path: PathBuf::from("/q/m/1/1/item/recreated.txt"),
+                cwd: Some(PathBuf::from("/q")),
+                recursive: false,
+                rule: DeleteRule::Rm,
+            }],
+            &cfg,
+            None,
+            &types,
+            &ports,
+        );
+        let hit_q = store::read(&store, |r| match_store(r, &prep_q)).unwrap();
+        assert_eq!(hit_q.objects.len(), 1);
+        assert_eq!(hit_q.objects[0].id, q_id);
     }
 }

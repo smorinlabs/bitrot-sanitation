@@ -67,6 +67,10 @@ fn claim(db: &Path, id: i64) {
                 needs_validation: false,
                 checked_at: T.to_owned(),
                 now: T.to_owned(),
+                planes: bitrot_sanitation_core::model::ObjectPlanes::for_initial_status(
+                    Status::Cleaning,
+                    T,
+                ),
             },
         )
     })

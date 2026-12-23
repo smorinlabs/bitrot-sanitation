@@ -8,9 +8,15 @@
 #   STUB_GH_SLEEP=S   sleep S seconds beside a grandchild sleeper first
 #   STUB_GH_STDERR    printed on stderr
 #   STUB_GH_EXIT      the exit status (default 0)
-#   STUB_GH_STATE     for `pr view`: prints {"state":"<STUB_GH_STATE>"}
-#   STUB_GH_HEAD_REF  optional headRefName included in `pr view` JSON
-#   STUB_GH_PR_LIST   for `pr list`: raw JSON array printed to stdout
+#   STUB_GH_STATE             for `pr view`: prints {"state":"<STUB_GH_STATE>"}
+#   STUB_GH_HEAD_REF          optional headRefName included in `pr view` JSON
+#   STUB_GH_PR_LIST           for `pr list --head`: raw JSON array printed to stdout
+#   STUB_GH_PR_LIST_BASE      for `pr list --base`: raw JSON array (default [])
+#   STUB_GH_PR_LIST_REPO      for repo-wide `pr list` (no --head/--base): raw JSON array
+#   STUB_GH_BRANCH_PROTECTION for `api repos/.../branches/...`: raw JSON (default {"protected":false})
+#   STUB_GH_BRANCH_RULES      for `api repos/.../rules/branches/...`: raw JSON (default [])
+#   STUB_GH_API_EXIT          optional exit status override for `api` calls
+#   STUB_GH_API_STDERR        optional stderr override for `api` calls
 set -u
 if [ -n "${STUB_GH_LOG:-}" ]; then
   {
@@ -33,8 +39,42 @@ if [ "${1:-} ${2:-}" = "pr view" ] && [ -n "${STUB_GH_STATE:-}" ]; then
     printf '{"state":"%s"}\n' "$STUB_GH_STATE"
   fi
 fi
-if [ "${1:-} ${2:-}" = "pr list" ] && [ -n "${STUB_GH_PR_LIST:-}" ]; then
-  printf '%s\n' "$STUB_GH_PR_LIST"
+if [ "${1:-} ${2:-}" = "pr list" ]; then
+  is_base=0
+  is_head=0
+  for a in "$@"; do
+    case "$a" in
+      --base|--base=*) is_base=1 ;;
+      --head|--head=*) is_head=1 ;;
+    esac
+  done
+  if [ "$is_base" -eq 1 ]; then
+    printf '%s\n' "${STUB_GH_PR_LIST_BASE:-[]}"
+  elif [ "$is_head" -eq 1 ]; then
+    if [ -n "${STUB_GH_PR_LIST:-}" ]; then
+      printf '%s\n' "$STUB_GH_PR_LIST"
+    fi
+  elif [ -n "${STUB_GH_PR_LIST_REPO:-}" ]; then
+    printf '%s\n' "$STUB_GH_PR_LIST_REPO"
+  fi
+fi
+if [ "${1:-}" = "api" ]; then
+  if [ -n "${STUB_GH_API_STDERR:-}" ]; then
+    printf '%s' "$STUB_GH_API_STDERR" >&2
+  fi
+  if [ -n "${STUB_GH_API_EXIT:-}" ] && [ "$STUB_GH_API_EXIT" -ne 0 ]; then
+    exit "$STUB_GH_API_EXIT"
+  fi
+  case "${2:-}" in
+    */rules/branches/*) printf '%s\n' "${STUB_GH_BRANCH_RULES:-[]}" ;;
+    */branches/*)
+      if [ -n "${STUB_GH_BRANCH_PROTECTION:-}" ]; then
+        printf '%s\n' "$STUB_GH_BRANCH_PROTECTION"
+      else
+        printf '%s\n' '{"protected":false}'
+      fi
+      ;;
+  esac
 fi
 printf '%s' "${STUB_GH_STDERR:-}" >&2
 exit "${STUB_GH_EXIT:-0}"

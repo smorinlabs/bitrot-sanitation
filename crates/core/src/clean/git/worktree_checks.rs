@@ -8,8 +8,8 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::stale_entry;
-use crate::clean::model::{Refusal, RefusalKey, TypeCheck};
+use super::{branch, call, stale_entry};
+use crate::clean::model::{EndOfLifeProof, Refusal, RefusalKey, TypeCheck};
 use crate::error::{BrotError, ErrorCode};
 use crate::ports::{
     EntryStat, FileId, FileKind, FsAtPort, GitCall, GitClass, GitEnd, GitOutput, GitRunPort,
@@ -91,17 +91,29 @@ pub(crate) fn check_with(
         });
     }
 
+    let mut notes = Vec::new();
+    let mut proof = None;
+    let mut forge_unknown = None;
+    let mut rate_limited = false;
     if target.live {
-        if let Some(first) = live_checks(&target, head.as_deref(), ports, &mut refusals)? {
+        let outcome = live_checks(&target, head.as_deref(), ports, &mut refusals)?;
+        if let Some(first) = outcome.unclearable {
             return Err(unclearable(first, &refusals));
         }
+        notes = outcome.notes;
+        proof = outcome.proof;
+        forge_unknown = outcome.forge_unknown;
+        rate_limited = outcome.rate_limited;
     } else {
         stale_entry::checks(&target, head.as_deref(), ports, &mut refusals)?;
     }
     Ok(TypeCheck {
         refusals,
         stale_entry: !target.live,
-        notes: Vec::new(),
+        notes,
+        proof,
+        forge_unknown,
+        rate_limited,
     })
 }
 
@@ -246,15 +258,26 @@ pub(crate) fn linked_worktrees(
     Ok(all)
 }
 
-/// The checks of design §6.2 that read the worktree's directory.
+#[derive(Default)]
+struct LiveOutcome {
+    unclearable: Option<String>,
+    notes: Vec<String>,
+    proof: Option<EndOfLifeProof>,
+    forge_unknown: Option<String>,
+    rate_limited: bool,
+}
+
+/// The checks of design §6.2 that read the worktree's directory, extended for
+/// `P36` Q2 (Pushed != Done: end-of-life & open-PR checks on worktree HEAD).
 fn live_checks(
     target: &Target,
     head: Option<&str>,
     ports: &CheckPorts<'_>,
     refusals: &mut Vec<Refusal>,
-) -> Result<Option<String>, BrotError> {
+) -> Result<LiveOutcome, BrotError> {
     let git = ports.git;
     let p = &target.path;
+    let mut outcome = LiveOutcome::default();
     // Where a submodule's `operation-in-progress` goes: at step 4, after
     // the worktree's own (every refusal so far is from steps 1 to 4).
     let step_4 = refusals.len();
@@ -287,7 +310,8 @@ fn live_checks(
     // with nothing listed: never cleanable here (review B1/M2, P12).
     if let Some(what) = stale_entry::unaccounted_modules(ports.at, &target.entry, &subs.accounted)?
     {
-        return Ok(Some(hidden_modules(target, &what)));
+        outcome.unclearable = Some(hidden_modules(target, &what));
+        return Ok(outcome);
     }
     // A submodule repository paused in an operation: `git worktree remove
     // --force` under a cleared `submodules` would delete that state and
@@ -325,23 +349,123 @@ fn live_checks(
             evidence: subs.unpushed,
         });
     }
-    if head.is_some() {
-        let out = run_ok(git, p, None, &["rev-list", "HEAD", "--not", "--remotes"])?;
-        let commits = lines(&out.stdout);
-        if !commits.is_empty() {
-            refusals.push(Refusal {
-                key: RefusalKey::UnpushedCommits,
-                message: format!(
-                    "HEAD of {} has commits on no remote-tracking ref",
-                    p.display()
-                ),
-                evidence: commits,
-            });
+    if let Some(head_sha) = head {
+        if let Some(full_ref) = target.listed.branch.as_deref() {
+            match branch::check_branch_eol(&target.common, full_ref, head_sha, ports)? {
+                branch::UnmergedResult::MergedLocally { base } => {
+                    outcome.proof = Some(EndOfLifeProof::LocalAncestor {
+                        base,
+                        tip_sha: head_sha.to_owned(),
+                    });
+                }
+                branch::UnmergedResult::MergedViaPr {
+                    pr,
+                    exact_sha_match,
+                } => {
+                    outcome
+                        .notes
+                        .push(format!("merged via PR #{} ({})", pr.number, pr.url));
+                    outcome.proof = Some(EndOfLifeProof::MergedPr {
+                        number: pr.number,
+                        url: pr.url,
+                        head_ref_oid: pr.head_ref_oid,
+                        tip_sha: head_sha.to_owned(),
+                        exact_sha_match,
+                    });
+                }
+                branch::UnmergedResult::Refused {
+                    refusal,
+                    forge_unknown,
+                    rate_limited,
+                } => {
+                    outcome.forge_unknown = forge_unknown;
+                    outcome.rate_limited = rate_limited;
+                    if refusal.key == RefusalKey::PrOpen {
+                        refusals.push(refusal);
+                    } else {
+                        // Distinguish unpushed local commits from pushed-but-unmerged commits:
+                        // keep `BROT504:unpushed-commits` when commits are not on any remote,
+                        // and raise `BROT504:unmerged` when pushed commits are still unmerged.
+                        let out =
+                            run_ok(git, p, None, &["rev-list", "HEAD", "--not", "--remotes"])?;
+                        let commits = lines(&out.stdout);
+                        if !commits.is_empty() {
+                            refusals.push(Refusal {
+                                key: RefusalKey::UnpushedCommits,
+                                message: format!(
+                                    "HEAD of {} has commits on no remote-tracking ref",
+                                    p.display()
+                                ),
+                                evidence: commits,
+                            });
+                        } else {
+                            refusals.push(refusal);
+                        }
+                    }
+                }
+            }
+        } else {
+            // Detached HEAD: unpushed commits refuse with `UnpushedCommits`; pushed
+            // commits not merged into primary HEAD refuse with `Unmerged` (Pushed != Done).
+            let out = run_ok(git, p, None, &["rev-list", "HEAD", "--not", "--remotes"])?;
+            let commits = lines(&out.stdout);
+            if !commits.is_empty() {
+                refusals.push(Refusal {
+                    key: RefusalKey::UnpushedCommits,
+                    message: format!(
+                        "HEAD of {} has commits on no remote-tracking ref",
+                        p.display()
+                    ),
+                    evidence: commits,
+                });
+            } else if let Some(base) = branch::is_symbolic(&target.common, "HEAD", git)? {
+                let args = ["merge-base", "--is-ancestor", head_sha, &base];
+                let c = call::plain(&target.common, GitClass::Read, &args);
+                let anc = call::finished(git, &c)?;
+                match anc.end {
+                    GitEnd::Exit(0) => {}
+                    GitEnd::Exit(1) => {
+                        refusals.push(Refusal {
+                            key: RefusalKey::Unmerged,
+                            message: format!(
+                                "detached HEAD of {} at {head_sha} is not merged into {base}",
+                                p.display()
+                            ),
+                            evidence: vec![head_sha.to_owned()],
+                        });
+                    }
+                    _ => return Err(call::failure(&c, &anc)),
+                }
+            } else {
+                refusals.push(Refusal {
+                    key: RefusalKey::Unmerged,
+                    message: format!(
+                        "detached HEAD of {} at {head_sha} cannot be verified merged (primary repository HEAD is also detached)",
+                        p.display()
+                    ),
+                    evidence: vec![head_sha.to_owned()],
+                });
+            }
         }
     }
     // A submodule repository with linked worktrees of its own (P15 review
     // M1): stopped after every refusal is found, so the message lists them.
-    submodule_worktrees(ports, p, &subs.git_dirs)
+    outcome.unclearable = submodule_worktrees(ports, p, &subs.git_dirs)?;
+    Ok(outcome)
+}
+
+/// Read-only listing of gitignored entries in `worktree` (`--ignored=matching`),
+/// for `B1` (`crates/core/src/clean/ignored.rs`). Uses `GitClass::Read`
+/// (`GIT_OPTIONAL_LOCKS=0`), never modifying the Git index.
+///
+/// # Errors
+/// `BROT103` when git status fails.
+pub(crate) fn list_ignored_entries(
+    git: &dyn GitRunPort,
+    worktree: &Path,
+) -> Result<Vec<String>, BrotError> {
+    let st = status(git, worktree, true)?;
+    Ok(st.ignored)
 }
 
 // ---------------------------------------------------------------------------

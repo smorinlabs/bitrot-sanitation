@@ -642,23 +642,25 @@ pub fn stub_bin() -> PathBuf {
 /// fixture immediately invalidate any cached copy.
 #[must_use]
 pub fn gh_stub_bin() -> PathBuf {
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let src = stub_bin().join("gh");
-        let bytes = std::fs::read(&src).expect("read stub gh for fingerprint");
-        let hash = crate::support::fnv1a_64(&bytes);
-        let key = format!("gh-stub-bin-{hash:016x}");
-        crate::support::ensure_template_dir(&key, |staging| {
-            let dst = staging.join("gh");
-            std::fs::write(&dst, &bytes).expect("write stub gh");
-            #[cfg(unix)]
-            {
-                let perms = std::fs::metadata(&src).expect("stat stub gh").permissions();
-                std::fs::set_permissions(&dst, perms).expect("chmod stub gh");
-            }
+    static LEASE: std::sync::OnceLock<crate::support::TemplateLease> = std::sync::OnceLock::new();
+    LEASE
+        .get_or_init(|| {
+            let src = stub_bin().join("gh");
+            let bytes = std::fs::read(&src).expect("read stub gh for fingerprint");
+            let hash = crate::support::fnv1a_64(&bytes);
+            let key = format!("gh-stub-bin-{hash:016x}");
+            crate::support::acquire_template_dir(&key, |staging| {
+                let dst = staging.join("gh");
+                std::fs::write(&dst, &bytes).expect("write stub gh");
+                #[cfg(unix)]
+                {
+                    let perms = std::fs::metadata(&src).expect("stat stub gh").permissions();
+                    std::fs::set_permissions(&dst, perms).expect("chmod stub gh");
+                }
+            })
         })
-    })
-    .clone()
+        .path()
+        .to_path_buf()
 }
 
 /// The real `git` on `PATH` (for `STUB_GIT_REAL`), resolved once per process.

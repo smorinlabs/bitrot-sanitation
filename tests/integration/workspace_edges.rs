@@ -166,3 +166,29 @@ fn macos_ci_shards_cover_all_workspace_integration_binaries() {
         "integration test binaries changed; update consolidated main.rs or .github/workflows/ci.yml test-linux / test-macos shard flags"
     );
 }
+
+/// P43-TS01: everyday builds carry no debug info, and `--profile debugging`
+/// has full debug info for this workspace's crates only.
+#[test]
+fn dev_profile_is_light_and_debugging_profile_is_full() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    let text = std::fs::read_to_string(path).expect("root Cargo.toml reads");
+    let manifest: toml::Table = text.parse().expect("root Cargo.toml parses");
+    let profile = |name: &str| manifest.get("profile").and_then(|p| p.get(name)).cloned();
+    let expected = |text: &str| {
+        let table: toml::Table = text.parse().expect("expected profile parses");
+        Some(toml::Value::Table(table))
+    };
+    assert_eq!(profile("dev"), expected("debug = 0"));
+    assert_eq!(
+        profile("debugging"),
+        expected(
+            r#"
+            inherits = "dev"
+            debug = "full"
+            split-debuginfo = "packed"
+            package."*".debug = false
+            "#
+        )
+    );
+}
