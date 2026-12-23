@@ -20,9 +20,7 @@ use std::sync::Arc;
 use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::context::{ResolvedContext, SessionRef};
 use bitrot_sanitation_core::harness_config::{HarnessIntegrationSummary, IntegrationReport};
-use bitrot_sanitation_core::model::{
-    Harness, HookOutcome, Liveness, SessionId, Source, StartSource,
-};
+use bitrot_sanitation_core::model::{Harness, Liveness, SessionId, Source, StartSource};
 use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::service::{
     Services, SessionReport, StatusRequest, preflight_missing_db_session_report,
@@ -234,18 +232,9 @@ pub(crate) fn run_current(
                             | StartSource::Fork,
                         ) => true,
                         // `StartSource::Subagent` can also be written by non-start hooks
-                        // via `touch_actor -> spawned`; verify a real start hook fired.
-                        Some(StartSource::Subagent) => r.hook_events()?.iter().any(|ev| {
-                            ev.session_id == Some(s.id)
-                                && ev.outcome == HookOutcome::Ok
-                                && matches!(
-                                    ev.event.as_str(),
-                                    "session-start"
-                                        | "session-created"
-                                        | "session-fork"
-                                        | "session-forked"
-                                )
-                        }),
+                        // via `touch_actor -> spawned`; verify a real start hook fired via
+                        // narrow `StoreRead::has_verified_start_hook` lookup (CF-5).
+                        Some(StartSource::Subagent) => r.has_verified_start_hook(s.id)?,
                         Some(StartSource::Unknown) | None => false,
                     },
                     None => false,

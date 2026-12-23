@@ -103,6 +103,10 @@ pub enum Rendered {
     SkillMutation(bitrot_sanitation_setup::install::SkillMutationReport),
     /// `skill install --print` (rendered by `crate::skill`).
     SkillPrint(bitrot_sanitation_setup::print::SkillPrintReport),
+    /// `skill compat` (rendered by `crate::skill`).
+    SkillCompat(Box<bitrot_sanitation_core::skill::CapabilityNegotiation>),
+    /// `skill generate` (rendered by `crate::skill`).
+    SkillGenerate(Box<bitrot_sanitation_core::skill::GenerateReport>),
     /// Wrapper adding top-level `"maintenance_due": true` in JSON output (`Q5.A`).
     WithMaintenanceDue(Box<Rendered>),
 }
@@ -152,6 +156,8 @@ impl Rendered {
             Rendered::Doctor(d) => crate::doctor::exit_error(d),
             Rendered::StatusSweep(s) => crate::status_sweep::exit_error(s),
             Rendered::SkillMutation(m) => crate::skill::exit_error(m),
+            Rendered::SkillCompat(c) => crate::skill::compat_exit_error(c),
+            Rendered::SkillGenerate(g) => crate::skill::generate_exit_error(g),
             Rendered::Maintain(m) => crate::maintain::exit_error(m),
             _ => None,
         }
@@ -508,6 +514,8 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::SkillStatus(v) => crate::skill::status_table(v, out),
         Rendered::SkillMutation(v) => crate::skill::mutation_table(v, out),
         Rendered::SkillPrint(v) => crate::skill::print_table(v, out),
+        Rendered::SkillCompat(v) => crate::skill::compat_table(v, out),
+        Rendered::SkillGenerate(v) => crate::skill::generate_table(v, out),
         Rendered::WithValidation(inner, items) => {
             table(inner, out)?;
             if items.is_empty() {
@@ -605,6 +613,8 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::SkillStatus(v) => crate::skill::status_names(v),
         Rendered::SkillMutation(v) => crate::skill::mutation_names(v),
         Rendered::SkillPrint(v) => crate::skill::print_names(v),
+        Rendered::SkillCompat(v) => crate::skill::compat_names(v),
+        Rendered::SkillGenerate(v) => crate::skill::generate_names(v),
         Rendered::Hinted(inner, _)
         | Rendered::WithValidation(inner, _)
         | Rendered::WithMaintenanceDue(inner) => {
@@ -665,6 +675,8 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::SkillStatus(v) => json!(v),
         Rendered::SkillMutation(v) => json!(v),
         Rendered::SkillPrint(v) => json!(v),
+        Rendered::SkillCompat(v) => json!(v),
+        Rendered::SkillGenerate(v) => json!(v),
         Rendered::WithValidation(inner, items) => {
             let mut doc = json_document(inner);
             if let Some(map) = doc.as_object_mut() {
@@ -727,6 +739,8 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::SkillStatus(v) => crate::skill::status_jsonl(v, out),
             Rendered::SkillMutation(v) => crate::skill::mutation_jsonl(v, out),
             Rendered::SkillPrint(v) => crate::skill::print_jsonl(v, out),
+            Rendered::SkillCompat(v) => crate::skill::compat_jsonl(v, out),
+            Rendered::SkillGenerate(v) => crate::skill::generate_jsonl(v, out),
             Rendered::Held(h) => {
                 for i in &h.held {
                     json_line(out, i)?;

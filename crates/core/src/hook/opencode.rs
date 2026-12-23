@@ -87,6 +87,7 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
                             },
                             forked_from: None,
                             cleared_from,
+                            synthetic: false,
                         },
                     )
                 }
@@ -105,6 +106,7 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
                     None => json::opt_id(&v, "/data/parentID")?,
                 },
                 cleared_from: None,
+                synthetic: false,
             },
         ),
         "session-deleted" => (
@@ -177,6 +179,8 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
         cwd: directory,
         transcript: None,
         call_id,
+        instance_id: None,
+        pid: None,
         kind,
     }))
 }

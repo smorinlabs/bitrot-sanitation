@@ -40,6 +40,27 @@ pub const NON_SCOPING_ACTIONS: &[Action] = &[
     Action::Prune,
 ];
 
+/// Hook event names that affirmatively verify a session's start hook fired
+/// when committed with `outcome = 'ok'` (CF-5).
+pub const VERIFIED_START_HOOK_EVENTS: &[&str] = &[
+    "session-start",
+    "session-created",
+    "session-fork",
+    "session-forked",
+    "subagent-start",
+];
+
+/// Directory filter for [`StoreRead::active_sessions_by_instance`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceCwdFilter<'a> {
+    /// Match active sessions for the instance regardless of `start_cwd`.
+    Any,
+    /// Match active sessions whose `start_cwd` equals this exact path.
+    Exact(&'a str),
+    /// Match active sessions whose `start_cwd` is `NULL`.
+    Missing,
+}
+
 /// Result alias for store calls.
 pub type StoreResult<T> = Result<T, BrotError>;
 
@@ -198,6 +219,19 @@ pub trait StoreRead {
         harness_session_id: &str,
     ) -> StoreResult<Option<SessionRow>>;
 
+    /// Active sessions owned by `(harness, instance_id)` matching `cwd`,
+    /// ordered by ID. Backed by SQLite's `sessions_instance_cwd` partial index
+    /// (Migration 16, ADR-0001 §2.4).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn active_sessions_by_instance(
+        &self,
+        harness: &HarnessSlug,
+        instance_id: &str,
+        cwd: InstanceCwdFilter<'_>,
+    ) -> StoreResult<Vec<SessionRow>>;
+
     /// All sessions ordered by ID.
     ///
     /// # Errors
@@ -250,6 +284,13 @@ pub trait StoreRead {
     /// # Errors
     /// Storage failure.
     fn has_delivery_key(&self, key: &str) -> StoreResult<bool>;
+
+    /// Whether `session` has at least one committed (`outcome = 'ok'`) start
+    /// hook event in [`VERIFIED_START_HOOK_EVENTS`] (CF-5 narrow lookup).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn has_verified_start_hook(&self, session: SessionId) -> StoreResult<bool>;
 
     /// Every `hook_events` row, ordered by ID (FR-HOOK-9).
     ///

@@ -80,6 +80,7 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
             },
             forked_from: None,
             cleared_from: None,
+            synthetic: false,
         },
         "stop" => EventKind::ExecutionEnded {
             reason: json::reason(str_at(&v, "/terminationReason")),
@@ -106,6 +107,8 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
         cwd,
         transcript: path_at(&v, "/transcriptPath"),
         call_id,
+        instance_id: None,
+        pid: None,
         kind,
     }))
 }
@@ -309,10 +312,13 @@ mod tests {
                 cwd: Some(PathBuf::from("/w/cwd")),
                 transcript: Some(PathBuf::from("/t/log.jsonl")),
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SessionStart {
                     source: StartSource::Startup,
                     forked_from: None,
                     cleared_from: None,
+                    synthetic: false,
                 },
             })
         );
@@ -355,6 +361,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/w/ws")),
                 transcript: None,
                 call_id: Some("t1".to_owned()),
+                instance_id: None,
+                pid: None,
                 kind: EventKind::ToolUsed {
                     tool: ToolUse::Shell {
                         command: "git branch feat".to_owned(),
@@ -498,6 +506,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/w")),
                 transcript: None,
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::ExecutionEnded {
                     reason: "NO_TOOL_CALL".to_owned(),
                 },
@@ -613,6 +623,7 @@ mod tests {
                         source: StartSource::Subagent,
                         forked_from: None,
                         cleared_from: None,
+                        synthetic: false,
                     }
                 );
             }

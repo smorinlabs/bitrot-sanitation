@@ -27,6 +27,7 @@ pub(super) fn run<S: Store>(make: &impl Fn() -> S) {
     lifetime_guard_skips_increment_when_leaving_restoring(&make());
     backup_ref_restore_started_and_id_floor_retirement(&make(), &make());
     harness_slug_and_session_instance_id_round_trip(&make());
+    active_sessions_by_instance_and_verified_start_hook(&make());
 }
 
 fn new_file(lk: &str, status: Status, planes: ObjectPlanes) -> NewObject {
@@ -694,4 +695,134 @@ fn harness_slug_and_session_instance_id_round_trip(store: &dyn Store) {
         .find(|(h, _)| h == &custom)
         .expect("custom harness preserved in registration_stats");
     assert_eq!(resolved.1, 1);
+}
+
+fn active_sessions_by_instance_and_verified_start_hook(store: &dyn Store) {
+    use crate::model::{Harness, SessionEnd};
+    use crate::store::InstanceCwdFilter;
+
+    let oc = Harness::OpenCode.slug();
+    let pi = Harness::Pi.slug();
+    let (s_a1, s_a2, s_a_missing, s_a_ended, s_other_inst, s_other_harness) = write(store, |tx| {
+        let s_a1 = tx.insert_session(&oc, "oc-a1", StartSource::Startup, T0)?;
+        tx.set_session_start(s_a1, StartSource::Startup, Some("/work/repo-a"))?;
+        tx.set_session_instance_id(s_a1, Some("inst-1"))?;
+
+        let s_a2 = tx.insert_session(&oc, "oc-a2", StartSource::Startup, T0)?;
+        tx.set_session_start(s_a2, StartSource::Startup, Some("/work/repo-b"))?;
+        tx.set_session_instance_id(s_a2, Some("inst-1"))?;
+
+        let s_a_missing = tx.insert_session(&oc, "oc-a3", StartSource::Startup, T0)?;
+        tx.set_session_instance_id(s_a_missing, Some("inst-1"))?;
+
+        let s_a_ended = tx.insert_session(&oc, "oc-a-ended", StartSource::Startup, T0)?;
+        tx.set_session_start(s_a_ended, StartSource::Startup, Some("/work/repo-a"))?;
+        tx.set_session_instance_id(s_a_ended, Some("inst-1"))?;
+        tx.set_session_end(
+            s_a_ended,
+            Some(&SessionEnd {
+                reason: "clear".to_owned(),
+                at: T1.to_owned(),
+            }),
+        )?;
+
+        let s_other_inst = tx.insert_session(&oc, "oc-b1", StartSource::Startup, T0)?;
+        tx.set_session_start(s_other_inst, StartSource::Startup, Some("/work/repo-a"))?;
+        tx.set_session_instance_id(s_other_inst, Some("inst-2"))?;
+
+        let s_other_harness = tx.insert_session(&pi, "pi-1", StartSource::Startup, T0)?;
+        tx.set_session_start(s_other_harness, StartSource::Startup, Some("/work/repo-a"))?;
+        tx.set_session_instance_id(s_other_harness, Some("inst-1"))?;
+
+        Ok((
+            s_a1,
+            s_a2,
+            s_a_missing,
+            s_a_ended,
+            s_other_inst,
+            s_other_harness,
+        ))
+    })
+    .expect("seed instance sessions");
+
+    let exact_a: Vec<_> = read(store, |r| {
+        r.active_sessions_by_instance(&oc, "inst-1", InstanceCwdFilter::Exact("/work/repo-a"))
+    })
+    .expect("exact")
+    .into_iter()
+    .map(|s| s.id)
+    .collect();
+    assert_eq!(exact_a, vec![s_a1]);
+
+    let missing_cwd: Vec<_> = read(store, |r| {
+        r.active_sessions_by_instance(&oc, "inst-1", InstanceCwdFilter::Missing)
+    })
+    .expect("missing")
+    .into_iter()
+    .map(|s| s.id)
+    .collect();
+    assert_eq!(missing_cwd, vec![s_a_missing]);
+
+    let any_inst1: Vec<_> = read(store, |r| {
+        r.active_sessions_by_instance(&oc, "inst-1", InstanceCwdFilter::Any)
+    })
+    .expect("any")
+    .into_iter()
+    .map(|s| s.id)
+    .collect();
+    assert_eq!(any_inst1, vec![s_a1, s_a2, s_a_missing]);
+    assert!(!any_inst1.contains(&s_a_ended));
+    assert!(!any_inst1.contains(&s_other_inst));
+    assert!(!any_inst1.contains(&s_other_harness));
+
+    // Verified start hook lookup: non-start and non-ok events never verify.
+    assert!(!read(store, |r| r.has_verified_start_hook(s_a1)).expect("read"));
+    write(store, |tx| {
+        tx.insert_hook_event(&HookEventRow {
+            id: None,
+            session_id: Some(s_a1),
+            harness: oc.clone(),
+            event: "tool-after".to_owned(),
+            outcome: HookOutcome::Ok,
+            plugin_version: None,
+            received_at: T0.to_owned(),
+            delivery_key: None,
+        })?;
+        tx.insert_hook_event(&HookEventRow {
+            id: None,
+            session_id: Some(s_a1),
+            harness: oc.clone(),
+            event: "session-created".to_owned(),
+            outcome: HookOutcome::Error,
+            plugin_version: None,
+            received_at: T0.to_owned(),
+            delivery_key: None,
+        })?;
+        Ok(())
+    })
+    .expect("non-verifying hook events");
+    assert!(!read(store, |r| r.has_verified_start_hook(s_a1)).expect("read"));
+
+    for (idx, event_name) in crate::store::VERIFIED_START_HOOK_EVENTS.iter().enumerate() {
+        let sid = write(store, |tx| {
+            let s = tx.insert_session(&oc, &format!("oc-start-{idx}"), StartSource::Startup, T0)?;
+            tx.insert_hook_event(&HookEventRow {
+                id: None,
+                session_id: Some(s),
+                harness: oc.clone(),
+                event: (*event_name).to_owned(),
+                outcome: HookOutcome::Ok,
+                plugin_version: None,
+                received_at: T1.to_owned(),
+                delivery_key: None,
+            })?;
+            Ok(s)
+        })
+        .expect("verified start hook event");
+        assert!(
+            read(store, |r| r.has_verified_start_hook(sid)).expect("read"),
+            "expected {event_name} to verify start hook"
+        );
+    }
+    assert!(!read(store, |r| r.has_verified_start_hook(s_a2)).expect("other session unaffected"));
 }

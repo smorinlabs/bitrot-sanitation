@@ -25,6 +25,10 @@ use crate::model::{Harness, StartSource};
 /// The result of parsing one payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "result", rename_all = "kebab-case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Parsed is returned once per hook invocation and never stored in collections; keeping HookEvent unboxed preserves pattern matching"
+)]
 pub enum Parsed {
     /// An event `brot` acts on.
     Event(HookEvent),
@@ -53,6 +57,14 @@ pub struct HookEvent {
     /// events, used for exact-once delivery deduplication (schema v13).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call_id: Option<String>,
+    /// Opaque harness/plugin instance identifier from a `"v": 2` hook envelope,
+    /// persisted in `sessions.instance_id` for SQLite-backed multi-instance
+    /// ownership and `clearedFrom` lineage tracking (Migration 16, #9).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    /// Optional harness/shim process ID reported in a `"v": 2` hook envelope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i64>,
     /// What happened.
     pub kind: EventKind,
 }
@@ -75,12 +87,29 @@ pub enum EventKind {
         /// it (the OpenCode plugin's optional `clearedFrom`, P18).
         #[serde(skip_serializing_if = "Option::is_none")]
         cleared_from: Option<String>,
+        /// True when a thin shim lazily synthesized a root start from a tool
+        /// event (for example headless `opencode run`), suppressing SQLite
+        /// `same-instance-clear` inference.
+        #[serde(skip_serializing_if = "is_false")]
+        synthetic: bool,
     },
     /// A session ended (FR-HOOK-6).
     SessionEnd {
         /// The harness's reason, as sent and bounded (`clear` drives the
         /// same-process `continues` rule, design §10.3). `unknown` when the
         /// payload has none.
+        reason: String,
+    },
+    /// Instance-wide or directory-scoped shutdown (`"v": 2` envelope with
+    /// `instance_id` and no single `session`, ending every active session
+    /// owned by `(harness, instance_id)` in SQLite).
+    InstanceShutdown {
+        /// When `Some`, end only active sessions whose `start_cwd` matches
+        /// this exact absolute path; when `None`, end all active sessions for
+        /// the instance.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope_cwd: Option<PathBuf>,
+        /// Bounded end reason (typically `"shutdown"`).
         reason: String,
     },
     /// A tool the recognizers read ran.
@@ -321,6 +350,11 @@ pub enum IgnoreReason {
     /// A tool call targeted a remote execution host (`exec.host` set in
     /// DeepSeek Harness), so its paths do not belong to the local machine.
     RemoteHost,
+    /// A `SessionStart` (`startup`) arrived from a different plugin instance
+    /// (`instance_id`) for a session that is already active under another
+    /// instance, so ownership and FYI state are preserved without duplicate
+    /// startup work.
+    DuplicateInstanceStart,
 }
 
 impl Ignored {

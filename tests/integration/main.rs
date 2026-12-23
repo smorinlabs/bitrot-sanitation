@@ -40,6 +40,8 @@ mod l1b_lifecycle;
 #[cfg(unix)]
 mod l4_introspect_static;
 #[cfg(unix)]
+mod l6_hook_v2_and_asset_gen;
+#[cfg(unix)]
 mod liveness_adapter;
 mod migrations;
 mod migrations_v16;

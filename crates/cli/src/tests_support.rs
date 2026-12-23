@@ -9,11 +9,70 @@ use bitrot_sanitation_core::fakes::{
 };
 use bitrot_sanitation_core::harness_config::FakeHarnessConfig;
 use bitrot_sanitation_core::service::HostFacts;
+use bitrot_sanitation_core::skill::{AssetFileState, AssetOutputPort};
 use bitrot_sanitation_core::store::{InMemoryStore, Store};
 use bitrot_sanitation_core::types::{TypeRegistry, builtin_registry};
 use bitrot_sanitation_setup::FakeSkillInstall;
 
 use crate::{BuildInfo, CallEnv, CliError, Runtime};
+
+/// In-memory [`AssetOutputPort`] fake for `brot skill generate` unit tests.
+#[derive(Default)]
+pub struct FakeAssetOutput {
+    files: std::cell::RefCell<
+        std::collections::BTreeMap<(std::path::PathBuf, String), AssetFileState>,
+    >,
+}
+
+impl FakeAssetOutput {
+    /// Seed an existing file state under `(root, rel_path)`.
+    pub fn seed(&self, root: impl Into<std::path::PathBuf>, rel_path: &str, state: AssetFileState) {
+        self.files
+            .borrow_mut()
+            .insert((root.into(), rel_path.to_owned()), state);
+    }
+
+    /// Read stored file text at `(root, rel_path)`, if present as a regular file.
+    #[must_use]
+    pub fn file_text(&self, root: &std::path::Path, rel_path: &str) -> Option<String> {
+        match self
+            .files
+            .borrow()
+            .get(&(root.to_path_buf(), rel_path.to_owned()))
+        {
+            Some(AssetFileState::File(text)) => Some(text.clone()),
+            _ => None,
+        }
+    }
+}
+
+impl AssetOutputPort for FakeAssetOutput {
+    fn read_asset(
+        &self,
+        root: &std::path::Path,
+        rel_path: &str,
+    ) -> Result<AssetFileState, bitrot_sanitation_core::BrotError> {
+        Ok(self
+            .files
+            .borrow()
+            .get(&(root.to_path_buf(), rel_path.to_owned()))
+            .cloned()
+            .unwrap_or(AssetFileState::Missing))
+    }
+
+    fn write_asset(
+        &self,
+        root: &std::path::Path,
+        rel_path: &str,
+        content: &str,
+    ) -> Result<(), bitrot_sanitation_core::BrotError> {
+        self.files.borrow_mut().insert(
+            (root.to_path_buf(), rel_path.to_owned()),
+            AssetFileState::File(content.to_owned()),
+        );
+        Ok(())
+    }
+}
 
 pub struct Harness {
     pub store: Arc<InMemoryStore>,
@@ -39,6 +98,8 @@ pub struct Harness {
     pub harness_config: FakeHarnessConfig,
     /// Harness skill/hook filesystem fake for `brot skill`.
     pub skill_install: FakeSkillInstall,
+    /// In-memory generated asset output fake for `brot skill generate`.
+    pub asset_output: FakeAssetOutput,
     /// Check commands (design §11).
     pub command: bitrot_sanitation_core::fakes::FakeCommand,
     /// P05: argument-level git.
@@ -97,6 +158,7 @@ impl Harness {
             opens: std::cell::Cell::new(0),
             harness_config: FakeHarnessConfig::new(),
             skill_install: FakeSkillInstall::default(),
+            asset_output: FakeAssetOutput::default(),
             command: bitrot_sanitation_core::fakes::FakeCommand::new(),
             git_run: FakeGitRun::new(),
             forge_effects: FakeForgeEffects::new(),
@@ -214,6 +276,7 @@ impl Harness {
             database_facts: &database_facts,
             harness_config: &self.harness_config,
             skill_install: &self.skill_install,
+            asset_output: &self.asset_output,
             clean: &clean,
             prompt,
             open_read_only: &open_read_only,

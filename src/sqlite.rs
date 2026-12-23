@@ -16,8 +16,8 @@ use bitrot_sanitation_core::model::{
     StatusUpdate,
 };
 use bitrot_sanitation_core::store::{
-    HookEventStats, PostHoldSplit, RegistrationStats, Store, StoreRead, StoreResult, StoreTx,
-    claim_taken, live_row_taken, origin_names_session_flag, unverified_hold,
+    HookEventStats, InstanceCwdFilter, PostHoldSplit, RegistrationStats, Store, StoreRead,
+    StoreResult, StoreTx, claim_taken, live_row_taken, origin_names_session_flag, unverified_hold,
 };
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 use rusqlite::config::DbConfig;
@@ -1045,6 +1045,45 @@ impl StoreRead for Db<'_> {
         )
     }
 
+    fn active_sessions_by_instance(
+        &self,
+        harness: &HarnessSlug,
+        instance_id: &str,
+        cwd: InstanceCwdFilter<'_>,
+    ) -> StoreResult<Vec<SessionRow>> {
+        match cwd {
+            InstanceCwdFilter::Any => self.all(
+                &format!(
+                    "SELECT {SESSION_COLS} FROM sessions \
+                     WHERE harness = ?1 AND instance_id = ?2 AND liveness = 'active' \
+                     ORDER BY id"
+                ),
+                [harness.as_str(), instance_id],
+                session_row,
+            ),
+            InstanceCwdFilter::Exact(dir) => self.all(
+                &format!(
+                    "SELECT {SESSION_COLS} FROM sessions \
+                     WHERE harness = ?1 AND instance_id = ?2 AND start_cwd = ?3 \
+                       AND liveness = 'active' \
+                     ORDER BY id"
+                ),
+                [harness.as_str(), instance_id, dir],
+                session_row,
+            ),
+            InstanceCwdFilter::Missing => self.all(
+                &format!(
+                    "SELECT {SESSION_COLS} FROM sessions \
+                     WHERE harness = ?1 AND instance_id = ?2 AND start_cwd IS NULL \
+                       AND liveness = 'active' \
+                     ORDER BY id"
+                ),
+                [harness.as_str(), instance_id],
+                session_row,
+            ),
+        }
+    }
+
     fn sessions(&self) -> StoreResult<Vec<SessionRow>> {
         self.all(
             &format!("SELECT {SESSION_COLS} FROM sessions ORDER BY id"),
@@ -1121,6 +1160,20 @@ impl StoreRead for Db<'_> {
             .one(
                 "SELECT 1 FROM hook_events WHERE delivery_key = ?1 LIMIT 1",
                 [key],
+                |r| r.get::<_, i64>(0),
+            )?
+            .is_some())
+    }
+
+    fn has_verified_start_hook(&self, session: SessionId) -> StoreResult<bool> {
+        Ok(self
+            .one(
+                "SELECT 1 FROM hook_events \
+                 WHERE session_id = ?1 AND outcome = 'ok' \
+                   AND event IN ('session-start', 'session-created', 'session-fork', \
+                                 'session-forked', 'subagent-start') \
+                 LIMIT 1",
+                [session.0],
                 |r| r.get::<_, i64>(0),
             )?
             .is_some())

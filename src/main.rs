@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use bitrot_sanitation::adapters::{
     GhCli, GitCli, SystemClock, SystemDigest, SystemFs, SystemLiveness, filesystem_type, host_facts,
 };
+use bitrot_sanitation::asset_output::SystemAssetOutput;
 use bitrot_sanitation::clean_env::{EnvCheckpoints, SystemTokens, clean_env};
 use bitrot_sanitation::dbio::ExportFiles;
 use bitrot_sanitation::fs::SystemFsAt;
@@ -204,6 +205,7 @@ struct Parts {
     files: ExportFiles,
     harness_config: HarnessConfigFiles,
     skill_install: SystemSkillInstall,
+    asset_output: SystemAssetOutput,
     liveness: SystemLiveness,
     open_read_only: Box<dyn Fn() -> Result<UnmigratedStore, BrotError>>,
     signals: Signals,
@@ -386,6 +388,7 @@ fn runtime_parts(
         files: ExportFiles::new(db.as_deref()),
         harness_config,
         skill_install,
+        asset_output: SystemAssetOutput,
         liveness,
         open_read_only,
         signals: signals.clone(),
@@ -601,6 +604,7 @@ impl Parts {
             database_facts: self.database_facts.as_ref(),
             harness_config: &self.harness_config,
             skill_install: &self.skill_install,
+            asset_output: &self.asset_output,
             clean,
             prompt: self.prompt.as_ref(),
             open_read_only: self.open_read_only.as_ref(),

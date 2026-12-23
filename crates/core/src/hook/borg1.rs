@@ -100,6 +100,7 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
                             source: StartSource::Subagent,
                             forked_from: None,
                             cleared_from: None,
+                            synthetic: false,
                         },
                     ),
                 }
@@ -117,6 +118,7 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
                         source,
                         forked_from,
                         cleared_from,
+                        synthetic: false,
                     },
                 )
             }
@@ -174,6 +176,8 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
         cwd,
         transcript,
         call_id,
+        instance_id: None,
+        pid: None,
         kind,
     }))
 }
@@ -356,10 +360,13 @@ mod tests {
                 cwd: Some(PathBuf::from("/w/demo")),
                 transcript: Some(PathBuf::from("/Users/u/.borg1/sessions/b-1.jsonl")),
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SessionStart {
                     source: StartSource::Startup,
                     forked_from: None,
                     cleared_from: None,
+                    synthetic: false,
                 },
             })
         );
@@ -378,10 +385,13 @@ mod tests {
                 cwd: None,
                 transcript: None,
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SessionStart {
                     source: StartSource::Fork,
                     forked_from: Some("b-1".to_owned()),
                     cleared_from: None,
+                    synthetic: false,
                 },
             })
         );
@@ -399,6 +409,7 @@ mod tests {
                     source: StartSource::Fork,
                     forked_from: Some(ref p),
                     cleared_from: None,
+                    synthetic: false,
                 },
                 ..
             }) if p == "b-1"
@@ -416,6 +427,7 @@ mod tests {
                     source: StartSource::Clear,
                     forked_from: None,
                     cleared_from: Some(ref c),
+                    ..
                 },
                 ..
             }) if c == "b-2"
@@ -451,6 +463,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/w/demo")),
                 transcript: None,
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SubagentStart {
                     child: "sub-1".to_owned(),
                     agent_type: None,
@@ -475,6 +489,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/w/demo")),
                 transcript: Some(PathBuf::from("/Users/u/.borg1/b-1.jsonl")),
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SessionEnd {
                     reason: "new_session".to_owned(),
                 },
@@ -496,6 +512,8 @@ mod tests {
                 cwd: None,
                 transcript: None,
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SessionEnd {
                     reason: "exit".to_owned(),
                 },
@@ -517,6 +535,8 @@ mod tests {
                 cwd: None,
                 transcript: None,
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SessionEnd {
                     reason: "subagent_complete".to_owned(),
                 },
@@ -540,6 +560,8 @@ mod tests {
                     cwd: Some(PathBuf::from("/w/demo")),
                     transcript: None,
                     call_id: None,
+                    instance_id: None,
+                    pid: None,
                     kind: EventKind::PreToolUse {
                         command: "rm -rf /w/demo/x".to_owned(),
                         cwd: Some(PathBuf::from("/w/demo")),

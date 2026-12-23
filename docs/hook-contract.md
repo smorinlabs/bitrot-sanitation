@@ -363,3 +363,33 @@ Where brot looks:
 
 The directories follow each harness's variables: `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` (Muse), `OPENCODE_CONFIG_DIR` and `XDG_CACHE_HOME` (OpenCode, plus `~/.opencode/plugins/` when `OPENCODE_CONFIG_DIR` is unset and workspace `opencode.json[c]` / `.opencode/`), `PI_CODING_AGENT_DIR` (Pi, plus `<cwd>/.pi/`), and `DSH_HOME` (DeepSeek Harness, defaulting to `~/.dsh`), each defaulting under `HOME`; Antigravity global configuration lives under `~/.gemini/config` (plus the current workspace's `.agents/`), and Borg One configuration lives under `~/.borg1` (plus `<repo>/.borg1/config.toml`). A plugin's `installPath` (Claude Code) or `cache_path` (Muse) is followed wherever it points, so a locally developed plugin outside the harness directory is found. A Codex plugin is read from Codex's own cache, and a manifest `hooks` path that is not `./`-prefixed or leaves the plugin root is not read; OpenCode `package.json` `exports`/`main` paths and Pi `package.json` `pi.extensions` paths that escape the package root are likewise rejected. There brot reads only `hooks/hooks.json`, `.muse-plugin/plugin.json`, the Codex manifest and the hook files it names, OpenCode `opencode.json[c]` / plugin manifests / entry files, Antigravity's `hooks.json` / `.antigravity-plugin/plugin.json` / `plugin.json` / `config.json`, Borg One's `config.toml` / `trust.toml`, Pi's extension files / `package.json` / `settings.json` / `trust.json`, or DeepSeek Harness's `cordis.patch.yml` / profile `package.json` / referenced local JS/TS plugin files, only a regular file, at most 1 MiB, and never prints its content. In Claude Code, `disableAllHooks: true` in `settings.json` is reported, because no hook runs then. brot never writes any of these files (FR-HOOK-17); `doctor` says what to do instead.
 
+## 9. Versioned `"v": 2` structured hook envelope, SQLite instance lineage, and asset generation
+
+Starting with capability `hook-v2` (schema v16, ADR-0001 §3.2 `#6` and `#9`), `brot hook <harness> <event>` accepts a versioned structured stdin JSON envelope alongside legacy `v1` payloads:
+
+```json
+{
+  "v": 2,
+  "session": "<harness-session-id>",
+  "instance_id": "<opaque-plugin-instance-id>",
+  "call_id": "<tool-call-id>",
+  "cwd": "/abs/workspace/path",
+  "pid": 12345,
+  "event": "<event-name>",
+  "evidence": { },
+  "harness_fields": { }
+}
+```
+
+- **Version dispatch & `v1` fallback:** When `"v"` is absent, `null`, or `1`, `brot hook` dispatches to the harness's legacy `v1` adapter unchanged. When `"v"` is `2`, `brot` parses the structured envelope (`v`, `session`, `instance_id`, `call_id`, `cwd`, `pid`, `event`, `evidence`, `harness_fields`). Any other `"v"` value is rejected fail-open (`outcome = error`, exit `0`, code-only `hook.log` line).
+- **Deterministic `v2` `delivery_key` fingerprint (`H1`):** For committed non-pending `ToolUsed` `"v": 2` events with a usable `call_id`, `brot` hashes the normalized `ToolUse` together with explicit canonicalized pre-normalization inputs (`v`, `event`, `call_id`, `evidence`, and `harness_fields`) under a dedicated domain separator (`brot-delivery-envelope-v2`), storing only the 16-hex FNV-1a digest inside `[harness, acting_session, bounded_event, call_id, fingerprint]` with zero raw paths, commands, or contents.
+- **SQLite-backed multi-instance & `/clear` lineage (`sessions.instance_id`):**
+  - `instance_id` is persisted on `sessions.instance_id` and queried via the partial index `sessions_instance_cwd(harness, instance_id, start_cwd, liveness) WHERE instance_id IS NOT NULL`.
+  - Duplicate `startup` events from a different `instance_id` for an already-active session are ignored (`duplicate-instance-start`) without stealing ownership or re-emitting FYI.
+  - Non-synthetic `SessionStart` events with `instance_id` and no explicit `cleared_from` infer `continues` (`link_source = "inferred"`, `rule = "same-instance-clear"`) and end the replaced session with `reason = "clear"` ONLY when **exactly one** other active non-subagent root session owned by `(harness, instance_id)` in the same `start_cwd` exists.
+  - `location-shutdown` (or `session-end`) with `instance_id` and no `session` atomically ends all active sessions owned by `(harness, instance_id)` (filtered by `cwd` when `evidence.scope == "directory"`, or all workspaces when `evidence.scope == "instance"`).
+- **Single-source one-way asset generator & deterministic capability negotiation:**
+  - `brot --version -o json` and `brot skill compat -o json` advertise append-only contract capability tokens (`guide-v1`, `hook-v1`, `hook-v2`), replacing hard `<0.12.0` / `<0.13.0` semver upper-cap ranges in `compat.toml`.
+  - `brot skill generate [--target plugin|cli|adapter-templates] [--group ...] [--harness ...] [--out <dir>] [--check]` emits canonical `SKILL.md` stubs, capability-based `compat.toml`, declarative hook JSON/TOML (`hooks/hooks.json`, `hooks/codex-hooks.json`, `hooks/antigravity-hooks.json`, `hooks.json`, `hooks/borg1-hooks.toml`, `hooks/muse-hooks.json`), OpenCode plugin JS, and `"v": 2` adapter starter templates from one single source of truth.
+
+
