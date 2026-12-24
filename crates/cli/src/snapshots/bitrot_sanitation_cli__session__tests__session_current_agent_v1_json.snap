@@ -22,7 +22,10 @@ expression: doc
     "cli-skill-guide",
     "skill-setup",
     "status-sweep",
-    "check-registry"
+    "check-registry",
+    "guide-v1",
+    "hook-v1",
+    "hook-v2"
   ],
   "config": {
     "auto_purge": "notify",

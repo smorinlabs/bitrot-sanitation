@@ -60,7 +60,7 @@ use crate::recognize::{
     recognize_deletes_with_config, recognize_file_write,
 };
 use crate::rules::{CaptureRuleAction, GuardRuleAction};
-use crate::store::{StoreResult, StoreTx};
+use crate::store::{InstanceCwdFilter, StoreResult, StoreTx};
 use crate::types::RawLocator;
 
 use super::close::PreparedClose;
@@ -157,6 +157,11 @@ pub enum HookFacts {
         forked_from: Option<String>,
         /// Whether `session-start` is in `evaluate.triggers`.
         refresh_enabled: bool,
+        /// When a conflicting active `instance_id` owner already had a
+        /// recorded `harness_pid` that was verified gone or reused in
+        /// `gather`, records `(pid, started)` so `apply` can verify the row
+        /// did not change and allow restart takeover without I/O inside `tx`.
+        dead_owner_process: Option<(i64, Option<String>)>,
     },
     /// A tool use: the creation candidates to register and/or close targets to record.
     Tool {
@@ -282,8 +287,29 @@ const fn fork_rule(harness: Harness) -> &'static str {
     }
 }
 
+/// Resolve the harness process for `event`: prefers the OS parent-process walk
+/// ([`harness_process`]), falling back to a validated `"v": 2` envelope `pid`
+/// only when that PID also names the harness's own binary and reports a start
+/// time (preserving NULL `harness_pid` for shared-server harnesses).
+fn harness_process_for_event(event: &HookEvent, ports: &HookPorts<'_>) -> Option<HarnessProcess> {
+    if let Some(proc) = harness_process(event.harness, ports) {
+        return Some(proc);
+    }
+    let pid = event.pid?;
+    let info = ports.processes.info(pid).ok().flatten()?;
+    if !is_harness_binary(event.harness, &info.command) {
+        return None;
+    }
+    let started = ports.liveness.process_started(pid).ok().flatten()?;
+    Some(HarnessProcess { pid, started })
+}
+
 /// The same-process `continues` rule's name (design §10.3).
 const SAME_PROCESS_CLEAR: &str = "same-process-clear";
+
+/// The SQLite-backed same-instance `continues` rule's name (`sessions.instance_id`
+/// + `sessions_instance_cwd`, Migration 16 / #9).
+const SAME_INSTANCE_CLEAR: &str = "same-instance-clear";
 
 /// The registration type check (design §9.4, from P05) of an event's
 /// candidates, outside the write transaction: a contradiction drops only
@@ -339,6 +365,15 @@ fn pre_targets_to_delete_targets(items: &[PreToolTarget]) -> Vec<DeleteTarget> {
             },
         })
         .collect()
+}
+
+/// Outcome of applying a [`EventKind::SessionStart`] event.
+enum SessionStartOutcome {
+    /// Session was created, reopened, or updated normally.
+    Started(SessionId),
+    /// Duplicate `startup` from another plugin instance while the session is
+    /// already active under a different `instance_id` (#9).
+    DuplicateInstance(SessionId),
 }
 
 /// The end reason a subagent stop writes on the child.
@@ -927,10 +962,34 @@ impl HookHandler<'_> {
         Ok(())
     }
 
+    /// Backfill `instance_id` on `row` when the event carries one and the row
+    /// has no active owner yet, was just reopened from `ended`/`presumed-dead`,
+    /// or `allow_no_pid_transfer` is true (tool execution events only, never
+    /// server-broadcast stream events like `execution-ended`, `post-compact`,
+    /// or `subagent-start`) on a no-PID shared-server harness (#9).
+    fn backfill_instance_id(
+        tx: &mut dyn StoreTx,
+        row: &SessionRow,
+        was_inactive: bool,
+        instance_id: Option<&str>,
+        allow_no_pid_transfer: bool,
+    ) -> StoreResult<()> {
+        if let Some(inst) = instance_id
+            && (row.instance_id.is_none()
+                || was_inactive
+                || (allow_no_pid_transfer
+                    && row.harness_pid.is_none()
+                    && row.instance_id.as_deref() != Some(inst)))
+        {
+            tx.set_session_instance_id(row.id, Some(inst))?;
+        }
+        Ok(())
+    }
+
     /// Touch the acting session for a non-start event, linking `parent spawned
     /// child` when the event came from a subagent, and backfill missing
-    /// `start_cwd` / `transcript_path` on the session that owns them without
-    /// overwriting existing values or changing `harness_pid`.
+    /// `start_cwd` / `transcript_path` / `instance_id` on the session that owns
+    /// them without changing `harness_pid`.
     fn touch_actor(
         &self,
         tx: &mut dyn StoreTx,
@@ -940,8 +999,18 @@ impl HookHandler<'_> {
         let h = event.harness;
         let cwd = event.cwd.as_deref();
         let transcript = event.transcript.as_deref();
+        let instance_id = event.instance_id.as_deref();
+        let allow_no_pid_transfer = matches!(
+            event.kind,
+            EventKind::ToolUsed { .. }
+                | EventKind::PreToolUse { .. }
+                | EventKind::PreToolTargets { .. }
+        );
         match event.subagent.as_ref().filter(|c| **c != event.session) {
             Some(child) => {
+                let prev_child_inactive = tx
+                    .session_by_harness(&h.slug(), child)?
+                    .is_some_and(|s| s.liveness != Liveness::Active);
                 let (parent, child_row) = self.spawned(tx, h, &event.session, child, false, now)?;
                 match h {
                     // In Antigravity, Borg One, and Muse (whose transcript is
@@ -958,11 +1027,28 @@ impl HookHandler<'_> {
                         Self::backfill_session_meta(tx, &child_row, cwd, None)?;
                     }
                 }
+                Self::backfill_instance_id(
+                    tx,
+                    &child_row,
+                    prev_child_inactive,
+                    instance_id,
+                    allow_no_pid_transfer,
+                )?;
                 Ok(child_row.id)
             }
             None => {
+                let prev_inactive = tx
+                    .session_by_harness(&h.slug(), &event.session)?
+                    .is_some_and(|s| s.liveness != Liveness::Active);
                 let row = self.touch(tx, h, &event.session, StartSource::Unknown, false, now)?;
                 Self::backfill_session_meta(tx, &row, cwd, transcript)?;
+                Self::backfill_instance_id(
+                    tx,
+                    &row,
+                    prev_inactive,
+                    instance_id,
+                    allow_no_pid_transfer,
+                )?;
                 Ok(row.id)
             }
         }
@@ -1097,24 +1183,123 @@ impl HookHandler<'_> {
         Ok(())
     }
 
+    /// SQLite-backed `same-instance-clear` lineage inference using
+    /// `sessions.instance_id` and `sessions_instance_cwd` (Migration 16 / #9).
+    ///
+    /// Links `row continues dst` with `link_source = "inferred"` and
+    /// `rule = "same-instance-clear"`, ends `dst` with reason `"clear"`, and
+    /// returns `Ok(true)` ONLY when **exactly one** other active non-subagent
+    /// session owned by `(harness, instance_id)` in the same `start_cwd` exists
+    /// and is not already continued. When zero or multiple active peers exist,
+    /// records nothing (strict ambiguity safety).
+    fn continued_by_instance(
+        tx: &mut dyn StoreTx,
+        row: &SessionRow,
+        instance_id: &str,
+        effective_cwd: Option<&str>,
+        now: &str,
+    ) -> StoreResult<bool> {
+        let filter = effective_cwd.map_or(InstanceCwdFilter::Missing, InstanceCwdFilter::Exact);
+        // Count ALL active non-subagent, non-spawned peers BEFORE checking
+        // whether any peer was already continued so a reopened predecessor
+        // alongside its successor stays ambiguous instead of silently linking
+        // and ending the wrong live root.
+        let mut active_roots = Vec::new();
+        for s in tx.active_sessions_by_instance(&row.harness, instance_id, filter)? {
+            if s.id == row.id || s.start_source == Some(StartSource::Subagent) {
+                continue;
+            }
+            let links = tx.session_links(s.id)?;
+            let is_spawned_child = links.iter().any(|l| l.kind == "spawned" && l.dst == s.id);
+            if !is_spawned_child {
+                let already_continued =
+                    links.iter().any(|l| l.kind == "continues" && l.dst == s.id);
+                active_roots.push((s.id, already_continued));
+            }
+        }
+        if let [(dst, false)] = active_roots.as_slice() {
+            tx.insert_session_link(
+                &SessionLinkRow {
+                    src: row.id,
+                    dst: *dst,
+                    kind: "continues".to_owned(),
+                    link_source: "inferred".to_owned(),
+                    rule: SAME_INSTANCE_CLEAR.to_owned(),
+                },
+                now,
+            )?;
+            tx.set_session_end(
+                *dst,
+                Some(&SessionEnd {
+                    reason: "clear".to_owned(),
+                    at: now.to_owned(),
+                }),
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn session_start(
         &self,
         tx: &mut dyn StoreTx,
         event: &HookEvent,
         source: StartSource,
+        synthetic: bool,
         facts: &HookFacts,
         now: &str,
-    ) -> StoreResult<SessionId> {
-        let (process, forked_from) = match facts {
+    ) -> StoreResult<SessionStartOutcome> {
+        let (process, forked_from, dead_owner_process) = match facts {
             HookFacts::Start {
                 process,
                 forked_from,
+                dead_owner_process,
                 ..
-            } => (process.as_ref(), forked_from.as_deref()),
-            _ => (None, None),
+            } => (
+                process.as_ref(),
+                forked_from.as_deref(),
+                dead_owner_process.as_ref(),
+            ),
+            _ => (None, None, None),
         };
         let h = event.harness;
+        let slug = h.slug();
         let subagent = event.subagent.as_deref().filter(|c| *c != event.session);
+        let existing_before = match subagent {
+            Some(child) => tx.session_by_harness(&slug, child)?,
+            None => tx.session_by_harness(&slug, &event.session)?,
+        };
+        let owner_dead = existing_before.as_ref().is_some_and(|existing| {
+            dead_owner_process.is_some_and(|(checked_pid, checked_started)| {
+                existing.harness_pid == Some(*checked_pid)
+                    && existing.harness_pid_started == *checked_started
+            })
+        });
+        // Multi-instance dedup: if another plugin instance whose process is not
+        // known to be dead already owns this active root session, suppress
+        // duplicate `startup` start events without stealing `instance_id`,
+        // emitting duplicate FYI, or inferring `/clear` across instances (#9).
+        if subagent.is_none()
+            && source == StartSource::Startup
+            && !owner_dead
+            && let (Some(inst), Some(existing)) =
+                (event.instance_id.as_deref(), existing_before.as_ref())
+            && existing.liveness == Liveness::Active
+            && existing
+                .instance_id
+                .as_deref()
+                .is_some_and(|owner| owner != inst)
+        {
+            return Ok(SessionStartOutcome::DuplicateInstance(existing.id));
+        }
+
+        let was_inactive = existing_before
+            .as_ref()
+            .is_some_and(|s| s.liveness != Liveness::Active);
+        let is_first_start = existing_before
+            .as_ref()
+            .is_none_or(|s| s.start_source.is_none_or(|src| src == StartSource::Unknown));
+
         let (row, effective_source) = match subagent {
             Some(child) => {
                 let (_parent, child_row) =
@@ -1127,6 +1312,19 @@ impl HookHandler<'_> {
             ),
         };
         Self::started(tx, &row, effective_source, event.cwd.as_deref())?;
+        let effective_cwd = row
+            .start_cwd
+            .clone()
+            .or_else(|| event.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()));
+
+        if let Some(inst) = event.instance_id.as_deref()
+            && (row.instance_id.is_none()
+                || was_inactive
+                || owner_dead
+                || effective_source == StartSource::Resume)
+        {
+            tx.set_session_instance_id(row.id, Some(inst))?;
+        }
         // Recorded at every start: a resume may run in a new process, and
         // an unknown process is NULL rather than the previous one.
         tx.set_session_process(
@@ -1157,8 +1355,8 @@ impl HookHandler<'_> {
             } if *old != row.harness_session_id => Some(old.as_str()),
             _ => None,
         };
+        let mut linked_clear = false;
         if let Some(old) = payload_cleared {
-            let slug = h.slug();
             let dst = match tx.session_by_harness(&slug, old)? {
                 Some(s) => s.id,
                 None => tx.insert_session(&slug, old, StartSource::Unknown, now)?,
@@ -1177,11 +1375,27 @@ impl HookHandler<'_> {
                 },
                 now,
             )?;
-        } else if let (
-            Some(process),
-            Harness::ClaudeCode | Harness::Muse | Harness::Codex | Harness::Borg1,
-            StartSource::Clear,
-        ) = (process, h, effective_source)
+            linked_clear = true;
+        } else if subagent.is_none()
+            && !synthetic
+            && let Some(inst) = event.instance_id.as_deref()
+            && (effective_source == StartSource::Clear
+                || (h == Harness::OpenCode
+                    && effective_source == StartSource::Startup
+                    && is_first_start))
+        {
+            linked_clear =
+                Self::continued_by_instance(tx, &row, inst, effective_cwd.as_deref(), now)?;
+            if linked_clear && effective_source == StartSource::Startup {
+                tx.set_session_start(row.id, StartSource::Clear, effective_cwd.as_deref())?;
+            }
+        }
+        if !linked_clear
+            && let (
+                Some(process),
+                Harness::ClaudeCode | Harness::Muse | Harness::Codex | Harness::Borg1,
+                StartSource::Clear,
+            ) = (process, h, effective_source)
         {
             Self::continued(tx, &row, process, now)?;
         }
@@ -1197,7 +1411,6 @@ impl HookHandler<'_> {
         if let Some((parent, link_source, rule)) =
             named.filter(|(p, ..)| *p != row.harness_session_id)
         {
-            let slug = h.slug();
             let dst = match tx.session_by_harness(&slug, parent)? {
                 Some(s) => s.id,
                 None => tx.insert_session(&slug, parent, StartSource::Unknown, now)?,
@@ -1213,7 +1426,7 @@ impl HookHandler<'_> {
                 now,
             )?;
         }
-        Ok(row.id)
+        Ok(SessionStartOutcome::Started(row.id))
     }
 
     /// The tool use's session and registrations; returns the session and
@@ -1316,26 +1529,58 @@ impl HookDispatcher for HookHandler<'_> {
                 source,
                 forked_from,
                 ..
-            } => HookFacts::Start {
-                process: harness_process(event.harness, &self.ports),
-                // A parent the payload names is used as is (`hook`); the
-                // harness's records are read only without one.
-                forked_from: if forked_from.is_some() || event.subagent.is_some() {
-                    None
-                } else if *source == StartSource::Fork {
-                    self.ports
-                        .records
-                        .forked_from(event.harness, &event.session)
-                        .ok()
-                        .flatten()
+            } => {
+                // When a different `instance_id` sends `startup` for a session
+                // already owned by an active row with a recorded PID, probe that
+                // PID outside the write transaction so a crash-then-restart
+                // (e.g. `pi --continue` after `SIGKILL`) can take over ownership.
+                let dead_owner_process = if *source == StartSource::Startup
+                    && event.subagent.is_none()
+                    && let Some(inst) = event.instance_id.as_deref()
+                    && let Ok(Some(existing)) = crate::store::read(self.svc.store, |r| {
+                        r.session_by_harness(&event.harness.slug(), &event.session)
+                    })
+                    && existing.liveness == Liveness::Active
+                    && existing
+                        .instance_id
+                        .as_deref()
+                        .is_some_and(|owner| owner != inst)
+                    && let Some(pid) = existing.harness_pid
+                {
+                    let dead = match self.ports.liveness.process_started(pid) {
+                        Ok(None) => true,
+                        Ok(Some(started)) => existing
+                            .harness_pid_started
+                            .as_deref()
+                            .is_some_and(|rec| rec != started),
+                        Err(_) => false,
+                    };
+                    dead.then_some((pid, existing.harness_pid_started))
                 } else {
                     None
-                },
-                // Compaction re-injects stored state only and never reads
-                // `evaluate.triggers` or starts a background refresh (NFR-2).
-                refresh_enabled: *source != StartSource::Compact
-                    && (self.session_start_trigger)(event.cwd.as_deref()),
-            },
+                };
+                HookFacts::Start {
+                    process: harness_process_for_event(event, &self.ports),
+                    // A parent the payload names is used as is (`hook`); the
+                    // harness's records are read only without one.
+                    forked_from: if forked_from.is_some() || event.subagent.is_some() {
+                        None
+                    } else if *source == StartSource::Fork {
+                        self.ports
+                            .records
+                            .forked_from(event.harness, &event.session)
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    },
+                    // Compaction re-injects stored state only and never reads
+                    // `evaluate.triggers` or starts a background refresh (NFR-2).
+                    refresh_enabled: *source != StartSource::Compact
+                        && (self.session_start_trigger)(event.cwd.as_deref()),
+                    dead_owner_process,
+                }
+            }
             EventKind::ToolUsed { tool } => self.tool_facts(event, tool),
             EventKind::PreToolUse { command, cwd } => {
                 self.pre_tool_facts(event, command, cwd.as_deref())
@@ -1360,8 +1605,19 @@ impl HookDispatcher for HookHandler<'_> {
         let mut refresh = false;
         let mut skipped = None;
         let session = match &event.kind {
-            EventKind::SessionStart { source, .. } => {
-                let sid = self.session_start(tx, event, *source, facts, now)?;
+            EventKind::SessionStart {
+                source, synthetic, ..
+            } => {
+                let sid = match self.session_start(tx, event, *source, *synthetic, facts, now)? {
+                    SessionStartOutcome::Started(id) => id,
+                    SessionStartOutcome::DuplicateInstance(id) => {
+                        return Ok(Applied {
+                            session: Some(id),
+                            ignored: Some(IgnoreReason::DuplicateInstanceStart),
+                            ..Applied::default()
+                        });
+                    }
+                };
                 if matches!(h, Harness::ClaudeCode | Harness::Borg1)
                     && *source == StartSource::Compact
                 {
@@ -1408,6 +1664,42 @@ impl HookDispatcher for HookHandler<'_> {
                     }
                 }
                 sid
+            }
+            EventKind::InstanceShutdown { scope_cwd, reason } => {
+                let Some(inst) = event.instance_id.as_deref() else {
+                    return Ok(Applied {
+                        ignored: Some(IgnoreReason::UnstartedSession),
+                        ..Applied::default()
+                    });
+                };
+                let filter = scope_cwd
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .map_or(InstanceCwdFilter::Any, InstanceCwdFilter::Exact);
+                let active = tx.active_sessions_by_instance(&h.slug(), inst, filter)?;
+                if active.is_empty() {
+                    return Ok(Applied {
+                        ignored: Some(IgnoreReason::UnstartedSession),
+                        ..Applied::default()
+                    });
+                }
+                for s in &active {
+                    tx.set_last_event(s.id, now)?;
+                    tx.set_session_end(
+                        s.id,
+                        Some(&SessionEnd {
+                            reason: reason.clone(),
+                            at: now.to_owned(),
+                        }),
+                    )?;
+                }
+                return Ok(Applied {
+                    session: (active.len() == 1).then(|| active[0].id),
+                    output: HookOutput::Nothing,
+                    refresh: false,
+                    skipped: None,
+                    ignored: None,
+                });
             }
             EventKind::SessionEnd { reason } => {
                 // Ignore a SessionEnd for a session brot has never seen (for
@@ -1484,11 +1776,19 @@ impl HookDispatcher for HookHandler<'_> {
                 _ => self.touch_actor(tx, event, now)?,
             },
             EventKind::SubagentStart { child, .. } if *child != event.session => {
-                let (parent, child_row) = self.spawned(tx, h, &event.session, child, false, now)?;
-                if h == Harness::DeepSeekHarness {
-                    // DeepSeek Harness `agent/created` with `origin: "subagent"`
-                    // supplies the child's own cwd and transcript path (not the
-                    // parent's), so backfill them on the child for liveness.
+                let prev_child_inactive = tx
+                    .session_by_harness(&h.slug(), child)?
+                    .is_some_and(|s| s.liveness != Liveness::Active);
+                let (_parent, child_row) =
+                    self.spawned(tx, h, &event.session, child, false, now)?;
+                if matches!(
+                    h,
+                    Harness::DeepSeekHarness | Harness::Borg1 | Harness::OpenCode
+                ) {
+                    // OpenCode `session-created` (parentID), Borg One
+                    // `session-start` (`is_subagent`), and DeepSeek Harness
+                    // `session-start` (`origin: "subagent"`) supply the child's
+                    // own cwd/transcript (not the parent's); backfill on child.
                     Self::backfill_session_meta(
                         tx,
                         &child_row,
@@ -1496,7 +1796,17 @@ impl HookDispatcher for HookHandler<'_> {
                         event.transcript.as_deref(),
                     )?;
                 }
-                parent.id
+                Self::backfill_instance_id(
+                    tx,
+                    &child_row,
+                    prev_child_inactive,
+                    event.instance_id.as_deref(),
+                    false,
+                )?;
+                // CF-5: attribute the subagent start event to the child session
+                // so `session current` verifies the child's own start hook
+                // without misattributing it to a nested-subagent parent.
+                child_row.id
             }
             EventKind::SubagentStop { child } if *child != event.session => {
                 // Ignore a SubagentStop for a child brot never saw start (for

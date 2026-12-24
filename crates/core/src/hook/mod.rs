@@ -25,6 +25,7 @@ pub mod muse;
 pub mod opencode;
 pub mod output;
 pub mod pi;
+pub mod v2;
 
 pub use event::{
     EventKind, FileChange, HookEvent, IgnoreReason, Ignored, Parsed, PreToolTarget, ToolUse,
@@ -64,16 +65,35 @@ pub struct HookEnv {
 
 /// Parse one payload with the adapter for `harness`.
 ///
+/// Supports both the versioned `"v": 2` structured JSON envelope ([`v2`]) and
+/// legacy `v1` (omitted `"v"` or `"v": 1`) harness payloads. Events not handled
+/// by `harness` are ignored unread (`IgnoreReason::UnknownEvent`).
+///
 /// # Errors
-/// `BROT201` for a payload the adapter cannot read: invalid JSON, a missing
-/// session ID, or a missing field the event needs; also for `other`, which
-/// has no adapter.
+/// `BROT201` for a payload the adapter cannot read: invalid JSON, an
+/// unsupported `"v"` envelope version, a missing session ID, or a missing field
+/// the event needs; also for `other`, which has no adapter.
 pub fn parse(
     harness: Harness,
     event: &str,
     payload: &[u8],
     env: &HookEnv,
 ) -> Result<Parsed, BrotError> {
+    if harness == Harness::Other {
+        return Err(json::bad("the harness 'other' has no hook adapter"));
+    }
+    if !reads_payload(harness, event) {
+        return Ok(Ignored::parsed(IgnoreReason::UnknownEvent));
+    }
+    let obj = json::object(payload)?;
+    match obj.get("v") {
+        Some(v) if !v.is_null() => match v.as_u64() {
+            Some(v2::ENVELOPE_V2) => return v2::parse(harness, event, &obj, env),
+            Some(v2::ENVELOPE_V1) => {}
+            _ => return Err(json::bad("unsupported hook envelope version")),
+        },
+        _ => {}
+    }
     match harness {
         Harness::ClaudeCode => claude_code::parse(event, payload),
         Harness::Codex => codex::parse(event, payload),

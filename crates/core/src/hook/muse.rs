@@ -57,6 +57,7 @@ pub fn parse(event: &str, payload: &[u8], env: &HookEnv) -> Result<Parsed, BrotE
                 forked_from: json::opt_id(&v, "/fork_source_session_id")?
                     .or(json::opt_id(&v, "/parent_session_id")?),
                 cleared_from: None,
+                synthetic: false,
             },
         ),
         "session-fork" => (
@@ -68,6 +69,7 @@ pub fn parse(event: &str, payload: &[u8], env: &HookEnv) -> Result<Parsed, BrotE
                     .or(json::opt_id(&v, "/parent_session_id")?)
                     .or(json::opt_id(&v, "/fork_source_session_id")?),
                 cleared_from: None,
+                synthetic: false,
             },
         ),
         "session-end" => (
@@ -141,6 +143,8 @@ pub fn parse(event: &str, payload: &[u8], env: &HookEnv) -> Result<Parsed, BrotE
         cwd,
         transcript: path_at(&v, "/transcript_path"),
         call_id,
+        instance_id: None,
+        pid: None,
         kind,
     }))
 }

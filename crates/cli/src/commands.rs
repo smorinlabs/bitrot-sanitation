@@ -256,6 +256,57 @@ impl SkillHarnessArg {
     }
 }
 
+/// Target layout selector for `brot skill generate --target`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum SkillAssetTargetArg {
+    /// Companion `bitrot-sanitation-skill/plugins/brot/` layout.
+    #[default]
+    Plugin,
+    /// Direct CLI installation templates.
+    Cli,
+    /// Canonical `"v": 2` thin-shim starter templates for in-process harnesses.
+    #[value(name = "adapter-templates")]
+    AdapterTemplates,
+}
+
+impl SkillAssetTargetArg {
+    /// Convert into core [`bitrot_sanitation_core::skill::AssetTarget`].
+    #[must_use]
+    pub const fn into_target(self) -> bitrot_sanitation_core::skill::AssetTarget {
+        match self {
+            Self::Plugin => bitrot_sanitation_core::skill::AssetTarget::Plugin,
+            Self::Cli => bitrot_sanitation_core::skill::AssetTarget::Cli,
+            Self::AdapterTemplates => bitrot_sanitation_core::skill::AssetTarget::AdapterTemplates,
+        }
+    }
+}
+
+/// Asset category selector for `brot skill generate --group`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SkillAssetGroupArg {
+    /// Layer 0 thin `SKILL.md` stub.
+    Skill,
+    /// Deterministic capability contract (`compat.toml`).
+    Compat,
+    /// Declarative hook JSON and TOML files.
+    Hooks,
+    /// In-process JS/TS harness adapter files and templates.
+    Adapters,
+}
+
+impl SkillAssetGroupArg {
+    /// Convert into core [`bitrot_sanitation_core::skill::AssetGroup`].
+    #[must_use]
+    pub const fn into_group(self) -> bitrot_sanitation_core::skill::AssetGroup {
+        match self {
+            Self::Skill => bitrot_sanitation_core::skill::AssetGroup::Skill,
+            Self::Compat => bitrot_sanitation_core::skill::AssetGroup::Compat,
+            Self::Hooks => bitrot_sanitation_core::skill::AssetGroup::Hooks,
+            Self::Adapters => bitrot_sanitation_core::skill::AssetGroup::Adapters,
+        }
+    }
+}
+
 /// `brot skill …`: built-in progressive-disclosure agent guide and plugin-aware
 /// harness setup.
 #[derive(Debug, Subcommand)]
@@ -340,6 +391,39 @@ pub enum SkillCmd {
         /// Confirm removal without prompting (required with --no-input when removing items)
         #[arg(short = 'y', long)]
         yes: bool,
+    },
+    /// Negotiate required and optional capability tokens deterministically (no semver upper-cap)
+    #[command(
+        after_help = "Examples:\n  brot skill compat -o json\n  brot skill compat --require guide-v1 --require hook-v1 -o json\n  brot skill compat --require guide-v1 --optional hook-v2"
+    )]
+    Compat {
+        /// Required capability token (repeatable; defaults to guide-v1, hook-v1)
+        #[arg(long = "require", value_name = "CAP")]
+        require: Vec<String>,
+        /// Optional capability token (repeatable; defaults to hook-v2)
+        #[arg(long = "optional", value_name = "CAP")]
+        optional: Vec<String>,
+    },
+    /// Generate canonical SKILL.md stub, compat.toml, hook JSON/TOML, and adapter templates one-way
+    #[command(
+        after_help = "Examples:\n  brot skill generate -o json\n  brot skill generate --out ./plugins/brot\n  brot skill generate --out ./plugins/brot --check\n  brot skill generate --target adapter-templates -o table"
+    )]
+    Generate {
+        /// Target bundle layout (`plugin`, `cli`, or `adapter-templates`)
+        #[arg(long, value_enum, default_value_t = SkillAssetTargetArg::Plugin)]
+        target: SkillAssetTargetArg,
+        /// Restrict to one or more asset groups (`skill`, `compat`, `hooks`, `adapters`; repeatable)
+        #[arg(long, value_enum)]
+        group: Vec<SkillAssetGroupArg>,
+        /// Restrict harness-specific assets to one or more harnesses (repeatable)
+        #[arg(long, value_enum)]
+        harness: Vec<SkillHarnessArg>,
+        /// Write generated assets one-way under this directory (omit to print read-only to stdout)
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// Check `--out` for missing or drifted generated files without writing (exits 5 on drift)
+        #[arg(long, requires = "out")]
+        check: bool,
     },
 }
 

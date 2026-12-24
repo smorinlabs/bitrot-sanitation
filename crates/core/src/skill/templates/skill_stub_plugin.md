@@ -12,9 +12,9 @@ metadata:
 > `brot object mark-cleaned`). Register untracked items first.
 
 Run `brot skill view -o table` and follow its guide and topic routing table.
-Once per session, compare `brot --version -o json` against `../../compat.toml`;
-if out of range or missing capabilities, report installed version, required
-range, and missing capabilities. Require actual loaded guide content before
+Once per session, verify `guide-v1` and `hook-v1` via
+`brot skill compat -o json` (or `brot --version -o json`); if a required
+capability is missing, report it. Require actual loaded guide content before
 running cleanup, `--force-agent`, or `brot quarantine purge`.
 
 If `brot` is missing, tell the user to run

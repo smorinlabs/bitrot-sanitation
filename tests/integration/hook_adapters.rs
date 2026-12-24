@@ -234,6 +234,7 @@ fn claude_code_fixtures() {
             source: StartSource::Startup,
             forked_from: None,
             cleared_from: None,
+            synthetic: false,
         }
     );
     assert!(start.transcript.is_some());
@@ -357,6 +358,7 @@ fn muse_fixtures() {
             source: StartSource::Resume,
             forked_from: None,
             cleared_from: None,
+            synthetic: false,
         }
     );
     assert_eq!(
@@ -436,6 +438,7 @@ fn opencode_fixtures() {
             source: StartSource::Fork,
             forked_from: None,
             cleared_from: None,
+            synthetic: false,
         }
     );
     // The plugin may add the parent it asked OpenCode for (P04 contract), or
@@ -482,6 +485,7 @@ fn opencode_fixtures() {
             source: StartSource::Startup,
             forked_from: None,
             cleared_from: None,
+            synthetic: false,
         }
     );
     assert_eq!(
@@ -640,6 +644,7 @@ fn antigravity_fixtures() {
             source: StartSource::Startup,
             forked_from: None,
             cleared_from: None,
+            synthetic: false,
         }
     );
     let ws_start = event(&c, "SessionStart.workspace-paths.json");
@@ -761,6 +766,7 @@ fn antigravity_fixtures() {
             source: StartSource::Subagent,
             forked_from: None,
             cleared_from: None,
+            synthetic: false,
         }
     );
     insta::assert_json_snapshot!("antigravity", snapshot(&c));
@@ -782,6 +788,7 @@ fn borg1_fixtures() {
             source: StartSource::Startup,
             forked_from: None,
             cleared_from: None,
+            synthetic: false,
         }
     );
     assert_eq!(
@@ -790,6 +797,7 @@ fn borg1_fixtures() {
             source: StartSource::Compact,
             forked_from: None,
             cleared_from: None,
+            synthetic: false,
         }
     );
     assert_eq!(
@@ -798,6 +806,7 @@ fn borg1_fixtures() {
             source: StartSource::Fork,
             forked_from: Some("00000000-0000-4000-8000-000000000001".to_owned()),
             cleared_from: None,
+            synthetic: false,
         }
     );
     assert_eq!(
@@ -806,6 +815,7 @@ fn borg1_fixtures() {
             source: StartSource::Clear,
             forked_from: None,
             cleared_from: Some("00000000-0000-4000-8000-000000000001".to_owned()),
+            synthetic: false,
         }
     );
     let sub_start = event(&c, "SessionStart.subagent.json");
@@ -914,6 +924,7 @@ fn pi_fixtures() {
             source: StartSource::Startup,
             forked_from: None,
             cleared_from: None,
+            synthetic: false,
         }
     );
     assert_eq!(
@@ -922,6 +933,7 @@ fn pi_fixtures() {
             source: StartSource::Clear,
             forked_from: None,
             cleared_from: Some("00000000-0000-4000-8000-000000000001".to_owned()),
+            synthetic: false,
         }
     );
     assert_eq!(
@@ -930,6 +942,7 @@ fn pi_fixtures() {
             source: StartSource::Fork,
             forked_from: Some("00000000-0000-4000-8000-000000000001".to_owned()),
             cleared_from: None,
+            synthetic: false,
         }
     );
     assert_eq!(
@@ -938,6 +951,7 @@ fn pi_fixtures() {
             source: StartSource::Fork,
             forked_from: Some("00000000-0000-4000-8000-000000000001".to_owned()),
             cleared_from: None,
+            synthetic: false,
         }
     );
     assert_eq!(
@@ -946,6 +960,7 @@ fn pi_fixtures() {
             source: StartSource::Resume,
             forked_from: None,
             cleared_from: None,
+            synthetic: false,
         }
     );
     assert_eq!(
@@ -1040,6 +1055,7 @@ fn deepseek_harness_fixtures() {
             source: StartSource::Startup,
             forked_from: None,
             cleared_from: None,
+            synthetic: false,
         }
     );
     assert_eq!(
@@ -1048,6 +1064,7 @@ fn deepseek_harness_fixtures() {
             source: StartSource::Resume,
             forked_from: None,
             cleared_from: None,
+            synthetic: false,
         }
     );
     let fork = event(&c, "SessionStart.fork-rewind.json");
@@ -1058,6 +1075,7 @@ fn deepseek_harness_fixtures() {
             source: StartSource::Fork,
             forked_from: Some(root_id.to_owned()),
             cleared_from: None,
+            synthetic: false,
         }
     );
     let sub_origin = event(&c, "SessionStart.subagent-origin.json");

@@ -57,6 +57,7 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
                 source,
                 forked_from,
                 cleared_from,
+                synthetic: false,
             }
         }
         "session-end" => match str_at(&v, "/reason") {
@@ -90,6 +91,8 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
         cwd,
         transcript,
         call_id,
+        instance_id: None,
+        pid: None,
         kind,
     }))
 }
@@ -234,10 +237,13 @@ mod tests {
                     "/Users/USER/.pi/agent/sessions/--work-repo--/2026-12-17_11111111.jsonl"
                 )),
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SessionStart {
                     source: StartSource::Startup,
                     forked_from: None,
                     cleared_from: None,
+                    synthetic: false,
                 },
             })
         );
@@ -257,10 +263,13 @@ mod tests {
                 cwd: None,
                 transcript: None,
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SessionStart {
                     source: StartSource::Fork,
                     forked_from: Some("11111111-1111-4111-8111-111111111111".to_owned()),
                     cleared_from: None,
+                    synthetic: false,
                 },
             })
         );
@@ -280,10 +289,13 @@ mod tests {
                 cwd: None,
                 transcript: None,
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SessionStart {
                     source: StartSource::Clear,
                     forked_from: None,
                     cleared_from: Some("11111111-1111-4111-8111-111111111111".to_owned()),
+                    synthetic: false,
                 },
             })
         );
@@ -300,6 +312,7 @@ mod tests {
                     source: StartSource::Resume,
                     forked_from: None,
                     cleared_from: None,
+                    synthetic: false,
                 },
                 "{reason}"
             );

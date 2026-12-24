@@ -209,9 +209,15 @@ fn fnv1a_json(hash: &mut u64, v: &serde_json::Value) {
 }
 
 /// Stable versioned 64-bit FNV-1a invocation fingerprint combining the
-/// normalized `ToolUse` with canonicalized pre-normalization tool input and
-/// response subtrees from the raw JSON payload (zero raw paths, contents, or
-/// arguments persisted in `hook_events.delivery_key`, H1).
+/// normalized `ToolUse` with canonicalized pre-normalization inputs from the
+/// raw JSON payload (zero raw paths, contents, or arguments persisted in
+/// `hook_events.delivery_key`, H1).
+///
+/// - For `"v": 2` structured envelopes (ADR-0001 §3.2, #9), hashes the
+///   explicit pre-normalization envelope inputs: `v`, `event`, `call_id`,
+///   canonicalized `evidence`, and structured `harness_fields` keys.
+/// - For `v1` payloads (omitted `"v"` or `"v": 1`), hashes the existing
+///   legacy `INVOCATION_KEYS` subtrees unchanged.
 ///
 /// Guards against harnesses or model providers that reuse sequential tool-call
 /// IDs (`call_1`, `toolu_1`) across distinct invocations—even when lossy
@@ -219,7 +225,12 @@ fn fnv1a_json(hash: &mut u64, v: &serde_json::Value) {
 /// `Write` calls to the same path with different file contents, MA07)—while
 /// remaining invariant to outer retry metadata, JSON whitespace/key order, and
 /// `MUSE_SESSION_ID` env toggles (M5, F11).
-fn tool_fingerprint(tool: &super::event::ToolUse, raw_payload: &[u8]) -> Option<String> {
+fn tool_fingerprint(
+    tool: &super::event::ToolUse,
+    bounded_event: &str,
+    call_id: &str,
+    raw_payload: &[u8],
+) -> Option<String> {
     const INVOCATION_KEYS: &[&str] = &[
         "args",
         "arguments",
@@ -251,12 +262,44 @@ fn tool_fingerprint(tool: &super::event::ToolUse, raw_payload: &[u8]) -> Option<
             *h = h.wrapping_mul(0x0100_0000_01b3);
         }
     };
+    let parsed_root = serde_json::from_slice::<serde_json::Value>(raw_payload)
+        .ok()
+        .and_then(|v| match v {
+            serde_json::Value::Object(map) => Some(map),
+            _ => None,
+        });
+    if let Some(ref root) = parsed_root
+        && root.get("v").and_then(serde_json::Value::as_u64) == Some(super::v2::ENVELOPE_V2)
+    {
+        let empty_obj = serde_json::Value::Object(serde_json::Map::new());
+        let fallback_event = serde_json::Value::String(bounded_event.to_owned());
+        let fallback_call_id = serde_json::Value::String(call_id.to_owned());
+        let non_null = |key: &str, fallback| match root.get(key) {
+            Some(v) if !v.is_null() => v,
+            _ => fallback,
+        };
+        feed(&mut hash, b"brot-delivery-envelope-v2\0");
+        feed(&mut hash, &bytes);
+        feed(&mut hash, b"\0");
+        for (key, val) in [
+            ("v", root.get("v").unwrap_or(&serde_json::Value::Null)),
+            ("event", non_null("event", &fallback_event)),
+            ("call_id", non_null("call_id", &fallback_call_id)),
+            ("evidence", non_null("evidence", &empty_obj)),
+            ("harness_fields", non_null("harness_fields", &empty_obj)),
+        ] {
+            feed(&mut hash, key.as_bytes());
+            feed(&mut hash, b"=");
+            fnv1a_json(&mut hash, val);
+            feed(&mut hash, b"\0");
+        }
+        return Some(format!("{hash:016x}"));
+    }
+
     feed(&mut hash, b"brot-delivery-fp-v2\0");
     feed(&mut hash, &bytes);
     feed(&mut hash, b"\0");
-    if let Ok(serde_json::Value::Object(root)) =
-        serde_json::from_slice::<serde_json::Value>(raw_payload)
-    {
+    if let Some(root) = parsed_root {
         for &key in INVOCATION_KEYS {
             if let Some(val) = root.get(key) {
                 feed(&mut hash, key.as_bytes());
@@ -289,7 +332,7 @@ fn delivery_key(event: &HookEvent, bounded_event: &str, raw_payload: &[u8]) -> O
     }
     let call_id = event.call_id.as_deref()?;
     let acting_session = event.subagent.as_deref().unwrap_or(&event.session);
-    let fingerprint = tool_fingerprint(tool, raw_payload)?;
+    let fingerprint = tool_fingerprint(tool, bounded_event, call_id, raw_payload)?;
     serde_json::to_string(&[
         event.harness.as_str(),
         acting_session,
@@ -707,5 +750,42 @@ mod tests {
                 "{harness:?} native field must take precedence over call_id"
             );
         }
+    }
+
+    #[test]
+    fn v2_delivery_key_hashes_v_event_call_id_evidence_and_harness_fields_without_raw_payload() {
+        let env = HookEnv::default();
+        let p1 = br#"{"v":2,"session":"s1","instance_id":"inst-1","pid":101,"call_id":"c1","cwd":"/secret/work","event":"tool-after","evidence":{"kind":"file-write","path":"/secret/work/a.txt","change":"created","note":"v1"},"harness_fields":{"b":2,"a":1}}"#;
+        // Identical retry: reordered keys, whitespace, different pid/instance_id.
+        let p1_retry = br#"{ "harness_fields": {"a": 1, "b": 2}, "evidence": {"note": "v1", "change": "created", "path": "/secret/work/a.txt", "kind": "file-write"}, "event": "tool-after", "cwd": "/secret/work", "call_id": "c1", "pid": 999, "instance_id": "inst-2", "session": "s1", "v": 2 }"#;
+        // Different evidence with identical normalized ToolUse & reused call_id.
+        let p2 = br#"{"v":2,"session":"s1","instance_id":"inst-1","pid":101,"call_id":"c1","cwd":"/secret/work","event":"tool-after","evidence":{"kind":"file-write","path":"/secret/work/a.txt","change":"created","note":"v2"},"harness_fields":{"b":2,"a":1}}"#;
+        // Different harness_fields with identical evidence & reused call_id.
+        let p3 = br#"{"v":2,"session":"s1","instance_id":"inst-1","pid":101,"call_id":"c1","cwd":"/secret/work","event":"tool-after","evidence":{"kind":"file-write","path":"/secret/work/a.txt","change":"created","note":"v1"},"harness_fields":{"b":3,"a":1}}"#;
+
+        let key_of = |raw: &[u8]| {
+            let Parsed::Event(ev) =
+                super::super::parse(Harness::OpenCode, "tool-after", raw, &env).unwrap()
+            else {
+                panic!("expected v2 event");
+            };
+            delivery_key(&ev, "tool-after", raw).expect("expected v2 delivery key")
+        };
+
+        let k1 = key_of(p1);
+        let k1_retry = key_of(p1_retry);
+        let k2 = key_of(p2);
+        let k3 = key_of(p3);
+
+        assert_eq!(k1, k1_retry, "canonical v2 retry must hash identically");
+        assert_ne!(k1, k2, "different v2 evidence must produce distinct keys");
+        assert_ne!(
+            k1, k3,
+            "different v2 harness_fields must produce distinct keys"
+        );
+        // H1: zero raw paths or payload secrets persisted in delivery_key.
+        assert!(!k1.contains("/secret/work"), "H1 violation: {k1}");
+        assert!(!k1.contains("a.txt"), "H1 violation: {k1}");
+        assert!(!k1.contains("note"), "H1 violation: {k1}");
     }
 }

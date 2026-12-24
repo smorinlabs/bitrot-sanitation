@@ -75,6 +75,7 @@ pub(super) fn parse_shaped_with_pre(
             source: json::start_source(str_at(&v, "/source")),
             forked_from: None,
             cleared_from: None,
+            synthetic: false,
         },
         "session-end" => EventKind::SessionEnd {
             reason: json::reason(str_at(&v, "/reason")),
@@ -112,6 +113,8 @@ pub(super) fn parse_shaped_with_pre(
         cwd: path_at(&v, "/cwd"),
         transcript: path_at(&v, "/transcript_path"),
         call_id,
+        instance_id: None,
+        pid: None,
         kind,
     }))
 }
@@ -242,6 +245,7 @@ mod tests {
                     source: crate::model::StartSource::Unknown,
                     forked_from: None,
                     cleared_from: None,
+                    synthetic: false,
                 },
                 ..
             })

@@ -83,6 +83,7 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
                         source,
                         forked_from: parent,
                         cleared_from: json::opt_id(&v, "/clearedFrom")?,
+                        synthetic: false,
                     },
                 )
             }
@@ -144,6 +145,8 @@ pub fn parse(event: &str, payload: &[u8]) -> Result<Parsed, BrotError> {
         cwd,
         transcript,
         call_id,
+        instance_id: None,
+        pid: None,
         kind,
     }))
 }
@@ -367,10 +370,13 @@ mod tests {
                     "/h/.dsh/sessions/--w-proj--/s-1/session.v4.jsonl.zstd"
                 )),
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SessionStart {
                     source: StartSource::Startup,
                     forked_from: None,
                     cleared_from: None,
+                    synthetic: false,
                 },
             })
         );
@@ -389,6 +395,7 @@ mod tests {
                 source: StartSource::Fork,
                 forked_from: Some("s-1".to_owned()),
                 cleared_from: None,
+                synthetic: false,
             }
         );
 
@@ -407,6 +414,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/w")),
                 transcript: None,
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SubagentStart {
                     child: "child-1".to_owned(),
                     agent_type: Some("subagent".to_owned()),
@@ -431,6 +440,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/w")),
                 transcript: None,
                 call_id: Some("call_003".to_owned()),
+                instance_id: None,
+                pid: None,
                 kind: EventKind::ToolUsed {
                     tool: ToolUse::Shell {
                         command: "gh pr create".to_owned(),
@@ -533,6 +544,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/w")),
                 transcript: None,
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::ToolUsed {
                     tool: ToolUse::FileWrite {
                         path: WritePath::Absolute(PathBuf::from("/w/out.txt")),
@@ -581,6 +594,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/w")),
                 transcript: None,
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::ToolUsed {
                     tool: ToolUse::FileWrite {
                         path: WritePath::Absolute(PathBuf::from("/w/notes.md")),
@@ -617,6 +632,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/w")),
                 transcript: None,
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SubagentStart {
                     child: "c-1".to_owned(),
                     agent_type: Some("spawn".to_owned()),
@@ -638,6 +655,8 @@ mod tests {
                 cwd: None,
                 transcript: None,
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SubagentStop {
                     child: "c-1".to_owned(),
                 },
@@ -655,6 +674,8 @@ mod tests {
                 cwd: Some(PathBuf::from("/w")),
                 transcript: None,
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::Compacted,
             })
         );
@@ -670,6 +691,8 @@ mod tests {
                 cwd: None,
                 transcript: None,
                 call_id: None,
+                instance_id: None,
+                pid: None,
                 kind: EventKind::SessionEnd {
                     reason: "disposed".to_owned(),
                 },

@@ -40,23 +40,9 @@ use serde::Serialize;
 use crate::commands::{Call, Command};
 
 /// Machine-readable feature capabilities advertised by `brot --version -o json`
-/// (design §12.1, §15; T4 `DEP-08`, `DS-03`). Append-only: each Phase 2
-/// milestone adds its capability token here.
-pub const CAPABILITIES: &[&str] = &[
-    "post-compact-context",
-    "cleanup-policy",
-    "soft-delete-modes",
-    "pre-tool-guard",
-    "rule-registry",
-    "custom-rules",
-    "auto-close-capture",
-    "reconcile",
-    "ignored-nested-repositories",
-    "cli-skill-guide",
-    "skill-setup",
-    "status-sweep",
-    "check-registry",
-];
+/// (design §12.1, §15; T4 `DEP-08`, `DS-03`; ADR-0001 §3.2 `#6`). Single source
+/// of truth in [`bitrot_sanitation_core::skill::BUILTIN_CAPABILITIES`].
+pub const CAPABILITIES: &[&str] = bitrot_sanitation_core::skill::BUILTIN_CAPABILITIES;
 
 /// Build facts compiled into the binary by the facade's `build.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -272,6 +258,8 @@ pub struct Runtime<'a> {
     pub harness_config: &'a dyn bitrot_sanitation_core::harness_config::HarnessConfigPort,
     /// Harness skill/hook installation port (`brot skill status|install|uninstall`).
     pub skill_install: &'a dyn bitrot_sanitation_setup::SkillInstallPort,
+    /// Generated asset output port (`brot skill generate --out` / `--check`).
+    pub asset_output: &'a dyn bitrot_sanitation_core::skill::AssetOutputPort,
     /// The clean pipeline's ports (design §9).
     pub clean: &'a bitrot_sanitation_core::ports::CleanPorts<'a>,
     /// Shows a question on stderr and reads a yes or no from the terminal
@@ -1101,19 +1089,21 @@ fn finish(
             error,
             format,
             exit: status,
-            emit_stderr: matches!(result.inner(), render::Rendered::StatusSweep(_))
-                || matches!(
-                    result.inner(),
-                    render::Rendered::Clean(c)
-                        if !c.batch
-                            && c.objects.iter().any(|o| !o.pre_gate_refusals.is_empty())
-                )
-                || matches!(
-                    result.inner(),
-                    render::Rendered::Maintain(m) if m.reconcile_error.is_some()
-                )
-                || (format == OutputFormat::Name
-                    && matches!(result.inner(), render::Rendered::SkillMutation(_))),
+            emit_stderr: matches!(
+                result.inner(),
+                render::Rendered::StatusSweep(_)
+                    | render::Rendered::SkillCompat(_)
+                    | render::Rendered::SkillGenerate(_)
+            ) || matches!(
+                result.inner(),
+                render::Rendered::Clean(c)
+                    if !c.batch
+                        && c.objects.iter().any(|o| !o.pre_gate_refusals.is_empty())
+            ) || matches!(
+                result.inner(),
+                render::Rendered::Maintain(m) if m.reconcile_error.is_some()
+            ) || (format == OutputFormat::Name
+                && matches!(result.inner(), render::Rendered::SkillMutation(_))),
         }),
         None => Ok(()),
     }
@@ -1442,7 +1432,7 @@ mod tests {
         let (_, json) = run_str(&["brot", "--version", "-o", "json"]);
         assert_eq!(
             json,
-            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":16,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\",\"ignored-nested-repositories\",\"cli-skill-guide\",\"skill-setup\",\"status-sweep\",\"check-registry\"]}\n"
+            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":16,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\",\"ignored-nested-repositories\",\"cli-skill-guide\",\"skill-setup\",\"status-sweep\",\"check-registry\",\"guide-v1\",\"hook-v1\",\"hook-v2\"]}\n"
         );
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         insta::assert_json_snapshot!("version_json", value);

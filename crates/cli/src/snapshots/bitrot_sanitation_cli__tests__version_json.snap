@@ -17,7 +17,10 @@ expression: value
     "cli-skill-guide",
     "skill-setup",
     "status-sweep",
-    "check-registry"
+    "check-registry",
+    "guide-v1",
+    "hook-v1",
+    "hook-v2"
   ],
   "commit": "abc1234",
   "schema_version": 16,

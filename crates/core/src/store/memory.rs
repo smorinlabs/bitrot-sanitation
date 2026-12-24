@@ -9,8 +9,8 @@ use std::sync::Mutex;
 mod dump;
 
 use super::{
-    HookEventStats, NON_SCOPING_ACTIONS, PostHoldSplit, RegistrationStats, Store, StoreRead,
-    StoreResult, StoreTx,
+    HookEventStats, InstanceCwdFilter, NON_SCOPING_ACTIONS, PostHoldSplit, RegistrationStats,
+    Store, StoreRead, StoreResult, StoreTx, VERIFIED_START_HOOK_EVENTS,
 };
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
@@ -284,6 +284,29 @@ impl StoreRead for State {
             .cloned())
     }
 
+    fn active_sessions_by_instance(
+        &self,
+        harness: &HarnessSlug,
+        instance_id: &str,
+        cwd: InstanceCwdFilter<'_>,
+    ) -> StoreResult<Vec<SessionRow>> {
+        Ok(self
+            .sessions
+            .iter()
+            .filter(|s| {
+                &s.harness == harness
+                    && s.instance_id.as_deref() == Some(instance_id)
+                    && s.liveness == Liveness::Active
+                    && match cwd {
+                        InstanceCwdFilter::Any => true,
+                        InstanceCwdFilter::Exact(dir) => s.start_cwd.as_deref() == Some(dir),
+                        InstanceCwdFilter::Missing => s.start_cwd.is_none(),
+                    }
+            })
+            .cloned()
+            .collect())
+    }
+
     fn sessions(&self) -> StoreResult<Vec<SessionRow>> {
         Ok(self.sessions.clone())
     }
@@ -378,6 +401,14 @@ impl StoreRead for State {
             .hook_events
             .iter()
             .any(|e| e.delivery_key.as_deref() == Some(key)))
+    }
+
+    fn has_verified_start_hook(&self, session: SessionId) -> StoreResult<bool> {
+        Ok(self.hook_events.iter().any(|e| {
+            e.session_id == Some(session)
+                && e.outcome == crate::model::HookOutcome::Ok
+                && VERIFIED_START_HOOK_EVENTS.contains(&e.event.as_str())
+        }))
     }
 
     fn hook_events(&self) -> StoreResult<Vec<HookEventRow>> {

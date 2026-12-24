@@ -9,8 +9,16 @@ use std::io::{self, Write};
 
 use bitrot_sanitation_core::harness_config::IntegrationReport;
 use bitrot_sanitation_core::model::Harness;
+use bitrot_sanitation_core::skill::capabilities::{
+    CapabilityNegotiation, OPTIONAL_PLUGIN_CAPABILITIES, REQUIRED_PLUGIN_CAPABILITIES,
+    negotiate_capabilities,
+};
 use bitrot_sanitation_core::skill::catalog::{
     OVERVIEW_MD, STUB_VERSION, TOPICS, TopicSummary, find_topic, render_all_static, suggest_topic,
+};
+use bitrot_sanitation_core::skill::generator::{
+    AssetGroup, AssetSyncStatus, GenerateReport, run_generate_check, run_generate_print,
+    run_generate_write,
 };
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 use bitrot_sanitation_setup::install::{
@@ -23,7 +31,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::Runtime;
-use crate::commands::{SkillCmd, SkillHarnessArg};
+use crate::commands::{SkillAssetGroupArg, SkillCmd, SkillHarnessArg};
 use crate::render::{JSON_SCHEMA_V1, Rendered, ReportedExit, json_line, row, safe_text};
 
 /// Rendered payload for `brot skill view [<topic>] [--all] [--static]`
@@ -164,7 +172,95 @@ pub(crate) fn run(cmd: &SkillCmd, rt: &Runtime<'_>, no_input: bool) -> Result<Re
             let report = execute_plan(plan, rt.skill_install, rt.clean.signals);
             finish_mutation_report(report)
         }
+        SkillCmd::Compat { require, optional } => run_compat(require, optional, rt),
+        SkillCmd::Generate {
+            target,
+            group,
+            harness,
+            out,
+            check,
+        } => run_generate(
+            target.into_target(),
+            group,
+            harness,
+            out.as_deref(),
+            *check,
+            rt,
+        ),
     }
+}
+
+fn run_compat(
+    require: &[String],
+    optional: &[String],
+    rt: &Runtime<'_>,
+) -> Result<Rendered, BrotError> {
+    for (flag, values) in [("--require", require), ("--optional", optional)] {
+        for raw in values {
+            if raw.trim().is_empty() {
+                return Err(BrotError::new(
+                    ErrorCode::Usage,
+                    format!("{flag} capability name cannot be empty"),
+                ));
+            }
+        }
+    }
+    let req_refs: Vec<&str> = if require.is_empty() {
+        REQUIRED_PLUGIN_CAPABILITIES.to_vec()
+    } else {
+        require.iter().map(String::as_str).collect()
+    };
+    let opt_refs: Vec<&str> = if optional.is_empty() {
+        OPTIONAL_PLUGIN_CAPABILITIES.to_vec()
+    } else {
+        optional.iter().map(String::as_str).collect()
+    };
+    let report = negotiate_capabilities(
+        rt.info.version,
+        rt.info.schema_version,
+        rt.info.capabilities,
+        &req_refs,
+        &opt_refs,
+    );
+    Ok(Rendered::SkillCompat(Box::new(report)))
+}
+
+fn run_generate(
+    target: bitrot_sanitation_core::skill::AssetTarget,
+    groups: &[SkillAssetGroupArg],
+    harnesses: &[SkillHarnessArg],
+    out: Option<&std::path::Path>,
+    check: bool,
+    rt: &Runtime<'_>,
+) -> Result<Rendered, BrotError> {
+    let groups: Vec<AssetGroup> = groups
+        .iter()
+        .copied()
+        .map(SkillAssetGroupArg::into_group)
+        .collect();
+    let harnesses = map_harnesses(harnesses);
+    let Some(dir) = out else {
+        return Ok(Rendered::SkillGenerate(Box::new(run_generate_print(
+            target, &groups, &harnesses,
+        ))));
+    };
+    let resolved = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        let cwd = rt.env.cwd.as_deref().ok_or_else(|| {
+            BrotError::new(
+                ErrorCode::Io,
+                "cannot resolve relative --out path without a working directory",
+            )
+        })?;
+        cwd.join(dir)
+    };
+    let report = if check {
+        run_generate_check(rt.asset_output, &resolved, target, &groups, &harnesses)?
+    } else {
+        run_generate_write(rt.asset_output, &resolved, target, &groups, &harnesses)?
+    };
+    Ok(Rendered::SkillGenerate(Box::new(report)))
 }
 
 fn run_view(topic: Option<&str>, all: bool, rt: &Runtime<'_>) -> Result<Rendered, BrotError> {
@@ -292,6 +388,51 @@ pub(crate) fn exit_error(report: &SkillMutationReport) -> Option<ReportedExit> {
         }),
         ExitDecision::Success => None,
     }
+}
+
+/// Exit error when `brot skill compat` reports missing required capabilities.
+#[must_use]
+pub(crate) fn compat_exit_error(report: &CapabilityNegotiation) -> Option<ReportedExit> {
+    if report.compatible {
+        return None;
+    }
+    Some(ReportedExit {
+        error: BrotError::new(
+            ErrorCode::SchemaTooNew,
+            format!(
+                "missing required capability(ies): {}",
+                report.missing_required.join(", ")
+            ),
+        )
+        .with_hint("upgrade brot to a build that advertises the required capabilities"),
+        status: None,
+    })
+}
+
+/// Exit error when `brot skill generate --check` detects missing or drifted assets.
+#[must_use]
+pub(crate) fn generate_exit_error(report: &GenerateReport) -> Option<ReportedExit> {
+    if report.in_sync {
+        return None;
+    }
+    let bad = report
+        .assets
+        .iter()
+        .filter(|a| {
+            matches!(
+                a.status,
+                AssetSyncStatus::Missing | AssetSyncStatus::Drifted
+            )
+        })
+        .count();
+    Some(ReportedExit {
+        error: BrotError::new(
+            ErrorCode::TargetChanged,
+            format!("{bad} generated asset(s) are missing or out of date"),
+        )
+        .with_hint("run 'brot skill generate --out <dir>' to regenerate"),
+        status: None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -548,6 +689,132 @@ pub(crate) fn print_jsonl(report: &SkillPrintReport, out: &mut dyn Write) -> io:
                 "v": report.v,
                 "scope": report.scope,
                 "artifact": artifact,
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn compat_table(report: &CapabilityNegotiation, out: &mut dyn Write) -> io::Result<()> {
+    let status = if report.compatible {
+        "compatible"
+    } else {
+        "incompatible"
+    };
+    row!(
+        out,
+        "brot {} (schema v{}, hook envelope v{}): {status}",
+        report.version,
+        report.schema_version,
+        report.hook_envelope_version
+    )?;
+    if !report.satisfied_required.is_empty() {
+        row!(
+            out,
+            "  required ok:      {}",
+            report.satisfied_required.join(", ")
+        )?;
+    }
+    if !report.missing_required.is_empty() {
+        row!(
+            out,
+            "  required missing: {}",
+            report.missing_required.join(", ")
+        )?;
+    }
+    if !report.satisfied_optional.is_empty() {
+        row!(
+            out,
+            "  optional ok:      {}",
+            report.satisfied_optional.join(", ")
+        )?;
+    }
+    if !report.missing_optional.is_empty() {
+        row!(
+            out,
+            "  optional missing: {}",
+            report.missing_optional.join(", ")
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn compat_names(report: &CapabilityNegotiation) -> Vec<String> {
+    if report.compatible {
+        report.satisfied_required.clone()
+    } else {
+        report.missing_required.clone()
+    }
+}
+
+pub(crate) fn compat_jsonl(report: &CapabilityNegotiation, out: &mut dyn Write) -> io::Result<()> {
+    json_line(out, report)
+}
+
+pub(crate) fn generate_table(report: &GenerateReport, out: &mut dyn Write) -> io::Result<()> {
+    if report.mode == "print" {
+        for (idx, asset) in report.assets.iter().enumerate() {
+            if idx > 0 {
+                writeln!(out)?;
+            }
+            row!(out, "=== {} ({}) ===", asset.path, asset.format)?;
+            if let Some(content) = &asset.content {
+                out.write_all(content.as_bytes())?;
+                if !content.ends_with('\n') {
+                    writeln!(out)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    let state = if report.in_sync { "in-sync" } else { "drifted" };
+    row!(
+        out,
+        "brot skill generate [{}] ({}: {state})",
+        report.target,
+        report.mode
+    )?;
+    for asset in &report.assets {
+        row!(
+            out,
+            "  {:<10}  {:<9}  {}",
+            asset.status.as_str(),
+            asset.group,
+            asset.path
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn generate_names(report: &GenerateReport) -> Vec<String> {
+    if report.in_sync {
+        report.assets.iter().map(|a| a.path.to_owned()).collect()
+    } else {
+        report
+            .assets
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.status,
+                    AssetSyncStatus::Missing | AssetSyncStatus::Drifted
+                )
+            })
+            .map(|a| a.path.to_owned())
+            .collect()
+    }
+}
+
+pub(crate) fn generate_jsonl(report: &GenerateReport, out: &mut dyn Write) -> io::Result<()> {
+    for asset in &report.assets {
+        json_line(
+            out,
+            &json!({
+                "kind": "asset",
+                "v": report.v,
+                "target": report.target,
+                "mode": report.mode,
+                "in_sync": report.in_sync,
+                "asset": asset,
             }),
         )?;
     }
@@ -1082,5 +1349,143 @@ mod tests {
             h.err(&["brot", "skill", "install", "--print", "--force"]),
             "BROT201"
         );
+    }
+
+    #[test]
+    fn skill_compat_and_generate_are_static_and_support_all_formats() {
+        let h = crate::tests_support::Harness::new();
+
+        // `brot skill compat` across json/table/name/jsonl without opening any DB.
+        let compat_json: serde_json::Value =
+            serde_json::from_str(&h.ok(&["brot", "skill", "compat", "-o", "json"])).unwrap();
+        assert_eq!(compat_json["v"], 1);
+        assert_eq!(compat_json["compatible"], true);
+        assert_eq!(compat_json["hook_envelope_version"], 2);
+        assert_eq!(
+            compat_json["satisfied_required"],
+            serde_json::json!(["guide-v1", "hook-v1"])
+        );
+        assert_eq!(
+            compat_json["satisfied_optional"],
+            serde_json::json!(["hook-v2"])
+        );
+        let compat_table = h.ok(&["brot", "skill", "compat"]);
+        assert!(compat_table.contains("compatible"));
+        assert!(compat_table.contains("guide-v1, hook-v1"));
+        assert_eq!(
+            h.ok(&["brot", "skill", "compat", "-o", "name"]),
+            "guide-v1\nhook-v1\n"
+        );
+        assert_eq!(
+            h.ok(&["brot", "skill", "compat", "-o", "jsonl"])
+                .lines()
+                .count(),
+            1
+        );
+
+        // Passing `--require` without `--optional` preserves the documented `hook-v2` optional default.
+        let req_only = h.ok(&[
+            "brot",
+            "skill",
+            "compat",
+            "--require",
+            "guide-v1",
+            "-o",
+            "json",
+        ]);
+        let req_only_doc: serde_json::Value = serde_json::from_str(&req_only).unwrap();
+        assert_eq!(req_only_doc["compatible"], true);
+        assert_eq!(
+            req_only_doc["satisfied_required"],
+            serde_json::json!(["guide-v1"])
+        );
+        assert_eq!(
+            req_only_doc["satisfied_optional"],
+            serde_json::json!(["hook-v2"])
+        );
+
+        // Missing required capability fails with BROT501 while printing report on stdout.
+        let (res, out) = h.run_with(
+            &[
+                "brot",
+                "skill",
+                "compat",
+                "--require",
+                "guide-v1",
+                "--require",
+                "missing-cap",
+                "-o",
+                "json",
+            ],
+            &crate::tests_support::INFO,
+        );
+        assert!(matches!(
+            res,
+            Err(crate::CliError::Reported { ref error, .. })
+                if error.code == bitrot_sanitation_core::ErrorCode::SchemaTooNew
+        ));
+        let fail_doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(fail_doc["compatible"], false);
+        assert_eq!(
+            fail_doc["missing_required"],
+            serde_json::json!(["missing-cap"])
+        );
+
+        // Empty --require token rejected with BROT201.
+        assert_eq!(
+            h.err(&["brot", "skill", "compat", "--require", "   "]),
+            "BROT201"
+        );
+
+        // `brot skill generate` print, write, check, and drift detection.
+        let gen_table = h.ok(&[
+            "brot", "skill", "generate", "--group", "compat", "-o", "table",
+        ]);
+        assert!(gen_table.contains("=== compat.toml (toml) ==="));
+        assert!(gen_table.contains("required_capabilities = [\"guide-v1\", \"hook-v1\"]"));
+
+        let gen_write = h.ok(&[
+            "brot", "skill", "generate", "--out", "bundle", "--group", "skill", "--group",
+            "compat", "-o", "json",
+        ]);
+        let write_doc: serde_json::Value = serde_json::from_str(&gen_write).unwrap();
+        assert_eq!(write_doc["mode"], "write");
+        assert_eq!(write_doc["in_sync"], true);
+        assert_eq!(write_doc["assets"].as_array().unwrap().len(), 2);
+        assert!(
+            h.asset_output
+                .file_text(std::path::Path::new("/Users/s/bundle"), "compat.toml")
+                .is_some()
+        );
+
+        let check_ok = h.ok(&[
+            "brot", "skill", "generate", "--out", "bundle", "--group", "skill", "--group",
+            "compat", "--check", "-o", "name",
+        ]);
+        assert_eq!(check_ok, "skills/brot/SKILL.md\ncompat.toml\n");
+
+        // Drift compat.toml and confirm --check fails BROT509 with drifted path in -o name.
+        h.asset_output.seed(
+            "/Users/s/bundle",
+            "compat.toml",
+            bitrot_sanitation_core::skill::AssetFileState::File("stale\n".to_owned()),
+        );
+        let (drift_res, drift_names) = h.run_with(
+            &[
+                "brot", "skill", "generate", "--out", "bundle", "--group", "skill", "--group",
+                "compat", "--check", "-o", "name",
+            ],
+            &crate::tests_support::INFO,
+        );
+        assert!(matches!(
+            drift_res,
+            Err(crate::CliError::Reported { ref error, .. })
+                if error.code == bitrot_sanitation_core::ErrorCode::TargetChanged
+        ));
+        assert_eq!(drift_names, "compat.toml\n");
+
+        // Zero DB opens across all static compat/generate operations.
+        assert_eq!(h.opens.get(), 0);
+        assert_eq!(h.read_only_opens.get(), 0);
     }
 }
