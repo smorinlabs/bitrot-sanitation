@@ -4992,15 +4992,9 @@ impl Services<'_> {
         let now = self.now();
         let write_res = store::write(self.store, |tx| {
             let cur = super::require_object(tx, item.id)?;
-            let has_open_blocker = tx
-                .blockers(Some(item.id))?
-                .into_iter()
-                .any(|b| b.state == BlockerState::Open);
             if !cur.status.is_outstanding()
                 || cur.status == Status::Keep
                 || cur.status == Status::Cleaning
-                || cur.status == Status::Blocked
-                || has_open_blocker
                 || tx.claim(item.id)?.is_some()
                 || observed_revision.is_some_and(|rev| cur.revision != rev)
             {
@@ -7213,6 +7207,14 @@ mod tests {
         let git_run = FakeGitRun::new();
         git_run
             .on(
+                &["symbolic-ref"],
+                GitOutput {
+                    end: GitEnd::Exit(0),
+                    stdout: b"refs/remotes/origin/main\n".to_vec(),
+                    stderr: Vec::new(),
+                },
+            )
+            .on(
                 &["remote", "get-url"],
                 GitOutput {
                     end: GitEnd::Exit(0),
@@ -7350,6 +7352,211 @@ mod tests {
                 .unwrap()
                 .status,
             Status::Blocked
+        );
+    }
+
+    /// R1-ADVERSARIAL (Round 2): a stored-`Status::Blocked` remote branch whose
+    /// checked blocker (`path-absent`) is freshly satisfied during sweep planning
+    /// must reconcile cleanly to `SweepVerdict::Reconciled` (`Status::Cleaned`)
+    /// when no concurrent revision drift occurs.
+    #[test]
+    fn r1_reconcile_absent_remote_branch_succeeds_when_stored_blocked_has_satisfied_blocker() {
+        use crate::clean::CleanEnv;
+        use crate::context::{Caller, DetectionSource, ResolvedContext};
+        use crate::fakes::{
+            FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun,
+            FakeLiveness, FakeLocks, FakeSignals, FakeTrash, FixedClock, FixedTokens,
+        };
+        use crate::model::{NewBlocker, NewObject, ObjectPlanes, Source};
+        use crate::ports::{CleanPorts, GitEnd, GitOutput, Ports};
+        use crate::service::HostFacts;
+        use crate::store::InMemoryStore;
+        use crate::types::builtin_registry;
+
+        let store = InMemoryStore::new();
+        let types = builtin_registry();
+        let fs = FakeFs::new();
+        fs.dir("/data").dir("/home/u").dir("/w").dir("/repo/.git");
+        fs.write("/data/brot.db", b"");
+        let git = FakeGit::new();
+        let clock = FixedClock::new("2026-12-20T00:00:00Z".parse().unwrap());
+        let host = HostFacts {
+            hostname: "host".to_owned(),
+            os_user: "user".to_owned(),
+            brot_version: "0.12.0".to_owned(),
+        };
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        let now = "2026-12-20T00:00:00Z";
+        let repo = "/repo/.git";
+        let url = "https://github.com/o/r.git";
+        let full_ref = "refs/heads/feat/merged-and-gone";
+        let id = store::write(&store, |tx| {
+            let id = tx.insert_object(&NewObject {
+                type_key: "branch".to_owned(),
+                subtype: Some("remote".to_owned()),
+                locator_key: format!("branch:remote:origin:{full_ref}?repo={repo}"),
+                locator_json: serde_json::json!({
+                    "repo": repo,
+                    "remote": "origin",
+                    "ref": full_ref,
+                    "url": url,
+                })
+                .to_string(),
+                status: Status::Active,
+                status_reason: "registered".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes::for_initial_status(Status::Active, now),
+            })?;
+            // Stored `Open` checked blocker whose condition (`path-absent`) is now true.
+            tx.insert_blocker(
+                id,
+                &NewBlocker {
+                    kind: crate::model::BlockerKind::Checked,
+                    condition: Some(crate::model::ConditionKind::PathAbsent),
+                    reference: Some("/w/already-gone-dep.txt".to_owned()),
+                    text: Some("wait for dep".to_owned()),
+                },
+                None,
+                now,
+            )?;
+            tx.set_status(
+                id,
+                &crate::model::StatusUpdate {
+                    status: Status::Blocked,
+                    reason: "1 open blocker(s)".to_owned(),
+                    needs_validation: false,
+                    checked_at: now.to_owned(),
+                    now: now.to_owned(),
+                    planes: ObjectPlanes::ephemeral_unknown(),
+                },
+            )?;
+            Ok(id)
+        })
+        .unwrap();
+
+        let git_run = FakeGitRun::new();
+        git_run
+            .on(
+                &["symbolic-ref"],
+                GitOutput {
+                    end: GitEnd::Exit(0),
+                    stdout: b"refs/remotes/origin/main\n".to_vec(),
+                    stderr: Vec::new(),
+                },
+            )
+            .on(
+                &["remote", "get-url"],
+                GitOutput {
+                    end: GitEnd::Exit(0),
+                    stdout: format!("{url}\n").into_bytes(),
+                    stderr: Vec::new(),
+                },
+            )
+            .on(
+                &["ls-remote"],
+                GitOutput {
+                    end: GitEnd::Exit(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                },
+            )
+            .on(
+                &["rev-parse"],
+                GitOutput {
+                    end: GitEnd::Exit(128),
+                    stdout: Vec::new(),
+                    stderr: b"not found\n".to_vec(),
+                },
+            );
+
+        let cfg = Config::default();
+        let forge = FakeForge::new();
+        let forge_effects = FakeForgeEffects::new();
+        let trash = FakeTrash::new();
+        let locks = FakeLocks::new();
+        let signals = FakeSignals::new();
+        let tokens = FixedTokens::new();
+        let checkpoints = FakeCheckpoints::new();
+        let liveness = FakeLiveness::new();
+        let env = CleanEnv {
+            db_dir: PathBuf::from("/data"),
+            db_file: PathBuf::from("/data/brot.db"),
+            uid: FakeFs::UID,
+            home: PathBuf::from("/home/u"),
+            data_dir: PathBuf::from("/data"),
+            config_paths: Vec::new(),
+        };
+        let clean = CleanPorts {
+            fs: &fs,
+            at: &fs,
+            mounts: &fs,
+            git: &git_run,
+            forge: &forge_effects,
+            trash: &trash,
+            locks: &locks,
+            signals: &signals,
+            tokens: &tokens,
+            checkpoints: &checkpoints,
+            digest: &crate::fakes::FakeDigest,
+            env: &env,
+        };
+        let ctx = ResolvedContext {
+            caller: Caller {
+                session: None,
+                source: Source::Human,
+            },
+            via: DetectionSource::AsHumanFlag,
+            explicit_session_flag: false,
+            has_ambient_agent_env: false,
+            stdin_tty: false,
+        };
+        let confirm = |_prompt: &str| Ok(true);
+        let rep = svc
+            .sweep(&SweepRequest {
+                status: StatusRequest {
+                    context: &ctx,
+                    repo: None,
+                    all: true,
+                    offline: false,
+                    local_only: false,
+                    details: false,
+                    explain: None,
+                    cwd: None,
+                    config: &cfg,
+                    forge: &forge,
+                    liveness: &liveness,
+                    clean: &clean,
+                    budget: None,
+                },
+                dry_run: false,
+                fetch: false,
+                yes: true,
+                expect_plan: None,
+                fail_fast: false,
+                no_input: true,
+                confirm: &confirm,
+            })
+            .unwrap();
+        assert!(rep.exit_error.is_none(), "{rep:?}");
+        assert_eq!(rep.items.len(), 1);
+        assert_eq!(
+            rep.items[0].verdict,
+            SweepVerdict::Reconciled,
+            "stored-blocked remote branch with freshly satisfied blocker must reconcile: {rep:?}"
+        );
+        assert_eq!(
+            store::read(&store, |r| r.object(id))
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Cleaned
         );
     }
 }

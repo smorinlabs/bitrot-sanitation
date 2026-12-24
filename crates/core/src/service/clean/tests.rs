@@ -3155,6 +3155,13 @@ fn r1_verified_absent_pr_clean_confirms_pending_unverified_close_even_with_overr
                 ledger_state: crate::model::LedgerState::None,
             },
         })?;
+        tx.set_provenance(
+            id,
+            &crate::model::ObjectProvenance {
+                validation_reason: Some(crate::model::ValidationReason::HookCapture),
+                ..crate::model::ObjectProvenance::NONE
+            },
+        )?;
         tx.set_close_metadata(
             id,
             &crate::model::CloseMetadata {
@@ -3186,25 +3193,7 @@ fn r1_verified_absent_pr_clean_confirms_pending_unverified_close_even_with_overr
         Ok(id)
     })
     .unwrap();
-    // Validate the PR so `needs_validation` gate passes, then set `needs_validation`
-    // back to prove `confirm_pending_close_tx` clears it when confirming a pending close
-    // (or let human `--force` clear? Wait: test directly with `needs_validation: false`
-    // first, and also check `needs_validation` cleared on `confirm_pending_close_tx`!).
-    store::write(&*w.store, |tx| {
-        let row = tx.object(pr_id)?.unwrap();
-        tx.set_status(
-            pr_id,
-            &crate::model::StatusUpdate {
-                status: row.status,
-                reason: row.status_reason,
-                needs_validation: false,
-                checked_at: row.status_checked_at,
-                now: "2026-12-20T00:00:00Z".to_owned(),
-                planes: row.planes,
-            },
-        )
-    })
-    .unwrap();
+    assert!(w.row(pr_id).needs_validation);
 
     let flags = Flags {
         yes: true,
@@ -3216,6 +3205,10 @@ fn r1_verified_absent_pr_clean_confirms_pending_unverified_close_even_with_overr
 
     let after = w.row(pr_id);
     assert_eq!(after.status, Status::Cleaned);
+    assert!(
+        !after.needs_validation,
+        "confirm_pending_close_tx must clear needs_validation"
+    );
     assert_eq!(
         after.planes.ledger_state,
         crate::model::LedgerState::Disposed
