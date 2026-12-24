@@ -482,7 +482,12 @@ fn l6_e2e_v2_envelope_multi_instance_lineage_shutdown_and_delivery_key() {
         )
         .unwrap();
     assert_eq!(last_outcome, "error");
-    let hook_log = fs::read_to_string(sb.dir.join("xdg-state/brot/hook.log")).unwrap_or_default();
+    let hook_log = fs::read_to_string(sb.dir.join("state/brot/hook.log"))
+        .expect("BROT201 hook error must write state/brot/hook.log");
+    assert!(
+        hook_log.contains("BROT201"),
+        "expected BROT201 entry in hook.log: {hook_log}"
+    );
     assert!(
         !hook_log.contains("secret-session-name"),
         "H1 violation in hook.log: {hook_log}"
@@ -791,6 +796,81 @@ fn l6_r1_reopened_predecessor_stays_ambiguous_and_incomplete_shutdown_never_wide
     );
     assert_eq!(liveness("r1-oc-b"), "ended");
     assert_eq!(liveness("r1-oc-2"), "active");
+
+    // CodeRabbit PR #109 Major regression: replaying an ended session's original `startup`
+    // MUST NOT infer a reverse `same-instance-clear` continuation or end its live successor.
+    let repo_c = sb.dir.join("repo-c");
+    fs::create_dir_all(&repo_c).unwrap();
+    let repo_c_str = repo_c.to_str().unwrap();
+    send_hook(
+        &sb,
+        "opencode",
+        "session-created",
+        &json!({
+            "v": 2,
+            "session": "rep-a",
+            "instance_id": "inst-replay",
+            "cwd": repo_c_str,
+            "event": "session-created",
+            "evidence": { "source": "startup" },
+            "harness_fields": {}
+        }),
+    );
+    send_hook(
+        &sb,
+        "opencode",
+        "session-created",
+        &json!({
+            "v": 2,
+            "session": "rep-b",
+            "instance_id": "inst-replay",
+            "cwd": repo_c_str,
+            "event": "session-created",
+            "evidence": { "source": "startup" },
+            "harness_fields": {}
+        }),
+    );
+    assert_eq!(liveness("rep-a"), "ended");
+    assert_eq!(liveness("rep-b"), "active");
+    // Replay rep-a's original startup while rep-b is the sole active peer in repo-c.
+    send_hook(
+        &sb,
+        "opencode",
+        "session-created",
+        &json!({
+            "v": 2,
+            "session": "rep-a",
+            "instance_id": "inst-replay",
+            "cwd": repo_c_str,
+            "event": "session-created",
+            "evidence": { "source": "startup" },
+            "harness_fields": {}
+        }),
+    );
+    assert_eq!(
+        liveness("rep-b"),
+        "active",
+        "replayed startup of ended predecessor must NOT end live successor"
+    );
+    let replay_links: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT s1.harness_session_id, s2.harness_session_id \
+             FROM session_links l \
+             JOIN sessions s1 ON s1.id = l.src \
+             JOIN sessions s2 ON s2.id = l.dst \
+             WHERE l.kind = 'continues' AND (s1.harness_session_id LIKE 'rep-%' OR s2.harness_session_id LIKE 'rep-%') \
+             ORDER BY l.src, l.dst",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        replay_links,
+        vec![("rep-b".to_owned(), "rep-a".to_owned())],
+        "must NOT record reverse rep-a -> rep-b continuation"
+    );
 }
 
 #[test]

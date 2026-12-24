@@ -33,6 +33,14 @@ impl Drop for TempGuard {
     }
 }
 
+/// Normalize an output root path by stripping trailing separators and `.`
+/// components (`bundle/`, `bundle/.`, `bundle/./.`) so POSIX `lstat`
+/// (`fs::symlink_metadata`) inspects the symlink itself rather than
+/// dereferencing through it.
+fn normalize_root(root: &Path) -> PathBuf {
+    root.components().collect()
+}
+
 fn check_existing_root(root: &Path) -> Result<bool, AssetFileState> {
     match fs::symlink_metadata(root) {
         Ok(meta) => {
@@ -56,14 +64,15 @@ fn check_existing_root(root: &Path) -> Result<bool, AssetFileState> {
 impl AssetOutputPort for SystemAssetOutput {
     fn read_asset(&self, root: &Path, rel_path: &str) -> Result<AssetFileState, BrotError> {
         validate_rel_path(rel_path)?;
-        match check_existing_root(root) {
+        let root = normalize_root(root);
+        match check_existing_root(&root) {
             Ok(false) => return Ok(AssetFileState::Missing),
             Ok(true) => {}
             Err(state) => return Ok(state),
         }
 
         let segments: Vec<&str> = rel_path.split('/').collect();
-        let mut cursor = root.to_path_buf();
+        let mut cursor = root;
         for (idx, seg) in segments.iter().enumerate() {
             cursor.push(seg);
             let is_last = idx + 1 == segments.len();
@@ -135,10 +144,11 @@ impl AssetOutputPort for SystemAssetOutput {
 
     fn write_asset(&self, root: &Path, rel_path: &str, content: &str) -> Result<(), BrotError> {
         validate_rel_path(rel_path)?;
-        match check_existing_root(root) {
+        let root = normalize_root(root);
+        match check_existing_root(&root) {
             Ok(true) => {}
             Ok(false) => {
-                fs::create_dir_all(root).map_err(|e| {
+                fs::create_dir_all(&root).map_err(|e| {
                     BrotError::new(ErrorCode::Io, format!("cannot create output root: {e}"))
                 })?;
             }
@@ -155,7 +165,7 @@ impl AssetOutputPort for SystemAssetOutput {
         }
 
         let segments: Vec<&str> = rel_path.split('/').collect();
-        let mut parent = root.to_path_buf();
+        let mut parent = root;
         for seg in &segments[..segments.len() - 1] {
             parent.push(seg);
             match fs::symlink_metadata(&parent) {
@@ -297,7 +307,21 @@ mod tests {
         {
             let sym_out = base.join("sym-bundle");
             std::os::unix::fs::symlink(&out, &sym_out).unwrap();
-            assert!(run_generate_write(&port, &sym_out, AssetTarget::Plugin, &[], &[]).is_err());
+            let sym_slash = PathBuf::from(format!("{}/", sym_out.display()));
+            let sym_dot = PathBuf::from(format!("{}/.", sym_out.display()));
+            let sym_dot_slash = PathBuf::from(format!("{}/./.", sym_out.display()));
+            for spelling in [&sym_out, &sym_slash, &sym_dot, &sym_dot_slash] {
+                assert!(
+                    run_generate_write(&port, spelling, AssetTarget::Plugin, &[], &[]).is_err(),
+                    "write must refuse symlinked root spelling {}",
+                    spelling.display()
+                );
+                assert!(
+                    run_generate_check(&port, spelling, AssetTarget::Plugin, &[], &[]).is_err(),
+                    "check must refuse symlinked root spelling {}",
+                    spelling.display()
+                );
+            }
 
             // Symlinked file inside real root is refused.
             let target = out.join("compat.toml");

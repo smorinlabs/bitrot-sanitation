@@ -1296,9 +1296,9 @@ impl HookHandler<'_> {
         let was_inactive = existing_before
             .as_ref()
             .is_some_and(|s| s.liveness != Liveness::Active);
-        let was_newly_activated = existing_before.as_ref().is_none_or(|s| {
-            s.liveness != Liveness::Active || s.start_source == Some(StartSource::Unknown)
-        });
+        let is_first_start = existing_before
+            .as_ref()
+            .is_none_or(|s| s.start_source.is_none_or(|src| src == StartSource::Unknown));
 
         let (row, effective_source) = match subagent {
             Some(child) => {
@@ -1382,7 +1382,7 @@ impl HookHandler<'_> {
             && (effective_source == StartSource::Clear
                 || (h == Harness::OpenCode
                     && effective_source == StartSource::Startup
-                    && was_newly_activated))
+                    && is_first_start))
         {
             linked_clear =
                 Self::continued_by_instance(tx, &row, inst, effective_cwd.as_deref(), now)?;
