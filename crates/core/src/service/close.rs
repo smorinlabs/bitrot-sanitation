@@ -1043,6 +1043,7 @@ pub(super) fn apply_closes(
 
         if let Some(qid) = m.tampered_quarantine_id {
             tx.set_quarantine_state(qid, QuarantineState::Abandoned, now)?;
+            svc.detach_held_backup_refs_tx(tx, actor, &m.obj, now)?;
         }
 
         let reason = if bypass {
@@ -2321,7 +2322,7 @@ mod tests {
                 &human_actor,
                 pending_claim,
                 End::Cleaned,
-                true,
+                crate::service::clean_tx::FinishCloseMode::PreserveUnverified,
                 &json!({"mode": "mark-only"}),
                 &[],
                 now,
@@ -2421,7 +2422,7 @@ mod tests {
                 &human_actor,
                 pending_purge_leader,
                 End::Purged,
-                false,
+                crate::service::clean_tx::FinishCloseMode::BrotDisposed,
                 &json!({"mode": "hard"}),
                 &[],
                 now,
@@ -2444,7 +2445,7 @@ mod tests {
                 &human_actor,
                 pending_forge_clean,
                 End::Cleaned,
-                false,
+                crate::service::clean_tx::FinishCloseMode::BrotDisposed,
                 &json!({"effect": "GhPrClose"}),
                 &[],
                 now,
@@ -2975,5 +2976,253 @@ mod tests {
         .unwrap();
         assert!(none_closed.is_empty());
         assert_eq!(store.whole_object_reads(), 0);
+    }
+
+    /// CF-4 path 1: when hook-close abandons a tampered quarantined worktree
+    /// archive that still has held linked `backup_refs`, those refs are
+    /// detached onto a historical `disposed` ObjectId (`quarantine_item_id =
+    /// NULL`) so `db export -> db import` passes `validate_v16_semantic_integrity`.
+    #[test]
+    fn r1_cf4_tampered_quarantine_hook_close_detaches_backup_refs_for_db_roundtrip() {
+        use crate::fakes::{FakeFs, FakeGit, FixedClock};
+        use crate::model::{Harness, NewObject, NewQuarantineItem, Source, StartSource};
+        use crate::service::HostFacts;
+        use crate::store::{self, InMemoryStore};
+
+        let store = InMemoryStore::new();
+        let types = crate::types::builtin_registry();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let clock = FixedClock::new(
+            "2026-12-20T00:00:00Z"
+                .parse::<jiff::Timestamp>()
+                .expect("ts"),
+        );
+        let host = HostFacts {
+            hostname: "host".to_owned(),
+            os_user: "user".to_owned(),
+            brot_version: "0.12.0".to_owned(),
+        };
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        let now = "2026-12-20T00:00:00Z";
+        let q_path = "/q/mach/obj_1/att-1/item";
+
+        let (sid, wt_id, qid, bid) = store::write(&store, |tx| {
+            let sid = tx.insert_session(
+                &Harness::ClaudeCode.slug(),
+                "s-cf4-close",
+                StartSource::Startup,
+                now,
+            )?;
+            let wt_id = tx.insert_object(&NewObject {
+                type_key: "worktree".to_owned(),
+                subtype: None,
+                locator_key: "worktree:/wt/archived?repo=/repo/.git".to_owned(),
+                locator_json: r#"{"path":"/wt/archived","repo":"/repo/.git"}"#.to_owned(),
+                status: Status::Quarantined,
+                needs_validation: false,
+                status_reason: "quarantined by brot".to_owned(),
+                now: now.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Absent,
+                    observed_confidence: Some(ObservedConfidence::Verified),
+                    observed_fingerprint: None,
+                    observed_reason: Some("quarantined by brot".to_owned()),
+                    observed_at: Some(now.to_owned()),
+                    ledger_state: LedgerState::Quarantined,
+                },
+            })?;
+            let qid = tx.insert_quarantine_item(&NewQuarantineItem {
+                object_id: wt_id,
+                original_path: "/wt/archived".to_owned(),
+                quarantine_path: q_path.to_owned(),
+                attempt_token: "att-1".to_owned(),
+                now: now.to_owned(),
+            })?;
+            tx.set_quarantine_marker(qid, crate::model::QuarantineMarker::Verified, Some(now))?;
+            tx.set_quarantine_state(qid, QuarantineState::Held, now)?;
+            let bid = tx.insert_backup_ref(&crate::model::NewBackupRef {
+                object_id: wt_id,
+                quarantine_item_id: Some(qid),
+                repo_common_dir: "/repo/.git".to_owned(),
+                ref_name: "refs/brot/backup/1/1".to_owned(),
+                sha: "1111111111111111111111111111111111111111".to_owned(),
+                now: now.to_owned(),
+            })?;
+            Ok((sid, wt_id, qid, bid))
+        })
+        .unwrap();
+
+        // Tampered payload: `q_path` is absent on disk; hook reports `rm -rf <q_path>`.
+        let prep = PreparedClose {
+            paths: vec![PreparedClosePath {
+                forms: vec![PathBuf::from(q_path)],
+                recursive: true,
+                required_type: None,
+                rule_code: "X101".to_owned(),
+                rule_id: "close.rm".to_owned(),
+            }],
+            ..PreparedClose::default()
+        };
+        let actor = Actor {
+            session: Some((sid, Harness::ClaudeCode.slug())),
+            source: Source::Hook,
+        };
+        let closed = store::write(&store, |tx| {
+            apply_closes(&svc, tx, &actor, &prep, "post-tool-use", now)
+        })
+        .unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].id, wt_id);
+
+        let q_after = store::read(&store, |r| r.quarantine_item(qid))
+            .unwrap()
+            .unwrap();
+        assert_eq!(q_after.state, QuarantineState::Abandoned);
+        let b_after = store::read(&store, |r| r.backup_ref(bid)).unwrap().unwrap();
+        assert_ne!(b_after.object_id, wt_id, "backup_ref must detach off wt_id");
+        assert_eq!(b_after.quarantine_item_id, None);
+        let hist = store::read(&store, |r| r.object(b_after.object_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hist.planes.ledger_state, LedgerState::Disposed);
+
+        // Export -> import into fresh store MUST pass `validate_v16_semantic_integrity`.
+        let exported = svc.db_export().unwrap();
+        let target_store = InMemoryStore::new();
+        let target_svc = Services {
+            store: &target_store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        target_svc
+            .db_import(
+                &crate::context::Caller {
+                    session: None,
+                    source: Source::Human,
+                },
+                &exported,
+            )
+            .expect("db export -> db import must pass validate_v16_semantic_integrity");
+    }
+
+    /// R1-ADVERSARIAL: `pr_hook_non_revival` inserting `req.blockers` on a live
+    /// `is_pending_unverified_close()` PR must recompute `status` (`Active ->
+    /// Blocked`) so `db export -> db import` passes `validate_v16_semantic_integrity`.
+    #[test]
+    fn r1_pr_hook_non_revival_with_blockers_recomputes_status_for_v16_integrity() {
+        use crate::fakes::{FakeFs, FakeGit, FixedClock};
+        use crate::model::{Harness, NewObject, Source};
+        use crate::service::HostFacts;
+        use crate::store::{self, InMemoryStore};
+
+        let store = InMemoryStore::new();
+        let types = crate::types::builtin_registry();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let clock = FixedClock::new(
+            "2026-12-20T00:00:00Z"
+                .parse::<jiff::Timestamp>()
+                .expect("ts"),
+        );
+        let host = HostFacts {
+            hostname: "host".to_owned(),
+            os_user: "user".to_owned(),
+            brot_version: "0.12.0".to_owned(),
+        };
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        let now = "2026-12-20T00:00:00Z";
+        let url = "https://github.com/o/r/pull/99";
+        let pr_id = store::write(&store, |tx| {
+            let id = tx.insert_object(&NewObject {
+                type_key: "pr".to_owned(),
+                subtype: None,
+                locator_key: format!("pr:{url}"),
+                locator_json: serde_json::json!({"url": url}).to_string(),
+                status: Status::Active,
+                needs_validation: false,
+                status_reason: "auto-closed by hook (X201)".to_owned(),
+                now: now.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Absent,
+                    observed_confidence: Some(ObservedConfidence::Unverified),
+                    observed_fingerprint: None,
+                    observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                    observed_at: Some(now.to_owned()),
+                    ledger_state: LedgerState::None,
+                },
+            })?;
+            tx.set_close_metadata(
+                id,
+                &CloseMetadata {
+                    verified: Some(CloseVerification::Unverified),
+                    rule: Some("X201".to_owned()),
+                    prior_status: Some(Status::Active),
+                    bypass: false,
+                },
+            )?;
+            Ok(id)
+        })
+        .unwrap();
+
+        let hook_caller = crate::context::Caller {
+            session: Some(crate::context::SessionRef::Harness(
+                Harness::ClaudeCode.slug(),
+                "s-pr-blk".to_owned(),
+            )),
+            source: Source::Hook,
+        };
+        let reg = svc
+            .register(
+                &hook_caller,
+                &crate::service::RegisterRequest {
+                    type_key: "pr".to_owned(),
+                    raw: crate::types::RawLocator::new(url, "/w"),
+                    origin: "hook:pr-comment".to_owned(),
+                    note: None,
+                    blockers: vec![crate::service::BlockerSpec::Agent {
+                        text: "wait for review".to_owned(),
+                        reference: None,
+                    }],
+                },
+            )
+            .unwrap();
+        assert_eq!(reg.object.id, pr_id);
+        assert_eq!(reg.object.status, Status::Blocked);
+
+        let exported = svc.db_export().unwrap();
+        let target_store = InMemoryStore::new();
+        let target_svc = Services {
+            store: &target_store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        target_svc
+            .db_import(
+                &crate::context::Caller {
+                    session: None,
+                    source: Source::Human,
+                },
+                &exported,
+            )
+            .expect("db export -> db import must pass validate_v16_semantic_integrity");
     }
 }

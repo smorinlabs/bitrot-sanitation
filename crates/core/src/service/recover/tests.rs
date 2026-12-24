@@ -315,7 +315,16 @@ impl World {
                 if let Some(end) = outcome.end {
                     store::write(&self.store, |tx| {
                         let actor = svc.actor(tx, &human(), &now)?;
-                        svc.finish_tx(tx, &actor, id, end, false, &outcome.detail, &[], &now)
+                        svc.finish_tx(
+                            tx,
+                            &actor,
+                            id,
+                            end,
+                            crate::service::clean_tx::FinishCloseMode::BrotDisposed,
+                            &outcome.detail,
+                            &[],
+                            &now,
+                        )
                     })
                     .unwrap();
                 }
@@ -2763,4 +2772,143 @@ fn l1b_rollback_post_hold_split_and_assume_lost_backup_detachment() {
             assert!(restore_err.message.contains(backup_ref), "{restore_err:?}");
         }
     }
+}
+
+/// CF-4 path 3 (`R1-ADVERSARIAL` Claude finding): when `doctor --fix`
+/// (`Act::FinishHeldPurge`) finishes an interrupted purge (`destroy_started_at`
+/// set) and deleting a linked Git backup ref fails, surviving held
+/// `backup_refs` are detached onto a historical `disposed` ObjectId
+/// (`quarantine_item_id = NULL`) so `db export -> db import` passes
+/// `validate_v16_semantic_integrity`.
+#[test]
+fn r1_cf4_finish_held_purge_partial_backup_ref_failure_detaches_for_db_roundtrip() {
+    let w = World::new();
+    let now = format_ts(w.clock.now());
+    let repo = "/repo/.git";
+    let backup_ref = "refs/brot/backup/1/1";
+    let sha = "1111111111111111111111111111111111111111";
+
+    w.fs.dir(repo);
+    w.fs.write("/w/interrupted.txt", b"hello\n");
+    let obj_id = w.register("file", "/w/interrupted.txt");
+    w.clean(obj_id, DeleteMode::Quarantine).unwrap();
+    let q_row = store::read(&w.store, |r| r.live_quarantine_item(obj_id))
+        .unwrap()
+        .expect("held quarantine row");
+    let bid = store::write(&w.store, |tx| {
+        tx.set_quarantine_marker(q_row.id, QuarantineMarker::DestroyStarted, Some(&now))?;
+        tx.insert_backup_ref(&NewBackupRef {
+            object_id: obj_id,
+            quarantine_item_id: Some(q_row.id),
+            repo_common_dir: repo.to_owned(),
+            ref_name: backup_ref.to_owned(),
+            sha: sha.to_owned(),
+            now: now.clone(),
+        })
+    })
+    .unwrap();
+
+    // Script `for-each-ref` to report a moved SHA so `delete_backup_ref_in_git` fails.
+    w.git_run.on(
+        &["for-each-ref"],
+        GitOutput {
+            end: GitEnd::Exit(0),
+            stdout: format!("{backup_ref} 3333333333333333333333333333333333333333\n").into_bytes(),
+            stderr: Vec::new(),
+        },
+    );
+
+    let rec = w.fix(obj_id);
+    assert_eq!(rec.action, "purge-finished", "{rec:?}");
+    assert!(
+        rec.notes.iter().any(|n| n.contains("was not deleted")),
+        "{rec:?}"
+    );
+
+    let q_after = store::read(&w.store, |r| r.quarantine_item(q_row.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_after.state, QuarantineState::Purged);
+
+    let b_after = store::read(&w.store, |r| r.backup_ref(bid))
+        .unwrap()
+        .unwrap();
+    assert_eq!(b_after.state, BackupRefState::Held);
+    assert_ne!(b_after.object_id, obj_id, "surviving ref must detach");
+    assert_eq!(b_after.quarantine_item_id, None);
+    let hist = store::read(&w.store, |r| r.object(b_after.object_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(hist.planes.ledger_state, LedgerState::Disposed);
+
+    // Export -> import into fresh store MUST pass `validate_v16_semantic_integrity`.
+    let exported = w.svc().db_export().unwrap();
+    let dst_store = InMemoryStore::new();
+    let dst_svc = Services {
+        store: &dst_store,
+        types: &w.types,
+        ports: Ports {
+            fs: w.fs.as_ref(),
+            git: &w.git,
+        },
+        clock: &w.clock,
+        host: &w.host,
+    };
+    dst_svc
+        .db_import(&human(), &exported)
+        .expect("db export -> db import must pass validate_v16_semantic_integrity");
+}
+
+/// R1-ADVERSARIAL: `--assume-lost` transitioning a pending-unverified-close row
+/// to `LedgerState::Abandoned` (`Status::Gone`) must clear stale `close_verified
+/// = 'unverified'` metadata so `db prune` does not permanently skip it.
+#[test]
+fn r1_assume_lost_clears_stale_unverified_close_metadata_so_db_prune_succeeds() {
+    let w = World::new();
+    let id = quarantined(&w);
+    let q_row = w.live(id).unwrap();
+    // Remove the held quarantine payload so normal recovery reports
+    // `held-item-missing` and requires `--assume-lost`.
+    w.fs.remove(&q_row.quarantine_path);
+    store::write(&w.store, |tx| {
+        tx.set_close_metadata(
+            id,
+            &CloseMetadata {
+                verified: Some(crate::model::CloseVerification::Unverified),
+                rule: Some("X101".to_owned()),
+                prior_status: Some(Status::Active),
+                bypass: false,
+            },
+        )
+    })
+    .unwrap();
+
+    let rec = w.assume(id).unwrap();
+    assert_eq!(rec.action, "assumed-lost");
+    let after = w.object(id);
+    assert_eq!(after.status, Status::Gone);
+    assert_eq!(after.planes.ledger_state, LedgerState::Abandoned);
+    assert!(
+        after.close.is_empty(),
+        "abandoned row must not retain stale close_verified='unverified'"
+    );
+
+    let files = crate::fakes::FakeDumpFiles::default();
+    let prune = w
+        .svc()
+        .db_prune(
+            &human(),
+            &crate::service::PruneRequest {
+                cutoff: "2099-01-01T00:00:00Z".parse().unwrap(),
+                dry_run: false,
+                yes: true,
+            },
+            &files,
+        )
+        .unwrap();
+    assert_eq!(
+        prune.objects.len(),
+        1,
+        "abandoned row must be prunable: {prune:?}"
+    );
 }

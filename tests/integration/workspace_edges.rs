@@ -56,6 +56,9 @@ const FORBIDDEN_ENGINE_SYMBOLS: &[&str] = &[
     "LastEvent",
     "hooks_without_store",
     "sections_for_store",
+    "ATTRIBUTION_WINDOW",
+    "FIRING_WINDOW",
+    "MACHINE_WIDE_NOTE",
     "HookHandler",
     "HookPorts",
 ];

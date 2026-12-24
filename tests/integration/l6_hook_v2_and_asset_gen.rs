@@ -1584,3 +1584,265 @@ fn l6_e2e_single_source_asset_generator_and_deterministic_capability_negotiation
     }
     assert!(!sb.db.exists(), "skill generate must never create brot.db");
 }
+
+/// CF-6 & R1-ADVERSARIAL:
+/// 1. Direct 2-cycle prevention: A seen first as Unknown (`tool-after`), B
+///    starts and continues A (`same-instance-clear`), then a delayed first
+///    `startup` arrives for A — must NOT create `A continues B` and must NOT
+///    mark live successor B as Ended.
+/// 2. Transitive 3-cycle prevention: C -> B -> A, then a delayed `clear`
+///    arrives for A — must NOT create `A continues C` and must NOT end C.
+/// 3. `v2` `SubagentStart` on Pi / ClaudeCode backfills `child.start_cwd`
+///    (without copying parent transcript onto Claude Code child) and
+///    `parent.instance_id` so directory-scoped / instance-scoped
+///    `InstanceShutdown` terminates them cleanly.
+#[test]
+fn r1_cf6_continued_by_instance_prevents_cycles_and_subagent_shutdown_backfills_meta() {
+    let sb = Sandbox::new("r1-cf6-cycles");
+    sb.cmd(&["db", "init"]).assert().success();
+    let cwd_str = sb.dir.to_str().unwrap();
+
+    // 1. Direct 2-cycle scenario on OpenCode (A seen as Unknown -> B continues A -> late startup for A).
+    send_hook(
+        &sb,
+        "opencode",
+        "tool-after",
+        &json!({
+            "v": 2,
+            "session": "oc-a",
+            "instance_id": "inst-cf6",
+            "call_id": "call-a1",
+            "cwd": cwd_str,
+            "event": "tool-after",
+            "evidence": { "kind": "shell", "command": "echo hi", "exit_code": 0 }
+        }),
+    );
+    send_hook(
+        &sb,
+        "opencode",
+        "session-created",
+        &json!({
+            "v": 2,
+            "session": "oc-b",
+            "instance_id": "inst-cf6",
+            "cwd": cwd_str,
+            "event": "session-created",
+            "evidence": { "source": "startup" }
+        }),
+    );
+    // Late delayed first startup for A (was Unknown, now Ended).
+    send_hook(
+        &sb,
+        "opencode",
+        "session-created",
+        &json!({
+            "v": 2,
+            "session": "oc-a",
+            "instance_id": "inst-cf6",
+            "cwd": cwd_str,
+            "event": "session-created",
+            "evidence": { "source": "startup" }
+        }),
+    );
+
+    let conn = rusqlite::Connection::open(&sb.db).unwrap();
+    let b_live: String = conn
+        .query_row(
+            "SELECT liveness FROM sessions WHERE harness = 'opencode' AND harness_session_id = 'oc-b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        b_live, "active",
+        "late startup for A must NOT end live successor B"
+    );
+    let reverse_links: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM session_links l \
+             JOIN sessions s1 ON s1.id = l.src \
+             JOIN sessions s2 ON s2.id = l.dst \
+             WHERE l.kind = 'continues' \
+               AND s1.harness_session_id = 'oc-a' AND s2.harness_session_id = 'oc-b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        reverse_links, 0,
+        "must NOT create reverse A -> B continues link"
+    );
+
+    // 2. Transitive 3-cycle scenario: C continues B continues A, then late `clear` arrives for A.
+    send_hook(
+        &sb,
+        "opencode",
+        "session-created",
+        &json!({
+            "v": 2,
+            "session": "oc-c",
+            "instance_id": "inst-cf6",
+            "cwd": cwd_str,
+            "event": "session-created",
+            "evidence": { "source": "clear", "cleared_from": "oc-b" }
+        }),
+    );
+    // End B as cleared so only C is active in `inst-cf6`, then send delayed `clear` for A.
+    send_hook(
+        &sb,
+        "opencode",
+        "session-end",
+        &json!({
+            "v": 2,
+            "session": "oc-b",
+            "instance_id": "inst-cf6",
+            "event": "session-end",
+            "evidence": { "reason": "clear" }
+        }),
+    );
+    send_hook(
+        &sb,
+        "opencode",
+        "session-end",
+        &json!({
+            "v": 2,
+            "session": "oc-a",
+            "instance_id": "inst-cf6",
+            "event": "session-end",
+            "evidence": { "reason": "clear" }
+        }),
+    );
+    send_hook(
+        &sb,
+        "opencode",
+        "session-start",
+        &json!({
+            "v": 2,
+            "session": "oc-a",
+            "instance_id": "inst-cf6",
+            "cwd": cwd_str,
+            "event": "session-start",
+            "evidence": { "source": "clear" }
+        }),
+    );
+    let c_live: String = conn
+        .query_row(
+            "SELECT liveness FROM sessions WHERE harness = 'opencode' AND harness_session_id = 'oc-c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        c_live, "active",
+        "delayed clear for A must NOT end transitive successor C"
+    );
+    let cycle_links: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM session_links l \
+             JOIN sessions s1 ON s1.id = l.src \
+             JOIN sessions s2 ON s2.id = l.dst \
+             WHERE l.kind = 'continues' \
+               AND s1.harness_session_id = 'oc-a' AND s2.harness_session_id = 'oc-c'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cycle_links, 0, "must NOT create transitive A -> C cycle");
+
+    // 3. `v2` `SubagentStart` on Claude Code backfills `child.start_cwd` (WITHOUT
+    //    copying parent transcript) + `parent.instance_id` so directory-scoped
+    //    `InstanceShutdown` terminates child and instance-scoped terminates parent.
+    send_hook(
+        &sb,
+        "claude-code",
+        "subagent-start",
+        &json!({
+            "v": 2,
+            "session": "cc-parent",
+            "instance_id": "inst-cc-sub",
+            "cwd": cwd_str,
+            "transcript": "/tmp/parent-transcript.jsonl",
+            "event": "subagent-start",
+            "evidence": { "child": "cc-child" }
+        }),
+    );
+    let (child_cwd, child_transcript, parent_inst): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = (
+        conn.query_row(
+            "SELECT start_cwd FROM sessions WHERE harness = 'claude-code' AND harness_session_id = 'cc-child'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap(),
+        conn.query_row(
+            "SELECT transcript_path FROM sessions WHERE harness = 'claude-code' AND harness_session_id = 'cc-child'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap(),
+        conn.query_row(
+            "SELECT instance_id FROM sessions WHERE harness = 'claude-code' AND harness_session_id = 'cc-parent'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap(),
+    );
+    assert_eq!(child_cwd.as_deref(), Some(cwd_str));
+    assert_eq!(
+        child_transcript, None,
+        "Claude Code parent transcript must NOT be copied onto child"
+    );
+    assert_eq!(parent_inst.as_deref(), Some("inst-cc-sub"));
+
+    // Directory-scoped shutdown ends `cc-child`.
+    send_hook(
+        &sb,
+        "claude-code",
+        "session-end",
+        &json!({
+            "v": 2,
+            "instance_id": "inst-cc-sub",
+            "cwd": cwd_str,
+            "event": "session-end",
+            "evidence": { "scope": "directory", "reason": "shutdown" }
+        }),
+    );
+    let child_live: String = conn
+        .query_row(
+            "SELECT liveness FROM sessions WHERE harness = 'claude-code' AND harness_session_id = 'cc-child'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        child_live, "ended",
+        "directory-scoped InstanceShutdown must end Claude Code subagent"
+    );
+
+    // Instance-scoped shutdown ends `cc-parent`.
+    send_hook(
+        &sb,
+        "claude-code",
+        "session-end",
+        &json!({
+            "v": 2,
+            "instance_id": "inst-cc-sub",
+            "event": "session-end",
+            "evidence": { "scope": "instance", "reason": "shutdown" }
+        }),
+    );
+    let parent_live: String = conn
+        .query_row(
+            "SELECT liveness FROM sessions WHERE harness = 'claude-code' AND harness_session_id = 'cc-parent'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        parent_live, "ended",
+        "instance-scoped InstanceShutdown must end parent"
+    );
+}

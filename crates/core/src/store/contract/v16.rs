@@ -28,6 +28,7 @@ pub(super) fn run<S: Store>(make: &impl Fn() -> S) {
     backup_ref_restore_started_and_id_floor_retirement(&make(), &make());
     harness_slug_and_session_instance_id_round_trip(&make());
     active_sessions_by_instance_and_verified_start_hook(&make());
+    reassign_post_hold_rows_aligns_new_object_lifetime(&make());
 }
 
 fn new_file(lk: &str, status: Status, planes: ObjectPlanes) -> NewObject {
@@ -825,4 +826,58 @@ fn active_sessions_by_instance_and_verified_start_hook(store: &dyn Store) {
         );
     }
     assert!(!read(store, |r| r.has_verified_start_hook(s_a2)).expect("other session unaffected"));
+}
+
+/// R1-ADVERSARIAL: `reassign_post_hold_rows` must align `objects.lifetime` on
+/// `new_object` with `spec.new_lifetime` so moved registrations stay in the
+/// same generation as `new_object` in both `InMemoryStore` and `SqliteStore`.
+fn reassign_post_hold_rows_aligns_new_object_lifetime(store: &dyn Store) {
+    let (old_id, new_id, reg_id) = write(store, |tx| {
+        let old_id = tx.insert_object(&new_file(
+            "file:/post-hold-lifetime.txt",
+            Status::Quarantined,
+            ObjectPlanes {
+                ledger_state: LedgerState::Quarantined,
+                observed_state: ObservedState::Absent,
+                observed_confidence: Some(ObservedConfidence::Verified),
+                observed_at: Some(T0.to_owned()),
+                ..ObjectPlanes::ephemeral_unknown()
+            },
+        ))?;
+        let reg_id = tx.insert_registration(old_id, None, Source::Hook, "hook:write", T1)?;
+        let new_id = tx.insert_object(&new_file(
+            "file:/post-hold-lifetime.txt",
+            Status::Active,
+            ObjectPlanes::ephemeral_unknown(),
+        ))?;
+        tx.reassign_post_hold_rows(&crate::store::PostHoldSplit {
+            old_object: old_id,
+            new_object: new_id,
+            registrations: vec![reg_id],
+            new_lifetime: 3,
+            note_indices: Vec::new(),
+            blockers: Vec::new(),
+            inbound_blockers: Vec::new(),
+            inbound_link_srcs: Vec::new(),
+        })?;
+        Ok((old_id, new_id, reg_id))
+    })
+    .expect("reassign_post_hold_rows");
+
+    let new_obj = read(store, |r| r.object(new_id))
+        .expect("read new_obj")
+        .expect("new_obj exists");
+    assert_eq!(
+        new_obj.lifetime, 3,
+        "new_object.lifetime must match reassigned registration lifetime"
+    );
+    let moved_regs = read(store, |r| r.registrations(new_id)).expect("read moved regs");
+    assert_eq!(moved_regs.len(), 1);
+    assert_eq!(moved_regs[0].id, reg_id);
+    assert_eq!(moved_regs[0].lifetime, new_obj.lifetime);
+    assert!(
+        read(store, |r| r.registrations(old_id))
+            .expect("read old regs")
+            .is_empty()
+    );
 }

@@ -310,7 +310,16 @@ impl World {
                 if let Some(end) = outcome.end {
                     store::write(&self.store, |tx| {
                         let actor = svc.actor(tx, &human(), &now)?;
-                        svc.finish_tx(tx, &actor, id, end, false, &outcome.detail, &[], &now)
+                        svc.finish_tx(
+                            tx,
+                            &actor,
+                            id,
+                            end,
+                            crate::service::clean_tx::FinishCloseMode::BrotDisposed,
+                            &outcome.detail,
+                            &[],
+                            &now,
+                        )
                     })
                     .unwrap();
                 }
@@ -3023,4 +3032,85 @@ fn l1b_backup_ref_purge_four_part_guard_skips_restoring_or_detached() {
     let mut purged = clean_row.clone();
     purged.state = BackupRefState::Purged;
     assert!(verify_backup_ref_purgeable(&purged, &clean_row, obj_a).is_err());
+}
+
+/// CF-4 path 2: when `purge_one` fails to delete a linked Git backup ref on an
+/// archived worktree, surviving held `backup_refs` are detached onto a
+/// historical `disposed` ObjectId (`quarantine_item_id = NULL`) so subsequent
+/// `db export -> db import` passes `validate_v16_semantic_integrity`.
+#[test]
+fn r1_cf4_purge_one_partial_backup_ref_failure_detaches_surviving_refs_for_db_roundtrip() {
+    let w = World::new();
+    let now = format_ts(w.clock.now());
+    let repo = "/repo/.git";
+    let backup_ref = "refs/brot/backup/1/1";
+    let sha = "1111111111111111111111111111111111111111";
+
+    // Seed a held quarantine attempt on disk with a valid record.json and item.
+    w.fs.dir(repo);
+    w.fs.write("/w/target.txt", b"hello\n");
+    let obj_id = w.register("file", "/w/target.txt");
+    w.clean(obj_id, DeleteMode::Quarantine).unwrap();
+    let q_row = store::read(&w.store, |r| r.live_quarantine_item(obj_id))
+        .unwrap()
+        .expect("held quarantine row");
+    let bid = store::write(&w.store, |tx| {
+        tx.insert_backup_ref(&NewBackupRef {
+            object_id: obj_id,
+            quarantine_item_id: Some(q_row.id),
+            repo_common_dir: repo.to_owned(),
+            ref_name: backup_ref.to_owned(),
+            sha: sha.to_owned(),
+            now: now.clone(),
+        })
+    })
+    .unwrap();
+
+    // Script git `for-each-ref` to report a DIFFERENT SHA so `delete_backup_ref_in_git`
+    // refuses to delete the ref and records a skip in `purge_one`.
+    w.git_run.on(
+        &["for-each-ref"],
+        crate::ports::GitOutput {
+            end: crate::ports::GitEnd::Exit(0),
+            stdout: format!("{backup_ref} 2222222222222222222222222222222222222222\n").into_bytes(),
+            stderr: Vec::new(),
+        },
+    );
+
+    let rep = w.purge(&[obj_id], None);
+    assert_eq!(rep.purged.len(), 1);
+    assert_eq!(rep.skipped.len(), 1, "failed ref delete must be reported");
+
+    let q_after = store::read(&w.store, |r| r.quarantine_item(q_row.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(q_after.state, QuarantineState::Purged);
+
+    let b_after = store::read(&w.store, |r| r.backup_ref(bid))
+        .unwrap()
+        .unwrap();
+    assert_eq!(b_after.state, BackupRefState::Held);
+    assert_ne!(b_after.object_id, obj_id, "surviving ref must detach");
+    assert_eq!(b_after.quarantine_item_id, None);
+    let hist = store::read(&w.store, |r| r.object(b_after.object_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(hist.planes.ledger_state, LedgerState::Disposed);
+
+    // Export -> import into fresh store MUST pass `validate_v16_semantic_integrity`.
+    let exported = w.svc().db_export().unwrap();
+    let dst_store = InMemoryStore::new();
+    let dst_svc = Services {
+        store: &dst_store,
+        types: &w.types,
+        ports: Ports {
+            fs: w.fs.as_ref(),
+            git: &w.git,
+        },
+        clock: &w.clock,
+        host: &w.host,
+    };
+    dst_svc
+        .db_import(&human(), &exported)
+        .expect("db export -> db import must pass validate_v16_semantic_integrity");
 }

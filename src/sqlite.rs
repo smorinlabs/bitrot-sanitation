@@ -2187,6 +2187,10 @@ impl StoreTx for Db<'_> {
     }
 
     fn reassign_post_hold_rows(&mut self, spec: &PostHoldSplit) -> StoreResult<()> {
+        self.exec(
+            "UPDATE objects SET lifetime = ?2 WHERE id = ?1",
+            params![spec.new_object.0, spec.new_lifetime],
+        )?;
         for rid in &spec.registrations {
             self.exec(
                 "UPDATE registrations SET object_id = ?2, lifetime = ?3 \
