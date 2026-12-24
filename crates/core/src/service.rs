@@ -1054,7 +1054,7 @@ impl Services<'_> {
         actor: &Actor,
         src_obj: &ObjectRow,
         now: &str,
-    ) -> Result<Vec<ObjectId>, BrotError> {
+    ) -> crate::store::StoreResult<Vec<ObjectId>> {
         use std::collections::BTreeMap;
 
         let held = tx.backup_refs_for_object(src_obj.id, &[crate::model::BackupRefState::Held])?;
@@ -1164,7 +1164,8 @@ impl Services<'_> {
         now: &str,
     ) -> Result<(ObjectSummary, Vec<ObjectId>), BrotError> {
         let intent = if current.planes.intent == Intent::Pinned
-            || current.close.prior_status == Some(Status::Keep)
+            || (current.planes.ledger_state == LedgerState::Disposed
+                && current.close.prior_status == Some(Status::Keep))
         {
             Intent::Pinned
         } else {
@@ -1856,6 +1857,9 @@ impl Services<'_> {
             }
             for b in &req.blockers {
                 self.insert_blocker(tx, actor, o.id, b, &now)?;
+            }
+            if !req.blockers.is_empty() && o.is_live_locator() {
+                Self::refresh_planes(tx, o.id, o.planes.clone(), None, None, false, &now)?;
             }
             let object = summary(tx, &require_object(tx, o.id)?)?;
             return Ok(Registered {

@@ -369,7 +369,7 @@ impl Services<'_> {
                 });
             }
             return Ok(Fresh {
-                status: row.status,
+                status: Status::Gone,
                 reason: ALREADY_GONE_REASON.to_owned(),
                 needs_validation: if confirming_pending_close {
                     false

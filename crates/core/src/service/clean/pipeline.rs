@@ -2033,10 +2033,18 @@ impl Run<'_, '_> {
         plan_bound: bool,
         plan_fp: Option<&str>,
     ) -> Result<(PolicyDecision, bool), BrotError> {
+        // When called from `brot sweep`, sweep-level `Q3.B` consent already ran
+        // at the sweep boundary; evaluate consent as `Direct` here while keeping
+        // the real `self.req.config.clean.policy` intact for `action_log.detail`.
+        let consent_policy = if self.req.from_sweep {
+            crate::config::CleanPolicy::Direct
+        } else {
+            self.req.config.clean.policy
+        };
         let decision = policy::evaluate_with_hint(
             id,
             PolicyContext {
-                policy: self.req.config.clean.policy,
+                policy: consent_policy,
                 source: self.caller.source,
                 risk: view.risk_class,
                 batch,
@@ -2841,13 +2849,26 @@ impl Run<'_, '_> {
                     .collect()
             })
             .unwrap_or_default();
-        let preserve_unverified_close = end == End::Cleaned
+        let close_mode = if end == End::Cleaned
+            && t.key() == "custom"
             && approved
                 .plan()
                 .effects
                 .iter()
                 .all(|e| matches!(e, Effect::MarkOnly))
-            && (t.key() == "custom" || !approved.cleared().is_empty());
+        {
+            super::super::clean_tx::FinishCloseMode::PreserveUnverified
+        } else if end == End::Cleaned
+            && approved
+                .plan()
+                .effects
+                .iter()
+                .all(|e| matches!(e, Effect::MarkOnly | Effect::GitTrackingRefPrune { .. }))
+        {
+            super::super::clean_tx::FinishCloseMode::VerifiedAlreadyAbsent
+        } else {
+            super::super::clean_tx::FinishCloseMode::BrotDisposed
+        };
         store::write(self.svc.store, |tx| {
             let actor = self.svc.actor(tx, self.caller, &now)?;
             self.svc.finish_tx(
@@ -2855,7 +2876,7 @@ impl Run<'_, '_> {
                 &actor,
                 id,
                 end,
-                preserve_unverified_close,
+                close_mode,
                 &detail,
                 &new_backup_refs,
                 &now,

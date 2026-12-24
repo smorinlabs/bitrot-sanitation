@@ -13,8 +13,10 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::json;
 
+use super::clean_tx::FinishCloseMode;
 use super::quarantine::{
     RefDeleteOutcome, areas_of, best_effort_delete_backup_refs, delete_backup_ref_in_git,
+    verify_backup_ref_purgeable,
 };
 use super::{Actor, Services, require_object};
 use crate::clean::git::{Listing, ref_exists, refs, worktree_listing};
@@ -29,9 +31,9 @@ use crate::clean::{Checkpoint, End};
 use crate::context::Caller;
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{
-    Action, BackupRefId, BackupRefRow, BackupRefState, ClaimRow, Intent, LedgerState, NewBackupRef,
-    ObjectId, ObjectPlanes, ObjectRow, ObservedConfidence, ObservedState, QuarantineMarker,
-    QuarantineRow, QuarantineState, Status,
+    Action, BackupRefRow, BackupRefState, ClaimRow, CloseMetadata, Intent, LedgerState,
+    NewBackupRef, ObjectId, ObjectPlanes, ObjectRow, ObservedConfidence, ObservedState,
+    QuarantineMarker, QuarantineRow, QuarantineState, Status,
 };
 use crate::ports::{CleanPorts, FsPort, LockMode, LockName};
 use crate::store::{self, StoreTx};
@@ -877,14 +879,18 @@ impl Services<'_> {
                         let linked: Vec<BackupRefRow> =
                             store::read(self.store, |sr| sr.backup_refs_for_quarantine_item(r.id))?
                                 .into_iter()
-                                .filter(|b| b.state == BackupRefState::Held)
+                                .filter(|b| {
+                                    b.object_id == id
+                                        && b.state == BackupRefState::Held
+                                        && b.restore_started_at.is_none()
+                                })
                                 .collect();
-                        let mut purged_ids: Vec<BackupRefId> = Vec::new();
+                        let mut purged_rows: Vec<BackupRefRow> = Vec::new();
                         for b in &linked {
                             match delete_backup_ref_in_git(b, ports) {
-                                Ok(RefDeleteOutcome::Deleted) => purged_ids.push(b.id),
+                                Ok(RefDeleteOutcome::Deleted) => purged_rows.push(b.clone()),
                                 Ok(RefDeleteOutcome::AlreadyGone(msg)) => {
-                                    purged_ids.push(b.id);
+                                    purged_rows.push(b.clone());
                                     notes.push(msg);
                                 }
                                 Err(e) => notes.push(format!(
@@ -898,8 +904,23 @@ impl Services<'_> {
                             // Lane B's rule: the row `purged`, the object `cleaned` unless
                             // something was recorded after the hold (by the action log).
                             self.purged_tx(tx, caller, r, &now)?;
-                            for bid in &purged_ids {
-                                tx.set_backup_ref_state(*bid, BackupRefState::Purged, &now)?;
+                            for b in &purged_rows {
+                                if let Some(cur) = tx.backup_ref(b.id)?
+                                    && verify_backup_ref_purgeable(&cur, b, id).is_ok()
+                                {
+                                    tx.set_backup_ref_state(b.id, BackupRefState::Purged, &now)?;
+                                }
+                            }
+                            // CF-4 / R1-ADVERSARIAL: detach any surviving held
+                            // linked `backup_refs` onto a historical `disposed`
+                            // ObjectId (clearing `quarantine_item_id`) so
+                            // `db export -> db import` stays valid.
+                            if !tx
+                                .backup_refs_for_object(id, &[BackupRefState::Held])?
+                                .is_empty()
+                            {
+                                let cur = require_object(tx, id)?;
+                                self.detach_held_backup_refs_tx(tx, actor, &cur, &now)?;
                             }
                             self.fixed(tx, actor, id, a, Some(r), &now)
                         })?;
@@ -1160,7 +1181,16 @@ impl Services<'_> {
         };
         store::write(self.store, |tx| {
             if g.claim.is_some() {
-                self.finish_tx(tx, actor, id, end, false, &detail, &backup_refs, &now)?;
+                self.finish_tx(
+                    tx,
+                    actor,
+                    id,
+                    end,
+                    FinishCloseMode::BrotDisposed,
+                    &detail,
+                    &backup_refs,
+                    &now,
+                )?;
             } else {
                 let (state, status, why) = match end {
                     End::Quarantined => (
@@ -1174,6 +1204,9 @@ impl Services<'_> {
                 };
                 if let Some(r) = &g.row {
                     tx.set_quarantine_state(r.id, state, &now)?;
+                }
+                if matches!(end, End::Purged | End::Cleaned) {
+                    tx.set_close_metadata(id, &CloseMetadata::NONE)?;
                 }
                 Self::refresh(tx, id, Some((status, why)), None, true, &now)?;
                 self.log(tx, actor, Action::Clean, Some(id), &detail, &now)?;
@@ -1473,6 +1506,7 @@ impl Services<'_> {
                         observed_at: None,
                         ledger_state: LedgerState::Abandoned,
                     };
+                    tx.set_close_metadata(*m, &CloseMetadata::NONE)?;
                     Self::refresh_planes(tx, *m, planes, Some(&why), None, true, &now)?;
                 }
             }

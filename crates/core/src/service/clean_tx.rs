@@ -18,6 +18,26 @@ use crate::model::{
 };
 use crate::store::{Store, StoreTx, claim_taken};
 
+/// How `finish_tx` handles prior unverified hook-close metadata and Plane 2
+/// observations on `End::Cleaned`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FinishCloseMode {
+    /// Brot performed a physical/remote deletion (`Hard`, `Trash`, `GhPrClose`,
+    /// `GitBranchDelete`, etc.): clear stale `close` metadata and record
+    /// verified absence.
+    BrotDisposed,
+    /// The plan directly verified the target was already absent (`pr`
+    /// Merged/Closed or remote `branch` absent): confirm any pending unverified
+    /// close via `confirm_pending_close_tx` (preserving `close_rule` /
+    /// `close_bypass` and clearing `needs_validation`), or record verified
+    /// absence when no pending close existed.
+    VerifiedAlreadyAbsent,
+    /// Unverifiable `MarkOnly` (`custom`): preserve `close_verified =
+    /// 'unverified'` and leave Plane 2 honest (`unknown`) without fabricating
+    /// verified absence.
+    PreserveUnverified,
+}
+
 /// What step 10a item 3 writes for one claim group.
 #[derive(Debug, Clone, Copy)]
 pub struct ClaimSpec<'a> {
@@ -88,7 +108,7 @@ impl Services<'_> {
             };
             let mut planes = o.planes.clone();
             planes.ledger_state = LedgerState::Claiming;
-            Self::refresh_planes(tx, id, planes, Some(&reason), None, true, now)?;
+            Self::transition_to_live_checked(tx, id, planes, Some(&reason), None, true, now)?;
         }
         if let Some(detail) = spec.override_detail {
             self.log(tx, actor, Action::Override, Some(spec.leader), detail, now)?;
@@ -116,7 +136,7 @@ impl Services<'_> {
         actor: &Actor,
         leader: ObjectId,
         end: End,
-        preserve_unverified_close: bool,
+        close_mode: FinishCloseMode,
         detail: &Value,
         backup_refs: &[NewBackupRef],
         now: &str,
@@ -165,7 +185,20 @@ impl Services<'_> {
         tx.delete_claims(leader)?;
         for c in &claims {
             let o = require_object(tx, c.object_id)?;
-            let keep_unverified_close = preserve_unverified_close
+            if c.object_id == leader
+                && end == End::Cleaned
+                && close_mode == FinishCloseMode::VerifiedAlreadyAbsent
+                && o.close.verified == Some(CloseVerification::Unverified)
+            {
+                // ADR-0001 §2.2 item 2: route verified-absent `MarkOnly` cleans
+                // (merged/closed PR or absent remote branch) through the unified
+                // confirmation helper so `close_rule`/`close_bypass` survive,
+                // `observed_confidence` becomes `verified`, and `needs_validation`
+                // clears even when unrelated overrides were applied.
+                Self::confirm_pending_close_tx(tx, &o, "confirmed absent by clean", now)?;
+                continue;
+            }
+            let keep_unverified_close = close_mode == FinishCloseMode::PreserveUnverified
                 && c.object_id == leader
                 && end == End::Cleaned
                 && o.close.verified == Some(CloseVerification::Unverified);
@@ -198,15 +231,22 @@ impl Services<'_> {
                 planes.observed_at = Some(now.to_owned());
                 "cleaned by brot".to_owned()
             } else {
-                // `End::Cleaned`: for unverified `MarkOnly`, preserve `close_verified = 'unverified'`
-                // and leave Plane 2 honest (`unknown`, never fabricating verified absence); for
-                // brot-performed or verified disposals, `close` metadata was cleared above.
+                // `End::Cleaned`: for unverified `MarkOnly` (`custom`), keep
+                // `close_verified = 'unverified'` and Plane 2 honest (`unknown`);
+                // for brot-performed or verified-absent disposals, record
+                // verified absence so stale `Absent(Unverified)` never survives
+                // on a `Disposed` row.
                 planes.ledger_state = LedgerState::Disposed;
                 if keep_unverified_close {
                     planes.observed_state = ObservedState::Unknown;
                     planes.observed_confidence = None;
                     planes.observed_reason = None;
                     planes.observed_at = None;
+                } else if close_mode != FinishCloseMode::PreserveUnverified {
+                    planes.observed_state = ObservedState::Absent;
+                    planes.observed_confidence = Some(ObservedConfidence::Verified);
+                    planes.observed_reason = Some("cleaned by brot".to_owned());
+                    planes.observed_at = Some(now.to_owned());
                 }
                 "cleaned by brot".to_owned()
             };
@@ -436,7 +476,7 @@ impl Services<'_> {
                     &actor,
                     pick(*leader),
                     *end,
-                    false,
+                    FinishCloseMode::BrotDisposed,
                     &json!({}),
                     &[],
                     &now,
@@ -455,7 +495,7 @@ impl Services<'_> {
                             &actor,
                             l,
                             End::Quarantined,
-                            false,
+                            FinishCloseMode::BrotDisposed,
                             &json!({}),
                             &[],
                             &now,

@@ -1439,6 +1439,9 @@ impl StoreTx for State {
     fn reassign_post_hold_rows(&mut self, spec: &PostHoldSplit) -> StoreResult<()> {
         self.require_object(spec.old_object)?;
         self.require_object(spec.new_object)?;
+        if let Some(obj) = self.objects.iter_mut().find(|o| o.id == spec.new_object) {
+            obj.lifetime = spec.new_lifetime;
+        }
         for reg in &mut self.registrations {
             if reg.object_id == spec.old_object && spec.registrations.contains(&reg.id) {
                 reg.object_id = spec.new_object;

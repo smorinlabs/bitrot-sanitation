@@ -1273,7 +1273,31 @@ pub fn plan_install(
         // primary skill destinations!
         if let Some((alt_path, alt_status)) = &insp.alternate_skill {
             match alt_status {
-                ItemStatus::Current | ItemStatus::Plugin => {
+                ItemStatus::Current => {
+                    let mut target = skipped_target(
+                        vec![slug],
+                        "skill",
+                        Some(alt_path.as_path()),
+                        format!(
+                            "already installed in {} native skill directory",
+                            harness_display_name(*harness)
+                        ),
+                    );
+                    let desired = InstallReceipt::for_content(
+                        ReceiptKind::SkillStub,
+                        alt_path,
+                        THIN_STUB_CLI_MD,
+                    );
+                    if install_port.read_receipt(alt_path).as_ref() != Some(&desired) {
+                        target.execution = Some(ExecutionSpec::BootstrapReceipt {
+                            path: alt_path.clone(),
+                            receipt: desired,
+                        });
+                    }
+                    extra_skill_targets.push(target);
+                    continue;
+                }
+                ItemStatus::Plugin => {
                     extra_skill_targets.push(skipped_target(
                         vec![slug],
                         "skill",
@@ -3741,6 +3765,35 @@ mod tests {
                 .contains("install receipt not recorded (BROT101)"),
             "expected receipt note in detail, got: {}",
             rep.actions[0].detail
+        );
+    }
+
+    #[test]
+    fn r1_install_bootstraps_missing_receipt_for_current_stub_in_alternate_skill_path() {
+        let fake = FakeSkillInstall::with_detected(&[Harness::OpenCode]);
+        let sig = FakeSignals::new();
+        let alt_path = Path::new("/home/.config/opencode/skills/brot/SKILL.md");
+        fake.seed_file(alt_path, THIN_STUB_CLI_MD);
+        assert!(fake.receipt(alt_path).is_none());
+
+        let rep = execute_plan(
+            plan_install(
+                &fake,
+                &fake,
+                &InstallOptions {
+                    harnesses: vec![Harness::OpenCode],
+                    skill_only: true,
+                    ..Default::default()
+                },
+            ),
+            &fake,
+            &sig,
+        );
+        assert_eq!(rep.exit_decision(), ExitDecision::Success);
+        assert!(
+            fake.receipt(alt_path)
+                .expect("alternate-path receipt bootstrapped")
+                .matches(ReceiptKind::SkillStub, THIN_STUB_CLI_MD)
         );
     }
 }

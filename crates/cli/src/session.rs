@@ -20,7 +20,9 @@ use std::sync::Arc;
 use bitrot_sanitation_core::config::Config;
 use bitrot_sanitation_core::context::{ResolvedContext, SessionRef};
 use bitrot_sanitation_core::harness_config::{HarnessIntegrationSummary, IntegrationReport};
-use bitrot_sanitation_core::model::{Harness, Liveness, SessionId, Source, StartSource};
+use bitrot_sanitation_core::model::{
+    Harness, HarnessSlug, Liveness, SessionId, Source, StartSource,
+};
 use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::service::{
     Services, SessionReport, StatusRequest, preflight_missing_db_session_report,
@@ -210,7 +212,7 @@ pub(crate) fn run_current(
         .session
         .as_ref()
         .map(unregistered_session_info);
-    let mut resolved_db_harness: Option<Harness> = None;
+    let mut resolved_db_harness: Option<HarnessSlug> = None;
 
     let database = match (rt.open_read_only)() {
         Ok(UnmigratedStore::Current(store)) => {
@@ -244,7 +246,7 @@ pub(crate) fn run_current(
             match probe {
                 Ok((row, start_hook_verified)) => {
                     if let Some(row) = row {
-                        resolved_db_harness = row.harness.as_str().parse::<Harness>().ok();
+                        resolved_db_harness = Some(row.harness.clone());
                         session = Some(CurrentSessionInfo {
                             id: Some(row.id),
                             harness: Some(row.harness.to_string()),
@@ -299,7 +301,7 @@ pub(crate) fn run_current(
         },
     };
 
-    let active_harness = detect_active_harness(rt, resolved, resolved_db_harness);
+    let active_harness = detect_active_harness(rt, resolved, resolved_db_harness.as_ref());
     let integration = active_harness.map(|h| {
         let report = IntegrationReport::new(rt.harness_config);
         report.summary(h)
@@ -375,18 +377,13 @@ fn extract_config_info(cfg: &Config) -> CurrentConfigInfo {
 fn detect_active_harness(
     rt: &Runtime<'_>,
     resolved: &ResolvedContext,
-    db_harness: Option<Harness>,
+    db_harness: Option<&HarnessSlug>,
 ) -> Option<Harness> {
-    if let Some(h) = db_harness
-        && h != Harness::Other
-    {
-        return Some(h);
+    if let Some(slug) = db_harness {
+        return slug.known_harness().filter(|h| *h != Harness::Other);
     }
-    if let Some(SessionRef::Harness(h, _)) = &resolved.caller.session
-        && let Some(known) = h.known_harness()
-        && known != Harness::Other
-    {
-        return Some(known);
+    if let Some(SessionRef::Harness(slug, _)) = &resolved.caller.session {
+        return slug.known_harness().filter(|h| *h != Harness::Other);
     }
     // Explicit `--as-human` intentionally drops ambient harness context.
     if resolved.caller.source == Source::Human {
@@ -1260,5 +1257,54 @@ mod tests {
             "session report --all for unregistered ambient session must report registered=false: {rep_all}"
         );
         assert!(rep_all.get("session").is_none());
+    }
+
+    #[test]
+    fn r1_session_current_unknown_harness_slug_does_not_fallback_to_ambient_harness() {
+        let mut h = seed_agent_workspace();
+        h.env
+            .set_harness_session(Harness::ClaudeCode, Some("cc-ambient"));
+
+        // 1. Unregistered explicit unknown harness slug must NOT attach Claude Code integration.
+        let unreg = parse_json(&h.ok(&[
+            "brot",
+            "session",
+            "current",
+            "--session",
+            "acme-future:thread-1",
+            "-o",
+            "json",
+        ]));
+        assert_eq!(unreg["session"]["harness"], "acme-future");
+        assert!(
+            unreg.get("integration").is_none() || unreg["integration"].is_null(),
+            "unknown harness slug must not fall back to ambient claude-code integration: {unreg}"
+        );
+
+        // 2. Registered DB row with unknown harness slug targeted by `--session ses_N`.
+        let custom = bitrot_sanitation_core::model::HarnessSlug::try_new("acme-future").unwrap();
+        let sid = write(h.store.as_ref(), |tx| {
+            tx.insert_session(
+                &custom,
+                "thread-2",
+                StartSource::Startup,
+                "2026-11-12T09:05:00.000Z",
+            )
+        })
+        .unwrap();
+        let reg = parse_json(&h.ok(&[
+            "brot",
+            "session",
+            "current",
+            "--session",
+            &sid.to_string(),
+            "-o",
+            "json",
+        ]));
+        assert_eq!(reg["session"]["harness"], "acme-future");
+        assert!(
+            reg.get("integration").is_none() || reg["integration"].is_null(),
+            "registered unknown harness slug must not fall back to ambient integration: {reg}"
+        );
     }
 }

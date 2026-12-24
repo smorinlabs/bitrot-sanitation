@@ -1804,12 +1804,11 @@ impl Services<'_> {
             ));
         }
 
-        // Persist fresh liveness before evaluating sweep scope (Q3).
-        let _ = self.liveness_apply(
-            req.status.liveness,
-            req.status.config.liveness.stale_after.duration,
-        )?;
-        let plan = self.build_scope_plan(&req.status, true)?;
+        // Stage scope and plan read-only BEFORE committing `liveness_apply` so
+        // unregistered-session, `--expect-plan` drift (`BROT509`), empty,
+        // consent-refused (`BROT205`), and user-declined sweeps write zero DB
+        // mutations (matching `clean_expect_plan`).
+        let plan = self.build_scope_plan(&req.status, false)?;
         if matches!(plan.resolved, ResolvedScope::UnregisteredSession) {
             return Ok(unregistered_sweep_report(req, plan.diagnostic));
         }
@@ -1947,6 +1946,26 @@ impl Services<'_> {
                 ));
             }
         };
+
+        // Persist liveness only after `--expect-plan` and `Q3.B` consent pass;
+        // mirror the exact `+1` revision bump from `set_orphaned` onto our
+        // cached `item.row` snapshots so Pass 1 CAS checks stay exact without
+        // masking concurrent external updates.
+        let liveness_report = self.liveness_apply(
+            req.status.liveness,
+            req.status.config.liveness.stale_after.duration,
+        )?;
+        if !liveness_report.orphaned.is_empty() {
+            let newly_orphaned: BTreeSet<ObjectId> = liveness_report.orphaned.into_iter().collect();
+            for item in &mut items {
+                if newly_orphaned.contains(&item.id)
+                    && let Some(row) = item.row.as_mut()
+                {
+                    row.orphaned = true;
+                    row.revision = row.revision.saturating_add(1);
+                }
+            }
+        }
 
         // Mark non-ready items as Skipped before running execution waves.
         for item in &mut items {
@@ -2885,6 +2904,15 @@ impl Services<'_> {
                 checks.push(CheckOutcome::block(
                     "K404",
                     format!("object is already {}", row.status),
+                    "BROT503",
+                    Vec::new(),
+                ));
+            }
+            Status::Gone if row.planes.ledger_state == crate::model::LedgerState::Abandoned => {
+                k404_blocked = true;
+                checks.push(CheckOutcome::block(
+                    "K404",
+                    "object was declared abandoned via --assume-lost",
                     "BROT503",
                     Vec::new(),
                 ));
@@ -4921,6 +4949,7 @@ impl Services<'_> {
             }
         };
 
+        let observed_revision = item.row.as_ref().map(|r| r.revision);
         if let Err(e) = remote::verify_remote_url(&common, remote_name, url, req.status.clean.git) {
             item.verdict = SweepVerdict::Raced;
             item.outcome_note = Some(format!("raced: {}", e.message));
@@ -4963,16 +4992,23 @@ impl Services<'_> {
         let now = self.now();
         let write_res = store::write(self.store, |tx| {
             let cur = super::require_object(tx, item.id)?;
+            let has_open_blocker = tx
+                .blockers(Some(item.id))?
+                .into_iter()
+                .any(|b| b.state == BlockerState::Open);
             if !cur.status.is_outstanding()
                 || cur.status == Status::Keep
                 || cur.status == Status::Cleaning
+                || cur.status == Status::Blocked
+                || has_open_blocker
                 || tx.claim(item.id)?.is_some()
+                || observed_revision.is_some_and(|rev| cur.revision != rev)
             {
                 return Err(BrotError::new(
                     ErrorCode::CleanClaimRefused,
                     format!(
-                        "{} changed status to {} before reconciliation",
-                        item.id, cur.status
+                        "{} changed (status={}, rev={}) before reconciliation",
+                        item.id, cur.status, cur.revision
                     ),
                 ));
             }
@@ -5081,10 +5117,9 @@ impl Services<'_> {
                 };
             }
         }
-        // Policy consent was already verified at the sweep boundary; pass `Direct`
-        // to `object_clean` ONLY for consent (never altering any safety check,
-        // overrides are strictly `&[]` and `force` / `force_agent` are `false`).
-        sweep_config.clean.policy = CleanPolicy::Direct;
+        // Policy consent was already verified at the sweep boundary (`from_sweep:
+        // true` suppresses Stage 9 prompting inside `object_clean` while keeping
+        // the real `sweep_config.clean.policy` intact for `action_log.detail`).
         let confirm = |_: &str| Ok(true);
         let clean_req = CleanRequest {
             ids: &[item.id],
@@ -6744,6 +6779,577 @@ mod tests {
         assert_eq!(
             rep_fp.exit_error.as_ref().map(|e| e.code),
             Some(ErrorCode::TargetChanged)
+        );
+    }
+
+    /// R1-ADVERSARIAL:
+    /// 1. Non-`--dry-run` `sweep` refused by `--expect-plan` drift (`BROT509`)
+    ///    or `Q3.B` consent (`BROT205`) must NOT write `liveness_apply`
+    ///    (`presumed-dead` / `orphaned`) DB mutations.
+    /// 2. Approved `sweep` under `ConfirmBatch` executes cleanly, applies
+    ///    liveness without spurious CAS mismatch, and records the real
+    ///    `"policy": "confirm-batch"` (not `"direct"`) in `action_log.detail`.
+    /// 3. `status --explain <abandoned_id>` blocks K404 (`BROT503`) rather than
+    ///    reporting `Ready / Reconcile`.
+    #[test]
+    fn r1_sweep_defers_liveness_apply_preserves_policy_audit_and_blocks_abandoned_explain() {
+        use crate::clean::CleanEnv;
+        use crate::config::CleanPolicy;
+        use crate::context::{Caller, DetectionSource, ResolvedContext, SessionRef};
+        use crate::fakes::{
+            FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun,
+            FakeLiveness, FakeLocks, FakeSignals, FakeTrash, FixedClock, FixedTokens,
+        };
+        use crate::model::{
+            Action, Harness, Intent, LedgerState, Liveness, NewObject, ObjectPlanes, ObservedState,
+            Source, StartSource,
+        };
+        use crate::ports::{CleanPorts, Ports};
+        use crate::service::HostFacts;
+        use crate::store::InMemoryStore;
+        use crate::types::builtin_registry;
+
+        let store = InMemoryStore::new();
+        let types = builtin_registry();
+        let fs = FakeFs::new();
+        fs.dir("/data").dir("/home/u").dir("/w");
+        fs.write("/data/brot.db", b"");
+        fs.write("/w/sweep-me.txt", b"hello\n");
+        let git = FakeGit::new();
+        let clock = FixedClock::new("2026-12-20T12:00:00Z".parse().unwrap());
+        let host = HostFacts {
+            hostname: "host".to_owned(),
+            os_user: "user".to_owned(),
+            brot_version: "0.12.0".to_owned(),
+        };
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        let old_ts = "2026-12-20T00:00:00Z";
+        let (dead_sid, obj_id, abandoned_id) = store::write(&store, |tx| {
+            let sweeper = tx.insert_session(
+                &Harness::ClaudeCode.slug(),
+                "sweeper-agent",
+                StartSource::Startup,
+                "2026-12-20T12:00:00Z",
+            )?;
+            let sid = tx.insert_session(
+                &Harness::ClaudeCode.slug(),
+                "dead-session",
+                StartSource::Startup,
+                old_ts,
+            )?;
+            tx.set_session_process(
+                sid,
+                &crate::model::SessionProcess {
+                    transcript_path: Some("/w/dead.jsonl".to_owned()),
+                    harness_pid: Some(99999),
+                    harness_pid_started: Some(old_ts.to_owned()),
+                },
+            )?;
+            tx.insert_session_link(
+                &crate::model::SessionLinkRow {
+                    src: sweeper,
+                    dst: sid,
+                    kind: "continues".to_owned(),
+                    link_source: "hook".to_owned(),
+                    rule: "test".to_owned(),
+                },
+                "2026-12-20T12:00:00Z",
+            )?;
+            let id = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/w/sweep-me.txt".to_owned(),
+                locator_json: r#"{"path":"/w/sweep-me.txt"}"#.to_owned(),
+                status: Status::Active,
+                status_reason: "registered".to_owned(),
+                needs_validation: false,
+                now: old_ts.to_owned(),
+                planes: ObjectPlanes::for_initial_status(Status::Active, old_ts),
+            })?;
+            tx.insert_registration(id, Some(sid), Source::Agent, "cli", old_ts)?;
+            tx.append_action(&crate::model::ActionRow {
+                id: None,
+                ts: old_ts.to_owned(),
+                session_id: Some(sid),
+                harness: Some(Harness::ClaudeCode.slug()),
+                trust: Source::Agent,
+                action: Action::Register,
+                object_id: Some(id),
+                detail: "{}".to_owned(),
+                hostname: "host".to_owned(),
+                os_user: "user".to_owned(),
+                machine_id: "m1".to_owned(),
+                brot_version: "0.12.0".to_owned(),
+            })?;
+            let abandoned = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/w/abandoned-lost.txt".to_owned(),
+                locator_json: r#"{"path":"/w/abandoned-lost.txt"}"#.to_owned(),
+                status: Status::Gone,
+                status_reason: "assumed lost".to_owned(),
+                needs_validation: false,
+                now: old_ts.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Ephemeral,
+                    observed_state: ObservedState::Unknown,
+                    observed_confidence: None,
+                    observed_fingerprint: None,
+                    observed_reason: None,
+                    observed_at: None,
+                    ledger_state: LedgerState::Abandoned,
+                },
+            })?;
+            Ok((sid, id, abandoned))
+        })
+        .unwrap();
+
+        // Mark `dead_sid` PID dead (omitted from FakeLiveness::processes) and
+        // transcript stale so `liveness_apply` would flip it to `PresumedDead`.
+        let liveness = FakeLiveness::new();
+        liveness.modified_at("/w/dead.jsonl", "2026-12-20T00:00:00Z".parse().unwrap());
+
+        let mut cfg = Config::default();
+        cfg.clean.policy = CleanPolicy::ConfirmBatch;
+        let forge = FakeForge::new();
+        let forge_effects = FakeForgeEffects::new();
+        let git_run = FakeGitRun::new();
+        let trash = FakeTrash::new();
+        let locks = FakeLocks::new();
+        let signals = FakeSignals::new();
+        let tokens = FixedTokens::new();
+        let checkpoints = FakeCheckpoints::new();
+        let env = CleanEnv {
+            db_dir: PathBuf::from("/data"),
+            db_file: PathBuf::from("/data/brot.db"),
+            uid: FakeFs::UID,
+            home: PathBuf::from("/home/u"),
+            data_dir: PathBuf::from("/data"),
+            config_paths: Vec::new(),
+        };
+        let clean = CleanPorts {
+            fs: &fs,
+            at: &fs,
+            mounts: &fs,
+            git: &git_run,
+            forge: &forge_effects,
+            trash: &trash,
+            locks: &locks,
+            signals: &signals,
+            tokens: &tokens,
+            checkpoints: &checkpoints,
+            digest: &crate::fakes::FakeDigest,
+            env: &env,
+        };
+        let agent_ctx = ResolvedContext {
+            caller: Caller {
+                session: Some(SessionRef::Harness(
+                    Harness::ClaudeCode.slug(),
+                    "sweeper-agent".to_owned(),
+                )),
+                source: Source::Agent,
+            },
+            via: DetectionSource::SessionFlag,
+            explicit_session_flag: false,
+            has_ambient_agent_env: true,
+            stdin_tty: false,
+        };
+        let confirm = |_prompt: &str| Ok(true);
+        let mk_status = |explain: Option<ObjectId>| StatusRequest {
+            context: &agent_ctx,
+            repo: None,
+            all: true,
+            offline: true,
+            local_only: true,
+            details: false,
+            explain,
+            cwd: None,
+            config: &cfg,
+            forge: &forge,
+            liveness: &liveness,
+            clean: &clean,
+            budget: None,
+        };
+
+        // 0. `status --explain <abandoned_id>` blocks K404 with BROT503 (`Skip`, never `Ready`).
+        let explain_rep = svc.status(&mk_status(Some(abandoned_id))).unwrap();
+        assert_eq!(explain_rep.items.len(), 1);
+        assert_ne!(explain_rep.items[0].bucket, StatusBucket::Ready);
+        assert_eq!(explain_rep.items[0].planned_action, PlannedAction::Skip);
+        assert_eq!(
+            explain_rep.items[0].deciding_check.as_ref().map(|d| d.code),
+            Some("K404"),
+            "{:?}",
+            explain_rep.items[0]
+        );
+
+        // Dry-run captures canonical fingerprint without mutating liveness.
+        let dry_rep = svc
+            .sweep(&SweepRequest {
+                status: mk_status(None),
+                dry_run: true,
+                fetch: false,
+                yes: false,
+                expect_plan: None,
+                fail_fast: false,
+                no_input: true,
+                confirm: &confirm,
+            })
+            .unwrap();
+        let fp = dry_rep.plan_fingerprint.as_deref().unwrap().to_owned();
+        assert_eq!(
+            dry_rep.summary.ready, 1,
+            "expected 1 ready item: {dry_rep:?}"
+        );
+        assert_eq!(
+            store::read(&store, |r| r.session(dead_sid))
+                .unwrap()
+                .unwrap()
+                .liveness,
+            Liveness::Active
+        );
+
+        // 1a. Drifted `--expect-plan` (`BROT509`) must NOT mutate liveness/orphaned.
+        let drift_rep = svc
+            .sweep(&SweepRequest {
+                status: mk_status(None),
+                dry_run: false,
+                fetch: false,
+                yes: true,
+                expect_plan: Some("sha256:0000"),
+                fail_fast: false,
+                no_input: true,
+                confirm: &confirm,
+            })
+            .unwrap();
+        assert_eq!(
+            drift_rep.exit_error.as_ref().map(|e| e.code),
+            Some(ErrorCode::TargetChanged)
+        );
+        assert_eq!(
+            store::read(&store, |r| r.session(dead_sid))
+                .unwrap()
+                .unwrap()
+                .liveness,
+            Liveness::Active,
+            "BROT509 sweep must not write liveness_apply"
+        );
+        assert!(
+            !store::read(&store, |r| r.object(obj_id))
+                .unwrap()
+                .unwrap()
+                .orphaned
+        );
+
+        // 1b. Bare `--yes` (`BROT205` under ConfirmBatch) must NOT mutate liveness/orphaned.
+        let consent_rep = svc
+            .sweep(&SweepRequest {
+                status: mk_status(None),
+                dry_run: false,
+                fetch: false,
+                yes: true,
+                expect_plan: None,
+                fail_fast: false,
+                no_input: true,
+                confirm: &confirm,
+            })
+            .unwrap();
+        assert_eq!(
+            consent_rep.exit_error.as_ref().map(|e| e.code),
+            Some(ErrorCode::ConsentUnavailable)
+        );
+        assert_eq!(
+            store::read(&store, |r| r.session(dead_sid))
+                .unwrap()
+                .unwrap()
+                .liveness,
+            Liveness::Active,
+            "BROT205 sweep must not write liveness_apply"
+        );
+        assert!(
+            !store::read(&store, |r| r.object(obj_id))
+                .unwrap()
+                .unwrap()
+                .orphaned
+        );
+
+        // 2. Approved sweep with `--expect-plan <fp> --yes` succeeds, persists
+        //    liveness, and records the real policy `"confirm-batch"` in `action_log`.
+        let ok_rep = svc
+            .sweep(&SweepRequest {
+                status: mk_status(None),
+                dry_run: false,
+                fetch: false,
+                yes: true,
+                expect_plan: Some(&fp),
+                fail_fast: false,
+                no_input: true,
+                confirm: &confirm,
+            })
+            .unwrap();
+        assert!(ok_rep.exit_error.is_none(), "{ok_rep:?}");
+        assert_eq!(
+            ok_rep.items[0].verdict,
+            SweepVerdict::Swept,
+            "expected item to be swept: {ok_rep:?}"
+        );
+        assert_eq!(
+            store::read(&store, |r| r.session(dead_sid))
+                .unwrap()
+                .unwrap()
+                .liveness,
+            Liveness::PresumedDead
+        );
+        let clean_action = store::read(&store, |r| r.actions(Some(obj_id)))
+            .unwrap()
+            .into_iter()
+            .find(|a| a.action == Action::Clean)
+            .expect("Action::Clean recorded");
+        let detail: serde_json::Value = serde_json::from_str(&clean_action.detail).unwrap();
+        assert_eq!(
+            detail["policy"], "confirm-batch",
+            "sweep action_log.detail must preserve real [clean] policy, not 'direct': {detail}"
+        );
+    }
+
+    /// R1-ADVERSARIAL: `reconcile_absent_remote_branch` must fail into
+    /// `SweepVerdict::Raced` if either `objects.revision` changed or an open
+    /// blocker was added concurrently after Pass 0 planning.
+    #[test]
+    fn r1_reconcile_absent_remote_branch_races_on_revision_or_open_blocker() {
+        use crate::clean::CleanEnv;
+        use crate::context::{Caller, DetectionSource, ResolvedContext};
+        use crate::fakes::{
+            FakeCheckpoints, FakeForge, FakeForgeEffects, FakeFs, FakeGit, FakeGitRun,
+            FakeLiveness, FakeLocks, FakeSignals, FakeTrash, FixedClock, FixedTokens,
+        };
+        use crate::model::{NewBlocker, NewObject, ObjectPlanes, Source};
+        use crate::ports::{CleanPorts, GitEnd, GitOutput, Ports};
+        use crate::service::HostFacts;
+        use crate::store::InMemoryStore;
+        use crate::types::{Locator, builtin_registry};
+
+        let store = InMemoryStore::new();
+        let types = builtin_registry();
+        let fs = FakeFs::new();
+        let git = FakeGit::new();
+        let clock = FixedClock::new("2026-12-20T00:00:00Z".parse().unwrap());
+        let host = HostFacts {
+            hostname: "host".to_owned(),
+            os_user: "user".to_owned(),
+            brot_version: "0.12.0".to_owned(),
+        };
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        let now = "2026-12-20T00:00:00Z";
+        let repo = "/repo/.git";
+        let url = "https://github.com/o/r.git";
+        let full_ref = "refs/heads/feat/gone";
+        let id = store::write(&store, |tx| {
+            tx.insert_object(&NewObject {
+                type_key: "branch".to_owned(),
+                subtype: Some("remote".to_owned()),
+                locator_key: format!("branch:remote:origin:{full_ref}?repo={repo}"),
+                locator_json: serde_json::json!({
+                    "repo": repo,
+                    "remote": "origin",
+                    "ref": full_ref,
+                    "url": url,
+                })
+                .to_string(),
+                status: Status::Active,
+                status_reason: "registered".to_owned(),
+                needs_validation: false,
+                now: now.to_owned(),
+                planes: ObjectPlanes::for_initial_status(Status::Active, now),
+            })
+        })
+        .unwrap();
+        let snapshot_row = store::read(&store, |r| r.object(id)).unwrap().unwrap();
+
+        // Simulate concurrent blocker added after planning (bumps status -> Blocked
+        // and leaves an open blocker).
+        store::write(&store, |tx| {
+            tx.insert_blocker(
+                id,
+                &NewBlocker {
+                    kind: crate::model::BlockerKind::Agent,
+                    condition: None,
+                    reference: None,
+                    text: Some("concurrent hold".to_owned()),
+                },
+                None,
+                now,
+            )?;
+            tx.set_status(
+                id,
+                &crate::model::StatusUpdate {
+                    status: Status::Blocked,
+                    reason: "1 open blocker(s)".to_owned(),
+                    needs_validation: false,
+                    checked_at: now.to_owned(),
+                    now: now.to_owned(),
+                    planes: snapshot_row.planes.clone(),
+                },
+            )
+        })
+        .unwrap();
+
+        // Script git calls inside `reconcile_absent_remote_branch`:
+        // 1. `remote get-url origin` -> matching url
+        // 2. `ls-remote --symref origin refs/heads/feat/gone` -> empty (absent)
+        // 3. `rev-parse --verify refs/remotes/origin/feat/gone` -> absent (exit 128)
+        let git_run = FakeGitRun::new();
+        git_run
+            .on(
+                &["remote", "get-url"],
+                GitOutput {
+                    end: GitEnd::Exit(0),
+                    stdout: format!("{url}\n").into_bytes(),
+                    stderr: Vec::new(),
+                },
+            )
+            .on(
+                &["ls-remote"],
+                GitOutput {
+                    end: GitEnd::Exit(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                },
+            )
+            .on(
+                &["rev-parse"],
+                GitOutput {
+                    end: GitEnd::Exit(128),
+                    stdout: Vec::new(),
+                    stderr: b"not found\n".to_vec(),
+                },
+            );
+
+        let cfg = Config::default();
+        let forge = FakeForge::new();
+        let forge_effects = FakeForgeEffects::new();
+        let trash = FakeTrash::new();
+        let locks = FakeLocks::new();
+        let signals = FakeSignals::new();
+        let tokens = FixedTokens::new();
+        let checkpoints = FakeCheckpoints::new();
+        let liveness = FakeLiveness::new();
+        let env = CleanEnv {
+            db_dir: PathBuf::from("/data"),
+            db_file: PathBuf::from("/data/brot.db"),
+            uid: FakeFs::UID,
+            home: PathBuf::from("/home/u"),
+            data_dir: PathBuf::from("/data"),
+            config_paths: Vec::new(),
+        };
+        let clean = CleanPorts {
+            fs: &fs,
+            at: &fs,
+            mounts: &fs,
+            git: &git_run,
+            forge: &forge_effects,
+            trash: &trash,
+            locks: &locks,
+            signals: &signals,
+            tokens: &tokens,
+            checkpoints: &checkpoints,
+            digest: &crate::fakes::FakeDigest,
+            env: &env,
+        };
+        let ctx = ResolvedContext {
+            caller: Caller {
+                session: None,
+                source: Source::Human,
+            },
+            via: DetectionSource::AsHumanFlag,
+            explicit_session_flag: false,
+            has_ambient_agent_env: false,
+            stdin_tty: false,
+        };
+        let confirm = |_prompt: &str| Ok(true);
+        let req = SweepRequest {
+            status: StatusRequest {
+                context: &ctx,
+                repo: None,
+                all: true,
+                offline: false,
+                local_only: false,
+                details: false,
+                explain: None,
+                cwd: None,
+                config: &cfg,
+                forge: &forge,
+                liveness: &liveness,
+                clean: &clean,
+                budget: None,
+            },
+            dry_run: false,
+            fetch: false,
+            yes: true,
+            expect_plan: None,
+            fail_fast: false,
+            no_input: true,
+            confirm: &confirm,
+        };
+        let stored_loc = Locator::from_stored(
+            "branch",
+            Some("remote".to_owned()),
+            &snapshot_row.locator_key,
+            &snapshot_row.locator_json,
+        )
+        .unwrap();
+        let mut item = StatusSweepItem {
+            id,
+            type_key: "remote-branch".to_owned(),
+            locator: snapshot_row.locator_key.clone(),
+            status: Status::Active,
+            needs_validation: false,
+            validation_reason: None,
+            bucket: StatusBucket::Ready,
+            verdict: SweepVerdict::Skipped,
+            deciding_check: None,
+            planned_action: PlannedAction::Reconcile,
+            mode: None,
+            pr_url: None,
+            restore_command: None,
+            outcome_note: None,
+            error_code: None,
+            ignored_loss: None,
+            checks: Vec::new(),
+            checked_out_in: None,
+            stale_tracking_hint: false,
+            worktree_path: None,
+            is_remote_branch: true,
+            stored_locator: Some(stored_loc),
+            proof: None,
+            row: Some(snapshot_row),
+        };
+
+        let hard_err = svc.reconcile_absent_remote_branch(&req, &mut item, "sha256:test");
+        assert!(!hard_err);
+        assert_eq!(
+            item.verdict,
+            SweepVerdict::Raced,
+            "concurrent blocker / revision drift must race instead of marking cleaned: {item:?}"
+        );
+        assert_eq!(
+            store::read(&store, |r| r.object(id))
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Blocked
         );
     }
 }

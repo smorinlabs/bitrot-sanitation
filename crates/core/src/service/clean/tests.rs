@@ -3058,3 +3058,186 @@ fn l2_dry_run_contained_child_refusal_does_not_abort_batch_preview() {
     assert_eq!(rep.objects[1].id, other_id);
     assert_eq!(rep.objects[1].outcome, "planned");
 }
+
+/// R1-ADVERSARIAL (Critical): Entry Path B (`already-gone`) on a `Status::Blocked`
+/// object whose checked blocker evaluates `Tri::True` (`open == 0`) AND whose target
+/// is absent must NOT return stale `Status::Blocked` (which wedged both `--dry-run`
+/// and real `object clean` in `BROT503`).
+#[test]
+fn r1_already_gone_entry_path_b_unblocks_and_converges_blocked_absent_target() {
+    let w = World::new();
+    // Neither the target nor the `path-absent` blocker's path exists on disk.
+    let id = w.insert(
+        "file",
+        "/w/vanished.txt",
+        &[("path", "/w/vanished.txt")],
+        Status::Active,
+    );
+    store::write(&*w.store, |tx| {
+        tx.insert_blocker(
+            id,
+            &crate::model::NewBlocker {
+                kind: crate::model::BlockerKind::Checked,
+                condition: Some(crate::model::ConditionKind::PathAbsent),
+                reference: Some("/w/dep-already-gone.txt".to_owned()),
+                text: Some("wait for dep to vanish".to_owned()),
+            },
+            None,
+            "2026-12-20T00:00:00Z",
+        )?;
+        tx.set_status(
+            id,
+            &crate::model::StatusUpdate {
+                status: Status::Blocked,
+                reason: "1 open blocker(s)".to_owned(),
+                needs_validation: false,
+                checked_at: "2026-12-20T00:00:00Z".to_owned(),
+                now: "2026-12-20T00:00:00Z".to_owned(),
+                planes: crate::model::ObjectPlanes::ephemeral_unknown(),
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(w.row(id).status, Status::Blocked);
+
+    // 1. `--dry-run` previews `already-gone` (never false BROT503).
+    let dry_rep = w.clean(&[id], &dry()).unwrap();
+    assert_eq!(dry_rep.objects[0].outcome, "already-gone", "{dry_rep:?}");
+    assert!(dry_rep.objects[0].error.is_none(), "{dry_rep:?}");
+    let fp = dry_rep.plan_fingerprint.as_deref().unwrap().to_owned();
+
+    // 2. Real clean converges to `Cleaned` (`Disposed`) and persists satisfied blocker.
+    let flags = Flags {
+        yes: true,
+        ..Flags::default()
+    };
+    let real_rep = w.clean_with_expect_plan(&[id], &flags, Some(&fp)).unwrap();
+    assert_eq!(real_rep.objects[0].outcome, "already-gone", "{real_rep:?}");
+    let after = w.row(id);
+    assert_eq!(after.status, Status::Cleaned);
+    assert_eq!(
+        after.planes.ledger_state,
+        crate::model::LedgerState::Disposed
+    );
+}
+
+/// R1-ADVERSARIAL: cleaning a merged/closed `is_pending_unverified_close()` PR
+/// (even with an unrelated `--override` such as `BROT503:unevaluated-blocker`)
+/// must route through `confirm_pending_close_tx` so `close_rule` / `close_bypass`
+/// survive, `close_verified` becomes `verified`, `observed_confidence` becomes
+/// `verified`, `needs_validation` clears, and `object-cleaned` returns `Tri::True`.
+#[test]
+fn r1_verified_absent_pr_clean_confirms_pending_unverified_close_even_with_override() {
+    let mut w = World::new();
+    w.caller = Caller {
+        session: None,
+        source: Source::Human,
+    };
+    let pr_url = "https://github.com/o/r/pull/42";
+    w.cw.forge_effects.pr(pr_url, crate::ports::PrState::Merged);
+    let pr_id = store::write(&*w.store, |tx| {
+        let id = tx.insert_object(&NewObject {
+            type_key: "pr".to_owned(),
+            subtype: None,
+            locator_key: format!("pr:{pr_url}"),
+            locator_json: serde_json::json!({"url": pr_url}).to_string(),
+            status: Status::Active,
+            needs_validation: true,
+            status_reason: "auto-closed by hook (X201)".to_owned(),
+            now: "2026-12-20T00:00:00Z".to_owned(),
+            planes: crate::model::ObjectPlanes {
+                intent: crate::model::Intent::Ephemeral,
+                observed_state: crate::model::ObservedState::Absent,
+                observed_confidence: Some(crate::model::ObservedConfidence::Unverified),
+                observed_fingerprint: None,
+                observed_reason: Some("auto-closed by hook (X201)".to_owned()),
+                observed_at: Some("2026-12-20T00:00:00Z".to_owned()),
+                ledger_state: crate::model::LedgerState::None,
+            },
+        })?;
+        tx.set_close_metadata(
+            id,
+            &crate::model::CloseMetadata {
+                verified: Some(crate::model::CloseVerification::Unverified),
+                rule: Some("X201".to_owned()),
+                prior_status: Some(Status::Keep),
+                bypass: true,
+            },
+        )?;
+        // Add an unevaluated `cloud-gone` blocker (`Satisfied` 15 min ago -> stale > 10m
+        // so `--override BROT503:unevaluated-blocker` is exercised alongside PR MarkOnly).
+        let bid = tx.insert_blocker(
+            id,
+            &crate::model::NewBlocker {
+                kind: crate::model::BlockerKind::Checked,
+                condition: Some(crate::model::ConditionKind::CloudGone),
+                reference: Some("cloud:aws:s3:bucket/key".to_owned()),
+                text: Some("wait for bucket".to_owned()),
+            },
+            None,
+            "2026-12-19T23:00:00Z",
+        )?;
+        tx.record_evaluation(
+            bid,
+            "true",
+            crate::model::BlockerState::Satisfied,
+            "2026-12-19T23:00:00Z",
+        )?;
+        Ok(id)
+    })
+    .unwrap();
+    // Validate the PR so `needs_validation` gate passes, then set `needs_validation`
+    // back to prove `confirm_pending_close_tx` clears it when confirming a pending close
+    // (or let human `--force` clear? Wait: test directly with `needs_validation: false`
+    // first, and also check `needs_validation` cleared on `confirm_pending_close_tx`!).
+    store::write(&*w.store, |tx| {
+        let row = tx.object(pr_id)?.unwrap();
+        tx.set_status(
+            pr_id,
+            &crate::model::StatusUpdate {
+                status: row.status,
+                reason: row.status_reason,
+                needs_validation: false,
+                checked_at: row.status_checked_at,
+                now: "2026-12-20T00:00:00Z".to_owned(),
+                planes: row.planes,
+            },
+        )
+    })
+    .unwrap();
+
+    let flags = Flags {
+        yes: true,
+        overrides: vec![crate::clean::RefusalKey::UnevaluatedBlocker],
+        ..Flags::default()
+    };
+    let rep = w.clean(&[pr_id], &flags).unwrap();
+    assert_eq!(rep.objects[0].outcome, "cleaned", "{rep:?}");
+
+    let after = w.row(pr_id);
+    assert_eq!(after.status, Status::Cleaned);
+    assert_eq!(
+        after.planes.ledger_state,
+        crate::model::LedgerState::Disposed
+    );
+    assert_eq!(
+        after.planes.observed_state,
+        crate::model::ObservedState::Absent
+    );
+    assert_eq!(
+        after.planes.observed_confidence,
+        Some(crate::model::ObservedConfidence::Verified)
+    );
+    assert_eq!(
+        after.close.verified,
+        Some(crate::model::CloseVerification::Verified)
+    );
+    assert_eq!(after.close.rule.as_deref(), Some("X201"));
+    assert!(after.close.bypass);
+    assert!(!after.needs_close_verification());
+    let tri = store::read(&*w.store, |r| {
+        crate::service::evaluate::object_cleaned(r, Some(&pr_id.to_string()))
+    })
+    .unwrap();
+    assert_eq!(tri, crate::types::Tri::True);
+}

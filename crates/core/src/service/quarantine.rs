@@ -329,7 +329,7 @@ fn rollback_disposed_planes(existing: &ObjectPlanes) -> ObjectPlanes {
 
 /// 4-part `backup_refs` purge ownership, identity, held-state, and
 /// restore-in-progress guard (ADR-0001 §2.3.4).
-fn verify_backup_ref_purgeable(
+pub(super) fn verify_backup_ref_purgeable(
     current: &BackupRefRow,
     candidate: &BackupRefRow,
     owner: ObjectId,
@@ -2287,6 +2287,18 @@ impl Services<'_> {
                 {
                     tx.set_backup_ref_state(b.id, BackupRefState::Purged, &now)?;
                 }
+            }
+            // CF-4: if any linked Git backup ref failed to delete, detach all
+            // surviving held `backup_refs` onto a historical `disposed` ObjectId
+            // (clearing `quarantine_item_id`) so `db export -> db import` always
+            // passes `validate_v16_semantic_integrity`.
+            if !tx
+                .backup_refs_for_object(id, &[BackupRefState::Held])?
+                .is_empty()
+            {
+                let actor = self.actor(tx, caller, &now)?;
+                let cur = require_object(tx, id)?;
+                self.detach_held_backup_refs_tx(tx, &actor, &cur, &now)?;
             }
             Ok(())
         })?;

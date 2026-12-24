@@ -82,9 +82,7 @@ pub(super) fn parse(
                 opt_checked_string_id(&ev_val, "evidence.parent_session", "/parent_session")?.or(
                     opt_checked_string_id(&ev_val, "evidence.parent", "/parent")?,
                 );
-            let is_subagent = ev_val
-                .get("is_subagent")
-                .and_then(Value::as_bool)
+            let is_subagent = opt_bool(&ev_val, "evidence.is_subagent", "is_subagent")?
                 .unwrap_or(false)
                 || (cli_event == "session-created" && parent.is_some());
             if is_subagent && let Some(parent) = parent.filter(|p| *p != own) {
@@ -1061,5 +1059,22 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn r1_v2_malformed_is_subagent_fails_closed() {
+        let err = parse_hook(
+            Harness::Borg1,
+            "session-start",
+            br#"{
+                "v": 2,
+                "session": "s-1",
+                "event": "session-start",
+                "evidence": { "is_subagent": "true" }
+            }"#,
+            &HookEnv::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, crate::ErrorCode::Usage);
     }
 }

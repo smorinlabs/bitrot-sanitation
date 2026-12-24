@@ -1199,6 +1199,17 @@ impl HookHandler<'_> {
         effective_cwd: Option<&str>,
         now: &str,
     ) -> StoreResult<bool> {
+        // CF-6 / R1-ADVERSARIAL: if `row` already has an incoming `continues`
+        // link (another session already superseded it), a delayed startup or
+        // clear event for `row` must never reverse-continue its successor (or
+        // transitive successor) and forcibly end a live session.
+        if tx
+            .session_links(row.id)?
+            .iter()
+            .any(|l| l.kind == "continues" && l.dst == row.id)
+        {
+            return Ok(false);
+        }
         let filter = effective_cwd.map_or(InstanceCwdFilter::Missing, InstanceCwdFilter::Exact);
         // Count ALL active non-subagent, non-spawned peers BEFORE checking
         // whether any peer was already continued so a reopened predecessor
@@ -1218,6 +1229,10 @@ impl HookHandler<'_> {
             }
         }
         if let [(dst, false)] = active_roots.as_slice() {
+            // Also guard against any transitive reachability cycle (`dst ->* row`).
+            if tx.related_sessions(*dst)?.contains(&row.id) {
+                return Ok(false);
+            }
             tx.insert_session_link(
                 &SessionLinkRow {
                     src: row.id,
@@ -1776,30 +1791,42 @@ impl HookDispatcher for HookHandler<'_> {
                 _ => self.touch_actor(tx, event, now)?,
             },
             EventKind::SubagentStart { child, .. } if *child != event.session => {
+                let prev_parent_inactive = tx
+                    .session_by_harness(&h.slug(), &event.session)?
+                    .is_some_and(|s| s.liveness != Liveness::Active);
                 let prev_child_inactive = tx
                     .session_by_harness(&h.slug(), child)?
                     .is_some_and(|s| s.liveness != Liveness::Active);
-                let (_parent, child_row) =
+                let (parent_row, child_row) =
                     self.spawned(tx, h, &event.session, child, false, now)?;
-                if matches!(
+                // Only DeepSeek Harness, Borg One, and OpenCode supply the
+                // child's own transcript path (Claude Code supplies the parent's
+                // transcript, which must never be copied onto the child). Every
+                // harness's `cwd` may backfill `child.start_cwd` when missing so
+                // directory-scoped `InstanceShutdown` finds active subagents.
+                let child_transcript = matches!(
                     h,
                     Harness::DeepSeekHarness | Harness::Borg1 | Harness::OpenCode
-                ) {
-                    // OpenCode `session-created` (parentID), Borg One
-                    // `session-start` (`is_subagent`), and DeepSeek Harness
-                    // `session-start` (`origin: "subagent"`) supply the child's
-                    // own cwd/transcript (not the parent's); backfill on child.
-                    Self::backfill_session_meta(
-                        tx,
-                        &child_row,
-                        event.cwd.as_deref(),
-                        event.transcript.as_deref(),
-                    )?;
-                }
+                )
+                .then(|| event.transcript.as_deref())
+                .flatten();
+                Self::backfill_session_meta(
+                    tx,
+                    &child_row,
+                    event.cwd.as_deref(),
+                    child_transcript,
+                )?;
                 Self::backfill_instance_id(
                     tx,
                     &child_row,
                     prev_child_inactive,
+                    event.instance_id.as_deref(),
+                    false,
+                )?;
+                Self::backfill_instance_id(
+                    tx,
+                    &parent_row,
+                    prev_parent_inactive,
                     event.instance_id.as_deref(),
                     false,
                 )?;

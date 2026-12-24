@@ -1217,8 +1217,10 @@ impl Services<'_> {
                             let rule_label = row.close.rule.as_deref().unwrap_or("hook");
                             let prior_for_dry = if row.planes.intent == Intent::Pinned {
                                 Some(Status::Keep)
-                            } else {
+                            } else if row.planes.ledger_state == LedgerState::Disposed {
                                 row.close.prior_status
+                            } else {
+                                None
                             };
                             let (restored_status, _) = restored_status_and_reason(
                                 prior_for_dry,
@@ -3935,5 +3937,128 @@ mod tests {
             rep2.open_checked, 0,
             "non-PR pinned row already Absent(Verified) must not be re-probed"
         );
+    }
+
+    /// R1-ADVERSARIAL: a pinned object that received an unverified hook close
+    /// (`close.prior_status = Keep`) and was then explicitly unpinned by the
+    /// operator (`object update --status active`) must stay `Active`
+    /// (`Intent::Ephemeral`) in BOTH `reconcile --dry-run` and real `reconcile`
+    /// when confirmed alive (false close).
+    #[test]
+    fn r1_reopen_false_close_does_not_repin_explicitly_unpinned_pending_close() {
+        let store = InMemoryStore::new();
+        let types = builtin_registry();
+        let fs = FakeFs::new();
+        fs.write("/w/unpinned.txt", b"still here\n");
+        let git = FakeGit::new();
+        let clock = FixedClock::new("2026-12-20T00:00:00Z".parse().unwrap());
+        let host = HostFacts {
+            hostname: "host".to_owned(),
+            os_user: "user".to_owned(),
+            brot_version: "0.12.0".to_owned(),
+        };
+        let svc = Services {
+            store: &store,
+            types: &types,
+            ports: Ports { fs: &fs, git: &git },
+            clock: &clock,
+            host: &host,
+        };
+        let now = "2026-12-20T00:00:00Z";
+        let id = store::write(&store, |tx| {
+            let id = tx.insert_object(&NewObject {
+                type_key: "file".to_owned(),
+                subtype: None,
+                locator_key: "file:/w/unpinned.txt".to_owned(),
+                locator_json: r#"{"path":"/w/unpinned.txt"}"#.to_owned(),
+                status: Status::Keep,
+                needs_validation: false,
+                status_reason: "auto-closed by hook (X101); bypassed keep".to_owned(),
+                now: now.to_owned(),
+                planes: ObjectPlanes {
+                    intent: Intent::Pinned,
+                    observed_state: ObservedState::Absent,
+                    observed_confidence: Some(ObservedConfidence::Unverified),
+                    observed_fingerprint: None,
+                    observed_reason: Some("auto-closed by hook (X101)".to_owned()),
+                    observed_at: Some(now.to_owned()),
+                    ledger_state: LedgerState::None,
+                },
+            })?;
+            tx.set_close_metadata(
+                id,
+                &CloseMetadata {
+                    verified: Some(CloseVerification::Unverified),
+                    rule: Some("X101".to_owned()),
+                    prior_status: Some(Status::Keep),
+                    bypass: true,
+                },
+            )?;
+            Ok(id)
+        })
+        .unwrap();
+
+        // Operator explicitly unpins via `object update --status active`.
+        svc.object_update(&caller(), id, Status::Active).unwrap();
+        let mid = store::read(&store, |r| r.object(id)).unwrap().unwrap();
+        assert_eq!(mid.status, Status::Active);
+        assert_eq!(mid.planes.intent, Intent::Ephemeral);
+        assert!(mid.is_pending_unverified_close());
+
+        let forge = FakeForge::new();
+        let cfg = ReconcileConfig::default();
+        let dry_rep = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: true,
+                    network_override: Some(false),
+                    verify_only: true,
+                    open_only: false,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(dry_rep.reopened_closes.len(), 1);
+        assert_eq!(
+            dry_rep.reopened_closes[0].restored_status,
+            Status::Active,
+            "dry-run reopen must honor explicit unpin"
+        );
+
+        let real_rep = svc
+            .reconcile(
+                &caller(),
+                &ReconcileRequest {
+                    scope: Scope::All,
+                    dry_run: false,
+                    network_override: Some(false),
+                    verify_only: true,
+                    open_only: false,
+                    older_than: None,
+                    past_sla_only: false,
+                    background: false,
+                    config: &cfg,
+                    forge: &forge,
+                    git_run: None,
+                    locks: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(real_rep.reopened_closes.len(), 1);
+        assert_eq!(real_rep.reopened_closes[0].restored_status, Status::Active);
+
+        let after = store::read(&store, |r| r.object(id)).unwrap().unwrap();
+        assert_eq!(after.status, Status::Active);
+        assert_eq!(after.planes.intent, Intent::Ephemeral);
+        assert_eq!(after.planes.observed_state, ObservedState::Exists);
+        assert!(after.close.is_empty());
     }
 }
