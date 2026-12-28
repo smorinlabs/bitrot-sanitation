@@ -45,6 +45,9 @@ impl Env {
         for key in support::SESSION_ENV {
             cmd.env_remove(key);
         }
+        for key in support::repo::HOOK_ISOLATION_VARS {
+            cmd.env_remove(key);
+        }
         cmd
     }
 
@@ -363,7 +366,9 @@ fn an_error_is_logged_even_at_the_error_level() {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let mut cmd = std::process::Command::new("git");
+    support::repo::scrub_git_env(&mut cmd);
+    let out = cmd
         .args([
             "-c",
             "user.name=brot-test",
@@ -373,8 +378,6 @@ fn git(dir: &Path, args: &[&str]) {
         .arg("-C")
         .arg(dir)
         .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .output()
         .unwrap();
     assert!(out.status.success(), "git {args:?}: {:?}", out);
@@ -2586,11 +2589,9 @@ fn p36_t06_masked_compound_branch_stays_needs_validation_e2e() {
     let repo = env.dir.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     let git = |cwd: &Path, args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .current_dir(cwd)
-            .args(args)
-            .output()
-            .unwrap();
+        let mut cmd = std::process::Command::new("git");
+        support::repo::scrub_git_env(&mut cmd);
+        let out = cmd.current_dir(cwd).args(args).output().unwrap();
         assert!(
             out.status.success(),
             "git {args:?} failed: {}",
@@ -2631,11 +2632,9 @@ fn p36_t06_masked_compound_branch_stays_needs_validation_e2e() {
     // Even if tip == main, checking `creation_proving = 0` AND `brot status`
     // bucket == `needs-validation` proves Gate 1 stays closed.
     let run_sh = |cmd: &str| {
-        let out = std::process::Command::new("sh")
-            .current_dir(&repo)
-            .args(["-c", cmd])
-            .output()
-            .unwrap();
+        let mut sh = std::process::Command::new("sh");
+        support::repo::scrub_git_env(&mut sh);
+        let out = sh.current_dir(&repo).args(["-c", cmd]).output().unwrap();
         assert!(
             out.status.success(),
             "expected shell exit 0 for `{cmd}`, got {:?}: {}",
@@ -2794,4 +2793,92 @@ fn p36_t06_masked_compound_branch_stays_needs_validation_e2e() {
         "clean exit-proved brand-new branch MUST reach ready after local merge: {new_item}"
     );
     assert!(env.log().is_empty(), "{:?}", env.log());
+}
+
+/// Regression test: running `p36_t06_masked_compound_branch_stays_needs_validation_e2e`
+/// inside a git hook environment (with `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`,
+/// `GIT_COMMON_DIR`, `GIT_CONFIG_GLOBAL`, etc. pointing at an outer repository)
+/// MUST pass without mutating the outer repository's config, HEAD, branches, or
+/// worktrees.
+#[test]
+fn p36_t06_ignores_inherited_git_dir_and_config() {
+    let sentinel_root = support::temp_dir("p36-t06-git-hook-sentinel");
+    let host_repo = sentinel_root.join("host");
+    std::fs::create_dir_all(&host_repo).unwrap();
+
+    let host_git = |args: &[&str]| -> String {
+        let out = support::repo::git_cmd(&host_repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sentinel git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    host_git(&["init", "-q", "-b", "main"]);
+    host_git(&["config", "user.name", "sentinel-owner"]);
+    host_git(&["config", "user.email", "sentinel@example.invalid"]);
+    std::fs::write(host_repo.join("HOST.md"), "sentinel\n").unwrap();
+    host_git(&["add", "HOST.md"]);
+    host_git(&["commit", "-q", "-m", "sentinel init"]);
+
+    let head_before = host_git(&["rev-parse", "HEAD"]);
+    let host_git_dir = host_repo.join(".git");
+    let poisoned_global = sentinel_root.join("poisoned.gitconfig");
+    std::fs::write(
+        &poisoned_global,
+        "[user]\n\tname = poisoned\n\temail = poisoned@example.invalid\n[commit]\n\tgpgsign = true\n",
+    )
+    .unwrap();
+
+    let exe = std::env::current_exe().expect("current test binary path");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "cli_hook::p36_t06_masked_compound_branch_stays_needs_validation_e2e",
+        ])
+        .env("GIT_DIR", &host_git_dir)
+        .env("GIT_WORK_TREE", &host_repo)
+        .env("GIT_INDEX_FILE", host_git_dir.join("index"))
+        .env("GIT_COMMON_DIR", &host_git_dir)
+        .env("GIT_OBJECT_DIRECTORY", host_git_dir.join("objects"))
+        .env(
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            host_git_dir.join("objects"),
+        )
+        .env("GIT_NAMESPACE", "hostile")
+        .env("GIT_PREFIX", "subdir/")
+        .env("GIT_CONFIG_GLOBAL", &poisoned_global)
+        .output()
+        .expect("spawn child test under hostile GIT_* env");
+
+    assert!(
+        out.status.success(),
+        "p36_t06 failed under inherited GIT_* env:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        host_git(&["config", "--local", "--get", "core.bare"]),
+        "false"
+    );
+    assert_eq!(
+        host_git(&["config", "--local", "--get", "user.name"]),
+        "sentinel-owner"
+    );
+    assert_eq!(
+        host_git(&["config", "--local", "--get", "user.email"]),
+        "sentinel@example.invalid"
+    );
+    assert_eq!(host_git(&["rev-parse", "HEAD"]), head_before);
+    assert_eq!(host_git(&["branch", "--format=%(refname:short)"]), "main");
+    let wt_count = host_git(&["worktree", "list", "--porcelain"])
+        .lines()
+        .filter(|l| l.starts_with("worktree "))
+        .count();
+    assert_eq!(wt_count, 1, "sentinel repo must have no extra worktrees");
 }

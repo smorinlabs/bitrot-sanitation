@@ -33,6 +33,11 @@ test *options:
     cargo nextest run --workspace --locked "$@"
     cargo test --workspace --doc --locked
 
+# Run tests impacted by changed files (optional git base ref or --dry-run/--list-packages/--json/--prepush).
+[positional-arguments]
+test-changed *args:
+    @python3 -B scripts/test_changed.py "$@"
+
 test-slow:
     cargo nextest run --workspace --locked --run-ignored only -E 'test(/(^|::)slow::/)'
 
