@@ -3,6 +3,7 @@ source: crates/cli/src/config.rs
 expression: table
 ---
 clean.policy = auto  (default)
+clean.ownership = balanced  (default)
 clean.check-pr-merge = auto  (default)
 sweep.remote-branches = auto  (default)
 sweep.ignored-allowlist = ["target/","node_modules/",".venv/","__pycache__/",".pytest_cache/",".hypothesis/",".mypy_cache/",".ruff_cache/",".import_linter_cache/",".build/",".DS_Store",".claude/pr-merge-flow.local.md"]  (default)

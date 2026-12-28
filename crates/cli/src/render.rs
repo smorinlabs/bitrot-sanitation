@@ -36,6 +36,11 @@ pub enum Rendered {
     Blocker(BlockerView),
     /// `blocker list`.
     Blockers(Vec<BlockerView>),
+    /// `handoff` ownership facts and append-only history.
+    Handoffs(
+        bitrot_sanitation_core::config::Ownership,
+        Vec<bitrot_sanitation_core::service::handoff::History>,
+    ),
     /// `session list`.
     Sessions(Vec<SessionSummary>),
     /// `session view`.
@@ -431,6 +436,17 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             for a in &d.history {
                 let id = a.id.map(|i| i.to_string()).unwrap_or_default();
                 row!(out, "    {id}  {}  {}  {}", a.ts, a.action, a.trust)?;
+                if a.action == bitrot_sanitation_core::model::Action::Note
+                    && a.detail["kind"] == "handoff-v1"
+                    && let Some(session) = a.session
+                {
+                    row!(
+                        out,
+                        "      handoff {} by {session}  {}",
+                        a.detail["op"].as_str().unwrap_or("?"),
+                        a.detail["reason"].as_str().unwrap_or_default()
+                    )?;
+                }
             }
             Ok(())
         }
@@ -466,6 +482,7 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
             }
             Ok(())
         }
+        Rendered::Handoffs(policy, v) => crate::handoff::table(*policy, v, out),
         Rendered::Sessions(v) if v.is_empty() => row!(out, "no sessions"),
         Rendered::Sessions(v) => v.iter().try_for_each(|s| row!(out, "{}", session_line(s))),
         Rendered::SessionDetail(d) => {
@@ -555,6 +572,7 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::MarkCleaned(m) => vec![m.object.id.to_string()],
         Rendered::Blocker(b) | Rendered::BlockerAdded(b, _) => vec![b.id.to_string()],
         Rendered::Blockers(v) => v.iter().map(|b| b.id.to_string()).collect(),
+        Rendered::Handoffs(_, v) => v.iter().map(|s| s.id.to_string()).collect(),
         Rendered::Sessions(v) => v.iter().map(|s| s.id.to_string()).collect(),
         Rendered::SessionDetail(d) => vec![d.summary.id.to_string()],
         Rendered::SessionCurrent(p) => crate::session::current_names(p),
@@ -644,6 +662,9 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
                 .collect::<Vec<_>>(),
         }),
         Rendered::Blockers(v) => json!({ "blockers": v }),
+        Rendered::Handoffs(policy, v) => {
+            json!({"v": JSON_SCHEMA_V1, "ownership":policy, "objects":v})
+        }
         Rendered::Sessions(v) => json!({ "sessions": v }),
         Rendered::SessionDetail(d) => json!({ "session": d }),
         Rendered::SessionCurrent(p) => crate::session::current_json(p),
@@ -725,6 +746,7 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
         OutputFormat::Jsonl => match r {
             Rendered::Objects(v) => v.iter().try_for_each(|o| json_line(out, o)),
             Rendered::Blockers(v) => v.iter().try_for_each(|b| json_line(out, b)),
+            Rendered::Handoffs(_, v) => v.iter().try_for_each(|s| json_line(out, s)),
             Rendered::Sessions(v) => v.iter().try_for_each(|s| json_line(out, s)),
             Rendered::SessionReport(p) => crate::session::report_jsonl(p, out),
             Rendered::Evaluations(v, _) => v.iter().try_for_each(|e| json_line(out, e)),

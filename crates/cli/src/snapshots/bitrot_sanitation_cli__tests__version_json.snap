@@ -20,7 +20,8 @@ expression: value
     "check-registry",
     "guide-v1",
     "hook-v1",
-    "hook-v2"
+    "hook-v2",
+    "handoff-v1"
   ],
   "commit": "abc1234",
   "schema_version": 16,

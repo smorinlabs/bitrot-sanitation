@@ -15,6 +15,8 @@ use crate::p05_support as p05;
 use crate::support;
 use crate::support::repo::{Repo, git};
 
+mod handoff;
+
 struct GhRemoteFixture {
     _root: support::TempDirGuard,
     bare: PathBuf,

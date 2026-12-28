@@ -9,7 +9,7 @@ use std::io::{self, Write};
 
 use bitrot_sanitation_core::config::{
     AutoPurgeMode, CheckPrMerge, CleanPolicy, CloudRecognizer, Config, DeleteMode, GuardMode,
-    Layer, ParseConfig, ReconcileMode, SweepRemoteBranches, Trigger,
+    Layer, Ownership, ParseConfig, ReconcileMode, SweepRemoteBranches, Trigger,
 };
 use bitrot_sanitation_core::rules::{
     CaptureRuleAction, CloseRuleAction, CustomCaptureRule, CustomCloseRule, CustomGuardRule,
@@ -66,6 +66,8 @@ impl OriginInfo {
 pub struct CleanSection {
     /// Effective `clean.policy`.
     pub policy: CleanPolicy,
+    /// Effective `clean.ownership`.
+    pub ownership: Ownership,
     /// Effective `clean.check-pr-merge`.
     pub check_pr_merge: CheckPrMerge,
 }
@@ -257,6 +259,7 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
     let mut origins = BTreeMap::new();
     for key in [
         "clean.policy",
+        "clean.ownership",
         "clean.check-pr-merge",
         "sweep.remote-branches",
         "sweep.ignored-allowlist",
@@ -337,6 +340,7 @@ fn build_view(config: &Config, show_origin: bool) -> ConfigView {
     ConfigView {
         clean: CleanSection {
             policy: config.clean.policy,
+            ownership: config.clean.ownership,
             check_pr_merge: config.clean.check_pr_merge,
         },
         sweep: SweepSection {
@@ -445,6 +449,12 @@ pub(crate) fn view_table(v: &ConfigView, out: &mut dyn Write) -> io::Result<()> 
         "clean.policy = {}  {}",
         v.clean.policy,
         origin_tag(v, "clean.policy")
+    )?;
+    row!(
+        out,
+        "clean.ownership = {}  {}",
+        v.clean.ownership.as_str(),
+        origin_tag(v, "clean.ownership")
     )?;
     row!(
         out,

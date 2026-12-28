@@ -304,6 +304,91 @@ brot blocker list --mine &&
 brot blocker evaluate
 ```
 
+### Finish work another session started
+
+The session that created a worktree might still be busy elsewhere. A worker can
+record that it has finished using that worktree even if a hook missed the
+handoff. Inspect the repository first. The example uses `obj_12`, a worktree
+matched by its full path, and `ses_2`, the worker's local session.
+
+```sh
+brot status --repo . --details -o json
+brot handoff list obj_12 -o json
+brot handoff complete obj_12 --reason "Finished the assigned fix" \
+  --evidence "PR 42 merged and the tests passed"
+```
+
+The owner can find that receipt in `brot session report` or with
+`brot handoff list obj_12`. It records the reporting session, time, reason
+and evidence. The worktree stays registered to its owner. To find your own
+objects and handoffs, run `brot handoff list` without IDs. A single report
+can name several IDs. Brot writes them together or leaves them all unchanged.
+
+If a worker inherits multiple harness identities, use `brot session current -o json`
+to inspect attribution. Specify the worker's own verified `--session <harness>:<id>`
+or its own `BROT_SESSION` for a mutation. A conflicting selector is refused.
+Read-only inspection can still name a different session.
+
+If the worker will handle cleanup, the sole owner can first record
+`brot handoff assign obj_12 --to ses_2 --reason "Finish the fix"`. An owner
+can withdraw a claim or assignment with
+`brot handoff revoke obj_12 --reason "Work resumed"`. A new assignment is
+then required. For concurrent users, keep a separate blocker for each
+dependency. An assignment alone does not hold an object open.
+A verified continuation can see and revoke the original owner's assignment.
+An inferred link grants no control. An eligible replacement can take over
+a claim after its worker ends. For a missed end hook, Brot uses its normal
+process, transcript and session-list checks. Inconclusive evidence preserves
+the current claim. Another worker cannot cancel it by reporting completion.
+
+| `[clean] ownership` | When can the worker request targeted cleanup? |
+| --- | --- |
+| `strict` | Completion only. The owner or an authorized successor handles cleanup. |
+| `balanced` (default) | The sole owner assigned the worker or the worker records an explicit user instruction covering those IDs. |
+| `permissive` | A worker can claim responsibility with a reason, evidence and the expected Git tip. |
+
+Project settings can only tighten ownership. `[clean] policy` independently
+governs consent. The examples assume cooperative clients under the same OS
+account. Session IDs and `--on-behalf-of user` are for attribution. They
+cannot authenticate another process or prove the user gave permission.
+
+For a missed handoff with explicit user approval, the worker can make a
+claim instead of reporting completion alone. Use the full verified PR head
+commit for `$tip`. A claim never deletes anything.
+
+```sh
+brot handoff claim obj_12 --head "$tip" --on-behalf-of user \
+  --reason "User assigned this worktree cleanup" --evidence "PR 42 merged" -o json
+```
+
+Check that `objects[0].recorded` equals the worker's `candidate`. Otherwise
+the receipt explains why cleanup was deferred. If eligible, preview the exact
+ID with `brot object clean obj_12 --dry-run -o json`. Review the effects and
+ignored files. After approval, use `clean.plan_fingerprint` from the accepted
+preview as `$fingerprint` in the following command.
+
+```sh
+brot object clean obj_12 --yes --expect-plan "$fingerprint"
+```
+
+A claim applies only to the worker's targeted Git cleanup. It never expands
+`sweep` scope. Worktrees require `archive` and branches require `backup-ref`.
+Brot verifies the reported tip, merge evidence, data checks, and remote
+protections. An override cannot authorize a worker. Clear the worktree
+before the local branch, then the remote branch. Preview each after the
+previous one finishes. If blocked, keep the item and use `handoff complete`
+to release the worker's claim. New notes and status refreshes can change
+the approved preview. Preview again before proceeding. Restoration,
+re-registration or adoption invalidates old claims. A worker cannot use
+a claim to restore a target or purge the owner's backups. Configured
+retention and size limits continue to apply.
+
+Brot stores receipts as structured notes in the existing schema 16 action
+log. An older client can still read the database. Check the `handoff-v1`
+capability with `brot --version -o json` before using these commands. Old
+clients do not enforce the new ownership rules. Imported receipts are
+history only. Match portable Git identities again on the receiving machine.
+
 ### Preview, Clean & Restore
 
 After QA signs off, run `brot blocker resolve` with the QA blocker ID from `brot blocker list --mine`. Once both blockers have cleared, preview the worktree clean (live worktrees default to `archive`; pass `--mode backup-ref` for ref-only removal without an archive bundle).
@@ -409,6 +494,7 @@ Use this example in your **user configuration** (default `~/.config/brot/brot_co
 [clean]
 # confirm-each < confirm-batch < auto-low-risk < auto (default) < direct
 policy = "auto-low-risk"
+ownership = "balanced"  # strict | balanced (default) | permissive
 
 [sweep]
 remote-branches = "auto"          # auto (default, Rung 4 hardened backup-ref) | off (user/system only)

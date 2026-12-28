@@ -384,6 +384,7 @@ impl Services<'_> {
             return Ok(false);
         }
         let row = require_object(tx, id)?;
+        super::scope::require_controller(tx, actor, id, None)?;
         let next = merged(&row, update)?;
         // A command the caller names is recorded even when its value is
         // unchanged, if no action on this machine records who set that

@@ -12,6 +12,7 @@ Commands:
   object      Register, list, and inspect objects
   blocker     Add, list, and resolve blockers
   session     List and inspect sessions
+  handoff     Inspect ownership, report completion, or claim targeted Git cleanup
   db          Initialize, export, import, and prune the database
   quarantine  List and purge quarantined items
   doctor      Recompute statuses from the facts and report what is stale (`--fix` writes)

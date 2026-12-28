@@ -146,10 +146,29 @@ fn ts08_a_dry_run_changes_nothing() {
             "done",
         ],
     )
-    .env("CODEX_THREAD_ID", "a-session-never-seen")
     .assert()
     .success()
     .stdout(contains(format!("{job} planned")));
+    // An unknown session cannot take over the job, even with an override.
+    // Refusing it must not create a session or mutate any other state.
+    cmd(
+        &s,
+        &[
+            "object",
+            "clean",
+            &job,
+            "--dry-run",
+            "--force-agent",
+            "--override",
+            "BROT504:no-check",
+            "--reason",
+            "done",
+        ],
+    )
+    .env("CODEX_THREAD_ID", "a-session-never-seen")
+    .assert()
+    .code(4)
+    .stderr(contains("BROT402"));
 
     assert_eq!(content(&s.db), before);
     assert_eq!(backups(&s), saved);

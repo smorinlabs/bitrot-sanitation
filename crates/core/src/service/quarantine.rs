@@ -607,6 +607,15 @@ impl Services<'_> {
         })
     }
 
+    // A delegated clean creates recovery data belonging to the original
+    // owner. Neither a cleanup claim nor its receipt grants restore or purge.
+    fn require_recovery_authority(&self, caller: &Caller, id: ObjectId) -> Result<(), BrotError> {
+        store::read(self.store, |r| {
+            let actor = super::doctor_core::observed_actor(r, caller)?;
+            super::scope::require_controller(r, &actor, id, None)
+        })
+    }
+
     /// Restore the object's `held` row, or end a crashed clean (design
     /// §9.5, §9.4's `object restore` row).
     ///
@@ -629,6 +638,7 @@ impl Services<'_> {
         let (object, row) = store::read(self.store, |r| {
             Ok((require_object(r, id)?, r.live_quarantine_item(id)?))
         })?;
+        self.require_recovery_authority(caller, id)?;
         // ADR-0001 §2.3.3: an interrupted restore (`ledger_state == Restoring`,
         // projecting `Status::Cleaning`) refuses with `BROT509` naming `doctor --fix`
         // across all 5 restore variants before falling into crashed-clean handling.
@@ -2031,6 +2041,13 @@ impl Services<'_> {
             }
             (items, standalone)
         };
+        // The configured retention window and size cap are machine-wide.
+        // Selecting IDs or a custom age is a separate, manual decision.
+        let targeted = !req.ids.is_empty() || req.older_than.is_some();
+        // Preflight explicit targets together before any irreversible step.
+        for &id in req.ids {
+            self.require_recovery_authority(caller, id)?;
+        }
         if req.dry_run {
             report.dry_run = true;
             report.purged = chosen_items
@@ -2090,7 +2107,7 @@ impl Services<'_> {
                 ));
                 continue;
             }
-            match self.purge_one(caller, row, ports) {
+            match self.purge_one(caller, row, ports, targeted) {
                 Ok((left, purged_refs, ref_skips)) => {
                     report.purged.push(held_item(row, ports.env));
                     report.purged_backup_refs.extend(purged_refs);
@@ -2111,7 +2128,7 @@ impl Services<'_> {
                 ));
                 continue;
             }
-            match self.purge_backup_ref_one(caller, bref, ports) {
+            match self.purge_backup_ref_one(caller, bref, ports, targeted) {
                 Ok(purged) => report.purged_backup_refs.push(purged),
                 Err(e) => report
                     .skipped
@@ -2127,6 +2144,7 @@ impl Services<'_> {
         caller: &Caller,
         bref: &BackupRefRow,
         ports: &CleanPorts<'_>,
+        targeted: bool,
     ) -> Result<PurgedBackupRef, BrotError> {
         let id = bref.object_id;
         let Some(_lock) = lock(ports, id)? else {
@@ -2135,6 +2153,9 @@ impl Services<'_> {
                 format!("{id} is locked by another brot process"),
             ));
         };
+        if targeted {
+            self.require_recovery_authority(caller, id)?;
+        }
         let (cleaning, current) = store::read(self.store, |r| {
             Ok((
                 r.object(id)?.is_some_and(|o| {
@@ -2201,6 +2222,7 @@ impl Services<'_> {
         caller: &Caller,
         row: &QuarantineRow,
         ports: &CleanPorts<'_>,
+        targeted: bool,
     ) -> Result<
         (
             Vec<PathBuf>,
@@ -2216,6 +2238,9 @@ impl Services<'_> {
                 format!("{id} is locked by another brot process"),
             ));
         };
+        if targeted {
+            self.require_recovery_authority(caller, id)?;
+        }
         // Re-read under the lock: the row must still be the one chosen.
         let row = store::read(self.store, |r| r.quarantine_item(row.id))?
             .filter(|r| r.state == QuarantineState::Held)

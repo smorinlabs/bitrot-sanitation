@@ -3234,3 +3234,201 @@ fn r1_verified_absent_pr_clean_confirms_pending_unverified_close_even_with_overr
     .unwrap();
     assert_eq!(tri, crate::types::Tri::True);
 }
+
+#[test]
+fn targeted_agent_cannot_clean_another_sessions_validated_file() {
+    use crate::context::SessionRef;
+    use crate::model::Harness;
+    use crate::service::RegisterRequest;
+
+    let mut world = World::new();
+    let session = |name: &str| Caller {
+        session: Some(SessionRef::from_harness(Harness::ClaudeCode, name)),
+        source: Source::Agent,
+    };
+    let register = |caller: &Caller, p: &str| {
+        world
+            .svc()
+            .register(
+                caller,
+                &RegisterRequest {
+                    type_key: "file".to_owned(),
+                    raw: RawLocator::new(p, "/w"),
+                    origin: "test".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .unwrap()
+            .object
+            .id
+    };
+    let owner = session("fixture-owner");
+    let worker = session("fixture-worker");
+    let id = register(&owner, "/w/tree/a");
+    world.cw.fs.file("/w/tree/other");
+    let _ = register(&worker, "/w/tree/other");
+    let has_authority = |caller: &Caller| {
+        crate::service::scope::caller_has_disposal_authority(
+            &world.svc(),
+            caller,
+            false,
+            id,
+            &world.live,
+            &world.config,
+        )
+        .unwrap()
+    };
+    assert!(has_authority(&owner));
+    assert!(!has_authority(&worker));
+    assert!(!world.row(id).needs_validation);
+    world.caller = worker;
+    for flags in [dry(), Flags::default()] {
+        let result = world.clean_one(id, &flags);
+        match result {
+            Ok(preview) if flags.dry_run => assert_eq!(preview.outcome, "refused"),
+            Err(e) => assert_eq!(e.code, ErrorCode::TrustRefused),
+            other => panic!("unexpected cleanup: {other:?}"),
+        }
+    }
+    assert_ne!(world.row(id).status, Status::Quarantined);
+}
+
+fn add_owner(store: &InMemoryStore, id: ObjectId) {
+    use crate::model::{Harness, StartSource};
+    store::write(store, |tx| {
+        let now = "2026-01-01T00:00:02Z";
+        let other = tx.insert_session(
+            &Harness::ClaudeCode.slug(),
+            "other",
+            StartSource::Unknown,
+            now,
+        )?;
+        tx.insert_registration(
+            id,
+            Some(other),
+            Source::Agent,
+            "concurrent registration",
+            now,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_registration_racing_the_claim_or_effect_stops_targeted_cleanup() {
+    for point in [
+        Checkpoint::AfterLock,
+        Checkpoint::AfterClaim,
+        Checkpoint::AfterReverify,
+    ] {
+        let w = World::new();
+        let id = w.scripted(Status::Active);
+        w.at(point, move |store| add_owner(store, id));
+        let e = w.clean_one(id, &Flags::default()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::TargetChanged, "{point:?}");
+        assert_eq!(w.row(id).status, Status::Active);
+        assert_eq!(w.script().executed, 0);
+        assert_eq!(w.claims(), 0);
+    }
+}
+
+#[test]
+fn targeted_clean_checks_the_same_path_peer_too() {
+    let w = World::new();
+    let id = w.scripted(Status::Active);
+    let peer = w.insert(
+        "directory",
+        "/w/tree",
+        &[("path", "/w/tree")],
+        Status::Active,
+    );
+    w.plan_with_root(Effect::MarkOnly, false);
+    add_owner(&w.store, peer);
+    let preview = w.clean_one(id, &dry()).unwrap();
+    assert_eq!(preview.code, Some("BROT402"));
+    let error = w.clean_one(id, &Flags::default()).unwrap_err();
+    assert_eq!(error.code, ErrorCode::TrustRefused);
+    assert!(error.message.contains(&peer.to_string()));
+    assert_eq!(w.row(peer).status, Status::Active);
+    assert_eq!(w.row(id).status, Status::Active);
+    assert_eq!(w.script().executed, 0);
+}
+
+#[test]
+fn a_returning_owner_can_clean_after_the_resume_hook_was_missed() {
+    use crate::context::SessionRef;
+    use crate::model::{Harness, Liveness};
+    let mut w = World::new();
+    let id = w.scripted(Status::Active);
+    add_owner(&w.store, id);
+    w.caller = Caller {
+        session: Some(SessionRef::from_harness(Harness::ClaudeCode, "other")),
+        source: Source::Agent,
+    };
+    store::write(&*w.store, |tx| {
+        let s = tx.registrations(id)?[0].session_id.unwrap();
+        tx.set_session_liveness(s, Liveness::PresumedDead, "2026-01-01T00:00:03Z")
+    })
+    .unwrap();
+    w.clean_one(id, &Flags::default()).unwrap();
+    assert_eq!(w.script().executed, 1);
+    assert_eq!(w.claims(), 0);
+}
+
+#[test]
+fn a_human_registration_with_no_session_is_not_a_free_target() {
+    use crate::context::SessionRef;
+    use crate::model::Harness;
+    use crate::service::RegisterRequest;
+    let mut w = World::new();
+    let owner = Caller {
+        session: None,
+        source: Source::Human,
+    };
+    let worker = Caller {
+        session: Some(SessionRef::from_harness(Harness::Codex, "agent")),
+        source: Source::Agent,
+    };
+    let register = RegisterRequest {
+        type_key: "file".to_owned(),
+        raw: RawLocator::new("/w/tree/a", "/w"),
+        origin: "terminal".to_owned(),
+        note: None,
+        blockers: Vec::new(),
+    };
+    let id = w.svc().register(&owner, &register).unwrap().object.id;
+    w.caller = worker.clone();
+    assert_eq!(
+        w.clean_one(id, &Flags::default()).unwrap_err().code,
+        ErrorCode::TrustRefused
+    );
+    assert_eq!(
+        w.svc().register(&worker, &register).unwrap_err().code,
+        ErrorCode::TrustRefused
+    );
+    assert_eq!(
+        w.svc().object_adopt(&worker, id).unwrap_err().code,
+        ErrorCode::TrustRefused
+    );
+    w.svc().object_update(&owner, id, Status::Keep).unwrap();
+    assert_eq!(
+        w.svc()
+            .object_update(&worker, id, Status::Active)
+            .unwrap_err()
+            .code,
+        ErrorCode::TrustRefused
+    );
+    w.svc().object_update(&owner, id, Status::Active).unwrap();
+    w.caller = Caller {
+        session: None,
+        source: Source::Unattributed,
+    };
+    assert_eq!(
+        w.clean_one(id, &Flags::default()).unwrap_err().code,
+        ErrorCode::TrustRefused
+    );
+    w.caller = owner;
+    assert_ne!(w.clean_one(id, &dry()).unwrap().code, Some("BROT402"));
+}

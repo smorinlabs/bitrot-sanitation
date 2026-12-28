@@ -181,6 +181,9 @@ pub enum Command {
     /// List and inspect sessions
     #[command(subcommand)]
     Session(SessionCmd),
+    /// Inspect ownership, report completion, or claim targeted Git cleanup
+    #[command(subcommand)]
+    Handoff(crate::handoff::HandoffCmd),
     /// Initialize, export, import, and prune the database
     #[command(subcommand)]
     Db(DbCmd),
@@ -1289,7 +1292,7 @@ pub enum SessionCmd {
         /// Session
         id: String,
     },
-    /// Adopt every related object of another session, typically a dead one
+    /// Adopt directly owned objects of another session when no other owner is active
     Adopt {
         /// Session (ses_<n> or <harness>:<id>)
         id: String,
@@ -1403,6 +1406,13 @@ pub struct Call<'a> {
 }
 
 impl Call<'_> {
+    pub(crate) fn recovery_probe(&self) -> bitrot_sanitation_core::service::RecoveryProbe<'_> {
+        bitrot_sanitation_core::service::RecoveryProbe {
+            port: self.liveness,
+            stale_after: self.config.liveness.stale_after.duration,
+        }
+    }
+
     /// The check commands this process may run (FR-CLOUD-6).
     fn checks(&self) -> Checks<'_> {
         self.command.map_or(
@@ -1419,6 +1429,7 @@ impl Call<'_> {
 pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rendered, BrotError> {
     let caller = call.caller;
     Ok(match cmd {
+        Command::Handoff(cmd) => crate::handoff::run(cmd, svc, call)?,
         Command::Object(ObjectCmd::Register(a)) => {
             let input = match (a.cloud.locator()?, a.locator) {
                 (Some(l), _) | (None, Some(l)) => l,
@@ -1589,9 +1600,9 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
             };
             Rendered::with_hints(Rendered::Evaluations(done, left), hints)
         }
-        Command::Blocker(BlockerCmd::Resolve { id, note }) => {
-            Rendered::Blocker(svc.blocker_resolve(caller, id, note.as_deref())?)
-        }
+        Command::Blocker(BlockerCmd::Resolve { id, note }) => Rendered::Blocker(
+            svc.blocker_resolve_checked(caller, id, note.as_deref(), Some(call.recovery_probe()))?,
+        ),
         Command::Session(SessionCmd::Current | SessionCmd::Report(_)) => {
             return Err(BrotError::new(
                 bitrot_sanitation_core::ErrorCode::Unexpected,
@@ -1673,10 +1684,17 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 "'hook' must be the first argument: brot hook <harness> <event>",
             ));
         }
-        Command::Object(ObjectCmd::Adopt { id }) => Rendered::Object(svc.object_adopt(caller, id)?),
-        Command::Session(SessionCmd::Adopt { id }) => {
-            Rendered::Objects(svc.session_adopt(caller, &SessionRef::parse(&id)?)?.objects)
+        Command::Object(ObjectCmd::Adopt { id }) => {
+            Rendered::Object(svc.object_adopt_checked(caller, id, Some(call.recovery_probe()))?)
         }
+        Command::Session(SessionCmd::Adopt { id }) => Rendered::Objects(
+            svc.session_adopt_checked(
+                caller,
+                &SessionRef::parse(&id)?,
+                Some(call.recovery_probe()),
+            )?
+            .objects,
+        ),
         Command::Session(SessionCmd::Link(a)) => {
             let (kind, dst) = match (a.continues, a.forked_from, a.spawned) {
                 (Some(d), _, _) => (LinkKind::Continues, d),

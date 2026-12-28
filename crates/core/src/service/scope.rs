@@ -132,7 +132,8 @@ pub(super) fn cleanup_state(
     r: &dyn StoreRead,
     session: SessionId,
 ) -> Result<CleanupState, BrotError> {
-    let objects = r.related_objects(session)?;
+    let family: BTreeSet<_> = r.related_sessions(session)?.into_iter().collect();
+    let objects = owned_objects(r, session, &family)?;
     Ok(if objects.iter().any(|o| o.status == Status::Blocked) {
         CleanupState::Blocked
     } else if objects.iter().any(|o| o.status.is_outstanding()) {
@@ -277,20 +278,12 @@ pub(super) fn inferred_only(
     Ok(out)
 }
 
-/// Sessions over which an agent session `root` holds disposal authority (`P36` Q3):
-/// - `root` itself,
-/// - verified `continues` chains (`link_source != "inferred"` — never inferred `/clear` links),
-/// - `spawned` subagents whose effective liveness is `Ended` or `PresumedDead` (never live subagents).
-///
-/// Never follows `forked_from` parents.
-///
-/// Returns `(sweepable, own_verified_continuations)` so callers can distinguish
-/// the agent's own continuation chain from ended subagents when checking co-owners.
-pub(crate) fn agent_sweepable_sessions(
+/// The calling session plus the owners whose work it directly continues.
+/// Only a human or harness can establish a verified continuation.
+pub(super) fn verified_continuations(
     r: &dyn StoreRead,
     root: SessionId,
-    liveness: &BTreeMap<SessionId, crate::model::Liveness>,
-) -> Result<(BTreeSet<SessionId>, BTreeSet<SessionId>), BrotError> {
+) -> Result<BTreeSet<SessionId>, BrotError> {
     // Pass 1: exact transitive closure of verified `continues` links from `root`
     // so a diamond via `spawned` can never prevent own-chain promotion.
     let mut own_continuations = BTreeSet::new();
@@ -307,6 +300,25 @@ pub(crate) fn agent_sweepable_sessions(
             }
         }
     }
+
+    Ok(own_continuations)
+}
+
+/// Sessions over which an agent session `root` holds disposal authority (`P36` Q3):
+/// - `root` itself,
+/// - verified `continues` chains (`link_source != "inferred"` — never inferred `/clear` links),
+/// - `spawned` subagents whose effective liveness is `Ended` or `PresumedDead` (never live subagents).
+///
+/// Never follows `forked_from` parents.
+///
+/// Returns `(sweepable, own_verified_continuations)` so callers can distinguish
+/// the agent's own continuation chain from ended subagents when checking co-owners.
+pub(crate) fn agent_sweepable_sessions(
+    r: &dyn StoreRead,
+    root: SessionId,
+    liveness: &BTreeMap<SessionId, crate::model::Liveness>,
+) -> Result<(BTreeSet<SessionId>, BTreeSet<SessionId>), BrotError> {
+    let own_continuations = verified_continuations(r, root)?;
 
     // Pass 2: sweepable set seeded with `own_continuations`, expanding across
     // verified `continues` and non-active (`ended`/`presumed-dead`) `spawned` links.
@@ -378,6 +390,142 @@ pub(crate) fn object_owners(
     Ok(owners)
 }
 
+/// A note or blocker can make a row visible. Only a registration or adoption
+/// gives a session responsibility for that row's lifecycle.
+fn owned_objects(
+    r: &dyn StoreRead,
+    session: SessionId,
+    owners: &BTreeSet<SessionId>,
+) -> Result<Vec<ObjectRow>, BrotError> {
+    let mut out = Vec::new();
+    for row in r.related_objects(session)? {
+        if !object_owners(r, row.id)?.is_disjoint(owners) {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
+/// A verified continuation still uses its predecessor's objects. A fork,
+/// inferred link, or unrelated borrower cannot acquire them this way.
+pub(super) fn continued_objects(
+    r: &dyn StoreRead,
+    session: SessionId,
+) -> Result<Vec<ObjectRow>, BrotError> {
+    owned_objects(r, session, &verified_continuations(r, session)?)
+}
+
+pub(super) fn directly_owned(
+    r: &dyn StoreRead,
+    session: SessionId,
+) -> Result<Vec<ObjectRow>, BrotError> {
+    owned_objects(r, session, &BTreeSet::from([session]))
+}
+
+pub(super) fn caller_session(
+    r: &dyn StoreRead,
+    caller: &Caller,
+) -> Result<Option<SessionId>, BrotError> {
+    use crate::context::SessionRef;
+    Ok(match &caller.session {
+        Some(SessionRef::Id(id)) => r.session(*id)?,
+        Some(SessionRef::Harness(h, hid)) => r.session_by_harness(h, hid)?,
+        None => None,
+    }
+    .map(|s| s.id))
+}
+
+pub(super) fn outside(id: ObjectId) -> BrotError {
+    BrotError::new(crate::error::ErrorCode::TrustRefused,
+        format!("{id} is outside this session's disposal authority"))
+        .with_hint(format!("inspect 'brot handoff list {id}', record completion or request a handoff. For abandoned work, use 'brot object adopt {id}' once no other owner is active"))
+}
+
+/// A human working at a terminal does not have a session ID. Such a
+/// registration is still ownership until explicitly adopted.
+pub(super) fn registered_by_human(r: &dyn StoreRead, id: ObjectId) -> Result<bool, BrotError> {
+    let lifetime = super::require_object(r, id)?.lifetime;
+    Ok(r.registrations(id)?.iter().any(|reg| {
+        reg.lifetime == lifetime && reg.source == Source::Human && reg.session_id.is_none()
+    }))
+}
+
+/// Check pins, validation, adoption and blockers in the writing transaction.
+/// Use persisted liveness conservatively. Never probe the OS under the
+/// writer lock. A temporary cleanup claim grants none of these changes.
+pub(super) fn require_controller(
+    r: &dyn StoreRead,
+    actor: &super::Actor,
+    id: ObjectId,
+    adopting: Option<&super::liveness::Inactive>,
+) -> Result<(), BrotError> {
+    if actor.source == Source::Human {
+        return Ok(());
+    }
+    let owners = object_owners(r, id)?;
+    if owners.is_empty() {
+        if adopting.is_some()
+            && actor.source != Source::AgentRequested
+            && registered_by_human(r, id)?
+        {
+            return Err(BrotError::new(
+                crate::error::ErrorCode::TrustRefused,
+                format!("{id} was registered by a human at a terminal"),
+            )
+            .with_hint("leave it to that user, or obtain explicit approval for adoption"));
+        }
+        return Ok(());
+    }
+    let Some(sid) = actor.session_id() else {
+        return Err(outside(id));
+    };
+    let live = r
+        .sessions()?
+        .into_iter()
+        .map(|s| {
+            let state = if adopting.is_some_and(|a| a.contains(&s)) {
+                crate::model::Liveness::PresumedDead
+            } else {
+                s.liveness
+            };
+            (s.id, state)
+        })
+        .collect();
+    let (sweepable, own) = agent_sweepable_sessions(r, sid, &live)?;
+    // An ended predecessor can have a live verified successor. Check
+    // before allowing adoption by someone outside that chain.
+    if adopting.is_some() && owners.is_disjoint(&own) {
+        for (&other, &state) in &live {
+            if state == crate::model::Liveness::Active
+                && !own.contains(&other)
+                && !owners.is_disjoint(&verified_continuations(r, other)?)
+            {
+                return Err(outside(id));
+            }
+        }
+    }
+    if adopting.is_some() {
+        if owners.iter().all(|owner| {
+            own.contains(owner)
+                || live
+                    .get(owner)
+                    .is_some_and(|l| *l != crate::model::Liveness::Active)
+        }) {
+            return Ok(());
+        }
+    } else if has_agent_authority(
+        id,
+        &owners,
+        &sweepable,
+        &own,
+        &inferred_only(r, sid)?,
+        &live,
+    ) {
+        return Ok(());
+    }
+    Err(outside(id))
+}
+
 /// Whether an agent with verified authority `(sweepable, own_continuations)`
 /// and `inferred_only` map holds Q3 disposal authority over `id` given `owners`
 /// and `effective_liveness`.
@@ -417,6 +565,18 @@ pub(crate) fn caller_has_disposal_authority(
 ) -> Result<bool, BrotError> {
     if matches!(caller.source, Source::Unattributed | Source::Hook) {
         return Ok(false);
+    }
+    // A sole, direct owner has no co-owner liveness question. Avoid a
+    // workspace-wide process scan on each preview and effect marker.
+    if matches!(caller.source, Source::Agent | Source::AgentRequested)
+        && store::read(svc.store, |r| {
+            let Some(sid) = caller_session(r, caller)? else {
+                return Ok(false);
+            };
+            Ok(object_owners(r, id)? == BTreeSet::from([sid]))
+        })?
+    {
+        return Ok(true);
     }
     let lr = svc.liveness_check(liveness, config.liveness.stale_after.duration)?;
     store::read(svc.store, |r| {
@@ -825,7 +985,7 @@ mod tests {
     /// are not counted.
     #[test]
     fn a_continued_fork_keeps_the_hint() {
-        let (w, [_, b, _, f], [_, o2, _]) = worked_example();
+        let (w, [_, b, sub, f], [_, o2, _]) = worked_example();
         let g = w.sessions(&["G"])[0];
         w.link(g, f, "continues", "hook", "payload.source=clear");
         let hints = w.svc().scope_hints(&agent("G"), Scope::Caller).unwrap();
@@ -834,6 +994,14 @@ mod tests {
         // G also forked from B directly, and adopted obj_2: one hint, one
         // object left to count.
         w.link(g, b, "forked_from", "hook", "payload.parent_session_id");
+        assert_eq!(
+            w.svc().object_adopt(&agent("G"), o2).unwrap_err().code,
+            crate::error::ErrorCode::TrustRefused
+        );
+        store::write(&w.store, |r| {
+            r.set_session_liveness(sub, crate::model::Liveness::Ended, "t")
+        })
+        .unwrap();
         w.svc().object_adopt(&agent("G"), o2).unwrap();
         let hints = w.svc().scope_hints(&agent("G"), Scope::Caller).unwrap();
         assert_eq!(hints.len(), 1, "{hints:?}");
@@ -876,7 +1044,7 @@ mod tests {
     /// explicit ownership action (`object adopt`) does clear the marker.
     #[test]
     fn inferred_only_objects_are_marked() {
-        let (w, _, [o1, o2, _]) = worked_example();
+        let (w, [a, ..], [o1, o2, _]) = worked_example();
         let rule = Some("same-process-clear".to_owned());
         assert_eq!(w.list("B-7f3e9a"), vec![(o1, rule.clone()), (o2, None)]);
         assert_eq!(
@@ -890,6 +1058,14 @@ mod tests {
             vec![(o1, rule), (o2, None)],
             "an incidental note must not upgrade an inferred-only link"
         );
+        assert_eq!(
+            w.svc().object_adopt(&agent("S"), o1).unwrap_err().code,
+            crate::error::ErrorCode::TrustRefused
+        );
+        store::write(&w.store, |r| {
+            r.set_session_liveness(a, crate::model::Liveness::Ended, "t")
+        })
+        .unwrap();
         w.svc().object_adopt(&agent("S"), o1).unwrap();
         assert_eq!(
             w.list("B-7f3e9a"),

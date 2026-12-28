@@ -50,6 +50,11 @@ approves). Report recoverability as of the check.
    retention/size-cap maintenance (`brot maintain`) or an explicit human
    `brot quarantine purge`.
 
+If `status.items[].handoffs` is present, identify each reporting session
+and what it finished. Check the object's actual status separately. Use
+`brot handoff list <obj> -o json` for full history, including work outside
+the default session scope. A completion receipt grants no disposal rights.
+
 ## Scope boundary
 
 The `brot` end report covers registry-tracked objects only. General session

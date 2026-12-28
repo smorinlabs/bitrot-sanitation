@@ -523,8 +523,10 @@ mod slow {
         check("--force-agent --override", &o, &before);
 
         let before = state();
+        // The override above is valid for the owner only. An unrelated
+        // session's refusal is just as read-only as the approved preview.
         let o = lab.run_env(&over, &[("CODEX_THREAD_ID", "never-seen-before")]);
-        assert_eq!(o.code, Some(0), "{}", o.text());
+        o.assert_code(4, "BROT402");
         check("an unknown session", &o, &before);
 
         std::fs::remove_file(f.wt.join("untracked.txt")).unwrap();

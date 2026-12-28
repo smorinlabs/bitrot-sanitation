@@ -4,6 +4,7 @@
 //! `object_clean` runs every object through the pipeline on its own
 //! ([`pipeline`]), with the step-10 host in [`host`].
 
+mod access;
 mod host;
 mod pipeline;
 #[cfg(test)]

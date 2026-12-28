@@ -132,6 +132,7 @@ fn a_refused_check_command_is_reported_on_screen() {
     );
     let out = s
         .cmd(&["object", "mark-cleaned", "obj_1"])
+        .env("CLAUDE_CODE_SESSION_ID", "s-1")
         .assert()
         .success()
         .get_output()
@@ -170,6 +171,7 @@ fn a_check_command_runs_in_the_root_directory() {
     let out = s
         .cmd_in(Some(&caller_dir))
         .args(["object", "mark-cleaned", "obj_1", "--json"])
+        .env("CLAUDE_CODE_SESSION_ID", "s-1")
         .assert()
         .success()
         .get_output()

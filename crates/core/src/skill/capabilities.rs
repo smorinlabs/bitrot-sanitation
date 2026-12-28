@@ -50,6 +50,7 @@ pub const BUILTIN_CAPABILITIES: &[&str] = &[
     CAP_GUIDE_V1,
     CAP_HOOK_V1,
     CAP_HOOK_V2,
+    "handoff-v1",
 ];
 
 /// Deterministic capability negotiation result returned by

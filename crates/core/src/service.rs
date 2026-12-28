@@ -36,6 +36,7 @@ mod doctor_hooks;
 mod evaluate;
 pub mod fyi;
 pub mod guard;
+pub mod handoff;
 pub mod hook;
 mod liveness;
 pub(crate) mod pr_alias;
@@ -62,7 +63,9 @@ pub use doctor_hooks::{
     hooks_without_store, sections_for_store,
 };
 pub use evaluate::{BlockerEvaluation, blocker_hints, legacy_branch_blockers};
-pub use liveness::{Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, SessionLiveness};
+pub use liveness::{
+    Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, RecoveryProbe, SessionLiveness,
+};
 pub use quarantine::{
     AutoPurgeAction, AutoPurgeEvalOptions, HeldBackupRef, HeldItem, PurgeReport, PurgeRequest,
     PurgedBackupRef, QuarantineList, evaluate_auto_purge, format_notify_line,
@@ -390,18 +393,22 @@ pub struct ActionView {
 
 impl From<ActionRow> for ActionView {
     fn from(a: ActionRow) -> Self {
+        let detail = serde_json::from_str(&a.detail).unwrap_or(Value::String(a.detail));
+        let session = a
+            .session_id
+            .or_else(|| handoff::reporter(a.action, &detail));
         Self {
             id: a.id,
             ts: a.ts,
             action: a.action,
-            session: a.session_id,
+            session,
             harness: a.harness,
             trust: a.trust,
             hostname: a.hostname,
             machine_id: a.machine_id,
             os_user: a.os_user,
             brot_version: a.brot_version,
-            detail: serde_json::from_str(&a.detail).unwrap_or(Value::String(a.detail)),
+            detail,
         }
     }
 }
@@ -880,7 +887,14 @@ impl Services<'_> {
             ts: now.to_owned(),
             action,
             object_id: object,
-            session_id: actor.session_id(),
+            // On v16 clients this column is also a scope edge. Keep the
+            // reporting actor in the structured note, so those clients
+            // cannot treat the report as the worker taking on this object.
+            session_id: if handoff::reporter(action, detail).is_some() {
+                None
+            } else {
+                actor.session_id()
+            },
             harness: actor.session.as_ref().map(|s| s.1.clone()),
             trust: actor.source,
             hostname: self.host.hostname.clone(),
@@ -1898,6 +1912,24 @@ impl Services<'_> {
             Some(o) => {
                 let terminal_revive = matches!(o.status, Status::Cleaned | Status::Gone);
                 let revive = terminal_revive || pending_close_revival;
+                // Keep ordinary co-registration of validated files and
+                // cloud metadata. Protect Git identities, human-owned
+                // artifacts and any attempt to bypass validation.
+                if !revive
+                    && o.type_key != "cloud"
+                    && matches!(actor.source, Source::Agent | Source::AgentRequested)
+                {
+                    let owners = scope::object_owners(tx, o.id)?;
+                    if owners.is_empty() && scope::registered_by_human(tx, o.id)? {
+                        return Err(scope::outside(o.id));
+                    }
+                    let git = matches!(o.type_key.as_str(), "worktree" | "branch" | "pr");
+                    if o.needs_validation
+                        || (git && actor.session_id().is_none_or(|sid| !owners.contains(&sid)))
+                    {
+                        scope::require_controller(tx, actor, o.id, None)?;
+                    }
+                }
                 let nv = if explicit {
                     false
                 } else {
@@ -2253,6 +2285,15 @@ impl Services<'_> {
                 refuse_transition(current, current == Status::Keep, "unpin", id)?;
             }
             let actor = self.actor(tx, caller, &now)?;
+            if status == Status::Active {
+                scope::require_controller(tx, &actor, id, None)?;
+                if actor.source != Source::Human
+                    && scope::object_owners(tx, id)?.is_empty()
+                    && scope::registered_by_human(tx, id)?
+                {
+                    return Err(scope::outside(id));
+                }
+            }
             self.log(
                 tx,
                 &actor,
@@ -2387,6 +2428,7 @@ impl Services<'_> {
                         actor.insert(a)
                     }
                 };
+                scope::require_controller(tx, act, id, None)?;
                 self.log(
                     tx,
                     act,
@@ -2426,8 +2468,10 @@ impl Services<'_> {
         // before a check command runs: a run must always be logged
         // (FR-CLOUD-7f), and its log names the caller.
         let row = store::read(self.store, |r| {
-            doctor_core::observed_actor(r, caller)?;
-            require_object(r, id)
+            let actor = doctor_core::observed_actor(r, caller)?;
+            let row = require_object(r, id)?;
+            scope::require_controller(r, &actor, id, None)?;
+            Ok(row)
         })?;
         // Refuse before any check command runs (FR-CLOUD-6): the write below
         // would refuse anyway.
@@ -2484,6 +2528,7 @@ impl Services<'_> {
                 return Err(pinned_refusal(id));
             }
             let actor = self.actor(tx, caller, &now)?;
+            scope::require_controller(tx, &actor, id, None)?;
             if let Some(body) = note {
                 tx.insert_note(&NoteRow {
                     object_id: id,
@@ -2736,6 +2781,26 @@ impl Services<'_> {
         id: BlockerId,
         note: Option<&str>,
     ) -> Result<BlockerView, BrotError> {
+        self.blocker_resolve_checked(caller, id, note, None)
+    }
+
+    /// Resolve a blocker after checking for a crashed borrower.
+    ///
+    /// # Errors
+    /// As for [`Self::blocker_resolve`]. A live borrower's hold stays protected.
+    pub fn blocker_resolve_checked(
+        &self,
+        caller: &Caller,
+        id: BlockerId,
+        note: Option<&str>,
+        probe: Option<RecoveryProbe<'_>>,
+    ) -> Result<BlockerView, BrotError> {
+        let stale = self.inactive(caller, probe, |r| {
+            Ok(r.blocker(id)?
+                .and_then(|b| b.created_by_session)
+                .into_iter()
+                .collect())
+        })?;
         let now = self.now();
         store::write(self.store, |tx| {
             let b = tx
@@ -2743,6 +2808,32 @@ impl Services<'_> {
                 .ok_or_else(|| not_found(format!("blocker {id}")))?;
             if b.state != BlockerState::Resolved {
                 let actor = self.actor(tx, caller, &now)?;
+                if b.kind == BlockerKind::Agent {
+                    refuse_cleaning(
+                        require_object(tx, b.object_id)?.status,
+                        "resolve blockers on",
+                        b.object_id,
+                    )?;
+                }
+                // Manual resolution is permanent even for a checked
+                // condition. Automatic evaluation is a separate path.
+                if actor.source != Source::Human
+                    && (actor.session_id().is_none() || actor.session_id() != b.created_by_session)
+                {
+                    // A hold created by another borrower belongs to them.
+                    // An owner can recover it once the creator ends.
+                    if let Some(creator) = b.created_by_session
+                        && tx
+                            .session(creator)?
+                            .is_some_and(|s| s.liveness == Liveness::Active && !stale.contains(&s))
+                    {
+                        return Err(BrotError::new(
+                            ErrorCode::TrustRefused,
+                            format!("{id} is held by active session {creator}"),
+                        ));
+                    }
+                    scope::require_controller(tx, &actor, b.object_id, None)?;
+                }
                 tx.resolve_blocker(id, actor.session_id(), note, &now)?;
                 self.log(
                     tx,
@@ -3178,7 +3269,7 @@ mod tests {
         }
         for source in [Source::Agent, Source::AgentRequested, Source::Human] {
             let w = World::new();
-            let id = w.register(Source::Human).id;
+            let id = w.register(source).id;
             seed_status(&w, id, Status::Keep);
             let o = w
                 .svc()

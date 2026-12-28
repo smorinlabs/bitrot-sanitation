@@ -123,6 +123,9 @@ pub struct CurrentConfigInfo {
     /// Effective `[clean] policy`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clean_policy: Option<String>,
+    /// Effective `[clean] ownership`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ownership: Option<String>,
     /// Effective `[delete] mode`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delete_mode: Option<String>,
@@ -195,6 +198,7 @@ pub(crate) fn run_current(
             // Fixed code-only diagnostic; never echo untrusted raw TOML values.
             warning: Some(format!("{} — run 'brot config validate'", err.code)),
             clean_policy: None,
+            ownership: None,
             delete_mode: None,
             delete_mode_by_type: Vec::new(),
             guard_mode: None,
@@ -366,6 +370,7 @@ fn extract_config_info(cfg: &Config) -> CurrentConfigInfo {
         status: "ok",
         warning: None,
         clean_policy: Some(cfg.clean.policy.as_str().to_owned()),
+        ownership: Some(cfg.clean.ownership.as_str().to_owned()),
         delete_mode: Some(cfg.delete.mode.as_str().to_owned()),
         delete_mode_by_type: mode_by_type,
         guard_mode: Some(guard),
@@ -525,8 +530,9 @@ pub(crate) fn current_table(p: &SessionCurrentPayload, out: &mut dyn Write) -> i
         }
         row!(
             out,
-            "config: ok  policy={}  delete={}{overrides}  guard={}  auto-purge={}  reconcile={}",
+            "config: ok  policy={}  ownership={}  delete={}{overrides}  guard={}  auto-purge={}  reconcile={}",
             p.config.clean_policy.as_deref().unwrap_or("auto"),
+            p.config.ownership.as_deref().unwrap_or("balanced"),
             p.config.delete_mode.as_deref().unwrap_or("quarantine"),
             p.config.guard_mode.as_deref().unwrap_or("off"),
             p.config.auto_purge.as_deref().unwrap_or("notify"),
