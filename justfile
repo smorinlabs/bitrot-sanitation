@@ -96,10 +96,10 @@ test-ci shard="":
                 cargo nextest run --workspace --locked --profile ci --run-ignored all --no-tests=fail --test p05 \
                     -E 'not test(/(^|::)live::/)'
             elif [ "$shard" = "integration" ]; then
-                cargo nextest run --workspace --locked --profile ci --no-tests=fail --lib --bins --test integration --test hook_evals
+                cargo nextest run --workspace --locked --profile ci --test-threads 8 --no-tests=fail --lib --bins --test integration --test hook_evals
                 cargo test --workspace --doc --locked
             elif [ -z "$shard" ]; then
-                cargo nextest run --workspace --locked --profile ci --run-ignored all --no-tests=fail \
+                cargo nextest run --workspace --locked --profile ci --test-threads 8 --run-ignored all --no-tests=fail \
                     -E 'not test(/(^|::)(slow|live)::/) | (test(/(^|::)slow::/) & binary(=p05))'
                 cargo test --workspace --doc --locked
             else

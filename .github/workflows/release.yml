@@ -1,0 +1,55 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Full optimized release builds and V7 bundled-SQLite linkage checks run on
+  # v* release tags or explicit workflow_dispatch. Tag-scoped rust-cache is
+  # intentionally omitted: sibling refs/tags/* cannot share caches in GitHub
+  # Actions, so saving on tags was pure upload overhead with a 0% hit rate.
+  release:
+    name: release (${{ matrix.os }})
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install minimal Rust toolchain from rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+      # V7: SQLite is compiled in, not linked from the system.
+      - name: release binary links no system SQLite
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bin brot
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            links=$(otool -L target/release/brot)
+          else
+            links=$(ldd target/release/brot)
+          fi
+          echo "$links"
+          if grep -q libsqlite3 <<< "$links"; then
+            echo "brot links a system libsqlite3 (V7)"
+            exit 1
+          fi
+          ./target/release/brot --version
