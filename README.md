@@ -408,6 +408,10 @@ inactivity. If Brot already confirmed the session was inactive before
 transcript removal, that finding stands while the other checks still
 support it. No global repair or change to the original session is required.
 
+Registering the same object again cannot establish that a previous owner
+is inactive. Use `brot object adopt` to take responsibility for abandoned
+work or `brot handoff complete` to report that you finished using it.
+
 Restoring from quarantine preserves existing owners. When a closed record
 is reused for a new artifact, Brot marks the new registration as `revived`.
 Older records without that marker retain their prior owners if ownership

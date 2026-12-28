@@ -550,6 +550,12 @@ pub(super) fn require_controller(
         .into_iter()
         .map(|s| {
             let state = match control {
+                // Registration cannot probe a returning owner inside the
+                // writer. Require explicit adoption or a checked update
+                // before relying on a previous presumption of death.
+                Control::Stored if s.liveness == crate::model::Liveness::PresumedDead => {
+                    crate::model::Liveness::Active
+                }
                 Control::Stored => s.liveness,
                 // A probe can protect a returning co-owner. Only an
                 // explicit adoption can displace an existing active row.

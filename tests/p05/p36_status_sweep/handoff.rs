@@ -997,6 +997,77 @@ fn adoption_after_a_missed_end_allows_control_until_the_owner_returns() {
 }
 
 #[test]
+fn registration_cannot_borrow_authority_from_a_stale_session_record() {
+    use std::time::{Duration, SystemTime};
+
+    let c = Case::new("handoff-register-presumed");
+    let id = &c.ids[0];
+    let cloud = "gcp/proj/us/run.service/svc1";
+    let register_cloud = |command| {
+        [
+            "object",
+            "register",
+            cloud,
+            "--type",
+            "cloud",
+            "--delete-command",
+            command,
+        ]
+    };
+    let original = r#"["echo","original"]"#;
+    let registered = c.ok(OWNER, &register_cloud(original));
+    let cloud_id = registered["object"]["id"].as_str().unwrap();
+    c.ok(
+        WORKER,
+        &["object", "note", id, "--text", "Parent checking progress"],
+    );
+
+    // The child returned without a resume hook after a previous liveness pass.
+    let trace = std::fs::File::create(c.trace(OWNER)).unwrap();
+    let db = super::Connection::open(c.state.join("brot.db")).unwrap();
+    db.execute_batch(
+        "INSERT INTO session_links (src,dst,kind,link_source,rule,created_at)
+         VALUES (2,1,'spawned','hook','test','2026-12-27T00:00:00.000Z');
+         UPDATE sessions SET liveness='presumed-dead',
+         liveness_checked_at='2026-12-27T00:00:00.000Z' WHERE id=1;",
+    )
+    .unwrap();
+    let worktree = [
+        "object",
+        "register",
+        c.wt.to_str().unwrap(),
+        "--type",
+        "worktree",
+    ];
+    for args in [
+        &worktree[..],
+        &register_cloud(r#"["echo","replacement"]"#)[..],
+    ] {
+        assert_eq!(c.run(WORKER, args, &[]).code, Some(4), "{args:?}");
+    }
+    for key in [id.as_str(), cloud_id] {
+        let list = c.ok(WORKER, &["handoff", "list", key]);
+        assert_eq!(list["objects"][0]["owners"], json!(["ses_1"]));
+    }
+    let stored: String = db
+        .query_row(
+            "SELECT delete_command FROM objects WHERE type='cloud'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, original);
+    let adopt = ["object", "adopt", id];
+    assert_eq!(c.run(WORKER, &adopt, &[]).code, Some(4));
+    trace
+        .set_modified(SystemTime::now() - Duration::from_secs(7 * 3600))
+        .unwrap();
+    c.ok(WORKER, &adopt);
+    assert_eq!(c.ok(WORKER, &worktree)["object"]["id"], *id);
+    assert!(c.wt.exists());
+}
+
+#[test]
 fn a_returning_owners_fresh_transcript_overrides_a_stored_presumption_of_death() {
     use std::time::{Duration, SystemTime};
     let c = Case::new("handoff-adopted-presumed");
