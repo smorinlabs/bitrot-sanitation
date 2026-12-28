@@ -363,7 +363,7 @@ impl Services<'_> {
         ))
     }
 
-    /// Only collect fresh evidence for the selected shared objects.
+    /// Only collect fresh evidence needed for the selected objects.
     /// The writer must compare the exact probed rows before using it.
     pub(super) fn probe_owners(
         &self,
@@ -895,6 +895,66 @@ mod tests {
             .session_adopt_checked(&owner, &SessionRef::Id(former), probe)
             .unwrap();
         assert_eq!(w.liveness(current), Liveness::Active);
+    }
+
+    #[test]
+    fn parents_recheck_returning_children_and_their_successors_even_with_one_owner() {
+        for shared in [false, true] {
+            for continued in [false, true] {
+                let w = World::new();
+                let (child, o) = w.session("child", Some(101), true);
+                let (parent, _) = w.session("parent", Some(102), true);
+                let caller = agent("parent");
+                let link = |src, kind, dst| {
+                    w.svc()
+                        .session_link(&human(), &SessionRef::Id(src), kind, &SessionRef::Id(dst))
+                        .unwrap();
+                };
+                link(parent, LinkKind::Spawned, child);
+                if shared {
+                    assert_eq!(w.register("parent", "child"), o);
+                }
+                let (active, path) = if continued {
+                    let (successor, _) = w.session("resumed", Some(103), true);
+                    link(successor, LinkKind::Continues, child);
+                    store::write(&w.store, |tx| {
+                        tx.set_session_liveness(child, Liveness::Ended, "t")
+                    })
+                    .unwrap();
+                    (successor, "/w/resumed.jsonl")
+                } else {
+                    (child, "/w/child.jsonl")
+                };
+                let probe = Some(RecoveryProbe {
+                    port: &w.live,
+                    stale_after: DEFAULT_STALE_AFTER,
+                });
+                let validate = || w.svc().object_validate_checked(&caller, o, false, probe);
+                w.live.modified_at(path, hours_ago(7));
+                w.apply();
+                assert_eq!(w.liveness(active), Liveness::PresumedDead);
+                validate().unwrap();
+                w.live.modified_at(path, hours_ago(1));
+                assert_eq!(
+                    validate().unwrap_err().code,
+                    ErrorCode::TrustRefused,
+                    "shared={shared}, continued={continued}"
+                );
+                if shared {
+                    let view = w
+                        .svc()
+                        .handoff_list_checked(
+                            &caller,
+                            &[o],
+                            crate::config::Ownership::Balanced,
+                            probe,
+                        )
+                        .unwrap();
+                    assert!(!view[0].can_delegate);
+                }
+                assert_eq!(w.liveness(active), Liveness::PresumedDead);
+            }
+        }
     }
 
     #[test]

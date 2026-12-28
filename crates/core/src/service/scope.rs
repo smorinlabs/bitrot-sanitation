@@ -435,18 +435,24 @@ pub(super) fn ownership(r: &dyn StoreRead, id: ObjectId) -> Result<OwnershipHist
     })
 }
 
-/// Recheck shared ownership, including a verified successor that
-/// registered directly. This evidence alone cannot transfer control.
+/// Check shared owners and the successors of inactive owners. Even a
+/// sole owner can return to an object its parent is about to manage.
+/// A sole active owner already has protection without a process probe.
 pub(super) fn recovery_subjects(
     r: &dyn StoreRead,
     ids: impl IntoIterator<Item = ObjectId>,
 ) -> Result<BTreeSet<SessionId>, BrotError> {
     let mut subjects = BTreeSet::new();
     for id in ids {
-        let current = ownership(r, id)?;
-        if current.owners.len() > 1 {
-            subjects.extend(current.owners);
+        let owners = object_owners(r, id)?;
+        if owners.len() == 1
+            && let Some(&sid) = owners.first()
+            && r.session(sid)?
+                .is_some_and(|s| s.liveness == crate::model::Liveness::Active)
+        {
+            continue;
         }
+        subjects.extend(owners);
     }
     verified_successors(r, subjects)
 }
