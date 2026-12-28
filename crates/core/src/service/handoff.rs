@@ -262,17 +262,17 @@ fn principal(
         let Some(session) = r.session(sid)? else {
             return Ok(None);
         };
+        let mut chain = scope::verified_continuations(r, sid)?;
+        chain.remove(&sid);
         let state = observed.state(&session);
         if state != Liveness::Active {
             // A stale continuation cannot speak for a predecessor that
-            // has resumed. Absent adoption, keep ambiguous co-owners.
-            if state == Liveness::Ended || current.adopted {
+            // has resumed. Absent adoption, keep unrelated co-owners.
+            if state == Liveness::Ended || current.adopted || !chain.is_disjoint(owners) {
                 retired.insert(sid);
             }
             continue;
         }
-        let mut chain = scope::verified_continuations(r, sid)?;
-        chain.remove(&sid);
         represented.extend(chain);
     }
     let mut owner = None;

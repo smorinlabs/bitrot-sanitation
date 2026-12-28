@@ -403,8 +403,10 @@ Use a completion receipt alone when the task is simply to report progress.
 If an owner crashed without an end hook, `brot object adopt obj_12` can
 check the process, transcript and harness directly. Later commands check
 again before relying on that evidence. A returning owner or an inconclusive
-check stops the takeover. No global repair or change to the original
-session is required.
+check stops the takeover. A missing transcript by itself never proves
+inactivity. If Brot already confirmed the session was inactive before
+transcript removal, that finding stands while the other checks still
+support it. No global repair or change to the original session is required.
 
 Restoring from quarantine preserves existing owners. When a closed record
 is reused for a new artifact, Brot marks the new registration as `revived`.

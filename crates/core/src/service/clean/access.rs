@@ -182,7 +182,9 @@ impl Access {
     pub(super) fn verify_live(&self, run: &Run<'_, '_>) -> Result<(), BrotError> {
         for (index, m) in self.members.iter().enumerate() {
             if index == 0 && self.handoff.is_some() {
-                if !self.observed.is_empty() && run.prior_owners(m.id)? != self.observed {
+                if !self.observed.is_empty()
+                    && !self.observed.same_decisions(&run.prior_owners(m.id)?)
+                {
                     return Err(changed(m.id));
                 }
                 continue;

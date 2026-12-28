@@ -435,8 +435,8 @@ pub(super) fn ownership(r: &dyn StoreRead, id: ObjectId) -> Result<OwnershipHist
     })
 }
 
-/// The caller can recheck an adopted object after a crash. Ordinary
-/// co-registrations never start an automatic takeover.
+/// Recheck shared ownership, including a verified successor that
+/// registered directly. This evidence alone cannot transfer control.
 pub(super) fn recovery_subjects(
     r: &dyn StoreRead,
     ids: impl IntoIterator<Item = ObjectId>,
@@ -444,7 +444,7 @@ pub(super) fn recovery_subjects(
     let mut subjects = BTreeSet::new();
     for id in ids {
         let current = ownership(r, id)?;
-        if current.adopted && current.owners.len() > 1 {
+        if current.owners.len() > 1 {
             subjects.extend(current.owners);
         }
     }
@@ -545,6 +545,13 @@ pub(super) fn require_controller(
         .map(|s| {
             let state = match control {
                 Control::Stored => s.liveness,
+                // A probe can protect a returning co-owner. Only an
+                // explicit adoption can displace an existing active row.
+                Control::Manage(_)
+                    if !current.adopted && s.liveness == crate::model::Liveness::Active =>
+                {
+                    s.liveness
+                }
                 Control::Manage(observed) | Control::Adopt(observed) => observed.state(&s),
             };
             (s.id, state)

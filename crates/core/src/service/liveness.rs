@@ -48,6 +48,17 @@ impl SessionChecks {
         }
     }
 
+    /// A live owner can keep working while a delegate finishes cleanup.
+    /// Compare identity and verdict here. The writer still uses `state`
+    /// to discard stale evidence when a probed row has changed.
+    pub(super) fn same_decisions(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .all(|(id, (_, state))| other.0.get(id).is_some_and(|(_, next)| state == next))
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -161,9 +172,11 @@ impl LivenessPort for CachedLiveness<'_> {
     }
 }
 
-/// Judge one `active` session (design §10.4). Dead needs all of: the PID
-/// gone or reused (or never recorded), the transcript older than
-/// `stale_after`, and no native list naming the session.
+/// Judge one session (design §10.4). Dead needs all of: the PID
+/// gone or reused (or never recorded), a transcript confirmed older
+/// than `stale_after`, and no native list naming the session. A prior
+/// recorded verdict can survive transcript retention, never a fresh
+/// transcript, a live process, a positive listing, or an I/O error.
 fn judge(
     port: &dyn LivenessPort,
     s: &SessionRow,
@@ -186,15 +199,22 @@ fn judge(
     let Some(path) = &s.transcript_path else {
         return alive(format!("{pid}; no transcript recorded"));
     };
-    let mtime = match port.modified(Path::new(path)) {
+    let transcript = match port.modified(Path::new(path)) {
         Err(e) => return alive(format!("{pid}; cannot read transcript: {e}")),
+        // Retention may have removed the transcript after a previous
+        // positive check. Its absence cannot create a new dead verdict.
+        Ok(None) if s.liveness == Liveness::PresumedDead && s.liveness_checked_at.is_some() => {
+            "previously confirmed stale, transcript no longer present".to_owned()
+        }
         Ok(None) => return alive(format!("{pid}; transcript missing")),
-        Ok(Some(t)) => t,
+        Ok(Some(t)) => {
+            let age = now.duration_since(t);
+            if age <= stale_after {
+                return alive(format!("{pid}; transcript written {}s ago", age.as_secs()));
+            }
+            format!("transcript stale for {}s", age.as_secs())
+        }
     };
-    let age = now.duration_since(mtime);
-    if age <= stale_after {
-        return alive(format!("{pid}; transcript written {}s ago", age.as_secs()));
-    }
     if let Some(known) = s.harness.known_harness() {
         match port.natively_listed(known, &s.harness_session_id) {
             Err(e) => {
@@ -207,10 +227,7 @@ fn judge(
             Ok(Some(false) | None) => {}
         }
     }
-    (
-        Liveness::PresumedDead,
-        format!("{pid}; transcript stale for {}s", age.as_secs()),
-    )
+    (Liveness::PresumedDead, format!("{pid}; {transcript}"))
 }
 
 /// Objects to flag when `dead` sessions die: owned by a dead session,
@@ -346,7 +363,7 @@ impl Services<'_> {
         ))
     }
 
-    /// Only collect fresh evidence for the selected adopted objects.
+    /// Only collect fresh evidence for the selected shared objects.
     /// The writer must compare the exact probed rows before using it.
     pub(super) fn probe_owners(
         &self,
@@ -878,6 +895,108 @@ mod tests {
             .session_adopt_checked(&owner, &SessionRef::Id(former), probe)
             .unwrap();
         assert_eq!(w.liveness(current), Liveness::Active);
+    }
+
+    #[test]
+    fn a_live_owners_heartbeat_keeps_a_decision_but_invalidates_stale_evidence() {
+        let w = World::new();
+        let (owner, _) = w.session("owner", Some(101), true);
+        let mut row = store::read(&w.store, |r| r.session(owner))
+            .unwrap()
+            .unwrap();
+        let snapshot = |session: &SessionRow, state| {
+            SessionChecks(BTreeMap::from([(owner, (session.clone(), state))]))
+        };
+        let live = snapshot(&row, Liveness::Active);
+        let stale = snapshot(&row, Liveness::PresumedDead);
+        row.last_event_at = Some(t0().to_string());
+        let updated = snapshot(&row, Liveness::Active);
+        assert!(live.same_decisions(&updated));
+        assert!(!stale.same_decisions(&updated));
+        assert_eq!(stale.state(&row), Liveness::Active);
+        assert!(!live.same_decisions(&SessionChecks::default()));
+    }
+
+    #[test]
+    fn a_stale_coregistered_successor_cannot_block_or_replace_a_live_owner() {
+        let w = World::new();
+        let (first, o) = w.session("first", Some(101), true);
+        let (second, _) = w.session("second", Some(102), true);
+        w.svc()
+            .session_link(
+                &human(),
+                &SessionRef::Id(second),
+                LinkKind::Continues,
+                &SessionRef::Id(first),
+            )
+            .unwrap();
+        assert_eq!(w.register("second", "first"), o);
+        let probe = Some(RecoveryProbe {
+            port: &w.live,
+            stale_after: DEFAULT_STALE_AFTER,
+        });
+        let view = || {
+            w.svc()
+                .handoff_list_checked(
+                    &agent("first"),
+                    &[o],
+                    crate::config::Ownership::Balanced,
+                    probe,
+                )
+                .unwrap()
+        };
+        assert_eq!(view()[0].principal, Some(second));
+        w.live.modified_at("/w/second.jsonl", hours_ago(7));
+        assert_eq!(view()[0].principal, Some(first));
+        assert!(view()[0].can_delegate);
+        // Probe evidence used to identify a delegate cannot implicitly
+        // transfer ordinary management rights between co-registrants.
+        assert_eq!(
+            w.svc()
+                .object_validate_checked(&agent("first"), o, false, probe)
+                .unwrap_err()
+                .code,
+            ErrorCode::TrustRefused
+        );
+        w.live.modified_at("/w/second.jsonl", hours_ago(1));
+        assert_eq!(view()[0].principal, Some(second));
+    }
+
+    #[test]
+    fn loss_of_an_old_transcript_does_not_undo_a_confirmed_verdict() {
+        let w = World::new();
+        let (first, o) = w.session("first", Some(101), true);
+        let last = agent("last");
+        let after_retention = FakeLiveness::new();
+        let probe = Some(RecoveryProbe {
+            port: &after_retention,
+            stale_after: DEFAULT_STALE_AFTER,
+        });
+        let adopt = || w.svc().object_adopt_checked(&last, o, probe);
+        assert_eq!(
+            adopt().unwrap_err().code,
+            ErrorCode::TrustRefused,
+            "missing was never stale"
+        );
+        w.live.modified_at("/w/first.jsonl", hours_ago(7));
+        w.apply();
+        assert_eq!(w.liveness(first), Liveness::PresumedDead);
+        after_retention.process(101, STARTED);
+        assert_eq!(adopt().unwrap_err().code, ErrorCode::TrustRefused);
+        after_retention
+            .kill(101)
+            .native_list(Harness::ClaudeCode, &["first"]);
+        assert_eq!(adopt().unwrap_err().code, ErrorCode::TrustRefused);
+        after_retention.native_list(Harness::ClaudeCode, &[]);
+        adopt().unwrap();
+        after_retention.fail();
+        assert_eq!(
+            w.svc()
+                .object_validate_checked(&last, o, false, probe)
+                .unwrap_err()
+                .code,
+            ErrorCode::TrustRefused
+        );
     }
 
     #[test]
