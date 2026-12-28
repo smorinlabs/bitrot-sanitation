@@ -39,6 +39,7 @@ use std::time::Duration;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use bitrot_sanitation_core::harness_spec::HARNESS_SPECS;
 use bitrot_sanitation_core::model::SessionId;
 use bitrot_sanitation_core::ports::{ForgePort, PrState, RefreshPort};
 use sha2::{Digest, Sha256};
@@ -291,6 +292,13 @@ impl RefreshPort for SpawnRefresh {
             }
         }
         let mut cmd = Command::new(&self.exe);
+        // The hook resolved the event session. The launching shell may
+        // still describe its parent, so pass only the event's --session
+        // to this child. Ordinary CLI invocations keep the selector guard.
+        cmd.env_remove("BROT_SESSION");
+        for spec in HARNESS_SPECS {
+            cmd.env_remove(spec.session_env_var);
+        }
         cmd.args([
             "blocker",
             "evaluate",

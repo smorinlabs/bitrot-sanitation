@@ -318,14 +318,16 @@ brot handoff complete obj_12 --reason "Finished the assigned fix" \
   --evidence "PR 42 merged and the tests passed"
 ```
 
-The owner can find that receipt in `brot session report` or with
-`brot handoff list obj_12`. It records the reporting session, time, reason
-and evidence. The worktree stays registered to its owner. To find your own
-objects and handoffs, run `brot handoff list` without IDs. A single report
-can name several IDs. Brot writes them together or leaves them all unchanged.
-The owner can still find a worker's receipt after cleanup while the record
-is retained. Compare `status` with the report. A completed task can still
-have an active worktree.
+For outstanding items the owner can see the worker's receipt in
+`brot session report`. A receipt records the reporting session, time,
+reason and evidence. A completed task can still have an active worktree.
+Check `status` separately. A single report can name several IDs. Brot
+writes them together or leaves them all unchanged.
+
+Use `brot handoff list` to find your own objects and receipts, including
+retained records after cleanup. Use `brot handoff list obj_12` to see
+the full history of a specific object. A cleaned branch leaves the
+outstanding list in `brot session report`.
 
 If a worker inherits multiple harness identities, `brot session current -o json`
 lists the variable names in `ambient_harnesses`. For `handoff list` and
@@ -412,8 +414,10 @@ Registering the same object again cannot establish that a previous owner
 is inactive. Use `brot object adopt` to take responsibility for abandoned
 work or `brot handoff complete` to report that you finished using it.
 
-Restoring from quarantine preserves existing owners. When a closed record
-is reused for a new artifact, Brot marks the new registration as `revived`.
+Restoring from quarantine preserves existing owners. An unverified hook
+report of a deletion also preserves them, even if the artifact is registered
+again. When a confirmed closed record is reused for a new artifact, Brot
+marks the new registration as `revived`.
 Older records without that marker retain their prior owners if ownership
 is ambiguous.
 

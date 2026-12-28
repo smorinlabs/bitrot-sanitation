@@ -1908,6 +1908,12 @@ impl Services<'_> {
             Source::Hook => ValidationReason::HookCapture,
             _ => ValidationReason::Unattributed,
         };
+        // A pending close advances the lifetime to invalidate previous
+        // proofs, but the hook did not verify that the artifact disappeared.
+        // Only reuse of a terminal record can start new ownership history.
+        let reset_ownership = reusable_existing.as_ref().is_some_and(|o| {
+            matches!(o.status, Status::Cleaned | Status::Gone) && !o.needs_close_verification()
+        });
         let (id, created, nv, revive, next_planes_opt, provenance) = match reusable_existing {
             Some(o) => {
                 let terminal_revive = matches!(o.status, Status::Cleaned | Status::Gone);
@@ -1915,7 +1921,7 @@ impl Services<'_> {
                 // Keep ordinary co-registration of validated files and
                 // cloud metadata. Protect Git identities, human-owned
                 // artifacts and any attempt to bypass validation.
-                if !revive
+                if !reset_ownership
                     && o.type_key != "cloud"
                     && matches!(actor.source, Source::Agent | Source::AgentRequested)
                 {
@@ -2039,9 +2045,7 @@ impl Services<'_> {
         tx.set_provenance(id, &provenance)?;
         let reg = tx.insert_registration(id, actor.session_id(), actor.source, req.origin, &now)?;
         let mut detail = json!({"registration": reg, "source": actor.source, "created": created});
-        // A restore also changes the lifetime counter. Only reuse of a
-        // closed record starts a new ownership history on this object ID.
-        if revive {
+        if reset_ownership {
             detail["revived"] = json!(true);
         }
         self.log(tx, actor, Action::Register, Some(id), &detail, &now)?;

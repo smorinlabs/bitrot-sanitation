@@ -279,6 +279,13 @@ fn worker_without_hooks_cleans_only_the_three_approved_git_targets() {
         assert_eq!(obj["receipts"][0]["op"], "claim");
         assert_eq!(obj["candidate"], obj["recorded"]);
     }
+    let owner_report = c.ok(OWNER, &["session", "report", "--offline"]);
+    let pending = owner_report["status"]["items"].as_array().unwrap();
+    assert_eq!(pending.len(), 3);
+    for obj in report["objects"].as_array().unwrap() {
+        let item = pending.iter().find(|item| item["id"] == obj["id"]).unwrap();
+        assert_eq!(item["handoffs"][0]["id"], obj["recorded"]);
+    }
     let no_plan = c.run(WORKER, &["object", "clean", wt, "--yes"], &[]);
     assert_eq!(no_plan.code, Some(2), "{}", no_plan.stderr);
     assert!(no_plan.stderr.contains("BROT205"));
@@ -419,6 +426,75 @@ fn registration_after_restore_or_legacy_migration_preserves_existing_owners() {
         assert_eq!(clean.code, Some(4), "{}", clean.stdout);
         assert_eq!(std::fs::read_to_string(file).unwrap(), "data");
     }
+}
+
+#[test]
+fn an_unverified_remote_close_cannot_give_away_the_live_branch() {
+    let c = Case::new("handoff-unverified-remote");
+    let id = &c.ids[2];
+    let db = c.state.join("brot.db");
+    // Hooks never query the remote. Simulate a reported deletion while
+    // the remote ref still exists in the fixture's bare repository.
+    super::run_hook(
+        &db,
+        &c.state.join("cfg"),
+        &c.fx.repo.path,
+        "claude-code",
+        "post-tool-use",
+        &json!({
+            "session_id": "observer", "cwd": c.fx.repo.path,
+            "tool_name": "Bash",
+            "tool_input": { "command": format!("git push origin --delete {BRANCH}") },
+            "tool_response": { "stdout": "", "stderr": "", "interrupted": false }
+        }),
+    );
+    let pending: i64 = super::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM objects WHERE close_rule='X104' AND close_verified='unverified'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, 1);
+    let register = [
+        "object",
+        "register",
+        BRANCH,
+        "--type",
+        "branch",
+        "--repo",
+        c.fx.repo_s(),
+        "--remote",
+        "origin",
+    ];
+    let denied = c.run(WORKER, &register, &[]);
+    assert_eq!(denied.code, Some(4), "{}", denied.stdout);
+    // A verified continuation may register it. The original session
+    // still owns it, even though the lifetime advances to retire proofs.
+    let next = "continuation";
+    c.ok(next, &["object", "note", id, "--text", "Continued owner"]);
+    let conn = super::Connection::open(&db).unwrap();
+    let linked = conn
+        .execute(
+            "INSERT INTO session_links (src,dst,kind,link_source,rule,created_at)
+         SELECT id,1,'continues','hook','test','2026-12-27T00:00:00.000Z'
+         FROM sessions WHERE harness_session_id=?1",
+            [next],
+        )
+        .unwrap();
+    assert_eq!(linked, 1);
+    drop(conn);
+    assert_eq!(c.ok(next, &register)["object"]["id"], *id);
+    let list = c.ok(WORKER, &["handoff", "list", id]);
+    let owners = list["objects"][0]["owners"].as_array().unwrap();
+    assert_eq!(owners.len(), 2);
+    assert!(owners.contains(&json!("ses_1")));
+    assert_eq!(list["objects"][0]["owned"], false);
+    assert_eq!(
+        git(&c.fx.bare, &["rev-parse", &format!("refs/heads/{BRANCH}")]).trim(),
+        c.tip
+    );
 }
 
 #[test]
