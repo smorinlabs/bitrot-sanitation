@@ -563,7 +563,21 @@ pub trait FsAtPort: Send + Sync {
     /// # Errors
     /// `NotFound`; `InvalidData` when it is larger than `max` or not a
     /// regular file (a symlink included); or an I/O error.
-    fn read_file_at(&self, dir: DirId, name: &OsStr, max: usize) -> io::Result<Vec<u8>>;
+    fn read_file_at(&self, dir: DirId, name: &OsStr, max: usize) -> io::Result<Vec<u8>> {
+        self.read_file_with_stat_at(dir, name, max)
+            .map(|(_, bytes)| bytes)
+    }
+
+    /// As `read_file_at`, with metadata from the same open file as the bytes.
+    ///
+    /// # Errors
+    /// The same bounded regular-file and I/O checks as `read_file_at`.
+    fn read_file_with_stat_at(
+        &self,
+        dir: DirId,
+        name: &OsStr,
+        max: usize,
+    ) -> io::Result<(EntryStat, Vec<u8>)>;
 
     /// Stream-hash the regular file `name` inside `dir` without following
     /// symlinks (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`), returning

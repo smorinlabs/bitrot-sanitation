@@ -73,7 +73,16 @@ pub(super) fn run(
     let mut force = *force && !*stale_entry;
     let cleared_ignored_repo =
         !*stale_entry && plan.cleared().contains(&RefusalKey::IgnoredRepository);
-    if force || cleared_ignored_repo {
+    // The archive can take time. Repeat the existing live check after backup
+    // for both forms of the ignored preferences entry before starting removal.
+    let has_merge_prefs = !*stale_entry
+        && plan
+            .plan()
+            .lists
+            .ignored
+            .iter()
+            .any(|path| path == crate::config::MERGE_FLOW_PREFS || path == ".claude/");
+    if force || cleared_ignored_repo || has_merge_prefs {
         let again = cx.host.reverify().map_err(release)?;
         if force {
             force = force_after_repeat(&again, plan).map_err(release)?;

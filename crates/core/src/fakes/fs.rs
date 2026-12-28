@@ -1030,7 +1030,12 @@ impl FsAtPort for FakeFs {
         }
     }
 
-    fn read_file_at(&self, dir: DirId, name: &OsStr, max: usize) -> io::Result<Vec<u8>> {
+    fn read_file_with_stat_at(
+        &self,
+        dir: DirId,
+        name: &OsStr,
+        max: usize,
+    ) -> io::Result<(EntryStat, Vec<u8>)> {
         let path = self.at_path(dir, name)?;
         self.enter(FsOp::ReadFileAt, &path, None)?;
         let t = self.lock();
@@ -1042,7 +1047,7 @@ impl FsAtPort for FakeFs {
                 if !t.allows(ino, 0o400) {
                     return Err(denied(&path));
                 }
-                Ok(bytes.clone())
+                Ok((t.stat(ino), bytes.clone()))
             }
             Kind::File(_) => Err(err(io::ErrorKind::InvalidData, &path, "file too large")),
             _ => Err(err(io::ErrorKind::InvalidData, &path, "not a regular file")),

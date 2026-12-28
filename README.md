@@ -112,10 +112,12 @@ defer-target: PROJECTS.md
 ---
 ```
 
-Any edit, including an extra preference, blocks automatic cleanup. Save custom
-preferences outside the worktree before cleaning it. An explicit clean of a
-validated worktree can still delete ignored files. To protect even the generated
-file, omit its path from `sweep.ignored-allowlist`.
+An edit present at inspection, including an extra preference, blocks automatic
+cleanup. Avoid editing the worktree during removal. Git can delete ignored
+files changed after the last check. Save custom preferences outside the
+worktree before cleaning it. An explicit clean of a validated worktree can
+still delete ignored files. To protect even the generated file, leave both
+its path and `.claude/` out of `sweep.ignored-allowlist`.
 
 ```text
 $ brot object clean obj_1 --yes

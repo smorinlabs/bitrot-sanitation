@@ -12,7 +12,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::config::{MERGE_FLOW_PREFS, is_forbidden_stateful_name};
-use crate::ports::{FileKind, FsAtPort, OpenDir};
+use crate::ports::{EntryStat, FileKind, FsAtPort, OpenDir};
 
 /// Maximum recursion depth inside an allow-listed cache directory before
 /// failing closed (`Unknown`).
@@ -468,27 +468,7 @@ fn inspect_rel_entry(
         return Ok(());
     }
     if rel == MERGE_FLOW_PREFS {
-        // The merge workflow can reconstruct this exact file from PROJECTS.md.
-        // Other preferences can encode user consent. Never infer it from the filename.
-        const GENERATED: &[u8] = b"---\ndefer-target: PROJECTS.md\n---\n";
-        let reproducible = stat.kind == FileKind::File
-            && stat.nlink == 1
-            && stat.size == GENERATED.len() as u64
-            && at
-                .stat_at(root_dir.id(), OsStr::new("PROJECTS.md"))
-                .map_err(|e| format!("cannot check PROJECTS.md for '{rel}': {e}"))?
-                .is_some_and(|project| project.kind == FileKind::File)
-            && at
-                .read_file_at(parent.id(), OsStr::new(leaf), GENERATED.len())
-                .map_err(|e| format!("cannot verify ignored preferences '{rel}': {e}"))?
-                == GENERATED;
-        if !reproducible {
-            findings.push(IgnoredFinding {
-                path: rel.to_owned(),
-                reason: IgnoredBlockReason::NotAllowlisted,
-            });
-        }
-        return Ok(());
+        return check_merge_flow(at, root_dir, parent, OsStr::new(leaf), &stat, findings);
     }
     if is_compiler_build_db(rel) && stat.kind != FileKind::File {
         findings.push(IgnoredFinding {
@@ -508,13 +488,48 @@ fn inspect_rel_entry(
         let sub = parent
             .open_at(OsStr::new(leaf))
             .map_err(|e| format!("cannot open ignored directory '{rel}': {e}"))?;
-        walk_cache_dir(at, &sub, &PathBuf::from(rel), 0, findings)?;
+        walk_cache_dir(at, root_dir, &sub, &PathBuf::from(rel), 0, findings)?;
     }
+    Ok(())
+}
+
+// Git may report the file itself or an ignored .claude/ directory.
+// Apply the same check through the directory handle in either case.
+fn check_merge_flow(
+    at: &dyn FsAtPort,
+    root_dir: &OpenDir<'_>,
+    parent: &OpenDir<'_>,
+    name: &OsStr,
+    stat: &EntryStat,
+    findings: &mut Vec<IgnoredFinding>,
+) -> Result<(), String> {
+    const GENERATED: &[u8] = b"---\ndefer-target: PROJECTS.md\n---\n";
+    if stat.kind == FileKind::File
+        && stat.nlink == 1
+        && stat.size == GENERATED.len() as u64
+        && at
+            .stat_at(root_dir.id(), OsStr::new("PROJECTS.md"))
+            .map_err(|e| format!("cannot check PROJECTS.md for '{MERGE_FLOW_PREFS}': {e}"))?
+            .is_some_and(|project| project.kind == FileKind::File)
+    {
+        let (opened, contents) = at
+            .read_file_with_stat_at(parent.id(), name, GENERATED.len())
+            .map_err(|e| format!("cannot verify '{MERGE_FLOW_PREFS}': {e}"))?;
+        // Reject a replacement between the directory lookup and open.
+        if &opened == stat && contents == GENERATED {
+            return Ok(());
+        }
+    }
+    findings.push(IgnoredFinding {
+        path: MERGE_FLOW_PREFS.to_owned(),
+        reason: IgnoredBlockReason::NotAllowlisted,
+    });
     Ok(())
 }
 
 fn walk_cache_dir(
     at: &dyn FsAtPort,
+    root_dir: &OpenDir<'_>,
     dir: &OpenDir<'_>,
     rel_prefix: &Path,
     depth: usize,
@@ -548,6 +563,10 @@ fn walk_cache_dir(
         let Some(stat) = stat else {
             continue;
         };
+        if child_rel == MERGE_FLOW_PREFS {
+            check_merge_flow(at, root_dir, dir, &name, &stat, findings)?;
+            continue;
+        }
         if is_forbidden_stateful_name(&name_str) {
             if !(stat.kind == FileKind::File && is_compiler_build_db(&child_rel)) {
                 findings.push(IgnoredFinding {
@@ -561,7 +580,14 @@ fn walk_cache_dir(
             let sub = dir
                 .open_at(&name)
                 .map_err(|e| format!("unreadable ignored directory '{child_rel}': {e}"))?;
-            walk_cache_dir(at, &sub, &PathBuf::from(&child_rel), depth + 1, findings)?;
+            walk_cache_dir(
+                at,
+                root_dir,
+                &sub,
+                &PathBuf::from(&child_rel),
+                depth + 1,
+                findings,
+            )?;
         }
     }
     Ok(())
@@ -678,6 +704,48 @@ mod tests {
             );
             assert!(!matches!(verdict, IgnoredVerdict::Clean { .. }), "{case}");
         }
+    }
+
+    #[test]
+    fn merge_flow_inside_an_allowlisted_directory_still_checks_contents() {
+        let fs = FakeFs::new();
+        let file = "/wt/.claude/pr-merge-flow.local.md";
+        let generated = b"---\ndefer-target: PROJECTS.md\n---\n";
+        fs.file("/wt/PROJECTS.md").write(file, generated);
+        let check = || {
+            verify_worktree_ignored(
+                Path::new("/wt"),
+                &[".claude/".to_owned()],
+                &[".claude/".to_owned()],
+                &fs,
+            )
+        };
+        assert!(matches!(check(), IgnoredVerdict::Clean { .. }));
+        fs.write(file, b"---\ndefer-target: PERSONAL.md\n---\n");
+        assert!(matches!(check(), IgnoredVerdict::Blocked { .. }));
+        fs.remove(file)
+            .write("/elsewhere", generated)
+            .symlink(file, "/elsewhere");
+        assert!(matches!(check(), IgnoredVerdict::Blocked { .. }));
+    }
+
+    #[test]
+    fn merge_flow_rejects_a_hard_link_swapped_in_before_open() {
+        let fs = FakeFs::new();
+        let file = "/wt/.claude/pr-merge-flow.local.md";
+        fs.file("/wt/PROJECTS.md")
+            .write(file, b"---\ndefer-target: PERSONAL.md\n---\n")
+            .write("/replacement", b"---\ndefer-target: PROJECTS.md\n---\n")
+            .before(crate::fakes::FsOp::ReadFileAt, file, move |fs| {
+                fs.remove(file).hard_link(file, "/replacement");
+            });
+        let v = verify_worktree_ignored(
+            Path::new("/wt"),
+            &[MERGE_FLOW_PREFS.to_owned()],
+            &SweepConfig::default().ignored_allowlist,
+            &fs,
+        );
+        assert!(!matches!(v, IgnoredVerdict::Clean { .. }));
     }
 
     #[test]
