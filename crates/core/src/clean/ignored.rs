@@ -11,7 +11,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use crate::config::is_forbidden_stateful_name;
+use crate::config::{MERGE_FLOW_PREFS, is_forbidden_stateful_name};
 use crate::ports::{FileKind, FsAtPort, OpenDir};
 
 /// Maximum recursion depth inside an allow-listed cache directory before
@@ -217,6 +217,9 @@ impl IgnoredFinding {
     pub fn describe(&self) -> String {
         let why = match self.reason {
             IgnoredBlockReason::StatefulFile => "stateful file (never auto-deleted)",
+            IgnoredBlockReason::NotAllowlisted if self.path == MERGE_FLOW_PREFS => {
+                "not allow-listed or not the generated PROJECTS.md default; preserve local preferences before cleanup"
+            }
             IgnoredBlockReason::NotAllowlisted => "not in [sweep] ignored-allowlist",
             IgnoredBlockReason::NestedGitRepo => "nested git repository inside ignored directory",
         };
@@ -464,6 +467,29 @@ fn inspect_rel_entry(
         });
         return Ok(());
     }
+    if rel == MERGE_FLOW_PREFS {
+        // The merge workflow can reconstruct this exact file from PROJECTS.md.
+        // Other preferences can encode user consent. Never infer it from the filename.
+        const GENERATED: &[u8] = b"---\ndefer-target: PROJECTS.md\n---\n";
+        let reproducible = stat.kind == FileKind::File
+            && stat.nlink == 1
+            && stat.size == GENERATED.len() as u64
+            && at
+                .stat_at(root_dir.id(), OsStr::new("PROJECTS.md"))
+                .map_err(|e| format!("cannot check PROJECTS.md for '{rel}': {e}"))?
+                .is_some_and(|project| project.kind == FileKind::File)
+            && at
+                .read_file_at(parent.id(), OsStr::new(leaf), GENERATED.len())
+                .map_err(|e| format!("cannot verify ignored preferences '{rel}': {e}"))?
+                == GENERATED;
+        if !reproducible {
+            findings.push(IgnoredFinding {
+                path: rel.to_owned(),
+                reason: IgnoredBlockReason::NotAllowlisted,
+            });
+        }
+        return Ok(());
+    }
     if is_compiler_build_db(rel) && stat.kind != FileKind::File {
         findings.push(IgnoredFinding {
             path: rel.to_owned(),
@@ -570,6 +596,87 @@ mod tests {
         ] {
             assert_eq!(stateful_prefix(rel).as_deref(), want, "{rel}");
             assert_eq!(is_stateful_path(rel), want.is_some(), "{rel}");
+        }
+    }
+
+    #[test]
+    fn merge_flow_only_accepts_the_reproducible_default() {
+        let fs = FakeFs::new();
+        let file = "/wt/.claude/pr-merge-flow.local.md";
+        let generated = b"---\ndefer-target: PROJECTS.md\n---\n";
+        let cfg = SweepConfig::default();
+        let check = |entry: &str, allowlist: &[String]| {
+            verify_worktree_ignored(Path::new("/wt"), &[entry.to_owned()], allowlist, &fs)
+        };
+        let entry = ".claude/pr-merge-flow.local.md";
+        fs.write(file, generated);
+        // Without PROJECTS.md the skill could not rediscover the same destination.
+        assert!(matches!(
+            check(entry, &cfg.ignored_allowlist),
+            IgnoredVerdict::Blocked { .. }
+        ));
+        fs.file("/wt/PROJECTS.md");
+        assert_eq!(
+            check(entry, &cfg.ignored_allowlist),
+            IgnoredVerdict::Clean {
+                verified_entries: 1
+            }
+        );
+        // An explicitly tightened allow-list must still win.
+        assert!(matches!(check(entry, &[]), IgnoredVerdict::Blocked { .. }));
+        for other in [
+            ".claude/",
+            ".claude/settings.local.md",
+            "pkg/.claude/pr-merge-flow.local.md",
+        ] {
+            assert!(matches!(
+                check(other, &cfg.ignored_allowlist),
+                IgnoredVerdict::Blocked { .. }
+            ));
+        }
+        for edited in [
+            b"---\ndefer-target: PERSONAL.md\n---\n".as_slice(),
+            b"---\ndefer-target: PROJECTS.md\n---\nnotes\n",
+            b"---\nmode: merge\ndefer-target: PROJECTS.md\n---\n",
+            b"",
+        ] {
+            fs.write(file, edited);
+            assert!(matches!(
+                check(entry, &cfg.ignored_allowlist),
+                IgnoredVerdict::Blocked { .. }
+            ));
+        }
+        fs.write(file, generated).set_mode(file, 0o000);
+        assert!(matches!(
+            check(entry, &cfg.ignored_allowlist),
+            IgnoredVerdict::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn merge_flow_does_not_follow_links_or_accept_directories() {
+        let name = ".claude/pr-merge-flow.local.md";
+        let file = Path::new("/wt").join(name);
+        let cfg = SweepConfig::default();
+        for case in ["symlink", "hard link", "directory", "parent link"] {
+            let fs = FakeFs::new();
+            fs.file("/wt/PROJECTS.md").write(
+                "/external/pr-merge-flow.local.md",
+                b"---\ndefer-target: PROJECTS.md\n---\n",
+            );
+            match case {
+                "symlink" => fs.symlink(&file, "/external/pr-merge-flow.local.md"),
+                "hard link" => fs.hard_link(&file, "/external/pr-merge-flow.local.md"),
+                "directory" => fs.dir(&file),
+                _ => fs.symlink("/wt/.claude", "/external"),
+            };
+            let verdict = verify_worktree_ignored(
+                Path::new("/wt"),
+                &[name.to_owned()],
+                &cfg.ignored_allowlist,
+                &fs,
+            );
+            assert!(!matches!(verdict, IgnoredVerdict::Clean { .. }), "{case}");
         }
     }
 

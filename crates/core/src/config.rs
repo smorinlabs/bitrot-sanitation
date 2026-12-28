@@ -586,11 +586,14 @@ impl std::fmt::Display for SweepRemoteBranches {
     }
 }
 
-/// Default build-cache allow-list for gitignored worktree entries (`B1`; P36).
+/// This entry also requires an exact content check in `clean::ignored`.
+pub(crate) const MERGE_FLOW_PREFS: &str = ".claude/pr-merge-flow.local.md";
+
+/// Default allow-list for gitignored worktree entries (`B1`; P36).
 ///
 /// Entries ending with `/` match a directory (recursively verified for hidden
 /// nested git repos, unreadable entries, and stateful files); entries without
-/// `/` match exact basenames.
+/// a slash match exact basenames. Multi-component files are root-relative.
 pub const DEFAULT_IGNORED_ALLOWLIST: &[&str] = &[
     "target/",
     "node_modules/",
@@ -603,6 +606,7 @@ pub const DEFAULT_IGNORED_ALLOWLIST: &[&str] = &[
     ".import_linter_cache/",
     ".build/",
     ".DS_Store",
+    MERGE_FLOW_PREFS,
 ];
 
 /// Default protected branch name globs refused by Rung 4 remote-branch sweep (P36).

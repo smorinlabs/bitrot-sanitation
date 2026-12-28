@@ -101,6 +101,22 @@ obj_1 planned BROT504: refused: BROT504:dirty-tree: the worktree /work/app-fix h
 
 **Check every `ignored, deleted` entry before proceeding.** Cleanup deletes Git-ignored files such as `.env` even in an otherwise clean worktree. The archive excludes them. Save anything you need outside the worktree, resolve the refusal, and repeat the dry run before cleaning.
 
+The ignored-file check `K301` recognizes one file that `pr-merge-flow` can regenerate.
+When the worktree contains a regular `PROJECTS.md` file, the default allow-list
+accepts `.claude/pr-merge-flow.local.md` only as a single-link regular file
+with exactly these three lines and a final newline.
+
+```yaml
+---
+defer-target: PROJECTS.md
+---
+```
+
+Any edit, including an extra preference, blocks automatic cleanup. Save custom
+preferences outside the worktree before cleaning it. An explicit clean of a
+validated worktree can still delete ignored files. To protect even the generated
+file, omit its path from `sweep.ignored-allowlist`.
+
 ```text
 $ brot object clean obj_1 --yes
 obj_1 quarantined
@@ -394,7 +410,7 @@ policy = "auto-low-risk"
 
 [sweep]
 remote-branches = "auto"          # auto (default, Rung 4 hardened backup-ref) | off (user/system only)
-# ignored-allowlist = ["target/", "node_modules/", ".venv/", "__pycache__/", ".pytest_cache/", ".hypothesis/", ".mypy_cache/", ".ruff_cache/", ".import_linter_cache/", ".build/", ".DS_Store"] # user/system only; projects may only tighten to a subset
+# ignored-allowlist = ["target/", "node_modules/", ".venv/", "__pycache__/", ".pytest_cache/", ".hypothesis/", ".mypy_cache/", ".ruff_cache/", ".import_linter_cache/", ".build/", ".DS_Store", ".claude/pr-merge-flow.local.md"] # user/system only; projects may only tighten to a subset
 # protected-branches = ["develop", "staging", "production", "prod", "release/*", "hotfix/*"]
 
 [delete]

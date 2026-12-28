@@ -3776,15 +3776,18 @@ fn p36_dogfooding_split_buckets_scope_header_and_legacy_merged_branch() {
     let _ = std::fs::remove_dir_all(&tmp_hook_dir);
 }
 
-#[test]
-fn p36_q2_clean_refusal_names_validate_for_unvalidated_hook_worktree() {
-    // A hook-captured worktree whose branch never advanced past `creation_sha` is
-    // refused by `object clean` (Q2). The refusal must name the remedy that
-    // `status` already names (`brot object validate <id>`), and that remedy must work.
-    let dir = support::temp_dir("p36-q2-hint");
+struct HookWorktree {
+    repo_dir: PathBuf,
+    db: PathBuf,
+    cfg: PathBuf,
+    wt: PathBuf,
+    wt_id: String,
+}
+
+fn hook_worktree(dir: &Path) -> HookWorktree {
     let repo_dir = dir.join("repo");
-    git(&dir, &["init", "-q", "-b", "main", "repo"]);
-    let repo = Repo::at(&dir, &repo_dir);
+    git(dir, &["init", "-q", "-b", "main", "repo"]);
+    let repo = Repo::at(dir, &repo_dir);
     repo.git(&["config", "user.email", "test@example.invalid"]);
     repo.git(&["config", "user.name", "Test"]);
     repo.commit("README.md", "init\n", "init");
@@ -3850,6 +3853,105 @@ fn p36_q2_clean_refusal_names_validate_for_unvalidated_hook_worktree() {
         .and_then(|o| o["id"].as_str())
         .unwrap_or_else(|| panic!("no hook-captured worktree in {listed}"))
         .to_owned();
+    HookWorktree {
+        repo_dir,
+        db,
+        cfg,
+        wt,
+        wt_id,
+    }
+}
+
+#[test]
+fn merge_flow_cache_in_a_merged_hook_worktree() {
+    let dir = support::temp_dir("merge-flow-cache");
+    let HookWorktree {
+        repo_dir,
+        db,
+        cfg,
+        wt,
+        wt_id,
+    } = hook_worktree(&dir);
+    let agent = [("CLAUDE_CODE_SESSION_ID", "agent-q2")];
+    Repo::at(&dir, &wt).commit("PROJECTS.md", "# Projects\n", "add project tracker");
+    Repo::at(&dir, &repo_dir).git(&["merge", "-q", "--ff-only", "feat/hint"]);
+    let name = ".claude/pr-merge-flow.local.md";
+    std::fs::write(repo_dir.join(".git/info/exclude"), format!("/{name}\n")).unwrap();
+    std::fs::create_dir(wt.join(".claude")).unwrap();
+    let prefs = wt.join(name);
+    let plan = || {
+        run_brot(
+            &db,
+            &cfg,
+            &repo_dir,
+            &["object", "clean", &wt_id, "--dry-run", "--json"],
+            &agent,
+        )
+    };
+    let status = || {
+        run_brot(
+            &db,
+            &cfg,
+            &repo_dir,
+            &["status", "--explain", &wt_id, "--json"],
+            &agent,
+        )
+        .json()
+    };
+
+    let generated = "---\ndefer-target: PROJECTS.md\n---\n";
+    std::fs::write(&prefs, generated).unwrap();
+    let ready = status();
+    assert_eq!(ready["items"][0]["bucket"], "ready", "{ready}");
+    let planned = plan();
+    assert_eq!(
+        planned.code,
+        Some(0),
+        "{}{}",
+        planned.stdout,
+        planned.stderr
+    );
+    assert_eq!(
+        planned.json()["clean"]["objects"][0]["plan"]["ignored"],
+        json!([name])
+    );
+
+    let edited = "---\ndefer-target: PROJECTS.md\ndelete-branch: true\n---\n";
+    std::fs::write(&prefs, edited).unwrap();
+    assert_eq!(status()["items"][0]["deciding_check"]["code"], "K301");
+    let blocked = plan();
+    assert_eq!(blocked.code, Some(5));
+    assert!(blocked.stderr.contains("BROT506") || blocked.stdout.contains("BROT506"));
+    let sweep = run_brot(&db, &cfg, &repo_dir, &["sweep", "--json"], &agent);
+    assert_eq!(sweep.code, Some(0), "{}", sweep.stderr);
+    assert_eq!(std::fs::read_to_string(&prefs).unwrap(), edited);
+
+    // Restoring the generated file must also pass the final check at removal.
+    std::fs::write(&prefs, generated).unwrap();
+    let clean = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &["object", "clean", &wt_id, "--yes", "--json"],
+        &agent,
+    );
+    assert_eq!(clean.code, Some(0), "{}{}", clean.stdout, clean.stderr);
+    assert!(!wt.exists());
+}
+
+#[test]
+fn p36_q2_clean_refusal_names_validate_for_unvalidated_hook_worktree() {
+    // A hook-captured worktree whose branch never advanced past `creation_sha` is
+    // refused by `object clean` (Q2). The refusal must name the remedy that
+    // `status` already names (`brot object validate <id>`), and that remedy must work.
+    let dir = support::temp_dir("p36-q2-hint");
+    let HookWorktree {
+        repo_dir,
+        db,
+        cfg,
+        wt_id,
+        ..
+    } = hook_worktree(&dir);
     let agent = [("CLAUDE_CODE_SESSION_ID", "agent-q2")];
     let hint = format!("run 'brot object validate {wt_id}'");
 
