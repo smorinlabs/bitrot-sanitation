@@ -16,6 +16,7 @@ use crate::store::{self, StoreRead};
 use crate::types::display_locator;
 
 const KIND: &str = "handoff-v1";
+const STRICT_REASON: &str = "strict ownership leaves cleanup to the owner";
 
 /// v16 treats a note with an action-log session ID as an ownership edge.
 /// The structured payload records the real actor even on older clients.
@@ -223,7 +224,7 @@ fn reason_to_defer(
     directed: bool,
 ) -> Option<&'static str> {
     if policy == Ownership::Strict {
-        return Some("strict ownership leaves cleanup to the owner");
+        return Some(STRICT_REASON);
     }
     if let Some(a) = assignment(receipts, owner) {
         if a.event.op == Operation::Revoke {
@@ -252,7 +253,21 @@ fn principal(
         if r.session(sid)?
             .is_some_and(|s| s.liveness == Liveness::Ended)
         {
-            continue;
+            let mut continued = false;
+            for successor in scope::verified_successors(r, BTreeSet::from([sid]))? {
+                // Count a successor who has since adopted this object
+                // through its own registration, never a second time here.
+                if !owners.contains(&successor)
+                    && r.session(successor)?
+                        .is_none_or(|s| s.liveness == Liveness::Active)
+                {
+                    continued = true;
+                    break;
+                }
+            }
+            if !continued {
+                continue;
+            }
         }
         if owner.replace(sid).is_some() {
             return Ok(None);
@@ -417,9 +432,18 @@ impl Request<'_> {
                 ),
             ));
         }
+        let blocker_hint;
         let deferred = if self.op == Operation::Claim {
-            if !matches!(row.type_key.as_str(), "worktree" | "branch") {
+            if policy == Ownership::Strict {
+                Some(STRICT_REASON)
+            } else if !matches!(row.type_key.as_str(), "worktree" | "branch") {
                 Some("only Git worktrees and branches support handoff cleanup")
+            } else if row.status == Status::Blocked {
+                blocker_hint = format!(
+                    "Blocked. If a checked condition is now satisfied, run 'brot blocker evaluate --object {}' and claim again. Leave other holds in place.",
+                    row.id
+                );
+                Some(blocker_hint.as_str())
             } else if !matches!(row.status, Status::Active | Status::Ready) {
                 Some("cleanup requires an active or ready object with no blockers")
             } else if let Some(owner) = state.principal {

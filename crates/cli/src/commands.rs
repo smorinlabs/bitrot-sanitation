@@ -1259,6 +1259,9 @@ pub enum BlockerCmd {
         /// Blockers on every object on the machine
         #[arg(long)]
         all: bool,
+        /// Refresh only this object's checked blockers, even outside my scope
+        #[arg(long, value_parser = object_id, conflicts_with_all = ["mine", "all"], value_name = "OBJ")]
+        object: Option<ObjectId>,
         /// The evaluation trigger this run answers to; set to
         /// session-start by the session-start hook's background refresh
         #[arg(long, value_enum, default_value_t)]
@@ -1573,6 +1576,7 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         Command::Blocker(BlockerCmd::Evaluate {
             mine: _,
             all,
+            object,
             trigger,
         }) => {
             let command = match trigger {
@@ -1586,14 +1590,17 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 TriggerArg::SessionStart => Checks::Skip(REFRESH_SKIPS_CHECKS),
             };
             let scope = if all { Scope::All } else { Scope::Caller };
-            let (done, left) = svc.blocker_refresh(caller, scope, call.forge, checks)?;
+            let (done, left) = match object {
+                Some(id) => svc.blocker_refresh_object(caller, id, call.forge, checks)?,
+                None => svc.blocker_refresh(caller, scope, call.forge, checks)?,
+            };
             if left > 0 {
                 (call.warn)(&format!(
                     "background refresh deadline: {} checked, {left} left for the next refresh",
                     done.len()
                 ));
             }
-            let hints = if Services::is_unresolved_attribution(caller, scope) {
+            let hints = if object.is_none() && Services::is_unresolved_attribution(caller, scope) {
                 vec![bitrot_sanitation_core::service::Hint::unresolved_attribution()]
             } else {
                 Vec::new()

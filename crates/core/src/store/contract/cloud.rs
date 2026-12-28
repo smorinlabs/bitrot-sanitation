@@ -138,9 +138,16 @@ fn legitimate_operations_keep_the_setter(store: &dyn Store) {
     assert!(read(store, |r| r.object(gone)).expect("read").is_none());
 
     let run = Run::new();
-    for id in [a, b] {
+    assert_eq!(
+        svc.object_mark_cleaned(&agent, b, None, run.checks())
+            .expect_err("human registration")
+            .code,
+        crate::error::ErrorCode::TrustRefused
+    );
+    assert!(run.command.calls().is_empty());
+    for (id, actor) in [(a, &agent), (b, &human)] {
         let m = svc
-            .object_mark_cleaned(&agent, id, None, run.checks())
+            .object_mark_cleaned(actor, id, None, run.checks())
             .expect("mark-cleaned");
         assert_eq!(m.verified, Verified::Gone, "{id}: the check ran");
         let runs = check_runs(store, id);
@@ -187,9 +194,10 @@ fn a_command_brot_never_set_is_refused(store: &dyn Store) {
         .expect("tamper");
     }
     let run = Run::new();
-    for id in [a, b] {
+    let human = caller(Source::Human, None);
+    for (id, actor) in [(a, &human), (b, &agent)] {
         let m = svc
-            .object_mark_cleaned(&agent, id, None, run.checks())
+            .object_mark_cleaned(actor, id, None, run.checks())
             .expect("mark-cleaned");
         assert_eq!(m.verified, Verified::Unverifiable, "{id}: never gone");
         assert_ne!(m.object.status, Status::Gone);

@@ -370,4 +370,39 @@ fn interrupted_workers_and_owner_continuations(store: &dyn Store) {
             .candidate
             .is_some()
     );
+
+    // A different co-owner ended, but a live session continues that
+    // co-owner. An inferred link alone is insufficient. A verified
+    // successor must invalidate the outstanding worker's authorization.
+    let peers = sessions(store, &["peer", "peer-resumed", "peer-inferred"]);
+    write(store, |tx| {
+        tx.insert_registration(id, Some(peers[0]), Source::Hook, "also in use", T0)?;
+        tx.set_session_liveness(peers[0], Liveness::Ended, T0)
+    })
+    .expect("ended peer");
+    add_links(store, &[link(peers[2], peers[0], "continues", "inferred")]);
+    let prior = svc
+        .handoff(&next, &claim, Balanced)
+        .expect("ended peer only");
+    assert!(prior[0].candidate.is_some());
+    add_links(store, &[link(peers[1], peers[0], "continues", "hook")]);
+    let guarded = &svc
+        .handoff_list(&continued, &[id], Balanced)
+        .expect("two owners")[0];
+    assert!(!guarded.can_delegate);
+    assert!(guarded.candidate.is_none());
+    assert_eq!(
+        svc.handoff(&continued, &assign, Balanced)
+            .expect_err("live successor")
+            .code,
+        ErrorCode::TrustRefused
+    );
+    let deferred = svc
+        .handoff(&next, &claim, Balanced)
+        .expect("still records completion");
+    assert!(deferred[0].candidate.is_none());
+    assert_eq!(
+        deferred[0].receipts.last().expect("receipt").event.op,
+        Operation::Complete
+    );
 }

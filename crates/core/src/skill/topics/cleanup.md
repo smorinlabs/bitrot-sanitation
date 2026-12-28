@@ -96,6 +96,8 @@ Use `brot handoff list -o json` to find your objects and assignments. Inspect
 an inherited object by exact ID with `brot handoff list <obj> -o json`.
 The `owners` field lists direct owners. An object's visibility in another
 session is insufficient authority. Keep the calling session's own identity.
+In a nested harness, check `ambient_harnesses` in `brot session current -o json`
+and select the worker's own verified identity before proceeding.
 
 - A worker can finish without cleanup. Run
   `brot handoff complete <obj> --reason "Assigned work finished" --evidence "PR 42 merged"`
@@ -115,6 +117,10 @@ session is insufficient authority. Keep the calling session's own identity.
   with the actual full head commit. No hook or prior registration by the
   worker is required. A claim also reports completion. Check `recorded`
   against `candidate`. On deferral, keep the object and report the reason.
+- If a PR merged since the last check, `brot blocker evaluate --object <obj>`
+  refreshes just that object's checked conditions. Retry the claim once if
+  they pass. Leave other sessions' holds in place. A verified continuation
+  can release its own hold.
 - Use the exact object's `archive` or `backup-ref` preview with
   `brot object clean <obj> --dry-run -o json`. After explicit approval run
   `brot object clean <obj> --yes --expect-plan <fp>` using the matching

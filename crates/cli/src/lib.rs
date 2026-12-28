@@ -783,6 +783,12 @@ fn check_session_selector(
     use commands::{DbCmd, SessionCmd};
     use context::SessionRef;
     let protected = match command {
+        // Listing reports ownership and delegation rights. In a nested
+        // harness, avoid attributing them to a parent by default. Explicit
+        // read-only inspection of a different session remains available.
+        Command::Handoff(handoff::HandoffCmd::List { .. }) => {
+            inputs.flag.is_none() && inputs.brot_session.as_deref().is_none_or(str::is_empty)
+        }
         Command::Object(_)
         | Command::Blocker(_)
         | Command::Quarantine(_)

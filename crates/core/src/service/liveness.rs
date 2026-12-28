@@ -322,6 +322,9 @@ impl Services<'_> {
             }
             Ok(rows)
         })?;
+        if rows.is_empty() {
+            return Ok(Inactive::default());
+        }
         let port = CachedLiveness::new(probe.port);
         let now = self.clock.now();
         Ok(Inactive(
@@ -440,7 +443,9 @@ impl Services<'_> {
         probe: Option<RecoveryProbe<'_>>,
     ) -> Result<ObjectSummary, BrotError> {
         need_session(caller)?;
-        let stale = self.inactive(caller, probe, |r| super::scope::object_owners(r, id))?;
+        let stale = self.inactive(caller, probe, |r| {
+            super::scope::verified_successors(r, super::scope::object_owners(r, id)?)
+        })?;
         let now = self.now();
         store::write(self.store, |tx| {
             require_object(tx, id)?;
@@ -470,7 +475,12 @@ impl Services<'_> {
     ) -> Result<Adopted, BrotError> {
         need_session(caller)?;
         let stale = self.inactive(caller, probe, |r| {
-            Ok(BTreeSet::from([resolve_session(r, from)?.id]))
+            let from = resolve_session(r, from)?.id;
+            let mut owners = BTreeSet::new();
+            for row in super::scope::directly_owned(r, from)? {
+                owners.extend(super::scope::object_owners(r, row.id)?);
+            }
+            super::scope::verified_successors(r, owners)
         })?;
         let now = self.now();
         store::write(self.store, |tx| {
@@ -758,6 +768,101 @@ mod tests {
             ErrorCode::TrustRefused
         );
         assert!(w.svc().object_adopt(&agent("new"), o).is_ok());
+    }
+
+    #[test]
+    fn a_borrowers_continuation_owns_the_hold_until_released_or_confirmed_stale() {
+        let w = World::new();
+        let (former, o) = w.session("old", Some(101), true);
+        let (current, _) = w.session("new", Some(102), true);
+        let (_, shared) = w.session("owner", Some(103), true);
+        let owner = agent("owner");
+        let hold = || {
+            w.svc()
+                .blocker_add(
+                    &agent("old"),
+                    shared,
+                    &crate::service::BlockerSpec::Agent {
+                        text: "worker needs it".to_owned(),
+                        reference: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .id
+        };
+        let first = hold();
+        let second = hold();
+        w.svc()
+            .session_link(
+                &human(),
+                &SessionRef::Id(current),
+                LinkKind::Continues,
+                &SessionRef::Id(former),
+            )
+            .unwrap();
+        store::write(&w.store, |tx| {
+            tx.set_session_liveness(former, Liveness::Ended, "t")
+        })
+        .unwrap();
+        let probe = Some(RecoveryProbe {
+            port: &w.live,
+            stale_after: DEFAULT_STALE_AFTER,
+        });
+        assert_eq!(
+            w.svc()
+                .blocker_resolve_checked(&owner, first, None, probe)
+                .unwrap_err()
+                .code,
+            ErrorCode::TrustRefused
+        );
+        w.svc()
+            .blocker_resolve_checked(&agent("new"), first, None, probe)
+            .unwrap();
+        assert!(w.svc().object_adopt_checked(&owner, o, probe).is_err());
+        assert!(
+            w.svc()
+                .session_adopt_checked(&owner, &SessionRef::Id(former), probe)
+                .is_err()
+        );
+        w.live.modified_at("/w/new.jsonl", hours_ago(7));
+        w.svc()
+            .blocker_resolve_checked(&owner, second, None, probe)
+            .unwrap();
+        w.svc().object_adopt_checked(&owner, o, probe).unwrap();
+        w.svc()
+            .session_adopt_checked(&owner, &SessionRef::Id(former), probe)
+            .unwrap();
+        assert_eq!(w.liveness(current), Liveness::Active);
+    }
+
+    #[test]
+    fn session_adoption_checks_coowners_without_touching_unrelated_sessions() {
+        let w = World::new();
+        let (former, o) = w.session("former", Some(101), true);
+        let (peer, _) = w.session("peer", Some(102), true);
+        let (other, _) = w.session("other", Some(103), true);
+        assert_eq!(w.register("peer", "former"), o);
+        let new = agent("replacement");
+        let from = SessionRef::Id(former);
+        let probe = Some(RecoveryProbe {
+            port: &w.live,
+            stale_after: DEFAULT_STALE_AFTER,
+        });
+        w.live.modified_at("/w/former.jsonl", hours_ago(7));
+        assert_eq!(
+            w.svc()
+                .session_adopt_checked(&new, &from, probe)
+                .unwrap_err()
+                .code,
+            ErrorCode::TrustRefused
+        );
+        w.live.modified_at("/w/peer.jsonl", hours_ago(7));
+        let adopted = w.svc().session_adopt_checked(&new, &from, probe).unwrap();
+        assert_eq!(adopted.objects.len(), 1);
+        assert_eq!(adopted.objects[0].id, o);
+        assert_eq!(w.liveness(peer), Liveness::Active);
+        assert_eq!(w.liveness(other), Liveness::Active);
     }
 
     /// P03-TS04: PID gone plus a stale transcript gives `presumed-dead`;

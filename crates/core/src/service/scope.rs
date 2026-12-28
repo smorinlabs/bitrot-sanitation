@@ -304,6 +304,54 @@ pub(super) fn verified_continuations(
     Ok(own_continuations)
 }
 
+/// Include the sessions that verifiably continue these sessions. Walk
+/// incoming edges, including through ended intermediaries. A fork or
+/// inferred link never transfers control or prevents recovery.
+pub(super) fn verified_successors(
+    r: &dyn StoreRead,
+    mut ids: BTreeSet<SessionId>,
+) -> Result<BTreeSet<SessionId>, BrotError> {
+    let mut queue: VecDeque<_> = ids.iter().copied().collect();
+    while let Some(cur) = queue.pop_front() {
+        for link in r.session_links(cur)? {
+            if link.dst == cur
+                && link.kind == "continues"
+                && link.link_source != "inferred"
+                && ids.insert(link.src)
+            {
+                queue.push_back(link.src);
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// For disposal only, a live successor keeps the predecessor's interest
+/// alive. Keep the registration and the displayed liveness unchanged.
+fn protect_successors(
+    r: &dyn StoreRead,
+    owners: &mut BTreeSet<SessionId>,
+    live: &BTreeMap<SessionId, crate::model::Liveness>,
+) -> Result<(), BrotError> {
+    let active = |id: &SessionId| {
+        live.get(id)
+            .is_none_or(|l| *l == crate::model::Liveness::Active)
+    };
+    let ended = owners.iter().filter(|id| !active(id)).copied().collect();
+    owners.extend(verified_successors(r, ended)?.into_iter().filter(active));
+    Ok(())
+}
+
+pub(super) fn disposal_owners(
+    r: &dyn StoreRead,
+    id: ObjectId,
+    live: &BTreeMap<SessionId, crate::model::Liveness>,
+) -> Result<BTreeSet<SessionId>, BrotError> {
+    let mut owners = object_owners(r, id)?;
+    protect_successors(r, &mut owners, live)?;
+    Ok(owners)
+}
+
 /// Sessions over which an agent session `root` holds disposal authority (`P36` Q3):
 /// - `root` itself,
 /// - verified `continues` chains (`link_source != "inferred"` — never inferred `/clear` links),
@@ -444,9 +492,12 @@ pub(super) fn outside(id: ObjectId) -> BrotError {
 /// A human working at a terminal does not have a session ID. Such a
 /// registration is still ownership until explicitly adopted.
 pub(super) fn registered_by_human(r: &dyn StoreRead, id: ObjectId) -> Result<bool, BrotError> {
-    let lifetime = super::require_object(r, id)?.lifetime;
-    Ok(r.registrations(id)?.iter().any(|reg| {
-        reg.lifetime == lifetime && reg.source == Source::Human && reg.session_id.is_none()
+    // Quarantining advances the object's lifetime. The attached
+    // registration still controls recovery until a new lifetime is registered.
+    let regs = r.registrations(id)?;
+    let latest = regs.iter().map(|reg| reg.lifetime).max();
+    Ok(regs.iter().any(|reg| {
+        Some(reg.lifetime) == latest && reg.source == Source::Human && reg.session_id.is_none()
     }))
 }
 
@@ -462,12 +513,10 @@ pub(super) fn require_controller(
     if actor.source == Source::Human {
         return Ok(());
     }
-    let owners = object_owners(r, id)?;
+    let mut owners = object_owners(r, id)?;
     if owners.is_empty() {
-        if adopting.is_some()
-            && actor.source != Source::AgentRequested
-            && registered_by_human(r, id)?
-        {
+        let approved_adoption = adopting.is_some() && actor.source == Source::AgentRequested;
+        if !approved_adoption && registered_by_human(r, id)? {
             return Err(BrotError::new(
                 crate::error::ErrorCode::TrustRefused,
                 format!("{id} was registered by a human at a terminal"),
@@ -492,18 +541,7 @@ pub(super) fn require_controller(
         })
         .collect();
     let (sweepable, own) = agent_sweepable_sessions(r, sid, &live)?;
-    // An ended predecessor can have a live verified successor. Check
-    // before allowing adoption by someone outside that chain.
-    if adopting.is_some() && owners.is_disjoint(&own) {
-        for (&other, &state) in &live {
-            if state == crate::model::Liveness::Active
-                && !own.contains(&other)
-                && !owners.is_disjoint(&verified_continuations(r, other)?)
-            {
-                return Err(outside(id));
-            }
-        }
-    }
+    protect_successors(r, &mut owners, &live)?;
     if adopting.is_some() {
         if owners.iter().all(|owner| {
             own.contains(owner)
@@ -587,7 +625,7 @@ pub(crate) fn caller_has_disposal_authority(
         for s in &lr.sessions {
             live_map.insert(s.session, s.computed);
         }
-        let owners = object_owners(r, id)?;
+        let owners = disposal_owners(r, id, &live_map)?;
         if human_tty_session_target {
             let Some(sref) = &caller.session else {
                 return Ok(false);

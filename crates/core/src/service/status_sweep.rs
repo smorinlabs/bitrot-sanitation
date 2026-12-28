@@ -2876,7 +2876,7 @@ impl Services<'_> {
             store::read(self.store, |r| {
                 let vr =
                     super::scope::effective_validation_reason(r, row, plan.newest_import.as_ref())?;
-                let owners = super::scope::object_owners(r, row.id)?;
+                let owners = super::scope::disposal_owners(r, row.id, &plan.effective_liveness)?;
                 let blockers = r.blockers(Some(row.id))?;
                 let claim = r.claim(row.id)?;
                 Ok((
@@ -4697,7 +4697,7 @@ impl Services<'_> {
             for s in &lr.sessions {
                 live_map.insert(s.session, s.computed);
             }
-            let owners = super::scope::object_owners(r, id)?;
+            let owners = super::scope::disposal_owners(r, id, &live_map)?;
             Ok(match &plan.resolved {
                 ResolvedScope::Repo { .. } | ResolvedScope::All => {
                     if let Some((sweepable, own_cont)) = &plan.agent_authority {

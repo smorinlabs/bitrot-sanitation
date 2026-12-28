@@ -2287,12 +2287,6 @@ impl Services<'_> {
             let actor = self.actor(tx, caller, &now)?;
             if status == Status::Active {
                 scope::require_controller(tx, &actor, id, None)?;
-                if actor.source != Source::Human
-                    && scope::object_owners(tx, id)?.is_empty()
-                    && scope::registered_by_human(tx, id)?
-                {
-                    return Err(scope::outside(id));
-                }
             }
             self.log(
                 tx,
@@ -2470,15 +2464,15 @@ impl Services<'_> {
         let row = store::read(self.store, |r| {
             let actor = doctor_core::observed_actor(r, caller)?;
             let row = require_object(r, id)?;
+            // Preserve the specific lifecycle refusal and never run a check
+            // command for a pin, an in-flight clean or an unauthorized caller.
+            refuse_cleaning(row.status, "mark-cleaned", id)?;
+            if row.status == Status::Keep {
+                return Err(pinned_refusal(id));
+            }
             scope::require_controller(r, &actor, id, None)?;
             Ok(row)
         })?;
-        // Refuse before any check command runs (FR-CLOUD-6): the write below
-        // would refuse anyway.
-        refuse_cleaning(row.status, "mark-cleaned", id)?;
-        if row.status == Status::Keep {
-            return Err(pinned_refusal(id));
-        }
         let t = self.types.get(&row.type_key)?;
         let loc = Locator::from_stored(
             t.key(),
@@ -2796,10 +2790,13 @@ impl Services<'_> {
         probe: Option<RecoveryProbe<'_>>,
     ) -> Result<BlockerView, BrotError> {
         let stale = self.inactive(caller, probe, |r| {
-            Ok(r.blocker(id)?
-                .and_then(|b| b.created_by_session)
-                .into_iter()
-                .collect())
+            scope::verified_successors(
+                r,
+                r.blocker(id)?
+                    .and_then(|b| b.created_by_session)
+                    .into_iter()
+                    .collect(),
+            )
         })?;
         let now = self.now();
         store::write(self.store, |tx| {
@@ -2817,22 +2814,24 @@ impl Services<'_> {
                 }
                 // Manual resolution is permanent even for a checked
                 // condition. Automatic evaluation is a separate path.
-                if actor.source != Source::Human
-                    && (actor.session_id().is_none() || actor.session_id() != b.created_by_session)
-                {
-                    // A hold created by another borrower belongs to them.
-                    // An owner can recover it once the creator ends.
-                    if let Some(creator) = b.created_by_session
-                        && tx
-                            .session(creator)?
-                            .is_some_and(|s| s.liveness == Liveness::Active && !stale.contains(&s))
-                    {
-                        return Err(BrotError::new(
-                            ErrorCode::TrustRefused,
-                            format!("{id} is held by active session {creator}"),
-                        ));
+                if actor.source != Source::Human {
+                    let holders =
+                        scope::verified_successors(tx, b.created_by_session.into_iter().collect())?;
+                    // A verified continuation can release its own dependency.
+                    // Other sessions must leave it intact while any holder is active.
+                    if actor.session_id().is_none_or(|sid| !holders.contains(&sid)) {
+                        for holder in holders {
+                            if tx.session(holder)?.is_some_and(|s| {
+                                s.liveness == Liveness::Active && !stale.contains(&s)
+                            }) {
+                                return Err(BrotError::new(
+                                    ErrorCode::TrustRefused,
+                                    format!("{id} is held by active session {holder}"),
+                                ));
+                            }
+                        }
+                        scope::require_controller(tx, &actor, b.object_id, None)?;
                     }
-                    scope::require_controller(tx, &actor, b.object_id, None)?;
                 }
                 tx.resolve_blocker(id, actor.session_id(), note, &now)?;
                 self.log(

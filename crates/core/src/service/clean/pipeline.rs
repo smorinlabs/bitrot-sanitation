@@ -1290,6 +1290,7 @@ impl Run<'_, '_> {
                 fresh.check.proof.as_ref(),
                 &self.check_ports_with(plan_git, plan_forge, mode),
                 svc.ports.fs,
+                access.handoff.is_some(),
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1875,6 +1876,7 @@ impl Run<'_, '_> {
                 fresh.check.proof.as_ref(),
                 &self.check_ports_with(plan_git, plan_forge, mode),
                 svc.ports.fs,
+                access.handoff.is_some(),
             )?
         } else {
             fresh.check.proof.clone()
@@ -3147,6 +3149,7 @@ pub(super) fn verify_local_merge_q2(
     proof: Option<&crate::clean::EndOfLifeProof>,
     check_ports: &CheckPorts<'_>,
     fs: &dyn crate::ports::FsPort,
+    delegated: bool,
 ) -> Result<Option<crate::clean::EndOfLifeProof>, BrotError> {
     let Some(crate::clean::EndOfLifeProof::LocalAncestor { base, tip_sha }) = proof else {
         return Ok(proof.cloned());
@@ -3225,6 +3228,14 @@ pub(super) fn verify_local_merge_q2(
 
     // Local-only merge qualifies ONLY when `creation_sha` is present and
     // `tip_sha != creation_sha` (Q2).
+    let remedy = if delegated {
+        format!(
+            "leave {} for owner review and record 'brot handoff complete' with the reason",
+            row.id
+        )
+    } else {
+        format!("run 'brot object validate {}'", row.id)
+    };
     match row.provenance.creation_sha.as_deref() {
         Some(created) if !created.is_empty() && created != tip_sha.as_str() => {
             Ok(Some(crate::clean::EndOfLifeProof::LocalAncestor {
@@ -3234,17 +3245,11 @@ pub(super) fn verify_local_merge_q2(
         }
         Some(_) => Err(BrotError::new(
             ErrorCode::TypeCheckRefused,
-            format!(
-                "branch tip {tip_sha} has not advanced past creation_sha; run 'brot object validate {}'",
-                row.id
-            ),
+            format!("branch tip {tip_sha} has not advanced past creation_sha. {remedy}"),
         )),
         None => Err(BrotError::new(
             ErrorCode::TypeCheckRefused,
-            format!(
-                "local-only merge has no creation_sha recorded (legacy branch fails safe to review); run 'brot object validate {}'",
-                row.id
-            ),
+            format!("local-only merge has no creation_sha recorded. {remedy}"),
         )),
     }
 }

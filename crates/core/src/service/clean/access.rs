@@ -33,7 +33,9 @@ fn owners(
     {
         return Err(scope::outside(id));
     }
-    owners
+    // Snapshot verified continuations too. A newly resumed co-owner
+    // invalidates the plan even if no registration changed.
+    scope::verified_successors(r, owners)?
         .into_iter()
         .map(|sid| {
             let live = r.session(sid)?.map_or(Liveness::Active, |s| s.liveness);

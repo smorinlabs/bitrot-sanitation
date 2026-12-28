@@ -139,6 +139,7 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
                 check.proof.as_ref(),
                 &cports,
                 self.run.svc.ports.fs,
+                c.plan.access.handoff.is_some(),
             )
             .map_err(|e| {
                 changed(format!(

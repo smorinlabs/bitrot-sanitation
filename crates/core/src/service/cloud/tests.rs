@@ -162,6 +162,18 @@ impl World {
             .object
             .id
     }
+
+    /// A human sets the check command and explicitly entrusts this
+    /// object to the agent. Command provenance must survive adoption.
+    fn agent_cloud(&self, locator: &str, check: Option<&[&str]>) -> ObjectId {
+        let id = self.cloud(locator, check);
+        let approved = Caller {
+            source: Source::AgentRequested,
+            ..agent()
+        };
+        self.svc().object_adopt(&approved, id).unwrap();
+        id
+    }
 }
 
 /// What `object clean` printed for a cloud object.
@@ -440,7 +452,7 @@ fn mark_cleaned_runs_the_check_command_first() {
     for (n, (exit, verified)) in cases.into_iter().enumerate() {
         let program = format!("/opt/stub/check-{n}");
         w.command.answer(&program, exit.clone());
-        let id = w.cloud(&format!("gcp/p/r/t/x{n}"), Some(&[&program, "a b;c|$(d)"]));
+        let id = w.agent_cloud(&format!("gcp/p/r/t/x{n}"), Some(&[&program, "a b;c|$(d)"]));
         let result = w.svc().object_mark_cleaned(&agent(), id, None, w.run());
         let runs = w.check_runs(id);
         assert_eq!(runs.len(), 1, "{exit:?}: one check-run");
@@ -490,7 +502,7 @@ fn mark_cleaned_resolves_the_caller_before_running_anything() {
 #[test]
 fn mark_cleaned_without_a_check_command_is_unverifiable_and_runs_nothing() {
     let w = World::new();
-    let id = w.cloud(API, None);
+    let id = w.agent_cloud(API, None);
     let m = w
         .svc()
         .object_mark_cleaned(&agent(), id, None, w.run())
@@ -729,7 +741,7 @@ fn a_check_program_must_be_an_absolute_path() {
 fn a_stored_relative_program_never_runs() {
     let w = World::new();
     w.command.answer("check-api", CommandExit::Code(1));
-    let id = w.cloud(API, None);
+    let id = w.agent_cloud(API, None);
     store::write(&w.store, |tx| {
         tx.set_commands(
             id,
@@ -775,7 +787,7 @@ fn an_interrupted_check_run_aborts_and_is_logged_once() {
     let w = World::new();
     w.command
         .answer("/opt/stub/check", CommandExit::Interrupted);
-    let id = w.cloud(API, Some(&["/opt/stub/check"]));
+    let id = w.agent_cloud(API, Some(&["/opt/stub/check"]));
     let e = w
         .svc()
         .object_mark_cleaned(&agent(), id, None, w.run())
@@ -805,6 +817,24 @@ fn an_interrupted_check_run_aborts_and_is_logged_once() {
     assert_eq!(doctor_actions, 0, "doctor wrote nothing else");
 }
 
+#[test]
+fn a_worker_cannot_replace_a_humans_cloud_command_before_adoption() {
+    let w = World::new();
+    let id = w.cloud(API, Some(CHECK));
+    let previous = w.clean(id).unwrap().command;
+    let next = CommandsUpdate {
+        delete_command: Some(argv(&["different", "command"])),
+        ..CommandsUpdate::default()
+    };
+    let denied = w
+        .svc()
+        .object_update_commands(&agent(), id, &next)
+        .unwrap_err();
+    assert_eq!(denied.code, ErrorCode::TrustRefused);
+    assert_eq!(w.clean(id).unwrap().command, previous);
+    assert!(w.command.calls().is_empty());
+}
+
 /// P06 review F4: `object clean` says who set the current delete command,
 /// from the action log, and that a human set an earlier one when an agent
 /// replaced it. A command written straight into the database is "not
@@ -812,7 +842,7 @@ fn an_interrupted_check_run_aborts_and_is_logged_once() {
 #[test]
 fn clean_says_who_set_the_delete_command() {
     let w = World::new();
-    let id = w.cloud(API, None);
+    let id = w.agent_cloud(API, None);
     let c = w.clean(id).unwrap();
     let by = c.set_by.unwrap();
     assert_eq!((by.trust, by.session), (Source::Human, None));
@@ -861,7 +891,7 @@ fn clean_says_who_set_the_delete_command() {
 fn a_notice_names_the_check_command_and_its_setter_before_it_runs() {
     let w = World::new();
     w.command.answer("/opt/stub/check", CommandExit::Code(1));
-    let id = w.cloud(API, Some(&["/opt/stub/check", "api"]));
+    let id = w.agent_cloud(API, Some(&["/opt/stub/check", "api"]));
     w.svc()
         .object_mark_cleaned(&agent(), id, None, w.run())
         .unwrap();
@@ -874,7 +904,7 @@ fn a_notice_names_the_check_command_and_its_setter_before_it_runs() {
         "{notices:?}"
     );
 
-    let other = w.cloud("gcp/p/r/t/raw", None);
+    let other = w.agent_cloud("gcp/p/r/t/raw", None);
     store::write(&w.store, |tx| {
         tx.set_commands(
             other,
@@ -906,7 +936,7 @@ fn no_notice_when_a_pending_signal_cancels_the_start() {
     w.command
         .answer("/opt/stub/check", CommandExit::Cancelled)
         .with_pending_signal(ErrorCode::Terminated);
-    let id = w.cloud(API, Some(&["/opt/stub/check"]));
+    let id = w.agent_cloud(API, Some(&["/opt/stub/check"]));
     let e = w
         .svc()
         .object_mark_cleaned(&agent(), id, None, w.run())
@@ -938,7 +968,7 @@ fn who_set_a_command_never_reads_the_whole_action_log() {
     let w = World::new();
     w.command.answer("/opt/stub/check", CommandExit::Code(2));
     let printed = w.cloud("gcp/p/r/t/printed", Some(&["/opt/stub/check"]));
-    let checked = w.cloud(API, Some(&["/opt/stub/check"]));
+    let checked = w.agent_cloud(API, Some(&["/opt/stub/check"]));
     let before = w.store.whole_action_log_reads();
     w.clean(printed).unwrap();
     w.svc()
@@ -1049,7 +1079,7 @@ fn a_gone_cloud_object_whose_check_says_it_exists_is_active_again() {
     w.command
         .answer("/opt/stub/exists", CommandExit::Code(0))
         .answer("/opt/stub/unknown", CommandExit::Code(2));
-    let id = w.cloud(API, Some(&["/opt/stub/exists"]));
+    let id = w.agent_cloud(API, Some(&["/opt/stub/exists"]));
     gone(id);
     assert!(
         w.clean(id)
@@ -1078,7 +1108,7 @@ fn a_gone_cloud_object_whose_check_says_it_exists_is_active_again() {
     );
 
     // With an open blocker it comes back blocked.
-    let b = w.cloud("gcp/p/r/t/b", Some(&["/opt/stub/exists"]));
+    let b = w.agent_cloud("gcp/p/r/t/b", Some(&["/opt/stub/exists"]));
     w.svc()
         .blocker_add(
             &agent(),
@@ -1099,7 +1129,7 @@ fn a_gone_cloud_object_whose_check_says_it_exists_is_active_again() {
     assert_eq!(w.status(b), Status::Blocked);
 
     // No answer revives nothing.
-    let u = w.cloud("gcp/p/r/t/u", Some(&["/opt/stub/unknown"]));
+    let u = w.agent_cloud("gcp/p/r/t/u", Some(&["/opt/stub/unknown"]));
     gone(u);
     let m = w
         .svc()
@@ -1153,7 +1183,7 @@ fn only_a_gone_cloud_objects_check_command_revives_it() {
     assert_eq!(w.status(f), Status::Gone);
 
     w.command.answer("/opt/stub/exists", CommandExit::Code(0));
-    let c = w.cloud(API, Some(&["/opt/stub/exists"]));
+    let c = w.agent_cloud(API, Some(&["/opt/stub/exists"]));
     set_status(&w, c, Status::Cleaned);
     let e = w
         .svc()
@@ -1184,7 +1214,18 @@ fn an_unattributed_revival_needs_validation() {
         (unattributed, true, "gcp/p/r/t/u"),
         (agent(), false, "gcp/p/r/t/a"),
     ] {
-        let id = w.cloud(locator, Some(&["/opt/stub/exists"]));
+        // Re-registration after a completed lifetime belongs to the
+        // new caller. The human provisioned the check in the prior lifetime.
+        let setup = w.cloud(locator, Some(&["/opt/stub/exists"]));
+        set_status(&w, setup, Status::Gone);
+        let id = w
+            .svc()
+            .register(&caller, &cloud_req(locator))
+            .unwrap()
+            .object
+            .id;
+        w.svc().object_validate(&human(), id, false).unwrap();
+        assert!(!needs(id));
         set_status(&w, id, Status::Gone);
         let e = w
             .svc()
@@ -1265,7 +1306,7 @@ fn an_unattributed_caller_gets_one_clear_refusal_for_a_cloud_object() {
 fn a_check_that_never_started_writes_no_row() {
     let w = World::new();
     w.command.answer("/opt/stub/check", CommandExit::Cancelled);
-    let id = w.cloud(API, Some(&["/opt/stub/check"]));
+    let id = w.agent_cloud(API, Some(&["/opt/stub/check"]));
     let e = w
         .svc()
         .object_mark_cleaned(&agent(), id, None, w.run())
@@ -1455,7 +1496,7 @@ fn an_export_edited_to_this_machines_id_is_still_imported() {
 fn the_notice_for_an_unshowable_command_is_plain_ascii() {
     let w = World::new();
     w.command.answer("/opt/stub/check", CommandExit::Code(1));
-    let id = w.cloud(API, Some(&["/opt/stub/check", "caf\u{e9}"]));
+    let id = w.agent_cloud(API, Some(&["/opt/stub/check", "caf\u{e9}"]));
     w.svc()
         .object_mark_cleaned(&agent(), id, None, w.run())
         .unwrap();
@@ -1737,7 +1778,7 @@ fn a_signal_stops_a_check_with_its_own_code() {
             .answer("/opt/stub/check", CommandExit::Interrupted)
             .answer("/opt/stub/never", CommandExit::Cancelled)
             .with_signal(code);
-        let id = w.cloud(API, Some(&["/opt/stub/check"]));
+        let id = w.agent_cloud(API, Some(&["/opt/stub/check"]));
         let e = w
             .svc()
             .object_mark_cleaned(&agent(), id, None, w.run())
@@ -1756,7 +1797,7 @@ fn a_signal_stops_a_check_with_its_own_code() {
             .blocker_evaluate(&human(), Scope::All, &forge, w.run())
             .unwrap_err();
         assert_eq!(e.code, code, "blocker evaluate");
-        let never = w.cloud("gcp/p/r/t/never", Some(&["/opt/stub/never"]));
+        let never = w.agent_cloud("gcp/p/r/t/never", Some(&["/opt/stub/never"]));
         let e = w
             .svc()
             .object_mark_cleaned(&agent(), never, None, w.run())

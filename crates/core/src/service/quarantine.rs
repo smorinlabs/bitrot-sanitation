@@ -2048,6 +2048,22 @@ impl Services<'_> {
         for &id in req.ids {
             self.require_recovery_authority(caller, id)?;
         }
+        // An age selection can include other owners. Exclude their
+        // recovery data from both the preview and the consent prompt.
+        // Recheck each remaining item under its lock at execution.
+        let mut chosen_items = chosen_items;
+        let mut chosen_standalone_refs = chosen_standalone_refs;
+        if req.older_than.is_some() {
+            let mut allowed = |id| match self.require_recovery_authority(caller, id) {
+                Ok(()) => true,
+                Err(e) => {
+                    report.skipped.push((id, e.code.as_str(), e.message));
+                    false
+                }
+            };
+            chosen_items.retain(|item| allowed(item.object_id));
+            chosen_standalone_refs.retain(|item| allowed(item.object_id));
+        }
         if req.dry_run {
             report.dry_run = true;
             report.purged = chosen_items

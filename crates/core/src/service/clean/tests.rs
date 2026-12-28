@@ -3412,6 +3412,42 @@ fn a_human_registration_with_no_session_is_not_a_free_target() {
         w.svc().object_adopt(&worker, id).unwrap_err().code,
         ErrorCode::TrustRefused
     );
+    use crate::service::BlockerSpec;
+    assert_eq!(
+        w.svc()
+            .object_validate(&worker, id, false)
+            .unwrap_err()
+            .code,
+        ErrorCode::TrustRefused
+    );
+    assert_eq!(
+        w.svc()
+            .object_mark_cleaned(&worker, id, None, crate::service::NO_CHECKS)
+            .unwrap_err()
+            .code,
+        ErrorCode::TrustRefused
+    );
+    for spec in [
+        BlockerSpec::Agent {
+            text: "in use".to_owned(),
+            reference: None,
+        },
+        BlockerSpec::Checked {
+            condition: crate::model::ConditionKind::PathAbsent,
+            reference: "/w/tree/a".to_owned(),
+            base: None,
+        },
+    ] {
+        let hold = w.svc().blocker_add(&owner, id, &spec, None).unwrap();
+        assert_eq!(
+            w.svc()
+                .blocker_resolve(&worker, hold.id, None)
+                .unwrap_err()
+                .code,
+            ErrorCode::TrustRefused
+        );
+        w.svc().blocker_resolve(&owner, hold.id, None).unwrap();
+    }
     w.svc().object_update(&owner, id, Status::Keep).unwrap();
     assert_eq!(
         w.svc()

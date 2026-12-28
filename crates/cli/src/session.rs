@@ -154,6 +154,9 @@ pub struct SessionCurrentPayload {
     pub schema_version: usize,
     /// Advertised CLI capabilities.
     pub capabilities: Vec<&'static str>,
+    /// Names only, when more than one harness supplies a session.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ambient_harnesses: Vec<&'static str>,
     /// Resolved caller identity and attribution status.
     pub caller: CallerInfo,
     /// Resolved session row or session ref, when a calling session is present.
@@ -311,11 +314,22 @@ pub(crate) fn run_current(
         report.summary(h)
     });
 
+    let mut ambient_harnesses: Vec<_> = rt
+        .env
+        .harness_env
+        .iter()
+        .filter(|entry| !entry.session_id.is_empty())
+        .map(|entry| entry.env_var)
+        .collect();
+    if ambient_harnesses.len() < 2 {
+        ambient_harnesses.clear();
+    }
     Ok(Rendered::SessionCurrent(Box::new(SessionCurrentPayload {
         v: JSON_SCHEMA_V1,
         version: rt.info.version.to_owned(),
         schema_version: rt.info.schema_version,
         capabilities: rt.info.capabilities.to_vec(),
+        ambient_harnesses,
         caller: CallerInfo::from_context(resolved),
         session,
         database,
@@ -482,6 +496,13 @@ pub(crate) fn current_table(p: &SessionCurrentPayload, out: &mut dyn Write) -> i
         p.caller.via,
         if p.caller.attributed { "yes" } else { "no" }
     )?;
+    if !p.ambient_harnesses.is_empty() {
+        row!(
+            out,
+            "multiple harness sessions ({}). Confirm the worker's --session or BROT_SESSION before acting.",
+            p.ambient_harnesses.join(", ")
+        )?;
+    }
     if let Some(s) = &p.session {
         let id =
             s.id.map_or_else(|| "unregistered".to_owned(), |i| i.to_string());

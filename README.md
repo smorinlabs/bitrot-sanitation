@@ -324,9 +324,10 @@ and evidence. The worktree stays registered to its owner. To find your own
 objects and handoffs, run `brot handoff list` without IDs. A single report
 can name several IDs. Brot writes them together or leaves them all unchanged.
 
-If a worker inherits multiple harness identities, use `brot session current -o json`
-to inspect attribution. Specify the worker's own verified `--session <harness>:<id>`
-or its own `BROT_SESSION` for a mutation. A conflicting selector is refused.
+If a worker inherits multiple harness identities, `brot session current -o json`
+lists the variable names in `ambient_harnesses`. For `handoff list` and
+changes, specify the worker's own verified `--session <harness>:<id>` or
+its own `BROT_SESSION`. A conflicting selector cannot authorize a change.
 Read-only inspection can still name a different session.
 
 If the worker will handle cleanup, the sole owner can first record
@@ -335,8 +336,9 @@ can withdraw a claim or assignment with
 `brot handoff revoke obj_12 --reason "Work resumed"`. A new assignment is
 then required. For concurrent users, keep a separate blocker for each
 dependency. An assignment alone does not hold an object open.
-A verified continuation can see and revoke the original owner's assignment.
-An inferred link grants no control. An eligible replacement can take over
+A verified continuation can see and revoke the original owner's assignment
+and release its own holds. A live successor of a different co-owner still
+protects the object. An inferred link grants no control. An eligible replacement can take over
 a claim after its worker ends. For a missed end hook, Brot uses its normal
 process, transcript and session-list checks. Inconclusive evidence preserves
 the current claim. Another worker cannot cancel it by reporting completion.
@@ -376,18 +378,30 @@ A claim applies only to the worker's targeted Git cleanup. It never expands
 Brot verifies the reported tip, merge evidence, data checks, and remote
 protections. An override cannot authorize a worker. Clear the worktree
 before the local branch, then the remote branch. Preview each after the
-previous one finishes. If blocked, keep the item and use `handoff complete`
-to release the worker's claim. New notes and status refreshes can change
-the approved preview. Preview again before proceeding. Restoration,
+previous one finishes.
+
+If a PR merged after the last check, use `brot blocker evaluate --object obj_12`
+to recheck just this object's conditions. Retry the claim if the check
+passes. Keep other sessions' holds in place. If cleanup must wait, use
+`handoff complete` to release the worker's claim. New notes and status
+refreshes can change the approved preview. Preview again before proceeding. Restoration,
 re-registration or adoption invalidates old claims. A worker cannot use
 a claim to restore a target or purge the owner's backups. Configured
 retention and size limits continue to apply.
 
+An object a person registered at the terminal may have no session owner.
+That person retains control over manual cleanup and backups. An agent
+with specific user approval can record an explicit adoption through
+`brot object adopt obj_12 --on-behalf-of user`. Adoption changes ownership.
+Use a completion receipt alone when the task is simply to report progress.
+
 Brot stores receipts as structured notes in the existing schema 16 action
-log. An older client can still read the database. Check the `handoff-v1`
-capability with `brot --version -o json` before using these commands. Old
-clients do not enforce the new ownership rules. Imported receipts are
-history only. Match portable Git identities again on the receiving machine.
+log. An older schema 16 client can read the database but does not enforce
+these ownership rules. Brot 0.12.0 uses schema 15 and cannot open schema
+16. Check for `handoff-v1` in `brot --version -o json` before using these
+commands. On `BROT501`, preserve the handoff in text and continue without
+changing the database. Imported receipts are history only. Match portable
+Git identities again on the receiving machine.
 
 ### Preview, Clean & Restore
 

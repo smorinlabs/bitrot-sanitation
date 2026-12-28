@@ -1057,6 +1057,58 @@ fn ts05_a_failed_identity_check_changes_nothing() {
 /// the first deletion, and deletes the payload, then the record, then the
 /// directories; the object becomes `cleaned`.
 #[test]
+fn a_human_registration_protects_restore_and_manual_purge_including_previews() {
+    let w = World::new();
+    let id = quarantined_file(&w, "/w/file");
+    let path = item_path(&w, id);
+    w.clock.advance(jiff::SignedDuration::from_hours(48));
+    let worker = Caller {
+        session: Some(crate::context::SessionRef::from_harness(
+            crate::model::Harness::Codex,
+            "worker",
+        )),
+        source: Source::Agent,
+    };
+    let svc = w.svc();
+    assert_eq!(
+        svc.restore(&worker, id, &w.ports()).unwrap_err().code,
+        ErrorCode::TrustRefused
+    );
+    for dry_run in [true, false] {
+        let req = PurgeRequest {
+            older_than: None,
+            dry_run,
+            yes: true,
+            no_input: true,
+            stdin_tty: false,
+            ids: &[id],
+            retention: jiff::SignedDuration::from_hours(24 * 14),
+            max_size_bytes: None,
+            confirm: &|_| panic!("no consent prompt"),
+        };
+        assert_eq!(
+            svc.quarantine_purge(&worker, &req, &w.ports())
+                .unwrap_err()
+                .code,
+            ErrorCode::TrustRefused
+        );
+        let by_age = PurgeRequest {
+            ids: &[],
+            older_than: Some(jiff::SignedDuration::from_hours(24)),
+            ..req
+        };
+        let report = svc.quarantine_purge(&worker, &by_age, &w.ports()).unwrap();
+        assert!(report.purged.is_empty());
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].0, id);
+        assert_eq!(report.skipped[0].1, "BROT402");
+    }
+    assert!(w.exists(path));
+    w.restore(id).unwrap();
+    assert!(w.exists("/w/file"));
+}
+
+#[test]
 fn ts05_purge_honors_retention_and_deletes_in_order() {
     let w = World::new();
     let id = quarantined_dir(&w);

@@ -21,10 +21,14 @@ struct Case {
 
 impl Case {
     fn new(label: &str) -> Self {
+        Self::with_file(label, ".gitignore", "*.db\nnested/\n")
+    }
+
+    fn with_file(label: &str, name: &str, content: &str) -> Self {
         let fx = GhRemoteFixture::new(label);
         let state = support::temp_dir("handoff-state");
         let wt = state.join("borrowed");
-        let tip = fx.push_branch(BRANCH, ".gitignore", "*.db\nnested/\n");
+        let tip = fx.push_branch(BRANCH, name, content);
         fx.repo
             .git(&["worktree", "add", "-q", wt.to_str().unwrap(), BRANCH]);
         let merged = json!([{
@@ -119,6 +123,126 @@ impl Case {
             .unwrap_or_else(|| panic!("{doc}"))
             .to_owned()
     }
+}
+
+#[test]
+fn handoff_never_discards_edited_merge_preferences_after_preview() {
+    let c = Case::with_file("handoff-prefs", "PROJECTS.md", "# Projects\n");
+    let id = &c.ids[0];
+    let name = ".claude/pr-merge-flow.local.md";
+    std::fs::write(
+        c.fx.repo.path.join(".git/info/exclude"),
+        format!("/{name}\n"),
+    )
+    .unwrap();
+    std::fs::create_dir(c.wt.join(".claude")).unwrap();
+    let prefs = c.wt.join(name);
+    let generated = "---\ndefer-target: PROJECTS.md\n---\n";
+    std::fs::write(&prefs, generated).unwrap();
+    c.claim(true);
+    let fp = c.fingerprint(id);
+    let edited = "---\ndefer-target: PROJECTS.md\ndelete-branch: true\n---\n";
+    std::fs::write(&prefs, edited).unwrap();
+    let denied = c.run(
+        WORKER,
+        &["object", "clean", id, "--yes", "--expect-plan", &fp],
+        &[],
+    );
+    assert_ne!(denied.code, Some(0), "{}", denied.stdout);
+    assert!(
+        denied.stderr.contains("BROT509") || denied.stdout.contains("BROT509"),
+        "{}{}",
+        denied.stderr,
+        denied.stdout
+    );
+    assert_eq!(std::fs::read_to_string(&prefs).unwrap(), edited);
+    let review = c.run(WORKER, &["object", "clean", id, "--dry-run"], &[]);
+    assert_eq!(review.code, Some(5));
+    assert!(
+        review.stderr.contains("BROT506") || review.stdout.contains("BROT506"),
+        "{}{}",
+        review.stderr,
+        review.stdout
+    );
+    assert_eq!(std::fs::read_to_string(&prefs).unwrap(), edited);
+
+    std::fs::write(&prefs, generated).unwrap();
+    let fresh = c.fingerprint(id);
+    c.ok(
+        WORKER,
+        &["object", "clean", id, "--yes", "--expect-plan", &fresh],
+    );
+    assert!(!c.wt.exists());
+}
+
+#[test]
+fn worker_refreshes_only_the_named_owners_checked_dependency_before_retrying() {
+    let c = Case::new("handoff-refresh");
+    for id in &c.ids[..2] {
+        c.ok(
+            OWNER,
+            &[
+                "blocker",
+                "add",
+                id,
+                "--condition",
+                "pr-merged-or-closed",
+                "--ref",
+                "https://github.com/o/r/pull/42",
+            ],
+        );
+    }
+    let first = c.claim(true);
+    for entry in &first["objects"].as_array().unwrap()[..2] {
+        let receipt = &entry["receipts"][0];
+        assert_eq!(receipt["op"], "complete", "{entry}");
+        assert!(receipt["deferred"].as_str().unwrap().contains(&format!(
+            "evaluate --object {}",
+            entry["id"].as_str().unwrap()
+        )));
+    }
+    let id = &c.ids[0];
+    let mut command = vec!["blocker", "evaluate", "--object", id];
+    for scope in ["--all", "--mine"] {
+        command.push(scope);
+        assert_eq!(c.run(WORKER, &command, &[]).code, Some(2));
+        command.pop();
+    }
+    let evaluation = c.run(WORKER, &command, &[("STUB_GH_STATE", "MERGED")]);
+    assert_eq!(
+        evaluation.code,
+        Some(0),
+        "{}{}",
+        evaluation.stdout,
+        evaluation.stderr
+    );
+    let fresh = c.claim(true);
+    assert_eq!(
+        fresh["objects"][0]["receipts"][1]["op"], "claim",
+        "{fresh}\n{}",
+        evaluation.stdout
+    );
+    assert!(fresh["objects"][1].get("candidate").is_none());
+    assert_eq!(fresh["objects"][1]["receipts"].as_array().unwrap().len(), 1);
+    let _ = c.fingerprint(id);
+}
+
+#[test]
+fn delegated_local_proof_does_not_suggest_validation_by_the_worker() {
+    let c = Case::new("handoff-local");
+    c.fx.repo.git(&["merge", "-q", "--ff-only", BRANCH]);
+    c.fx.repo.git(&["push", "-q", "origin", "main"]);
+    c.claim(true);
+    let denied = c.run(
+        WORKER,
+        &["object", "clean", &c.ids[0], "--dry-run"],
+        &[("STUB_GH_PR_LIST", "[]")],
+    );
+    assert_ne!(denied.code, Some(0));
+    let text = format!("{}{}", denied.stdout, denied.stderr);
+    assert!(text.contains("owner review"), "{text}");
+    assert!(!text.contains("object validate"), "{text}");
+    assert!(c.wt.exists());
 }
 
 #[test]
@@ -603,6 +727,22 @@ fn an_owner_hook_registration_keeps_its_validation_history_after_a_worker_clean(
 fn a_nested_worker_can_identify_itself_without_silently_inheriting_the_parent() {
     let c = Case::new("handoff-nested");
     let parent = ("CLAUDE_CODE_SESSION_ID", "outer");
+    let current = c.run(WORKER, &["session", "current"], &[parent]);
+    assert_eq!(current.code, Some(0));
+    let identity = current.json();
+    let sources = identity["ambient_harnesses"].as_array().unwrap();
+    assert!(sources.contains(&json!("CLAUDE_CODE_SESSION_ID")));
+    assert!(sources.contains(&json!("CODEX_THREAD_ID")));
+    assert_eq!(sources.len(), 2, "{identity}");
+    let list = c.run(WORKER, &["handoff", "list", &c.ids[0]], &[parent]);
+    assert_eq!(list.code, Some(4));
+    let explicit_list = c.run(
+        WORKER,
+        &["handoff", "list", &c.ids[0], "--session", "codex:worker"],
+        &[parent],
+    );
+    assert_eq!(explicit_list.code, Some(0), "{}", explicit_list.stderr);
+    assert_eq!(explicit_list.json()["objects"][0]["owned"], false);
     let mut cmd = vec![
         "handoff",
         "complete",
