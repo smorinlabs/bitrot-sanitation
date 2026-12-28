@@ -337,7 +337,7 @@ impl World {
     }
 
     fn restore(&self, id: ObjectId) -> Result<super::super::Restored, BrotError> {
-        self.svc().restore(&human(), id, &self.ports())
+        self.svc().object_restore(&human(), id, &self.ports())
     }
 
     fn purge(&self, ids: &[ObjectId], older_than: Option<jiff::SignedDuration>) -> PurgeReport {
@@ -1053,15 +1053,45 @@ fn ts05_a_failed_identity_check_changes_nothing() {
     }
 }
 
-/// P05-TS05: purge honors retention, writes `destroy_started_at` before
-/// the first deletion, and deletes the payload, then the record, then the
-/// directories; the object becomes `cleaned`.
+#[test]
+fn a_human_registration_survives_capture_after_restore() {
+    let w = World::new();
+    w.fs.write("/w/file", b"payload");
+    let id = w.register("file", "/w/file");
+    w.clean(id, DeleteMode::Quarantine).unwrap();
+    w.restore(id).unwrap();
+    let capture = RegisterRequest {
+        type_key: "file".to_owned(),
+        raw: RawLocator::new("/w/file", "/w"),
+        origin: "observed after restore".to_owned(),
+        note: None,
+        blockers: Vec::new(),
+    };
+    let hook = Caller {
+        session: Some(crate::context::SessionRef::from_harness(
+            crate::model::Harness::Codex,
+            "worker",
+        )),
+        source: Source::Hook,
+    };
+    let worker = Caller {
+        source: Source::Agent,
+        ..hook.clone()
+    };
+    let svc = w.svc();
+    assert_eq!(svc.register(&hook, &capture).unwrap().object.id, id);
+    assert_eq!(
+        svc.object_validate(&worker, id, false).unwrap_err().code,
+        ErrorCode::TrustRefused
+    );
+    assert!(w.exists("/w/file"));
+}
+
 #[test]
 fn a_human_registration_protects_restore_and_manual_purge_including_previews() {
     let w = World::new();
-    let id = quarantined_file(&w, "/w/file");
-    let path = item_path(&w, id);
-    w.clock.advance(jiff::SignedDuration::from_hours(48));
+    w.fs.write("/w/file", b"payload");
+    let id = w.register("file", "/w/file");
     let worker = Caller {
         session: Some(crate::context::SessionRef::from_harness(
             crate::model::Harness::Codex,
@@ -1069,9 +1099,26 @@ fn a_human_registration_protects_restore_and_manual_purge_including_previews() {
         )),
         source: Source::Agent,
     };
+    let capture = RegisterRequest {
+        type_key: "file".to_owned(),
+        raw: RawLocator::new("/w/file", "/w"),
+        origin: "hook capture".to_owned(),
+        note: None,
+        blockers: Vec::new(),
+    };
+    let hook = Caller {
+        source: Source::Hook,
+        ..worker.clone()
+    };
+    assert_eq!(w.svc().register(&hook, &capture).unwrap().object.id, id);
+    w.clean(id, DeleteMode::Quarantine).unwrap();
+    let path = item_path(&w, id);
+    w.clock.advance(jiff::SignedDuration::from_hours(48));
     let svc = w.svc();
     assert_eq!(
-        svc.restore(&worker, id, &w.ports()).unwrap_err().code,
+        svc.object_restore(&worker, id, &w.ports())
+            .unwrap_err()
+            .code,
         ErrorCode::TrustRefused
     );
     for dry_run in [true, false] {
@@ -1108,6 +1155,9 @@ fn a_human_registration_protects_restore_and_manual_purge_including_previews() {
     assert!(w.exists("/w/file"));
 }
 
+/// P05-TS05: purge honors retention, writes `destroy_started_at` before
+/// the first deletion, and deletes the payload, then the record, then the
+/// directories; the object becomes `cleaned`.
 #[test]
 fn ts05_purge_honors_retention_and_deletes_in_order() {
     let w = World::new();

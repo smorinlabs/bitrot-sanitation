@@ -9,6 +9,7 @@ use crate::clean::{CleanPlan, EndOfLifeProof, TypeCheck};
 use crate::config::{DeleteMode, SweepRemoteBranches};
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{Liveness, ObjectId, ObjectRow, SessionId, Source, Status};
+use crate::service::{RecoveryProbe, liveness::SessionChecks};
 use crate::service::{handoff, require_object, scope};
 use crate::store::{self, StoreRead};
 use crate::types::Locator;
@@ -28,9 +29,9 @@ fn owners(
     run: &Run<'_, '_>,
 ) -> Result<BTreeMap<SessionId, Liveness>, BrotError> {
     let caller = scope::caller_session(r, run.caller)?;
-    let owners = scope::object_owners(r, id)?;
-    if owners.is_empty() && run.caller.source != Source::Human && scope::registered_by_human(r, id)?
-    {
+    let current = scope::ownership(r, id)?;
+    let owners = current.owners;
+    if owners.is_empty() && run.caller.source != Source::Human && current.terminal {
         return Err(scope::outside(id));
     }
     // Snapshot verified continuations too. A newly resumed co-owner
@@ -62,9 +63,18 @@ fn changed(id: ObjectId) -> BrotError {
 pub(super) struct Access {
     members: Vec<Member>,
     pub(super) handoff: Option<handoff::Binding>,
+    observed: SessionChecks,
 }
 
 impl Run<'_, '_> {
+    fn prior_owners(&self, id: ObjectId) -> Result<SessionChecks, BrotError> {
+        let probe = RecoveryProbe {
+            port: self.req.liveness,
+            stale_after: self.req.config.liveness.stale_after.duration,
+        };
+        self.svc.probe_owners(self.caller, Some(probe), &[id])
+    }
+
     pub(super) fn access(&self, row: &ObjectRow) -> Result<Access, BrotError> {
         let mut access = Access::default();
         access.include(self, row, true)?;
@@ -97,8 +107,15 @@ impl Access {
             if !leader {
                 return Err(scope::outside(id));
             }
+            self.observed = run.prior_owners(id)?;
             let claim = store::read(run.svc.store, |r| {
-                handoff::binding(r, row, run.caller, run.req.config.clean.ownership)
+                handoff::binding(
+                    r,
+                    row,
+                    run.caller,
+                    run.req.config.clean.ownership,
+                    &self.observed,
+                )
             })?
             .ok_or_else(|| scope::outside(id))?;
             self.handoff = Some(claim);
@@ -146,7 +163,14 @@ impl Access {
         }
         if let (Some(bound), Some(m)) = (&self.handoff, self.members.first()) {
             let row = require_object(r, m.id)?;
-            if handoff::binding(r, &row, run.caller, run.req.config.clean.ownership)?.as_ref()
+            if handoff::binding(
+                r,
+                &row,
+                run.caller,
+                run.req.config.clean.ownership,
+                &self.observed,
+            )?
+            .as_ref()
                 != Some(bound)
             {
                 return Err(changed(m.id));
@@ -158,6 +182,9 @@ impl Access {
     pub(super) fn verify_live(&self, run: &Run<'_, '_>) -> Result<(), BrotError> {
         for (index, m) in self.members.iter().enumerate() {
             if index == 0 && self.handoff.is_some() {
+                if !self.observed.is_empty() && run.prior_owners(m.id)? != self.observed {
+                    return Err(changed(m.id));
+                }
                 continue;
             }
             if (run.req.from_sweep || !m.owners.is_empty()) && !ordinary(run, m.id)? {

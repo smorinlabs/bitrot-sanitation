@@ -116,6 +116,19 @@ impl Case {
         self.ok(WORKER, &cmd)
     }
 
+    fn trace(&self, session: &str) -> PathBuf {
+        let path = self.state.join(format!("{session}.jsonl"));
+        let db = super::Connection::open(self.state.join("brot.db")).unwrap();
+        let set = db
+            .execute(
+                "UPDATE sessions SET transcript_path=?1 WHERE harness_session_id=?2",
+                rusqlite::params![path.to_str().unwrap(), session],
+            )
+            .unwrap();
+        assert_eq!(set, 1);
+        path
+    }
+
     fn fingerprint(&self, id: &str) -> String {
         let doc = self.ok(WORKER, &["object", "clean", id, "--dry-run"]);
         doc["clean"]["plan_fingerprint"]
@@ -309,6 +322,27 @@ fn worker_without_hooks_cleans_only_the_three_approved_git_targets() {
             );
         }
     }
+    // The originating session never wrote a handoff event. It can still
+    // find every completed target without remembering the local IDs.
+    let visible = c.ok(OWNER, &["handoff", "list"]);
+    let rows = visible["objects"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{visible}");
+    for id in &c.ids {
+        let row = rows.iter().find(|v| v["id"] == *id).unwrap();
+        assert_eq!(row["owned"], true);
+        assert_eq!(row["can_delegate"], false, "{row}");
+        assert!(row.get("candidate").is_none());
+        assert_eq!(row["receipts"][0]["actor"], "ses_2");
+        let stored = c.ok(OWNER, &["object", "view", id]);
+        assert_eq!(row["status"], stored["object"]["status"]);
+    }
+    assert!(
+        c.ok("observer", &["handoff", "list"])["objects"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
     // A worker's claim must not extend to destroying the backup, or
     // restoring someone else's work over a freshly cleaned target.
     for id in &c.ids {
@@ -335,6 +369,96 @@ fn worker_without_hooks_cleans_only_the_three_approved_git_targets() {
             .git(&["for-each-ref", "--format=%(refname)"])
             .contains("refs/brot/backup/")
     );
+}
+
+#[test]
+fn registration_after_restore_or_legacy_migration_preserves_existing_owners() {
+    let c = Case::new("handoff-restore-owners");
+    for restored in [true, false] {
+        let file = c.state.join(if restored {
+            "restored.txt"
+        } else {
+            "legacy.txt"
+        });
+        std::fs::write(&file, "data").unwrap();
+        let register = [
+            "object",
+            "register",
+            file.to_str().unwrap(),
+            "--type",
+            "file",
+        ];
+        let owner = c.ok(OWNER, &register);
+        let id = owner["object"]["id"].as_str().unwrap();
+        if restored {
+            c.ok(OWNER, &["object", "clean", id, "--yes"]);
+            assert!(!file.exists());
+            c.ok(OWNER, &["object", "restore", id]);
+        } else {
+            // Migration 14 attached old registrations at lifetime 0 and
+            // started the object's counter at 1, without a new owner.
+            let db = super::Connection::open(c.state.join("brot.db")).unwrap();
+            assert_eq!(
+                db.execute(
+                    "UPDATE objects SET lifetime=1 WHERE id=?1",
+                    [id.strip_prefix("obj_").unwrap().parse::<i64>().unwrap()]
+                )
+                .unwrap(),
+                1
+            );
+        }
+        assert_eq!(c.ok(WORKER, &register)["object"]["id"], id);
+        let list = c.ok(WORKER, &["handoff", "list", id]);
+        assert_eq!(
+            list["objects"][0]["owners"],
+            json!(["ses_1", "ses_2"]),
+            "{list}"
+        );
+        assert_eq!(list["objects"][0]["can_delegate"], false);
+        let clean = c.run(WORKER, &["object", "clean", id, "--yes"], &[]);
+        assert_eq!(clean.code, Some(4), "{}", clean.stdout);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "data");
+    }
+}
+
+#[test]
+fn old_registrations_and_adoptions_never_grant_authority_after_reuse() {
+    let c = Case::new("handoff-reuse");
+    let file = c.state.join("reused.txt");
+    let register = [
+        "object",
+        "register",
+        file.to_str().unwrap(),
+        "--type",
+        "file",
+    ];
+    let prior = c.ok(OWNER, &register);
+    let id = prior["object"]["id"].as_str().unwrap();
+    c.ok(OWNER, &["object", "adopt", id]);
+    c.ok(
+        WORKER,
+        &["handoff", "complete", id, "--reason", "First job done"],
+    );
+    c.ok(OWNER, &["object", "mark-cleaned", id]);
+    std::fs::write(&file, "new data").unwrap();
+    let current = c.ok(WORKER, &register);
+    assert_eq!(current["object"]["id"], id);
+    let report = c.ok(WORKER, &["handoff", "list", id]);
+    let item = &report["objects"][0];
+    assert_eq!(item["owners"], json!([item["caller"]]), "{report}");
+    assert_eq!(item["can_delegate"], true);
+    assert_eq!(item["receipts"][0]["current_lifetime"], false);
+    let past = c.ok(OWNER, &["handoff", "list", id]);
+    assert_eq!(past["objects"][0]["owned"], false);
+    let old = c.run(OWNER, &["object", "clean", id, "--yes"], &[]);
+    assert_eq!(old.code, Some(4), "{}{}", old.stdout, old.stderr);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new data");
+    let fp = c.fingerprint(id);
+    c.ok(
+        WORKER,
+        &["object", "clean", id, "--yes", "--expect-plan", &fp],
+    );
+    assert!(!file.exists());
 }
 
 #[test]
@@ -797,6 +921,207 @@ fn ordinary_notes_do_not_cancel_a_claim_but_need_a_fresh_preview() {
 }
 
 #[test]
+fn a_nested_worker_without_a_native_identity_gets_an_actionable_hint() {
+    let c = Case::new("handoff-manual-id");
+    let cmd = ["handoff", "complete", &c.ids[0], "--reason", "job done"];
+    let selected = c.run(
+        OWNER,
+        &[&cmd[..], &["--session", "opencode:child"]].concat(),
+        &[],
+    );
+    assert_eq!(selected.code, Some(4));
+    assert!(
+        selected.stderr.contains("BROT_SESSION") || selected.stdout.contains("BROT_SESSION"),
+        "{} {}",
+        selected.stderr,
+        selected.stdout
+    );
+    let explicit = c.run(OWNER, &cmd, &[("BROT_SESSION", "opencode:child")]);
+    assert_eq!(explicit.code, Some(0), "{}", explicit.stderr);
+    assert_eq!(
+        explicit.json()["objects"][0]["receipts"][0]["actor"],
+        "ses_2"
+    );
+}
+
+#[test]
+fn adoption_after_a_missed_end_allows_control_until_the_owner_returns() {
+    use std::time::{Duration, SystemTime};
+    let c = Case::new("handoff-adopted");
+    let id = &c.ids[0];
+    let transcript = std::fs::File::create(c.trace(OWNER)).unwrap();
+    let stale = || {
+        transcript
+            .set_modified(SystemTime::now() - Duration::from_secs(7 * 3600))
+            .unwrap()
+    };
+    let active = || transcript.set_modified(SystemTime::now()).unwrap();
+    let adopt = ["object", "adopt", id];
+    assert_eq!(c.run(WORKER, &adopt, &[]).code, Some(4));
+    stale();
+    c.ok(WORKER, &adopt);
+    c.ok(WORKER, &["object", "validate", id, "--keep"]);
+    let unpin = ["object", "update", id, "--status", "active"];
+    active();
+    assert_eq!(c.run(WORKER, &unpin, &[]).code, Some(4));
+    stale();
+    c.ok(WORKER, &unpin);
+    let preview = c.fingerprint(id);
+    c.ok(
+        WORKER,
+        &["object", "clean", id, "--yes", "--expect-plan", &preview],
+    );
+    assert!(!c.wt.exists());
+    active();
+    let restore = ["object", "restore", id];
+    let purge = ["quarantine", "purge", id, "--yes"];
+    for args in [&restore[..], &purge[..]] {
+        assert_eq!(c.run(WORKER, args, &[]).code, Some(4), "{args:?}");
+    }
+    stale();
+    c.ok(WORKER, &restore);
+    assert!(c.wt.exists());
+    let fresh = c.fingerprint(id);
+    c.ok(
+        WORKER,
+        &["object", "clean", id, "--yes", "--expect-plan", &fresh],
+    );
+    c.ok(WORKER, &purge);
+    assert_eq!(
+        c.ok(WORKER, &["quarantine", "list"])["held"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn a_returning_owners_fresh_transcript_overrides_a_stored_presumption_of_death() {
+    use std::time::{Duration, SystemTime};
+    let c = Case::new("handoff-adopted-presumed");
+    let id = &c.ids[0];
+    let trace = std::fs::File::create(c.trace(OWNER)).unwrap();
+    // Model a prior maintenance pass. The owner resumes without an end
+    // or start event, so the transcript is the only sign it is still in use.
+    let db = super::Connection::open(c.state.join("brot.db")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE sessions SET liveness='presumed-dead' WHERE harness_session_id=?1",
+            [OWNER]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    let stale = || {
+        trace
+            .set_modified(SystemTime::now() - Duration::from_secs(7 * 3600))
+            .unwrap()
+    };
+    let active = || trace.set_modified(SystemTime::now()).unwrap();
+    let adopt = ["object", "adopt", id];
+    assert_eq!(
+        c.run(WORKER, &adopt, &[]).code,
+        Some(4),
+        "fresh before adoption"
+    );
+    stale();
+    c.ok(WORKER, &adopt);
+    assert_eq!(
+        c.ok(WORKER, &["handoff", "list", id])["objects"][0]["can_delegate"],
+        true
+    );
+    let preview = c.fingerprint(id);
+    active();
+    assert_eq!(
+        c.ok(WORKER, &["handoff", "list", id])["objects"][0]["can_delegate"],
+        false
+    );
+    assert_eq!(
+        c.run(WORKER, &["object", "validate", id], &[]).code,
+        Some(4)
+    );
+    let clean = c.run(
+        WORKER,
+        &["object", "clean", id, "--yes", "--expect-plan", &preview],
+        &[],
+    );
+    assert_ne!(clean.code, Some(0), "protected owner's worktree");
+    assert!(c.wt.exists());
+    stale();
+    c.ok(WORKER, &["object", "validate", id]);
+    let db = super::Connection::open(c.state.join("brot.db")).unwrap();
+    let liveness: String = db
+        .query_row(
+            "SELECT liveness FROM sessions WHERE harness_session_id=?1",
+            [OWNER],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(liveness, "presumed-dead", "no global session writes");
+}
+
+#[test]
+fn an_adopter_can_delegate_and_a_returning_owner_invalidates_the_claim() {
+    use std::time::{Duration, SystemTime};
+    let c = Case::new("handoff-adopted-claim");
+    let id = &c.ids[0];
+    let trace = std::fs::File::create(c.trace(OWNER)).unwrap();
+    let stale = || {
+        trace
+            .set_modified(SystemTime::now() - Duration::from_secs(7 * 3600))
+            .unwrap()
+    };
+    stale();
+    c.ok("adopter", &["session", "adopt", "ses_1"]);
+    let list = c.ok("adopter", &["handoff", "list"]);
+    let objects = list["objects"].as_array().unwrap();
+    assert_eq!(objects.len(), c.ids.len());
+    for row in objects {
+        assert_eq!(row["principal"], "ses_2", "{row}");
+        assert_eq!(row["can_delegate"], true);
+    }
+    c.ok(
+        WORKER,
+        &["handoff", "complete", id, "--reason", "verified merge"],
+    );
+    c.ok(
+        "adopter",
+        &[
+            "handoff",
+            "assign",
+            id,
+            "--to",
+            "ses_3",
+            "--reason",
+            "finish cleanup",
+        ],
+    );
+    let claim = c.claim(false);
+    assert!(claim["objects"][0]["candidate"].is_string(), "{claim}");
+    let preview = c.fingerprint(id);
+    trace.set_modified(SystemTime::now()).unwrap();
+    let current = c.ok("adopter", &["handoff", "list", id]);
+    assert_eq!(current["objects"][0]["can_delegate"], false);
+    assert!(current["objects"][0].get("candidate").is_none());
+    let refused = c.run(
+        WORKER,
+        &["object", "clean", id, "--yes", "--expect-plan", &preview],
+        &[],
+    );
+    assert_ne!(refused.code, Some(0));
+    assert!(c.wt.exists());
+    stale();
+    let fresh = c.fingerprint(id);
+    c.ok(
+        WORKER,
+        &["object", "clean", id, "--yes", "--expect-plan", &fresh],
+    );
+    assert!(!c.wt.exists());
+}
+
+#[test]
 fn a_worker_can_take_over_after_a_crash_but_never_on_a_missing_transcript() {
     use std::time::{Duration, SystemTime};
     let c = Case::new("handoff-crash");
@@ -804,16 +1129,7 @@ fn a_worker_can_take_over_after_a_crash_but_never_on_a_missing_transcript() {
     let claim = c.claim(true);
     let old = &claim["objects"][0]["recorded"];
     let fp = c.fingerprint(id);
-    let path = c.state.join("trace.jsonl");
-    let db = super::Connection::open(c.state.join("brot.db")).unwrap();
-    let set = db
-        .execute(
-            "UPDATE sessions SET transcript_path=?1 WHERE harness_session_id=?2",
-            rusqlite::params![path.to_str().unwrap(), WORKER],
-        )
-        .unwrap();
-    assert_eq!(set, 1);
-    drop(db);
+    let path = c.trace(WORKER);
     let replacement = || {
         c.ok(
             "replacement",

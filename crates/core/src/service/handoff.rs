@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::liveness::SessionChecks;
 use super::{Services, not_found, refuse_cleaning, require_object, scope, usage};
 use crate::config::Ownership;
 use crate::context::Caller;
@@ -111,6 +112,8 @@ pub struct Receipt {
 pub struct History {
     /// Exact local ID.
     pub id: ObjectId,
+    /// Current registry state, independent of what a worker reported.
+    pub status: Status,
     /// Human-readable locator.
     pub locator: String,
     /// Direct registration and adoption owners, irrespective of visibility.
@@ -119,7 +122,7 @@ pub struct History {
     pub caller: Option<SessionId>,
     /// The calling session registered, adopted, or verifiably continues an owner.
     pub owned: bool,
-    /// Sole owner for handoff purposes. Multiple owners require a single remaining non-ended session.
+    /// Sole owner eligible to delegate after checking continuations and adoptions.
     pub principal: Option<SessionId>,
     /// Whether the current caller represents this principal.
     pub can_delegate: bool,
@@ -239,27 +242,49 @@ fn reason_to_defer(
     None
 }
 
-/// An ended owner remains in the audit trail. A presumed-dead co-owner
-/// could return, so require a unique owner even in that case.
+/// Only a recorded adoption lets us discount a presumed-dead co-owner.
+/// A returning owner, including a live continuation, prevents delegation.
 fn principal(
     r: &dyn StoreRead,
-    owners: &BTreeSet<SessionId>,
+    current: &scope::OwnershipHistory,
+    observed: &SessionChecks,
 ) -> Result<Option<SessionId>, BrotError> {
+    let owners = &current.owners;
     if owners.len() < 2 {
         return Ok(owners.first().copied());
     }
-    let mut owner = None;
+    // A verified successor that adopted the object represents its
+    // predecessor, even if the predecessor missed its end hook. Distinct
+    // live successors are still separate owners. Cycles grant no authority.
+    let mut represented = BTreeSet::new();
+    let mut retired = BTreeSet::new();
     for &sid in owners {
-        if r.session(sid)?
-            .is_some_and(|s| s.liveness == Liveness::Ended)
-        {
+        let Some(session) = r.session(sid)? else {
+            return Ok(None);
+        };
+        let state = observed.state(&session);
+        if state != Liveness::Active {
+            // A stale continuation cannot speak for a predecessor that
+            // has resumed. Absent adoption, keep ambiguous co-owners.
+            if state == Liveness::Ended || current.adopted {
+                retired.insert(sid);
+            }
+            continue;
+        }
+        let mut chain = scope::verified_continuations(r, sid)?;
+        chain.remove(&sid);
+        represented.extend(chain);
+    }
+    let mut owner = None;
+    for &sid in owners.difference(&represented) {
+        if retired.contains(&sid) {
             let mut continued = false;
             for successor in scope::verified_successors(r, BTreeSet::from([sid]))? {
                 // Count a successor who has since adopted this object
                 // through its own registration, never a second time here.
                 if !owners.contains(&successor)
                     && r.session(successor)?
-                        .is_none_or(|s| s.liveness == Liveness::Active)
+                        .is_none_or(|s| observed.state(&s) == Liveness::Active)
                 {
                     continued = true;
                     break;
@@ -330,6 +355,7 @@ pub(super) fn binding(
     row: &ObjectRow,
     caller: &Caller,
     policy: Ownership,
+    observed: &SessionChecks,
 ) -> Result<Option<Binding>, BrotError> {
     if policy == Ownership::Strict
         || !matches!(row.type_key.as_str(), "worktree" | "branch")
@@ -341,7 +367,7 @@ pub(super) fn binding(
         return Ok(None);
     };
     let chain = scope::verified_continuations(r, worker)?;
-    let state = history(r, row, Some(worker), &chain, policy)?;
+    let state = history(r, row, Some(worker), &chain, policy, observed)?;
     Ok(current_claim(row, &state, policy)
         .filter(|b| b.worker == worker && state.candidate == Some(b.claim)))
 }
@@ -352,14 +378,25 @@ fn history(
     caller: Option<SessionId>,
     chain: &BTreeSet<SessionId>,
     policy: Ownership,
+    observed: &SessionChecks,
 ) -> Result<History, BrotError> {
-    let owners = scope::object_owners(r, row.id)?;
-    let principal = principal(r, &owners)?;
+    let current = scope::ownership(r, row.id)?;
+    let principal = principal(r, &current, observed)?;
+    let owners = current.owners;
     let mut state = History {
         id: row.id,
+        status: row.status,
         locator: display_locator(&row.locator_key).to_owned(),
         owned: !chain.is_disjoint(&owners),
-        can_delegate: principal.is_some_and(|id| chain.contains(&id)),
+        can_delegate: row.is_live_locator()
+            && row.status != Status::Cleaning
+            && principal.is_some_and(|id| chain.contains(&id))
+            && match caller {
+                Some(id) => r
+                    .session(id)?
+                    .is_some_and(|s| s.liveness != Liveness::Ended),
+                None => false,
+            },
         principal,
         owners,
         caller,
@@ -371,7 +408,7 @@ fn history(
         && r.session(b.worker)?.is_some_and(|s| {
             // A returning worker can preview before its first write revives
             // the session. An inactive claimant cannot strand a replacement.
-            s.liveness == Liveness::Active
+            observed.state(&s) == Liveness::Active
                 || (s.liveness == Liveness::PresumedDead && Some(b.worker) == caller)
         })
     {
@@ -498,6 +535,45 @@ impl Services<'_> {
         ids: &[ObjectId],
         policy: Ownership,
     ) -> Result<Vec<History>, BrotError> {
+        self.handoff_list_checked(caller, ids, policy, None)
+    }
+
+    /// As [`Self::handoff_list`], with a fresh check of previously adopted objects.
+    ///
+    /// # Errors
+    /// As for [`Self::handoff_list`].
+    pub fn handoff_list_checked(
+        &self,
+        caller: &Caller,
+        ids: &[ObjectId],
+        policy: Ownership,
+        probe: Option<crate::service::RecoveryProbe<'_>>,
+    ) -> Result<Vec<History>, BrotError> {
+        // First select visible objects without probing unrelated sessions.
+        // Most calls involve no competing owners and need one read only.
+        let rows = self.handoff_list_at(caller, ids, policy, &SessionChecks::default())?;
+        let candidates: Vec<_> = rows
+            .iter()
+            .filter(|h| h.owners.len() > 1 && h.status.is_outstanding())
+            .map(|h| h.id)
+            .collect();
+        if candidates.is_empty() {
+            return Ok(rows);
+        }
+        let observed = self.probe_owners(caller, probe, &candidates)?;
+        if observed.is_empty() {
+            return Ok(rows);
+        }
+        self.handoff_list_at(caller, ids, policy, &observed)
+    }
+
+    fn handoff_list_at(
+        &self,
+        caller: &Caller,
+        ids: &[ObjectId],
+        policy: Ownership,
+        observed: &SessionChecks,
+    ) -> Result<Vec<History>, BrotError> {
         store::read(self.store, |r| {
             let sid = scope::caller_session(r, caller)?;
             let chain = sid
@@ -507,7 +583,7 @@ impl Services<'_> {
             if !ids.is_empty() {
                 return ids
                     .iter()
-                    .map(|&id| history(r, &require_object(r, id)?, sid, &chain, policy))
+                    .map(|&id| history(r, &require_object(r, id)?, sid, &chain, policy, observed))
                     .collect();
             }
             if sid.is_none() && caller.source != Source::Human {
@@ -516,14 +592,18 @@ impl Services<'_> {
             let mut out = Vec::new();
             let target = sid.map(|s| s.to_string());
             for row in r.objects(None)? {
-                let h = history(r, &row, sid, &chain, policy)?;
+                let h = history(r, &row, sid, &chain, policy, observed)?;
                 let involved = h
                     .receipts
                     .iter()
                     .any(|a| Some(a.actor) == sid || a.event.to == target);
-                if ((h.owned || caller.source == Source::Human) && row.status.is_outstanding())
-                    || involved
-                    || (caller.source == Source::Human && !h.receipts.is_empty())
+                // After a retrospective handoff the owner may never
+                // have authored an event. Keep that owner's evidence
+                // discoverable after cleanup, without listing unrelated
+                // closed objects or adding them to ordinary sweep scope.
+                if involved
+                    || ((h.owned || caller.source == Source::Human)
+                        && (row.status.is_outstanding() || !h.receipts.is_empty()))
                 {
                     out.push(h);
                 }
@@ -569,22 +649,27 @@ impl Services<'_> {
             )
             .with_hint("use the current harness session or its own BROT_SESSION"));
         }
-        let stale = if req.op == Operation::Claim && policy != Ownership::Strict {
-            self.inactive(caller, probe, |r| {
-                let mut workers = BTreeSet::new();
+        let observed = if req.op == Operation::Complete
+            || (req.op == Operation::Claim && policy == Ownership::Strict)
+        {
+            SessionChecks::default()
+        } else {
+            self.probe_sessions(caller, probe, |r| {
+                let mut subjects = scope::recovery_subjects(r, req.ids.iter().copied())?;
+                if req.op != Operation::Claim {
+                    return Ok(subjects);
+                }
                 for &id in req.ids {
                     if let Some(a) = read_receipts(r, &require_object(r, id)?)?
                         .iter()
                         .rev()
                         .find(|a| a.current_registration && a.event.op == Operation::Claim)
                     {
-                        workers.insert(a.actor);
+                        subjects.insert(a.actor);
                     }
                 }
-                Ok(workers)
+                Ok(subjects)
             })?
-        } else {
-            super::liveness::Inactive::default()
         };
         let now = self.now();
         store::write(self.store, |tx| {
@@ -619,13 +704,7 @@ impl Services<'_> {
                 }
                 let row = require_object(tx, id)?;
                 refuse_cleaning(row.status, "record a handoff for", id)?;
-                let mut state = history(tx, &row, Some(sid), &chain, policy)?;
-                if let Some(key) = state.candidate
-                    && let Some(prior) = state.receipts.iter().find(|a| a.id == key)
-                    && tx.session(prior.actor)?.is_some_and(|s| stale.contains(&s))
-                {
-                    state.candidate = None;
-                }
+                let mut state = history(tx, &row, Some(sid), &chain, policy, &observed)?;
                 let event = req.event(&row, &state, sid, directed, policy)?;
                 // A verified continuation can supersede the owner's last
                 // decision. Deduplicate decisions against the entire owner

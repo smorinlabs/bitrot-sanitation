@@ -24,10 +24,11 @@ pub(crate) fn restore(
     svc: &Services<'_>,
     call: &Call<'_>,
 ) -> Result<Rendered, BrotError> {
-    Ok(Rendered::Restored(svc.object_restore(
+    Ok(Rendered::Restored(svc.object_restore_checked(
         call.caller,
         id,
         call.clean,
+        Some(call.recovery_probe()),
     )?))
 }
 
@@ -53,7 +54,7 @@ pub(crate) fn execute(
                     bitrot_sanitation_core::config::DurationValue::from_flag(&d).map(|v| v.duration)
                 })
                 .transpose()?;
-            Rendered::Purged(Box::new(svc.quarantine_purge(
+            Rendered::Purged(Box::new(svc.quarantine_purge_checked(
                 call.caller,
                 &PurgeRequest {
                     older_than,
@@ -67,6 +68,7 @@ pub(crate) fn execute(
                     confirm: call.prompt,
                 },
                 call.clean,
+                Some(call.recovery_probe()),
             )?))
         }
     })

@@ -1919,15 +1919,16 @@ impl Services<'_> {
                     && o.type_key != "cloud"
                     && matches!(actor.source, Source::Agent | Source::AgentRequested)
                 {
-                    let owners = scope::object_owners(tx, o.id)?;
-                    if owners.is_empty() && scope::registered_by_human(tx, o.id)? {
+                    let current = scope::ownership(tx, o.id)?;
+                    let owners = current.owners;
+                    if owners.is_empty() && current.terminal {
                         return Err(scope::outside(o.id));
                     }
                     let git = matches!(o.type_key.as_str(), "worktree" | "branch" | "pr");
                     if o.needs_validation
                         || (git && actor.session_id().is_none_or(|sid| !owners.contains(&sid)))
                     {
-                        scope::require_controller(tx, actor, o.id, None)?;
+                        scope::require_controller(tx, actor, o.id, scope::Control::Stored)?;
                     }
                 }
                 let nv = if explicit {
@@ -2037,14 +2038,13 @@ impl Services<'_> {
         };
         tx.set_provenance(id, &provenance)?;
         let reg = tx.insert_registration(id, actor.session_id(), actor.source, req.origin, &now)?;
-        self.log(
-            tx,
-            actor,
-            Action::Register,
-            Some(id),
-            &json!({"registration": reg, "source": actor.source, "created": created}),
-            &now,
-        )?;
+        let mut detail = json!({"registration": reg, "source": actor.source, "created": created});
+        // A restore also changes the lifetime counter. Only reuse of a
+        // closed record starts a new ownership history on this object ID.
+        if revive {
+            detail["revived"] = json!(true);
+        }
+        self.log(tx, actor, Action::Register, Some(id), &detail, &now)?;
         if let Some(body) = req.note {
             tx.insert_note(&NoteRow {
                 object_id: id,
@@ -2268,14 +2268,31 @@ impl Services<'_> {
         id: ObjectId,
         status: Status,
     ) -> Result<ObjectSummary, BrotError> {
+        self.object_update_checked(caller, id, status, None)
+    }
+
+    /// As [`Self::object_update`], with a fresh check of previously adopted objects.
+    ///
+    /// # Errors
+    /// As for [`Self::object_update`].
+    pub fn object_update_checked(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        status: Status,
+        probe: Option<crate::service::RecoveryProbe<'_>>,
+    ) -> Result<ObjectSummary, BrotError> {
         let reason = match status {
             Status::Keep => "updated: keep",
             Status::Active => "updated: active",
             other => return Err(usage(format!("status {other} is set only by brot"))),
         };
-        if status == Status::Active {
+        let observed = if status == Status::Active {
             require_explicit(caller, "unpin", id)?;
-        }
+            self.probe_owners(caller, probe, &[id])?
+        } else {
+            liveness::SessionChecks::default()
+        };
         let now = self.now();
         store::write(self.store, |tx| {
             let current = require_object(tx, id)?.status;
@@ -2286,7 +2303,7 @@ impl Services<'_> {
             }
             let actor = self.actor(tx, caller, &now)?;
             if status == Status::Active {
-                scope::require_controller(tx, &actor, id, None)?;
+                scope::require_controller(tx, &actor, id, scope::Control::Manage(&observed))?;
             }
             self.log(
                 tx,
@@ -2374,7 +2391,21 @@ impl Services<'_> {
         id: ObjectId,
         keep: bool,
     ) -> Result<ObjectSummary, BrotError> {
-        let mut out = self.object_validate_many(caller, &[id], keep)?;
+        self.object_validate_checked(caller, id, keep, None)
+    }
+
+    /// As [`Self::object_validate`], with a fresh check of previously adopted objects.
+    ///
+    /// # Errors
+    /// As for [`Self::object_validate`].
+    pub fn object_validate_checked(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        keep: bool,
+        probe: Option<crate::service::RecoveryProbe<'_>>,
+    ) -> Result<ObjectSummary, BrotError> {
+        let mut out = self.object_validate_many_checked(caller, &[id], keep, probe)?;
         out.pop()
             .ok_or_else(|| BrotError::new(ErrorCode::Unexpected, "missing validated object"))
     }
@@ -2394,6 +2425,20 @@ impl Services<'_> {
         ids: &[ObjectId],
         keep: bool,
     ) -> Result<Vec<ObjectSummary>, BrotError> {
+        self.object_validate_many_checked(caller, ids, keep, None)
+    }
+
+    /// As [`Self::object_validate_many`], with a fresh check of previously adopted objects.
+    ///
+    /// # Errors
+    /// As for [`Self::object_validate_many`].
+    pub fn object_validate_many_checked(
+        &self,
+        caller: &Caller,
+        ids: &[ObjectId],
+        keep: bool,
+        probe: Option<crate::service::RecoveryProbe<'_>>,
+    ) -> Result<Vec<ObjectSummary>, BrotError> {
         let Some(&first) = ids.first() else {
             return Err(usage("object validate requires at least one object ID"));
         };
@@ -2404,6 +2449,7 @@ impl Services<'_> {
                 unique.push(id);
             }
         }
+        let observed = self.probe_owners(caller, probe, &unique)?;
         let now = self.now();
         store::write(self.store, |tx| {
             let mut summaries = Vec::with_capacity(unique.len());
@@ -2422,7 +2468,7 @@ impl Services<'_> {
                         actor.insert(a)
                     }
                 };
-                scope::require_controller(tx, act, id, None)?;
+                scope::require_controller(tx, act, id, scope::Control::Manage(&observed))?;
                 self.log(
                     tx,
                     act,
@@ -2458,6 +2504,22 @@ impl Services<'_> {
         note: Option<&str>,
         checks: Checks<'_>,
     ) -> Result<MarkCleaned, BrotError> {
+        self.object_mark_cleaned_checked(caller, id, note, checks, None)
+    }
+
+    /// As [`Self::object_mark_cleaned`], with a fresh check of previously adopted objects.
+    ///
+    /// # Errors
+    /// As for [`Self::object_mark_cleaned`].
+    pub fn object_mark_cleaned_checked(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        note: Option<&str>,
+        checks: Checks<'_>,
+        probe: Option<crate::service::RecoveryProbe<'_>>,
+    ) -> Result<MarkCleaned, BrotError> {
+        let observed = self.probe_owners(caller, probe, &[id])?;
         // Resolve the caller first, read-only, so an unknown session fails
         // before a check command runs: a run must always be logged
         // (FR-CLOUD-7f), and its log names the caller.
@@ -2470,7 +2532,7 @@ impl Services<'_> {
             if row.status == Status::Keep {
                 return Err(pinned_refusal(id));
             }
-            scope::require_controller(r, &actor, id, None)?;
+            scope::require_controller(r, &actor, id, scope::Control::Manage(&observed))?;
             Ok(row)
         })?;
         let t = self.types.get(&row.type_key)?;
@@ -2504,6 +2566,12 @@ impl Services<'_> {
             Existence::Unknown(r) => (Verified::Unverifiable, format!("mark-cleaned: {r}")),
             Existence::Exists => (Verified::Exists, String::new()),
         };
+        // A long check command can outlast our first probe.
+        let observed = if ran_check {
+            self.probe_owners(caller, probe, &[id])?
+        } else {
+            observed
+        };
         let now = self.now();
         let was_revived = std::cell::Cell::new(false);
         let outcome = store::write(self.store, |tx| {
@@ -2522,7 +2590,7 @@ impl Services<'_> {
                 return Err(pinned_refusal(id));
             }
             let actor = self.actor(tx, caller, &now)?;
-            scope::require_controller(tx, &actor, id, None)?;
+            scope::require_controller(tx, &actor, id, scope::Control::Manage(&observed))?;
             if let Some(body) = note {
                 tx.insert_note(&NoteRow {
                     object_id: id,
@@ -2789,14 +2857,14 @@ impl Services<'_> {
         note: Option<&str>,
         probe: Option<RecoveryProbe<'_>>,
     ) -> Result<BlockerView, BrotError> {
-        let stale = self.inactive(caller, probe, |r| {
-            scope::verified_successors(
-                r,
-                r.blocker(id)?
-                    .and_then(|b| b.created_by_session)
-                    .into_iter()
-                    .collect(),
-            )
+        let observed = self.probe_sessions(caller, probe, |r| {
+            let Some(blocker) = r.blocker(id)? else {
+                return Ok(std::collections::BTreeSet::new());
+            };
+            let mut subjects =
+                scope::verified_successors(r, blocker.created_by_session.into_iter().collect())?;
+            subjects.extend(scope::recovery_subjects(r, [blocker.object_id])?);
+            Ok(subjects)
         })?;
         let now = self.now();
         store::write(self.store, |tx| {
@@ -2821,16 +2889,22 @@ impl Services<'_> {
                     // Other sessions must leave it intact while any holder is active.
                     if actor.session_id().is_none_or(|sid| !holders.contains(&sid)) {
                         for holder in holders {
-                            if tx.session(holder)?.is_some_and(|s| {
-                                s.liveness == Liveness::Active && !stale.contains(&s)
-                            }) {
+                            if tx
+                                .session(holder)?
+                                .is_some_and(|s| observed.state(&s) == Liveness::Active)
+                            {
                                 return Err(BrotError::new(
                                     ErrorCode::TrustRefused,
                                     format!("{id} is held by active session {holder}"),
                                 ));
                             }
                         }
-                        scope::require_controller(tx, &actor, b.object_id, None)?;
+                        scope::require_controller(
+                            tx,
+                            &actor,
+                            b.object_id,
+                            scope::Control::Manage(&observed),
+                        )?;
                     }
                 }
                 tx.resolve_blocker(id, actor.session_id(), note, &now)?;

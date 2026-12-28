@@ -371,6 +371,19 @@ fn interrupted_workers_and_owner_continuations(store: &dyn Store) {
             .is_some()
     );
 
+    for state in [Liveness::Active, Liveness::PresumedDead, Liveness::Ended] {
+        write(store, |tx| tx.set_session_liveness(s[0], state, T0)).expect("predecessor state");
+        let view = svc
+            .handoff_list(&continued, &[id], Balanced)
+            .expect("adopted");
+        assert!(
+            view[0].can_delegate,
+            "verified adopter counted twice after {state:?}"
+        );
+        assert_eq!(view[0].principal, Some(s[3]));
+        assert!(view[0].candidate.is_some());
+    }
+
     // A different co-owner ended, but a live session continues that
     // co-owner. An inferred link alone is insufficient. A verified
     // successor must invalidate the outstanding worker's authorization.

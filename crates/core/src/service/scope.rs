@@ -14,8 +14,8 @@ use super::{CallerScope, Scope, Services};
 use crate::context::Caller;
 use crate::error::BrotError;
 use crate::model::{
-    Action, ActionRow, ObjectId, ObjectRow, RegistrationId, ScopeProvenance, SessionId,
-    SessionLinkRow, Source, Status, ValidationReason,
+    Action, ActionRow, ObjectId, ObjectRow, RegistrationId, RegistrationRow, ScopeProvenance,
+    SessionId, SessionLinkRow, Source, Status, ValidationReason,
 };
 use crate::store::{self, NON_SCOPING_ACTIONS, StoreRead};
 
@@ -143,34 +143,16 @@ pub(super) fn cleanup_state(
     })
 }
 
-/// Whether `a` attributes strict ownership to an object whose currently
-/// attached registration IDs are `active_reg_ids` (ADR-0001 §2.4 Step 3a.4).
-///
-/// - `Action::Adopt` always attributes ownership.
-/// - `Action::Register` carrying `detail.registration` attributes ownership
-///   only when that registration still lives on this object (so an append-only
-///   `register` log left behind on a quarantined row after Migration 16 moved
-///   its post-hold registration does not leak ownership back onto `old_id`).
-/// - Synthetic `Action::Register` entries without `detail.registration` keep
-///   attributing ownership normally.
-fn action_attributes_ownership(a: &ActionRow, active_reg_ids: &BTreeSet<RegistrationId>) -> bool {
-    if a.action == Action::Adopt {
-        return true;
-    }
-    if a.action != Action::Register {
-        return false;
-    }
-    let Some(detail) = serde_json::from_str::<serde_json::Value>(&a.detail).ok() else {
-        return true;
-    };
-    let Some(reg_val) = detail.get("registration") else {
-        return true;
-    };
-    let parsed = reg_val
+/// The registration named in a register event. A migration may have
+/// moved it to a different object while keeping this event for audit.
+fn registration_detail(a: &ActionRow) -> Option<(RegistrationId, bool)> {
+    let detail = serde_json::from_str::<serde_json::Value>(&a.detail).ok()?;
+    let value = detail.get("registration")?;
+    let id = value
         .as_str()
-        .and_then(|s| s.parse::<RegistrationId>().ok())
-        .or_else(|| reg_val.as_i64().map(RegistrationId));
-    parsed.is_some_and(|rid| active_reg_ids.contains(&rid))
+        .and_then(|s| s.parse().ok())
+        .or_else(|| value.as_i64().map(RegistrationId))?;
+    Some((id, detail["revived"] == true))
 }
 
 /// Objects in `session`'s scope only through an `inferred` link, each with
@@ -234,39 +216,7 @@ pub(super) fn inferred_only(
     }
     let mut out = BTreeMap::new();
     for o in r.related_objects(session)? {
-        let regs = r.registrations(o.id)?;
-        let active_reg_ids: BTreeSet<RegistrationId> = regs.iter().map(|reg| reg.id).collect();
-        let all_actions = r.actions(Some(o.id))?;
-        let mut sessions: BTreeSet<SessionId> = BTreeSet::new();
-        for reg in &regs {
-            if let Some(sid) = reg.session_id
-                && via.contains_key(&sid)
-            {
-                sessions.insert(sid);
-            }
-        }
-        let mut has_ownership_history = !regs.is_empty();
-        for a in &all_actions {
-            if OWNERSHIP_ACTIONS.contains(&a.action) {
-                has_ownership_history = true;
-                if action_attributes_ownership(a, &active_reg_ids)
-                    && let Some(sid) = a.session_id
-                    && via.contains_key(&sid)
-                {
-                    sessions.insert(sid);
-                }
-            }
-        }
-        // Fallback ONLY for synthetic test rows with zero registrations AND zero
-        // register/adopt action history (ADR-0001 §2.4 Step 3a.4).
-        if sessions.is_empty() && !has_ownership_history {
-            sessions = all_actions
-                .iter()
-                .filter(|a| !NON_SCOPING_ACTIONS.contains(&a.action))
-                .filter_map(|a| a.session_id)
-                .filter(|s| via.contains_key(s))
-                .collect();
-        }
+        let sessions = object_owners(r, o.id)?;
         let rules: Vec<&Option<String>> = sessions.iter().filter_map(|s| via.get(s)).collect();
         if !rules.is_empty()
             && rules.iter().all(|x| x.is_some())
@@ -399,43 +349,106 @@ pub(crate) fn agent_sweepable_sessions(
     Ok((sweepable, own_continuations))
 }
 
-/// Sessions that strictly own `id` (via currently attached registrations and
-/// active `register`/`adopt` actions, falling back to non-scoping actions ONLY
-/// for synthetic test rows with zero registrations and zero register/adopt history).
+/// Quarantine and migration 14 can advance the lifetime counter without
+/// changing the owner. Only an explicit revival of this same record resets
+/// ownership. Older records without a marker retain their prior owners.
+fn since_revival<'a>(
+    regs: &'a [RegistrationRow],
+    actions: &'a [ActionRow],
+) -> (&'a [RegistrationRow], &'a [ActionRow]) {
+    for (i, action) in actions.iter().enumerate().rev() {
+        if action.action == Action::Register
+            && action.detail.contains("revived")
+            && let Some((id, true)) = registration_detail(action)
+            && let Some(j) = regs.iter().position(|r| r.id == id)
+        {
+            return (&regs[j..], &actions[i..]);
+        }
+    }
+    (regs, actions)
+}
+
+fn terminal_registration(reg: &RegistrationRow) -> bool {
+    reg.source == Source::Human && reg.session_id.is_none()
+}
+
+/// Strict owners of the most recently registered lifetime. A hook may
+/// observe a terminal user's artifact but only explicit adoption confers
+/// authority over it. Keep prior lifetimes visible in the audit trail.
 pub(crate) fn object_owners(
     r: &dyn StoreRead,
     id: ObjectId,
 ) -> Result<BTreeSet<SessionId>, BrotError> {
+    Ok(ownership(r, id)?.owners)
+}
+
+/// Count only adoptions since the last genuine reuse of this object ID.
+/// Without an adoption an inactive co-owner still has a say in delegation.
+pub(super) struct OwnershipHistory {
+    pub(super) owners: BTreeSet<SessionId>,
+    pub(super) adopted: bool,
+    pub(super) terminal: bool,
+}
+
+pub(super) fn ownership(r: &dyn StoreRead, id: ObjectId) -> Result<OwnershipHistory, BrotError> {
     let regs = r.registrations(id)?;
-    let active_reg_ids: BTreeSet<RegistrationId> = regs.iter().map(|reg| reg.id).collect();
-    let mut owners = BTreeSet::new();
-    for reg in &regs {
-        if let Some(sid) = reg.session_id {
-            owners.insert(sid);
-        }
-    }
     let actions = r.actions(Some(id))?;
+    let (regs, actions) = since_revival(&regs, &actions);
+    let current: BTreeSet<_> = regs.iter().map(|reg| reg.id).collect();
+    let mut adopted = false;
+    let terminal = regs.iter().any(terminal_registration);
+    let mut owners: BTreeSet<_> = regs
+        .iter()
+        .filter(|reg| !(terminal && reg.source == Source::Hook))
+        .filter_map(|reg| reg.session_id)
+        .collect();
     let mut has_ownership_history = !regs.is_empty();
-    for a in &actions {
-        if OWNERSHIP_ACTIONS.contains(&a.action) {
-            has_ownership_history = true;
-            if action_attributes_ownership(a, &active_reg_ids)
-                && let Some(sid) = a.session_id
-            {
-                owners.insert(sid);
-            }
+    for action in actions {
+        if !OWNERSHIP_ACTIONS.contains(&action.action) {
+            continue;
+        }
+        has_ownership_history = true;
+        if action.action == Action::Register
+            && ((terminal && action.trust == Source::Hook)
+                || registration_detail(action).is_some_and(|(reg, _)| !current.contains(&reg)))
+        {
+            continue;
+        }
+        if let Some(sid) = action.session_id {
+            owners.insert(sid);
+            adopted |= action.action == Action::Adopt;
         }
     }
-    if owners.is_empty() && !has_ownership_history {
-        for a in &actions {
-            if !NON_SCOPING_ACTIONS.contains(&a.action)
-                && let Some(sid) = a.session_id
-            {
-                owners.insert(sid);
-            }
+    // Legacy synthetic rows with no registration or adoption history.
+    if !has_ownership_history {
+        owners.extend(
+            actions
+                .iter()
+                .filter(|a| !NON_SCOPING_ACTIONS.contains(&a.action))
+                .filter_map(|a| a.session_id),
+        );
+    }
+    Ok(OwnershipHistory {
+        owners,
+        adopted,
+        terminal,
+    })
+}
+
+/// The caller can recheck an adopted object after a crash. Ordinary
+/// co-registrations never start an automatic takeover.
+pub(super) fn recovery_subjects(
+    r: &dyn StoreRead,
+    ids: impl IntoIterator<Item = ObjectId>,
+) -> Result<BTreeSet<SessionId>, BrotError> {
+    let mut subjects = BTreeSet::new();
+    for id in ids {
+        let current = ownership(r, id)?;
+        if current.adopted && current.owners.len() > 1 {
+            subjects.extend(current.owners);
         }
     }
-    Ok(owners)
+    verified_successors(r, subjects)
 }
 
 /// A note or blocker can make a row visible. Only a registration or adoption
@@ -489,16 +502,12 @@ pub(super) fn outside(id: ObjectId) -> BrotError {
         .with_hint(format!("inspect 'brot handoff list {id}', record completion or request a handoff. For abandoned work, use 'brot object adopt {id}' once no other owner is active"))
 }
 
-/// A human working at a terminal does not have a session ID. Such a
-/// registration is still ownership until explicitly adopted.
-pub(super) fn registered_by_human(r: &dyn StoreRead, id: ObjectId) -> Result<bool, BrotError> {
-    // Quarantining advances the object's lifetime. The attached
-    // registration still controls recovery until a new lifetime is registered.
-    let regs = r.registrations(id)?;
-    let latest = regs.iter().map(|reg| reg.lifetime).max();
-    Ok(regs.iter().any(|reg| {
-        Some(reg.lifetime) == latest && reg.source == Source::Human && reg.session_id.is_none()
-    }))
+/// Only an explicit adoption can take on an unowned or abandoned
+/// object. Fresh probes during later changes confer no adoption rights.
+pub(super) enum Control<'a> {
+    Stored,
+    Manage(&'a super::liveness::SessionChecks),
+    Adopt(&'a super::liveness::SessionChecks),
 }
 
 /// Check pins, validation, adoption and blockers in the writing transaction.
@@ -508,15 +517,17 @@ pub(super) fn require_controller(
     r: &dyn StoreRead,
     actor: &super::Actor,
     id: ObjectId,
-    adopting: Option<&super::liveness::Inactive>,
+    control: Control<'_>,
 ) -> Result<(), BrotError> {
     if actor.source == Source::Human {
         return Ok(());
     }
-    let mut owners = object_owners(r, id)?;
+    let adopting = matches!(control, Control::Adopt(_));
+    let current = ownership(r, id)?;
+    let mut owners = current.owners;
     if owners.is_empty() {
-        let approved_adoption = adopting.is_some() && actor.source == Source::AgentRequested;
-        if !approved_adoption && registered_by_human(r, id)? {
+        let approved_adoption = adopting && actor.source == Source::AgentRequested;
+        if !approved_adoption && current.terminal {
             return Err(BrotError::new(
                 crate::error::ErrorCode::TrustRefused,
                 format!("{id} was registered by a human at a terminal"),
@@ -532,17 +543,16 @@ pub(super) fn require_controller(
         .sessions()?
         .into_iter()
         .map(|s| {
-            let state = if adopting.is_some_and(|a| a.contains(&s)) {
-                crate::model::Liveness::PresumedDead
-            } else {
-                s.liveness
+            let state = match control {
+                Control::Stored => s.liveness,
+                Control::Manage(observed) | Control::Adopt(observed) => observed.state(&s),
             };
             (s.id, state)
         })
         .collect();
     let (sweepable, own) = agent_sweepable_sessions(r, sid, &live)?;
     protect_successors(r, &mut owners, &live)?;
-    if adopting.is_some() {
+    if adopting {
         if owners.iter().all(|owner| {
             own.contains(owner)
                 || live
@@ -611,20 +621,37 @@ pub(crate) fn caller_has_disposal_authority(
             let Some(sid) = caller_session(r, caller)? else {
                 return Ok(false);
             };
-            Ok(object_owners(r, id)? == BTreeSet::from([sid]))
+            Ok(r.session(sid)?
+                .is_some_and(|s| s.liveness == crate::model::Liveness::Active)
+                && object_owners(r, id)? == BTreeSet::from([sid]))
         })?
     {
         return Ok(true);
     }
-    let lr = svc.liveness_check(liveness, config.liveness.stale_after.duration)?;
+    // Include verified successors and the caller's possible subagent
+    // paths. A prior presumed-dead verdict can be stale after a missed
+    // resume hook. Avoid judging or orphaning unrelated sessions.
+    let probe = super::RecoveryProbe {
+        port: liveness,
+        stale_after: config.liveness.stale_after.duration,
+    };
+    let observed = svc.probe_sessions(caller, Some(probe), |r| {
+        let mut subjects = verified_successors(r, object_owners(r, id)?)?;
+        if let Some(me) = caller_session(r, caller)? {
+            subjects.extend(
+                r.related_session_provenance(me)?
+                    .into_iter()
+                    .map(|(sid, _)| sid),
+            );
+        }
+        Ok(subjects)
+    })?;
     store::read(svc.store, |r| {
-        let mut live_map = BTreeMap::new();
-        for s in r.sessions()? {
-            live_map.insert(s.id, s.liveness);
-        }
-        for s in &lr.sessions {
-            live_map.insert(s.session, s.computed);
-        }
+        let live_map = r
+            .sessions()?
+            .into_iter()
+            .map(|s| (s.id, observed.state(&s)))
+            .collect();
         let owners = disposal_owners(r, id, &live_map)?;
         if human_tty_session_target {
             let Some(sref) = &caller.session else {

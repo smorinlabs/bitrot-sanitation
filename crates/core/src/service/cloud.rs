@@ -379,12 +379,13 @@ impl Services<'_> {
         id: ObjectId,
         update: &CommandsUpdate,
         now: &str,
+        control: super::scope::Control<'_>,
     ) -> Result<bool, BrotError> {
         if update.is_empty() {
             return Ok(false);
         }
         let row = require_object(tx, id)?;
-        super::scope::require_controller(tx, actor, id, None)?;
+        super::scope::require_controller(tx, actor, id, control)?;
         let next = merged(&row, update)?;
         // A command the caller names is recorded even when its value is
         // unchanged, if no action on this machine records who set that
@@ -503,7 +504,7 @@ impl Services<'_> {
                 return Err(refused());
             }
             let id = out.object.id;
-            if self.apply_commands(tx, &actor, id, update, &now)? {
+            if self.apply_commands(tx, &actor, id, update, &now, super::scope::Control::Stored)? {
                 out.object = summary(tx, &require_object(tx, id)?)?;
             }
             if out.created
@@ -536,17 +537,39 @@ impl Services<'_> {
         id: ObjectId,
         update: &CommandsUpdate,
     ) -> Result<ObjectSummary, BrotError> {
+        self.object_update_commands_checked(caller, id, update, None)
+    }
+
+    /// As [`Self::object_update_commands`], with a fresh check of previously adopted objects.
+    ///
+    /// # Errors
+    /// As for [`Self::object_update_commands`].
+    pub fn object_update_commands_checked(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        update: &CommandsUpdate,
+        probe: Option<crate::service::RecoveryProbe<'_>>,
+    ) -> Result<ObjectSummary, BrotError> {
         require_command_trust(caller, update)?;
         if let Some(argv) = &update.check_command {
             crate::cloud::require_absolute_program(argv)?;
         }
+        let observed = self.probe_owners(caller, probe, &[id])?;
         let now = self.now();
         store::write(self.store, |tx| {
             let current = require_object(tx, id)?;
             refuse_cleaning(current.status, "update", id)?;
             merged(&current, update)?;
             let actor = self.actor(tx, caller, &now)?;
-            self.apply_commands(tx, &actor, id, update, &now)?;
+            self.apply_commands(
+                tx,
+                &actor,
+                id,
+                update,
+                &now,
+                super::scope::Control::Manage(&observed),
+            )?;
             summary(tx, &require_object(tx, id)?)
         })
     }

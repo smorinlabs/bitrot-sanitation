@@ -1515,11 +1515,19 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                     UpdateStatus::Keep => Status::Keep,
                     UpdateStatus::Active => Status::Active,
                 };
-                Rendered::Object(svc.object_update(caller, a.id, s)?)
+                Rendered::Object(svc.object_update_checked(
+                    caller,
+                    a.id,
+                    s,
+                    Some(call.recovery_probe()),
+                )?)
             }
-            None => {
-                Rendered::Object(svc.object_update_commands(caller, a.id, &a.commands.update()?)?)
-            }
+            None => Rendered::Object(svc.object_update_commands_checked(
+                caller,
+                a.id,
+                &a.commands.update()?,
+                Some(call.recovery_probe()),
+            )?),
         },
         Command::Object(ObjectCmd::Note { id, text }) => {
             Rendered::Object(svc.object_note(caller, id, &text)?)
@@ -1529,14 +1537,30 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         }
         Command::Object(ObjectCmd::Validate { ids, keep }) => {
             if ids.len() == 1 {
-                Rendered::Object(svc.object_validate(caller, ids[0], keep)?)
+                Rendered::Object(svc.object_validate_checked(
+                    caller,
+                    ids[0],
+                    keep,
+                    Some(call.recovery_probe()),
+                )?)
             } else {
-                Rendered::Objects(svc.object_validate_many(caller, &ids, keep)?)
+                Rendered::Objects(svc.object_validate_many_checked(
+                    caller,
+                    &ids,
+                    keep,
+                    Some(call.recovery_probe()),
+                )?)
             }
         }
-        Command::Object(ObjectCmd::MarkCleaned { id, note }) => Rendered::MarkCleaned(
-            svc.object_mark_cleaned(caller, id, note.as_deref(), call.checks())?,
-        ),
+        Command::Object(ObjectCmd::MarkCleaned { id, note }) => {
+            Rendered::MarkCleaned(svc.object_mark_cleaned_checked(
+                caller,
+                id,
+                note.as_deref(),
+                call.checks(),
+                Some(call.recovery_probe()),
+            )?)
+        }
         Command::Blocker(BlockerCmd::Add {
             object,
             condition,

@@ -603,7 +603,7 @@ fn ts10_ts26_a_move_back_that_cannot_run_is_reported_then_ended() {
 
     // Once the path is usable, `object restore` ends it.
     w.fs.remove("/w/job");
-    w.svc().restore(&human(), id, &w.ports()).unwrap();
+    w.svc().object_restore(&human(), id, &w.ports()).unwrap();
     assert!(w.exists("/w/job/a"));
     assert_eq!(w.object(id).status, Status::Active);
 
@@ -982,7 +982,7 @@ fn ts10_interrupted_restores() {
         let n = w.live(id).unwrap().id;
         w.checkpoints.at(at, || panic!("killed"));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            w.svc().restore(&human(), id, &w.ports())
+            w.svc().object_restore(&human(), id, &w.ports())
         }));
         assert!(r.is_err());
         let w = w.restarted();
@@ -1463,7 +1463,7 @@ fn ts10_doctor_fix_sweeps_what_a_crash_left() {
         std::io::ErrorKind::Interrupted,
         1,
     );
-    w.svc().restore(&human(), id, &w.ports()).unwrap();
+    w.svc().object_restore(&human(), id, &w.ports()).unwrap();
     assert!(w.exists(&object_dir), "left by the interrupted restore");
     assert_eq!(w.object(id).status, Status::Active);
     assert_eq!(w.row(row.id).state, QuarantineState::Restored);
@@ -1807,7 +1807,7 @@ fn report_only_doctor_lists_what_is_left_for_a_person() {
     w.clean(other, DeleteMode::Quarantine).unwrap();
     assert_eq!(w.object(other).status, Status::Quarantined);
     let row = w.live(id).unwrap();
-    w.svc().restore(&human(), id, &w.ports()).unwrap();
+    w.svc().object_restore(&human(), id, &w.ports()).unwrap();
     let attempt = Path::new(&row.quarantine_path)
         .parent()
         .unwrap()
@@ -2755,7 +2755,7 @@ fn l1b_rollback_post_hold_split_and_assume_lost_backup_detachment() {
         // refuses BROT507 naming `bid`!
         let restore_err = w4
             .svc()
-            .restore(&human(), hist_id, &w4.ports())
+            .object_restore(&human(), hist_id, &w4.ports())
             .unwrap_err();
         if branch_present {
             assert_eq!(restore_err.code, ErrorCode::TargetMoved);

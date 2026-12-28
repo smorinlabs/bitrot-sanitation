@@ -837,7 +837,7 @@ fn check_session_selector(
             ErrorCode::TrustRefused,
             "the selected session differs from the ambient agent session",
         )
-        .with_hint("use your own identity. Inspect another session with a read-only command")
+        .with_hint("use your own identity. For a nested harness with no native session variable, set BROT_SESSION=<harness>:<id> for this command only")
     };
     if let Some(explicit) = &from_env {
         if !matches(explicit)? {

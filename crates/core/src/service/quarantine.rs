@@ -30,6 +30,14 @@ use crate::model::{
 use crate::ports::{CleanPorts, FsAtPort, GitClass, LockGuard, LockMode, LockName, OpenDir};
 use crate::store::{self, StoreTx};
 
+/// Automatic retention is machine-wide. Only a manual selection
+/// checks the calling session's authority over the individual objects.
+#[derive(Clone, Copy)]
+enum PurgeScope<'a> {
+    Configured,
+    Manual(Option<super::RecoveryProbe<'a>>),
+}
+
 /// One `held` row, as `quarantine list` shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeldItem {
@@ -609,23 +617,34 @@ impl Services<'_> {
 
     // A delegated clean creates recovery data belonging to the original
     // owner. Neither a cleanup claim nor its receipt grants restore or purge.
-    fn require_recovery_authority(&self, caller: &Caller, id: ObjectId) -> Result<(), BrotError> {
+    fn require_recovery_authority(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        probe: Option<super::RecoveryProbe<'_>>,
+    ) -> Result<(), BrotError> {
+        let observed = self.probe_owners(caller, probe, &[id])?;
         store::read(self.store, |r| {
             let actor = super::doctor_core::observed_actor(r, caller)?;
-            super::scope::require_controller(r, &actor, id, None)
+            super::scope::require_controller(
+                r,
+                &actor,
+                id,
+                super::scope::Control::Manage(&observed),
+            )
         })
     }
 
-    /// Restore the object's `held` row, or end a crashed clean (design
-    /// §9.5, §9.4's `object restore` row).
+    /// As [`Self::object_restore`], with a fresh check of previously adopted objects.
     ///
     /// # Errors
     /// The codes of design §9.4's `object restore` row.
-    pub(super) fn restore(
+    pub fn object_restore_checked(
         &self,
         caller: &Caller,
         id: ObjectId,
         ports: &CleanPorts<'_>,
+        probe: Option<super::RecoveryProbe<'_>>,
     ) -> Result<super::Restored, BrotError> {
         let Some(_lock) = lock(ports, id)? else {
             return Err(BrotError::new(
@@ -638,7 +657,7 @@ impl Services<'_> {
         let (object, row) = store::read(self.store, |r| {
             Ok((require_object(r, id)?, r.live_quarantine_item(id)?))
         })?;
-        self.require_recovery_authority(caller, id)?;
+        self.require_recovery_authority(caller, id, probe)?;
         // ADR-0001 §2.3.3: an interrupted restore (`ledger_state == Restoring`,
         // projecting `Status::Cleaning`) refuses with `BROT509` naming `doctor --fix`
         // across all 5 restore variants before falling into crashed-clean handling.
@@ -1898,15 +1917,29 @@ impl Services<'_> {
     /// # Errors
     /// `BROT301` for an ID with no `held` row or backup ref, `BROT508` for a
     /// locked/cleaning one, `BROT205` without consent.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "unified retention purge covers quarantine items, linked backup refs, and standalone backup refs"
-    )]
     pub fn quarantine_purge(
         &self,
         caller: &Caller,
         req: &PurgeRequest<'_>,
         ports: &CleanPorts<'_>,
+    ) -> Result<PurgeReport, BrotError> {
+        self.quarantine_purge_checked(caller, req, ports, None)
+    }
+
+    /// As [`Self::quarantine_purge`], with a fresh check of previously adopted objects.
+    ///
+    /// # Errors
+    /// As for [`Self::quarantine_purge`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unified retention purge covers quarantine items, linked backup refs, and standalone backup refs"
+    )]
+    pub fn quarantine_purge_checked(
+        &self,
+        caller: &Caller,
+        req: &PurgeRequest<'_>,
+        ports: &CleanPorts<'_>,
+        probe: Option<crate::service::RecoveryProbe<'_>>,
     ) -> Result<PurgeReport, BrotError> {
         let now_ts = self.clock.now();
         let window = req.older_than.unwrap_or(req.retention);
@@ -2043,10 +2076,14 @@ impl Services<'_> {
         };
         // The configured retention window and size cap are machine-wide.
         // Selecting IDs or a custom age is a separate, manual decision.
-        let targeted = !req.ids.is_empty() || req.older_than.is_some();
+        let scope = if !req.ids.is_empty() || req.older_than.is_some() {
+            PurgeScope::Manual(probe)
+        } else {
+            PurgeScope::Configured
+        };
         // Preflight explicit targets together before any irreversible step.
         for &id in req.ids {
-            self.require_recovery_authority(caller, id)?;
+            self.require_recovery_authority(caller, id, probe)?;
         }
         // An age selection can include other owners. Exclude their
         // recovery data from both the preview and the consent prompt.
@@ -2054,7 +2091,7 @@ impl Services<'_> {
         let mut chosen_items = chosen_items;
         let mut chosen_standalone_refs = chosen_standalone_refs;
         if req.older_than.is_some() {
-            let mut allowed = |id| match self.require_recovery_authority(caller, id) {
+            let mut allowed = |id| match self.require_recovery_authority(caller, id, probe) {
                 Ok(()) => true,
                 Err(e) => {
                     report.skipped.push((id, e.code.as_str(), e.message));
@@ -2123,7 +2160,7 @@ impl Services<'_> {
                 ));
                 continue;
             }
-            match self.purge_one(caller, row, ports, targeted) {
+            match self.purge_one(caller, row, ports, scope) {
                 Ok((left, purged_refs, ref_skips)) => {
                     report.purged.push(held_item(row, ports.env));
                     report.purged_backup_refs.extend(purged_refs);
@@ -2144,7 +2181,7 @@ impl Services<'_> {
                 ));
                 continue;
             }
-            match self.purge_backup_ref_one(caller, bref, ports, targeted) {
+            match self.purge_backup_ref_one(caller, bref, ports, scope) {
                 Ok(purged) => report.purged_backup_refs.push(purged),
                 Err(e) => report
                     .skipped
@@ -2160,7 +2197,7 @@ impl Services<'_> {
         caller: &Caller,
         bref: &BackupRefRow,
         ports: &CleanPorts<'_>,
-        targeted: bool,
+        scope: PurgeScope<'_>,
     ) -> Result<PurgedBackupRef, BrotError> {
         let id = bref.object_id;
         let Some(_lock) = lock(ports, id)? else {
@@ -2169,8 +2206,8 @@ impl Services<'_> {
                 format!("{id} is locked by another brot process"),
             ));
         };
-        if targeted {
-            self.require_recovery_authority(caller, id)?;
+        if let PurgeScope::Manual(probe) = scope {
+            self.require_recovery_authority(caller, id, probe)?;
         }
         let (cleaning, current) = store::read(self.store, |r| {
             Ok((
@@ -2238,7 +2275,7 @@ impl Services<'_> {
         caller: &Caller,
         row: &QuarantineRow,
         ports: &CleanPorts<'_>,
-        targeted: bool,
+        scope: PurgeScope<'_>,
     ) -> Result<
         (
             Vec<PathBuf>,
@@ -2254,8 +2291,8 @@ impl Services<'_> {
                 format!("{id} is locked by another brot process"),
             ));
         };
-        if targeted {
-            self.require_recovery_authority(caller, id)?;
+        if let PurgeScope::Manual(probe) = scope {
+            self.require_recovery_authority(caller, id, probe)?;
         }
         // Re-read under the lock: the row must still be the one chosen.
         let row = store::read(self.store, |r| r.quarantine_item(row.id))?

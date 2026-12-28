@@ -3400,6 +3400,19 @@ fn a_human_registration_with_no_session_is_not_a_free_target() {
     };
     let id = w.svc().register(&owner, &register).unwrap().object.id;
     w.caller = worker.clone();
+    // A capture is still recorded. It cannot silently turn a terminal
+    // user's existing object into an agent's disposal target.
+    let hook = Caller {
+        source: Source::Hook,
+        ..worker.clone()
+    };
+    assert_eq!(w.svc().register(&hook, &register).unwrap().object.id, id);
+    let seen = w
+        .svc()
+        .handoff_list(&worker, &[id], crate::config::Ownership::Balanced)
+        .unwrap();
+    assert!(!seen[0].owned);
+    assert!(!seen[0].can_delegate);
     assert_eq!(
         w.clean_one(id, &Flags::default()).unwrap_err().code,
         ErrorCode::TrustRefused
@@ -3467,4 +3480,14 @@ fn a_human_registration_with_no_session_is_not_a_free_target() {
     );
     w.caller = owner;
     assert_ne!(w.clean_one(id, &dry()).unwrap().code, Some("BROT402"));
+    let approved = Caller {
+        source: Source::AgentRequested,
+        ..worker.clone()
+    };
+    w.svc().object_adopt(&approved, id).unwrap();
+    let adopted = w
+        .svc()
+        .handoff_list(&worker, &[id], crate::config::Ownership::Balanced)
+        .unwrap();
+    assert!(adopted[0].owned && adopted[0].can_delegate);
 }

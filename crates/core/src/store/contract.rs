@@ -2323,6 +2323,32 @@ fn v13_hook_with_note_or_blocker_never_revives_terminal_pr(store: &dyn Store) {
             .expect("plain repeat on terminal PR");
         assert!(plain.deduplicated);
         assert_eq!(plain.object.status, terminal_status);
+
+        // A different harness observing the same closed PR does not
+        // revive the PR or strip the original session of its history.
+        let observer = caller(Source::Hook, Some("observer"));
+        let seen = svc
+            .register(
+                &observer,
+                &RegisterRequest {
+                    type_key: "pr".to_owned(),
+                    raw: RawLocator::new(&url, PathBuf::from("/w")),
+                    origin: "post-tool-use:shell.gh-pr-create".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .expect("observed terminal PR");
+        assert_eq!(seen.object.id, created.object.id);
+        let history = svc
+            .handoff_list(
+                &hook_c,
+                &[created.object.id],
+                crate::config::Ownership::Balanced,
+            )
+            .expect("historic registration");
+        assert!(history[0].owned);
+        assert!(!history[0].can_delegate);
     }
 }
 

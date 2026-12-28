@@ -323,11 +323,16 @@ The owner can find that receipt in `brot session report` or with
 and evidence. The worktree stays registered to its owner. To find your own
 objects and handoffs, run `brot handoff list` without IDs. A single report
 can name several IDs. Brot writes them together or leaves them all unchanged.
+The owner can still find a worker's receipt after cleanup while the record
+is retained. Compare `status` with the report. A completed task can still
+have an active worktree.
 
 If a worker inherits multiple harness identities, `brot session current -o json`
 lists the variable names in `ambient_harnesses`. For `handoff list` and
 changes, specify the worker's own verified `--session <harness>:<id>` or
-its own `BROT_SESSION`. A conflicting selector cannot authorize a change.
+its own `BROT_SESSION`. If the nested harness provides no native session
+variable, set `BROT_SESSION=<harness>:<id>` for that command only. In
+that case `--session` alone cannot override a parent's identity on writes.
 Read-only inspection can still name a different session.
 
 If the worker will handle cleanup, the sole owner can first record
@@ -394,6 +399,17 @@ That person retains control over manual cleanup and backups. An agent
 with specific user approval can record an explicit adoption through
 `brot object adopt obj_12 --on-behalf-of user`. Adoption changes ownership.
 Use a completion receipt alone when the task is simply to report progress.
+
+If an owner crashed without an end hook, `brot object adopt obj_12` can
+check the process, transcript and harness directly. Later commands check
+again before relying on that evidence. A returning owner or an inconclusive
+check stops the takeover. No global repair or change to the original
+session is required.
+
+Restoring from quarantine preserves existing owners. When a closed record
+is reused for a new artifact, Brot marks the new registration as `revived`.
+Older records without that marker retain their prior owners if ownership
+is ambiguous.
 
 Brot stores receipts as structured notes in the existing schema 16 action
 log. An older schema 16 client can read the database but does not enforce

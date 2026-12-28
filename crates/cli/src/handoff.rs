@@ -78,7 +78,7 @@ pub(crate) fn run(
         HandoffCmd::List { ids } => {
             return Ok(Rendered::Handoffs(
                 policy,
-                svc.handoff_list(call.caller, &ids, policy)?,
+                svc.handoff_list_checked(call.caller, &ids, policy, Some(call.recovery_probe()))?,
             ));
         }
         HandoffCmd::Complete(r) => (Operation::Complete, r, None, None),
@@ -167,7 +167,13 @@ pub(crate) fn table(policy: Ownership, rows: &[History], out: &mut dyn Write) ->
             owners.push_str("none");
         }
         let mine = if h.owned { " (yours)" } else { "" };
-        row!(out, "{}  {}  owners {owners}{mine}", h.id, h.locator)?;
+        row!(
+            out,
+            "{}  {}  {}  owners {owners}{mine}",
+            h.id,
+            h.status,
+            h.locator
+        )?;
         for a in &h.receipts {
             if h.recorded.is_none_or(|key| a.id == key) {
                 receipt_line(a, out)?;
