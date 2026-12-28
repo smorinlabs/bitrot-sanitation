@@ -268,7 +268,12 @@ impl FsAtPort for SystemFsAt {
         })
     }
 
-    fn read_file_at(&self, dir: DirId, name: &OsStr, max: usize) -> io::Result<Vec<u8>> {
+    fn read_file_with_stat_at(
+        &self,
+        dir: DirId,
+        name: &OsStr,
+        max: usize,
+    ) -> io::Result<(EntryStat, Vec<u8>)> {
         use std::io::Read;
         let fd = self.with(dir, |d| {
             rustix::fs::openat(
@@ -285,7 +290,8 @@ impl FsAtPort for SystemFsAt {
                 }
             })
         })?;
-        if stat_fd(&fd).map_err(io_err)?.kind != FileKind::File {
+        let stat = stat_fd(&fd).map_err(io_err)?;
+        if stat.kind != FileKind::File {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "not a regular file",
@@ -298,7 +304,7 @@ impl FsAtPort for SystemFsAt {
         if bytes.len() > max {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "file too large"));
         }
-        Ok(bytes)
+        Ok((stat, bytes))
     }
 
     fn file_digest(&self, dir: DirId, name: &OsStr) -> io::Result<[u8; 32]> {

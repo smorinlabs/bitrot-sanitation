@@ -811,6 +811,21 @@ fn t13_the_plain_removal_marks_runs_git_and_reads_the_outcome_from_the_list() {
 }
 
 #[test]
+fn merge_flow_preferences_trigger_a_post_backup_recheck_before_removal() {
+    for path in [".claude/pr-merge-flow.local.md", ".claude/"] {
+        let w = effect_world(GitOutput::ok(""), &primary_only(), true);
+        let host = RecordingHost::new();
+        host.reverify_with(TypeCheck::pass());
+        let mut plan = removal(false, false);
+        plan.lists.ignored.push(path.to_owned());
+        execute(&w, &plan.approve(&[]), &host).unwrap();
+        assert_eq!(host.calls()[0], HostCall::Reverify);
+        assert_eq!(host.calls()[1], HostCall::Mark(PhaseMarker::EffectStarted));
+        assert_eq!(remove_calls(&w)[0].args, ["worktree", "remove", WT]);
+    }
+}
+
+#[test]
 fn ts07_force_reaches_git_only_for_a_cleared_dirty_tree_or_submodules_and_once() {
     for key in [RefusalKey::DirtyTree, RefusalKey::Submodules] {
         let w = effect_world(GitOutput::ok(""), &primary_only(), true);

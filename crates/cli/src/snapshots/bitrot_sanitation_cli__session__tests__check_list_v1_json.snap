@@ -214,7 +214,7 @@ expression: list_doc
       "code": "K301",
       "id": "fs.ignored-files-safe",
       "never_overridable": false,
-      "summary": "Every gitignored file in a worktree is inside the verified build-cache allow-list with no stateful files"
+      "summary": "Every gitignored worktree entry passes the allow-list and content checks"
     },
     {
       "applies_to": [

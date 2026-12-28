@@ -228,7 +228,8 @@ expression: value
         ".ruff_cache/",
         ".import_linter_cache/",
         ".build/",
-        ".DS_Store"
+        ".DS_Store",
+        ".claude/pr-merge-flow.local.md"
       ],
       "protected_branches": [
         "main",
