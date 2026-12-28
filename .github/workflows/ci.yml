@@ -4,7 +4,6 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       filter:
@@ -21,10 +20,6 @@ on:
         default: both
       include_ignored:
         description: "Also include #[ignore] tests when filter is set (e.g. slow::)"
-        type: boolean
-        default: false
-      release:
-        description: "Run release builds and V7 release linkage checks"
         type: boolean
         default: false
 
@@ -51,7 +46,8 @@ jobs:
   # split across `integration` and `unit` via complementary nextest filters so
   # all three macOS test shards stay balanced (~55-62 s) even as new harnesses land.
   # V7 bundled-SQLite linkage is checked against the debug binary tests build;
-  # full --release builds run only on v* release tags or release dispatches.
+  # full --release builds run in .github/workflows/release.yml on v* tags or
+  # manual dispatch.
   test-linux:
     name: test (ubuntu-latest, ${{ matrix.shard }})${{ github.event_name == 'workflow_dispatch' && inputs.filter != '' && ' (diagnostic)' || '' }}
     if: github.event_name != 'workflow_dispatch' || inputs.os == 'both' || inputs.os == 'ubuntu-latest'
@@ -62,9 +58,9 @@ jobs:
         shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.filter != '' && '["diagnostic"]') || '["integration", "p05"]') }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+          fetch-depth: 2
       - id: changes
         uses: ./.github/actions/check-code-changes
         with:
@@ -72,9 +68,14 @@ jobs:
           git_ref: ${{ github.ref }}
           pr_base: ${{ github.event.pull_request.base.sha }}
           push_before: ${{ github.event.before }}
-      - name: Install the Rust version in rust-toolchain.toml
+      - name: Install minimal Rust toolchain from rust-toolchain.toml
         if: steps.changes.outputs.code == 'true'
-        run: rustup toolchain install --no-self-update
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          rustup override set "$channel"
       - uses: Swatinem/rust-cache@v2
         if: steps.changes.outputs.code == 'true'
         with:
@@ -83,7 +84,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         if: steps.changes.outputs.code == 'true'
         with:
-          tool: just,cargo-nextest@0.9.146
+          tool: just@1.59.0,cargo-nextest@0.9.146
       - name: allow unprivileged user namespaces (Linux)
         if: steps.changes.outputs.code == 'true' && (matrix.shard == 'p05' || (github.event_name == 'workflow_dispatch' && inputs.include_ignored))
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -117,9 +118,9 @@ jobs:
         shard: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.filter != '' && '["diagnostic"]') || '["integration", "p05", "unit"]') }}
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+          fetch-depth: 2
       - id: changes
         uses: ./.github/actions/check-code-changes
         with:
@@ -127,9 +128,14 @@ jobs:
           git_ref: ${{ github.ref }}
           pr_base: ${{ github.event.pull_request.base.sha }}
           push_before: ${{ github.event.before }}
-      - name: Install the Rust version in rust-toolchain.toml
+      - name: Install minimal Rust toolchain from rust-toolchain.toml
         if: steps.changes.outputs.code == 'true'
-        run: rustup toolchain install --no-self-update
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+          rustup override set "$channel"
       - uses: Swatinem/rust-cache@v2
         if: steps.changes.outputs.code == 'true'
         with:
@@ -138,7 +144,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         if: steps.changes.outputs.code == 'true'
         with:
-          tool: just,cargo-nextest@0.9.146
+          tool: just@1.59.0,cargo-nextest@0.9.146
       - name: Run tests (${{ matrix.shard }})
         if: steps.changes.outputs.code == 'true'
         env:
@@ -169,9 +175,9 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+          fetch-depth: 2
       - id: changes
         uses: ./.github/actions/check-code-changes
         with:
@@ -189,7 +195,18 @@ jobs:
       - uses: taiki-e/install-action@v2
         if: steps.changes.outputs.code == 'true'
         with:
-          tool: ${{ matrix.os == 'ubuntu-latest' && 'just,cargo-deny@0.20.2' || 'just' }}
+          tool: ${{ matrix.os == 'ubuntu-latest' && 'just@1.59.0,cargo-deny@0.20.2' || 'just@1.59.0' }}
+      - name: workflow lint (actionlint)
+        if: steps.changes.outputs.code == 'true' && runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          url="https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+          curl -fsSL "$url" -o "$tmp/actionlint.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/actionlint.tar.gz" -C "$tmp" actionlint
+          "$tmp/actionlint"
       - name: lints (Linux)
         if: steps.changes.outputs.code == 'true' && runner.os == 'Linux'
         run: just fmt-check check-tool-drift test-scripts lint deny no-tokio
@@ -203,9 +220,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+          fetch-depth: 2
       - id: changes
         uses: ./.github/actions/check-code-changes
         with:
@@ -223,37 +240,6 @@ jobs:
       - uses: taiki-e/install-action@v2
         if: steps.changes.outputs.code == 'true'
         with:
-          tool: just
+          tool: just@1.59.0
       - if: steps.changes.outputs.code == 'true'
         run: just msrv
-
-  # Full optimized release builds run only on v* release tags or explicit
-  # workflow_dispatch with release=true.
-  release:
-    name: release (${{ matrix.os }})
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release)
-    timeout-minutes: 8
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v5
-      - name: Install the Rust version in rust-toolchain.toml
-        run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-      # V7: SQLite is compiled in, not linked from the system.
-      - name: release binary links no system SQLite
-        run: |
-          cargo build --release --locked --bin brot
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            links=$(otool -L target/release/brot)
-          else
-            links=$(ldd target/release/brot)
-          fi
-          echo "$links"
-          if grep -q libsqlite3 <<< "$links"; then echo "brot links a system libsqlite3 (V7)"; exit 1; fi
-          ./target/release/brot --version
