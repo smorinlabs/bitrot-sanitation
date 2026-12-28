@@ -25,13 +25,15 @@ expression: doc
     "check-registry",
     "guide-v1",
     "hook-v1",
-    "hook-v2"
+    "hook-v2",
+    "handoff-v1"
   ],
   "config": {
     "auto_purge": "notify",
     "clean_policy": "auto",
     "delete_mode": "quarantine",
     "guard_mode": "off",
+    "ownership": "balanced",
     "reconcile_mode": "notify",
     "status": "ok"
   },

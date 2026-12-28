@@ -123,6 +123,9 @@ pub struct CurrentConfigInfo {
     /// Effective `[clean] policy`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clean_policy: Option<String>,
+    /// Effective `[clean] ownership`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ownership: Option<String>,
     /// Effective `[delete] mode`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delete_mode: Option<String>,
@@ -151,6 +154,9 @@ pub struct SessionCurrentPayload {
     pub schema_version: usize,
     /// Advertised CLI capabilities.
     pub capabilities: Vec<&'static str>,
+    /// Names only, when more than one harness supplies a session.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ambient_harnesses: Vec<&'static str>,
     /// Resolved caller identity and attribution status.
     pub caller: CallerInfo,
     /// Resolved session row or session ref, when a calling session is present.
@@ -195,6 +201,7 @@ pub(crate) fn run_current(
             // Fixed code-only diagnostic; never echo untrusted raw TOML values.
             warning: Some(format!("{} — run 'brot config validate'", err.code)),
             clean_policy: None,
+            ownership: None,
             delete_mode: None,
             delete_mode_by_type: Vec::new(),
             guard_mode: None,
@@ -307,11 +314,22 @@ pub(crate) fn run_current(
         report.summary(h)
     });
 
+    let mut ambient_harnesses: Vec<_> = rt
+        .env
+        .harness_env
+        .iter()
+        .filter(|entry| !entry.session_id.is_empty())
+        .map(|entry| entry.env_var)
+        .collect();
+    if ambient_harnesses.len() < 2 {
+        ambient_harnesses.clear();
+    }
     Ok(Rendered::SessionCurrent(Box::new(SessionCurrentPayload {
         v: JSON_SCHEMA_V1,
         version: rt.info.version.to_owned(),
         schema_version: rt.info.schema_version,
         capabilities: rt.info.capabilities.to_vec(),
+        ambient_harnesses,
         caller: CallerInfo::from_context(resolved),
         session,
         database,
@@ -366,6 +384,7 @@ fn extract_config_info(cfg: &Config) -> CurrentConfigInfo {
         status: "ok",
         warning: None,
         clean_policy: Some(cfg.clean.policy.as_str().to_owned()),
+        ownership: Some(cfg.clean.ownership.as_str().to_owned()),
         delete_mode: Some(cfg.delete.mode.as_str().to_owned()),
         delete_mode_by_type: mode_by_type,
         guard_mode: Some(guard),
@@ -477,6 +496,13 @@ pub(crate) fn current_table(p: &SessionCurrentPayload, out: &mut dyn Write) -> i
         p.caller.via,
         if p.caller.attributed { "yes" } else { "no" }
     )?;
+    if !p.ambient_harnesses.is_empty() {
+        row!(
+            out,
+            "multiple harness sessions ({}). Confirm the worker's --session or BROT_SESSION before acting.",
+            p.ambient_harnesses.join(", ")
+        )?;
+    }
     if let Some(s) = &p.session {
         let id =
             s.id.map_or_else(|| "unregistered".to_owned(), |i| i.to_string());
@@ -525,8 +551,9 @@ pub(crate) fn current_table(p: &SessionCurrentPayload, out: &mut dyn Write) -> i
         }
         row!(
             out,
-            "config: ok  policy={}  delete={}{overrides}  guard={}  auto-purge={}  reconcile={}",
+            "config: ok  policy={}  ownership={}  delete={}{overrides}  guard={}  auto-purge={}  reconcile={}",
             p.config.clean_policy.as_deref().unwrap_or("auto"),
+            p.config.ownership.as_deref().unwrap_or("balanced"),
             p.config.delete_mode.as_deref().unwrap_or("quarantine"),
             p.config.guard_mode.as_deref().unwrap_or("off"),
             p.config.auto_purge.as_deref().unwrap_or("notify"),

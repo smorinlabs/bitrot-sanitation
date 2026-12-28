@@ -176,6 +176,9 @@ pub struct DecidingCheck {
 /// Evaluated (and optionally swept) state of one tracked object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusSweepItem {
+    /// Local completion and assignment history, independent of the cleanup verdict.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<super::handoff::Receipt>,
     /// Object ID (`obj_<n>`).
     pub id: ObjectId,
     /// Display object type (`remote-branch` for remote branches; otherwise `row.type_key`).
@@ -1405,13 +1408,21 @@ impl Services<'_> {
                         .copied()
                         .unwrap_or(s.liveness);
                     if live == Liveness::Active {
-                        live_owned.extend(r.related_objects(s.id)?.into_iter().map(|o| o.id));
+                        live_owned.extend(
+                            super::scope::continued_objects(r, s.id)?
+                                .into_iter()
+                                .map(|o| o.id),
+                        );
                     }
                 }
                 if !req.context.explicit_session_flag
                     && let Some(ref s) = session
                 {
-                    live_owned.extend(r.related_objects(s.id)?.into_iter().map(|o| o.id));
+                    live_owned.extend(
+                        super::scope::continued_objects(r, s.id)?
+                            .into_iter()
+                            .map(|o| o.id),
+                    );
                 }
 
                 let mut workspace_orphans = Vec::new();
@@ -1523,6 +1534,7 @@ impl Services<'_> {
                 });
             }
             return Ok(CanonicalTarget {
+                handoff: None,
                 id: item.id,
                 type_key: row.type_key.clone(),
                 canonical_locator: row.locator_key.clone(),
@@ -1615,6 +1627,7 @@ impl Services<'_> {
             item.proof.as_ref(),
         ));
         Ok(CanonicalTarget {
+            handoff: None,
             id: item.id,
             type_key: row.type_key.clone(),
             canonical_locator: row.locator_key.clone(),
@@ -1701,6 +1714,7 @@ impl Services<'_> {
                     let risk = crate::clean::RiskClass::for_error(e.code);
                     let row = item.row.as_ref();
                     targets.push(CanonicalTarget {
+                        handoff: None,
                         id: item.id,
                         type_key: row.map_or_else(|| item.type_key.clone(), |r| r.type_key.clone()),
                         canonical_locator: row
@@ -2858,14 +2872,21 @@ impl Services<'_> {
             .then(|| stored.fields.get("path").map(PathBuf::from))
             .flatten();
 
-        let (validation_reason, owners, blockers, claim) = store::read(self.store, |r| {
-            let vr =
-                super::scope::effective_validation_reason(r, row, plan.newest_import.as_ref())?;
-            let owners = super::scope::object_owners(r, row.id)?;
-            let blockers = r.blockers(Some(row.id))?;
-            let claim = r.claim(row.id)?;
-            Ok((vr, owners, blockers, claim))
-        })?;
+        let (validation_reason, owners, blockers, claim, handoffs) =
+            store::read(self.store, |r| {
+                let vr =
+                    super::scope::effective_validation_reason(r, row, plan.newest_import.as_ref())?;
+                let owners = super::scope::disposal_owners(r, row.id, &plan.effective_liveness)?;
+                let blockers = r.blockers(Some(row.id))?;
+                let claim = r.claim(row.id)?;
+                Ok((
+                    vr,
+                    owners,
+                    blockers,
+                    claim,
+                    super::handoff::read_receipts(r, row)?,
+                ))
+            })?;
 
         let mut checks: Vec<CheckOutcome> = Vec::new();
         let mut checked_out_in: Option<PathBuf> = None;
@@ -2940,6 +2961,7 @@ impl Services<'_> {
             let (bucket, deciding_check) =
                 classify_item(&checks, &display_type, row.status, view_only, false);
             return Ok(StatusSweepItem {
+                handoffs,
                 id: row.id,
                 type_key: display_type,
                 locator: stored.display().to_owned(),
@@ -2980,6 +3002,7 @@ impl Services<'_> {
             let (bucket, deciding_check) =
                 classify_item(&checks, &display_type, row.status, view_only, false);
             return Ok(StatusSweepItem {
+                handoffs,
                 id: row.id,
                 type_key: display_type,
                 locator: stored.display().to_owned(),
@@ -3017,6 +3040,7 @@ impl Services<'_> {
             let (bucket, deciding_check) =
                 classify_item(&checks, &display_type, row.status, view_only, false);
             return Ok(StatusSweepItem {
+                handoffs,
                 id: row.id,
                 type_key: display_type,
                 locator: stored.display().to_owned(),
@@ -3296,6 +3320,7 @@ impl Services<'_> {
         };
 
         Ok(StatusSweepItem {
+            handoffs,
             id: row.id,
             type_key: display_type,
             locator: stored.display().to_owned(),
@@ -4672,7 +4697,7 @@ impl Services<'_> {
             for s in &lr.sessions {
                 live_map.insert(s.session, s.computed);
             }
-            let owners = super::scope::object_owners(r, id)?;
+            let owners = super::scope::disposal_owners(r, id, &live_map)?;
             Ok(match &plan.resolved {
                 ResolvedScope::Repo { .. } | ResolvedScope::All => {
                     if let Some((sweepable, own_cont)) = &plan.agent_authority {
@@ -7313,6 +7338,7 @@ mod tests {
         )
         .unwrap();
         let mut item = StatusSweepItem {
+            handoffs: Vec::new(),
             id,
             type_key: "remote-branch".to_owned(),
             locator: snapshot_row.locator_key.clone(),

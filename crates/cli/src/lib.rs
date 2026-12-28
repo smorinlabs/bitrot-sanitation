@@ -11,6 +11,7 @@ pub mod commands;
 mod config;
 mod db;
 mod doctor;
+mod handoff;
 mod maintain;
 mod quarantine;
 mod reconcile;
@@ -494,7 +495,7 @@ where
     };
     let fail = |error| CliError::Failure { error, format };
     let g = &cli.global;
-    let resolved_ctx = context::resolve_detailed(&ContextInputs {
+    let inputs = ContextInputs {
         flag: session_from_cli.then(|| g.session.clone()).flatten(),
         brot_session: rt
             .env
@@ -505,9 +506,10 @@ where
         stdin_tty: rt.env.stdin_tty,
         as_human: g.as_human,
         on_behalf_of: g.on_behalf_of.clone(),
-    })
-    .map_err(fail)?;
+    };
+    let resolved_ctx = context::resolve_detailed(&inputs).map_err(fail)?;
     let caller = resolved_ctx.caller.clone();
+    check_session_selector(&command, &inputs, &caller, rt).map_err(fail)?;
     if let Command::Check(c) = &command {
         let rendered = check::run(c).map_err(fail)?;
         return finish(&rendered, format, out);
@@ -671,7 +673,7 @@ where
                 return Err(fail(db_behind(v, (rt.database_facts)().latest)));
             }
             UnmigratedStore::Missing => {
-                let empty = missing_db_read_result(&command, &caller, rt).map_err(fail)?;
+                let empty = missing_db_read_result(&command, &caller, rt, &config).map_err(fail)?;
                 return finish(&empty, format, out);
             }
         }
@@ -769,6 +771,112 @@ pub(crate) fn db_behind(found: i64, latest: i64) -> BrotError {
     .with_hint("run 'brot doctor --fix' to migrate the database, then retry")
 }
 
+/// A selector is useful for inspection. On an authority-changing command it
+/// must name the caller when the harness supplies an identity. The two
+/// spellings of the same session (ses_N and harness:id) are equivalent.
+fn check_session_selector(
+    command: &Command,
+    inputs: &ContextInputs,
+    caller: &context::Caller,
+    rt: &Runtime<'_>,
+) -> Result<(), BrotError> {
+    use commands::{DbCmd, SessionCmd};
+    use context::SessionRef;
+    let protected = match command {
+        // Listing reports ownership and delegation rights. In a nested
+        // harness, avoid attributing them to a parent by default. Explicit
+        // read-only inspection of a different session remains available.
+        Command::Handoff(handoff::HandoffCmd::List { .. }) => {
+            inputs.flag.is_none() && inputs.brot_session.as_deref().is_none_or(str::is_empty)
+        }
+        Command::Object(_)
+        | Command::Blocker(_)
+        | Command::Quarantine(_)
+        | Command::Handoff(_)
+        | Command::Db(DbCmd::Prune { .. } | DbCmd::Import { .. }) => !is_read_only_command(command),
+        Command::Reconcile(a) => !a.dry_run,
+        Command::Maintain(a) => !a.dry_run,
+        Command::Session(SessionCmd::Adopt { .. }) | Command::Sweep(_) => true,
+        _ => false,
+    };
+    if !protected || inputs.as_human {
+        return Ok(());
+    }
+    let Some(chosen) = &caller.session else {
+        return Ok(());
+    };
+    let mut ambient = inputs
+        .harness_env
+        .iter()
+        .filter(|s| !s.session_id.is_empty())
+        .map(|s| SessionRef::Harness(s.harness.clone(), s.session_id.clone()))
+        .peekable();
+    let from_env = inputs
+        .brot_session
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(SessionRef::parse)
+        .transpose()?;
+    let matches = |expected: &SessionRef| -> Result<bool, BrotError> {
+        if chosen == expected {
+            return Ok(true);
+        }
+        if let (SessionRef::Id(id), SessionRef::Harness(h, raw))
+        | (SessionRef::Harness(h, raw), SessionRef::Id(id)) = (chosen, expected)
+            && let UnmigratedStore::Current(db) = (rt.open_read_only)()?
+        {
+            return Ok(
+                bitrot_sanitation_core::store::read(db.as_ref(), |r| r.session(*id))?
+                    .is_some_and(|s| &s.harness == h && &s.harness_session_id == raw),
+            );
+        }
+        Ok(false)
+    };
+    let mismatch = || {
+        BrotError::new(
+            ErrorCode::TrustRefused,
+            "the selected session differs from the ambient agent session",
+        )
+        .with_hint("use your own identity. For a nested harness with no native session variable, set BROT_SESSION=<harness>:<id> for this command only")
+    };
+    if let Some(explicit) = &from_env {
+        if !matches(explicit)? {
+            return Err(mismatch());
+        }
+        // A nested harness without a native session variable can supply
+        // its own harness:id. Never replace a different ID of the same harness.
+        if let SessionRef::Harness(h, id) = explicit {
+            return if inputs
+                .harness_env
+                .iter()
+                .any(|s| !s.session_id.is_empty() && s.harness == *h && s.session_id != *id)
+            {
+                Err(mismatch())
+            } else {
+                Ok(())
+            };
+        }
+    }
+    if ambient.peek().is_none() {
+        return Ok(());
+    }
+    if inputs.flag.is_none() && from_env.is_none() && ambient.clone().nth(1).is_some() {
+        return Err(BrotError::new(
+            ErrorCode::TrustRefused,
+            "multiple harness sessions are present",
+        )
+        .with_hint(
+            "identify the current worker with its own --session <harness>:<id> or BROT_SESSION",
+        ));
+    }
+    for identity in ambient {
+        if matches(&identity)? {
+            return Ok(());
+        }
+    }
+    Err(mismatch())
+}
+
 /// Commands handled through the generic `commands::execute` path that MUST open
 /// the database strictly read-only (`open_read_only`), perform zero DB writes,
 /// and spawn zero background workers (ADR-0001 §3.2 item 4, Q5.A).
@@ -776,6 +884,7 @@ fn is_read_only_command(command: &Command) -> bool {
     matches!(
         command,
         Command::Object(commands::ObjectCmd::List(_) | commands::ObjectCmd::View { .. })
+            | Command::Handoff(handoff::HandoffCmd::List { .. })
             | Command::Blocker(commands::BlockerCmd::List { .. })
             | Command::Session(commands::SessionCmd::List | commands::SessionCmd::View { .. })
             | Command::Quarantine(
@@ -821,6 +930,7 @@ fn missing_db_read_result(
     command: &Command,
     caller: &bitrot_sanitation_core::context::Caller,
     rt: &Runtime<'_>,
+    config: &Config,
 ) -> Result<render::Rendered, BrotError> {
     use bitrot_sanitation_core::service::{Hint, Scope};
     match command {
@@ -850,6 +960,18 @@ fn missing_db_read_result(
             Ok(render::Rendered::with_hints(
                 render::Rendered::Blockers(Vec::new()),
                 hints,
+            ))
+        }
+        Command::Handoff(handoff::HandoffCmd::List { ids }) => {
+            if let Some(id) = ids.first() {
+                return Err(BrotError::new(
+                    ErrorCode::NotFound,
+                    format!("object {id} not found"),
+                ));
+            }
+            Ok(render::Rendered::Handoffs(
+                config.clean.ownership,
+                Vec::new(),
             ))
         }
         Command::Session(commands::SessionCmd::List) => Ok(render::Rendered::Sessions(Vec::new())),
@@ -955,6 +1077,7 @@ fn maintenance_policy(command: &Command) -> MaintenancePolicy {
         | Command::Db(
             commands::DbCmd::Init | commands::DbCmd::Export { .. } | commands::DbCmd::Import { .. },
         )
+        | Command::Handoff(_)
         | Command::Object(commands::ObjectCmd::Restore { .. }) => MaintenancePolicy::NONE,
         cmd if is_read_only_command(cmd) => MaintenancePolicy::READ_NOTIFY_ONLY,
         _ => MaintenancePolicy::WRITE_FULL,
@@ -1432,7 +1555,7 @@ mod tests {
         let (_, json) = run_str(&["brot", "--version", "-o", "json"]);
         assert_eq!(
             json,
-            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":16,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\",\"ignored-nested-repositories\",\"cli-skill-guide\",\"skill-setup\",\"status-sweep\",\"check-registry\",\"guide-v1\",\"hook-v1\",\"hook-v2\"]}\n"
+            "{\"version\":\"0.1.0\",\"commit\":\"abc1234\",\"built\":\"2026-11-13T00:00:00Z\",\"schema_version\":16,\"capabilities\":[\"post-compact-context\",\"cleanup-policy\",\"soft-delete-modes\",\"pre-tool-guard\",\"rule-registry\",\"custom-rules\",\"auto-close-capture\",\"reconcile\",\"ignored-nested-repositories\",\"cli-skill-guide\",\"skill-setup\",\"status-sweep\",\"check-registry\",\"guide-v1\",\"hook-v1\",\"hook-v2\",\"handoff-v1\"]}\n"
         );
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         insta::assert_json_snapshot!("version_json", value);

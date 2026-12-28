@@ -23,6 +23,47 @@ use crate::store::{self, StoreRead, StoreTx};
 /// `liveness.stale-after` default (design §10.4, §13).
 pub const DEFAULT_STALE_AFTER: jiff::SignedDuration = jiff::SignedDuration::from_hours(6);
 
+/// Live evidence used when another session may have crashed. The caller
+/// supplies the same checks as status. No maintenance or writes are run.
+#[derive(Clone, Copy)]
+pub struct RecoveryProbe<'a> {
+    /// Process, transcript and native session checks.
+    pub port: &'a dyn LivenessPort,
+    /// Transcript age configured by the user.
+    pub stale_after: jiff::SignedDuration,
+}
+
+/// Keep the exact row behind every positive or negative liveness decision.
+/// A session whose hook changed that row must be treated as active until
+/// checked again. Explicit end events remain authoritative.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct SessionChecks(BTreeMap<SessionId, (SessionRow, Liveness)>);
+
+impl SessionChecks {
+    pub(super) fn state(&self, session: &SessionRow) -> Liveness {
+        match self.0.get(&session.id) {
+            Some((row, state)) if session == row => *state,
+            Some(_) if session.liveness != Liveness::Ended => Liveness::Active,
+            _ => session.liveness,
+        }
+    }
+
+    /// A live owner can keep working while a delegate finishes cleanup.
+    /// Compare identity and verdict here. The writer still uses `state`
+    /// to discard stale evidence when a probed row has changed.
+    pub(super) fn same_decisions(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .all(|(id, (_, state))| other.0.get(id).is_some_and(|(_, next)| state == next))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// One checked session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionLiveness {
@@ -131,9 +172,11 @@ impl LivenessPort for CachedLiveness<'_> {
     }
 }
 
-/// Judge one `active` session (design §10.4). Dead needs all of: the PID
-/// gone or reused (or never recorded), the transcript older than
-/// `stale_after`, and no native list naming the session.
+/// Judge one session (design §10.4). Dead needs all of: the PID
+/// gone or reused (or never recorded), a transcript confirmed older
+/// than `stale_after`, and no native list naming the session. A prior
+/// recorded verdict can survive transcript retention, never a fresh
+/// transcript, a live process, a positive listing, or an I/O error.
 fn judge(
     port: &dyn LivenessPort,
     s: &SessionRow,
@@ -156,15 +199,22 @@ fn judge(
     let Some(path) = &s.transcript_path else {
         return alive(format!("{pid}; no transcript recorded"));
     };
-    let mtime = match port.modified(Path::new(path)) {
+    let transcript = match port.modified(Path::new(path)) {
         Err(e) => return alive(format!("{pid}; cannot read transcript: {e}")),
+        // Retention may have removed the transcript after a previous
+        // positive check. Its absence cannot create a new dead verdict.
+        Ok(None) if s.liveness == Liveness::PresumedDead && s.liveness_checked_at.is_some() => {
+            "previously confirmed stale, transcript no longer present".to_owned()
+        }
         Ok(None) => return alive(format!("{pid}; transcript missing")),
-        Ok(Some(t)) => t,
+        Ok(Some(t)) => {
+            let age = now.duration_since(t);
+            if age <= stale_after {
+                return alive(format!("{pid}; transcript written {}s ago", age.as_secs()));
+            }
+            format!("transcript stale for {}s", age.as_secs())
+        }
     };
-    let age = now.duration_since(mtime);
-    if age <= stale_after {
-        return alive(format!("{pid}; transcript written {}s ago", age.as_secs()));
-    }
     if let Some(known) = s.harness.known_harness() {
         match port.natively_listed(known, &s.harness_session_id) {
             Err(e) => {
@@ -177,15 +227,12 @@ fn judge(
             Ok(Some(false) | None) => {}
         }
     }
-    (
-        Liveness::PresumedDead,
-        format!("{pid}; transcript stale for {}s", age.as_secs()),
-    )
+    (Liveness::PresumedDead, format!("{pid}; {transcript}"))
 }
 
-/// Objects to flag when `dead` sessions die: in a dead session's scope,
+/// Objects to flag when `dead` sessions die: owned by a dead session,
 /// outstanding, not yet flagged, and in no surviving `active` session's
-/// scope (a live owner is not an orphan's).
+/// ownership.
 fn orphans(r: &dyn StoreRead, dead: &BTreeSet<SessionId>) -> Result<Vec<ObjectId>, BrotError> {
     if dead.is_empty() {
         return Ok(Vec::new());
@@ -193,12 +240,16 @@ fn orphans(r: &dyn StoreRead, dead: &BTreeSet<SessionId>) -> Result<Vec<ObjectId
     let mut owned = BTreeSet::new();
     for s in r.sessions()? {
         if s.liveness == Liveness::Active && !dead.contains(&s.id) {
-            owned.extend(r.related_objects(s.id)?.into_iter().map(|o| o.id));
+            owned.extend(
+                super::scope::continued_objects(r, s.id)?
+                    .into_iter()
+                    .map(|o| o.id),
+            );
         }
     }
     let mut out = BTreeSet::new();
     for d in dead {
-        for o in r.related_objects(*d)? {
+        for o in super::scope::continued_objects(r, *d)? {
             if o.status.is_outstanding() && !o.orphaned && !owned.contains(&o.id) {
                 out.insert(o.id);
             }
@@ -239,14 +290,14 @@ pub(super) fn apply_judged(
 }
 
 /// A `presumed-dead` session that acts again is alive: set it `active` and
-/// clear `orphaned` on the objects in its scope, which now have an active
+/// clear `orphaned` on its own objects, which now have an active
 /// session. Runs inside the acting write (`Services::actor`).
 pub(super) fn revive(tx: &mut dyn StoreTx, session: SessionId, now: &str) -> Result<(), BrotError> {
     if tx.session(session)?.map(|s| s.liveness) != Some(Liveness::PresumedDead) {
         return Ok(());
     }
     tx.set_session_liveness(session, Liveness::Active, now)?;
-    for o in tx.related_objects(session)? {
+    for o in super::scope::continued_objects(tx, session)? {
         if o.orphaned {
             tx.set_orphaned(o.id, false, now)?;
         }
@@ -273,6 +324,61 @@ fn need_session(caller: &Caller) -> Result<(), BrotError> {
 }
 
 impl Services<'_> {
+    pub(super) fn probe_sessions(
+        &self,
+        caller: &Caller,
+        probe: Option<RecoveryProbe<'_>>,
+        subjects: impl Fn(&dyn StoreRead) -> Result<BTreeSet<SessionId>, BrotError>,
+    ) -> Result<SessionChecks, BrotError> {
+        let Some(probe) = probe else {
+            return Ok(SessionChecks::default());
+        };
+        let rows = store::read(self.store, |r| {
+            let mut ids = subjects(r)?;
+            if let Some(me) = super::scope::caller_session(r, caller)? {
+                ids.remove(&me);
+            }
+            let mut rows = Vec::new();
+            for id in ids {
+                if let Some(row) = r.session(id)?
+                    && row.liveness != Liveness::Ended
+                {
+                    rows.push(row);
+                }
+            }
+            Ok(rows)
+        })?;
+        if rows.is_empty() {
+            return Ok(SessionChecks::default());
+        }
+        let port = CachedLiveness::new(probe.port);
+        let now = self.clock.now();
+        Ok(SessionChecks(
+            rows.into_iter()
+                .map(|s| {
+                    let live = judge(&port, &s, now, probe.stale_after).0;
+                    (s.id, (s, live))
+                })
+                .collect(),
+        ))
+    }
+
+    /// Only collect fresh evidence needed for the selected objects.
+    /// The writer must compare the exact probed rows before using it.
+    pub(super) fn probe_owners(
+        &self,
+        caller: &Caller,
+        probe: Option<RecoveryProbe<'_>>,
+        ids: &[ObjectId],
+    ) -> Result<SessionChecks, BrotError> {
+        if caller.source == Source::Human {
+            return Ok(SessionChecks::default());
+        }
+        self.probe_sessions(caller, probe, |r| {
+            super::scope::recovery_subjects(r, ids.iter().copied())
+        })
+    }
+
     pub(super) fn judge_all(
         &self,
         port: &dyn LivenessPort,
@@ -341,9 +447,13 @@ impl Services<'_> {
         actor: &super::Actor,
         id: ObjectId,
         from: Option<SessionId>,
+        observed: &SessionChecks,
         now: &str,
     ) -> Result<ObjectSummary, BrotError> {
-        let was = require_object(tx, id)?.orphaned;
+        let row = require_object(tx, id)?;
+        super::refuse_cleaning(row.status, "adopt", id)?;
+        super::scope::require_controller(tx, actor, id, super::scope::Control::Adopt(observed))?;
+        let was = row.orphaned;
         self.log(
             tx,
             actor,
@@ -363,23 +473,59 @@ impl Services<'_> {
     /// # Errors
     /// `BROT201` with no calling session; `BROT301`; storage failure.
     pub fn object_adopt(&self, caller: &Caller, id: ObjectId) -> Result<ObjectSummary, BrotError> {
+        self.object_adopt_checked(caller, id, None)
+    }
+
+    /// Like [`Self::object_adopt`], checking for a missed end hook first.
+    ///
+    /// # Errors
+    /// As for [`Self::object_adopt`]. Ambiguous liveness preserves ownership.
+    pub fn object_adopt_checked(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        probe: Option<RecoveryProbe<'_>>,
+    ) -> Result<ObjectSummary, BrotError> {
         need_session(caller)?;
+        let observed = self.probe_sessions(caller, probe, |r| {
+            super::scope::verified_successors(r, super::scope::object_owners(r, id)?)
+        })?;
         let now = self.now();
         store::write(self.store, |tx| {
             require_object(tx, id)?;
             let actor = self.actor(tx, caller, &now)?;
-            self.adopt_one(tx, &actor, id, None, &now)
+            self.adopt_one(tx, &actor, id, None, &observed, &now)
         })
     }
 
-    /// `session adopt` (FR-SES-7): adopt every object in `from`'s D-21
-    /// scope, one `adopt` action each.
+    /// `session adopt` (FR-SES-7): adopt every object directly owned by `from`, one `adopt` action each.
     ///
     /// # Errors
     /// `BROT201` with no calling session or when adopting from itself;
     /// `BROT301`; storage failure.
     pub fn session_adopt(&self, caller: &Caller, from: &SessionRef) -> Result<Adopted, BrotError> {
+        self.session_adopt_checked(caller, from, None)
+    }
+
+    /// As [`Self::session_adopt`], with a live check of the original owner.
+    ///
+    /// # Errors
+    /// As for [`Self::session_adopt`]. No partial adoption on a refusal.
+    pub fn session_adopt_checked(
+        &self,
+        caller: &Caller,
+        from: &SessionRef,
+        probe: Option<RecoveryProbe<'_>>,
+    ) -> Result<Adopted, BrotError> {
         need_session(caller)?;
+        let observed = self.probe_sessions(caller, probe, |r| {
+            let from = resolve_session(r, from)?.id;
+            let mut owners = BTreeSet::new();
+            for row in super::scope::directly_owned(r, from)? {
+                owners.extend(super::scope::object_owners(r, row.id)?);
+            }
+            super::scope::verified_successors(r, owners)
+        })?;
         let now = self.now();
         store::write(self.store, |tx| {
             let from = resolve_session(tx, from)?.id;
@@ -387,10 +533,13 @@ impl Services<'_> {
             if actor.session_id() == Some(from) {
                 return Err(usage(format!("{from} cannot adopt its own objects")));
             }
-            let ids: Vec<ObjectId> = tx.related_objects(from)?.iter().map(|o| o.id).collect();
+            let ids: Vec<ObjectId> = super::scope::directly_owned(tx, from)?
+                .iter()
+                .map(|o| o.id)
+                .collect();
             let objects = ids
                 .into_iter()
-                .map(|id| self.adopt_one(tx, &actor, id, Some(from), &now))
+                .map(|id| self.adopt_one(tx, &actor, id, Some(from), &observed, &now))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Adopted { from, objects })
         })
@@ -594,6 +743,407 @@ mod tests {
         }
     }
 
+    #[test]
+    fn missed_end_hooks_do_not_require_global_maintenance_or_release_live_dependencies() {
+        let w = World::new();
+        let (dead, o) = w.session("gone", Some(123), true);
+        let (other, shared) = w.session("owner", Some(456), true);
+        let holder = agent("gone");
+        let owner = agent("owner");
+        let probe = Some(RecoveryProbe {
+            port: &w.live,
+            stale_after: DEFAULT_STALE_AFTER,
+        });
+        let hold = w
+            .svc()
+            .blocker_add(
+                &holder,
+                shared,
+                &crate::service::BlockerSpec::Agent {
+                    text: "running tests".to_owned(),
+                    reference: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            w.svc().object_adopt_checked(&owner, o, probe).is_err(),
+            "no transcript"
+        );
+        assert!(
+            w.svc()
+                .blocker_resolve_checked(&owner, hold.id, None, probe)
+                .is_err()
+        );
+        w.live.modified_at("/w/gone.jsonl", hours_ago(7));
+        w.svc()
+            .blocker_resolve_checked(&owner, hold.id, None, probe)
+            .unwrap();
+        w.svc().object_adopt_checked(&owner, o, probe).unwrap();
+        assert!(!w.orphaned(o));
+        assert_eq!(
+            w.liveness(dead),
+            Liveness::Active,
+            "targeted recovery never writes other sessions"
+        );
+        assert_eq!(w.liveness(other), Liveness::Active);
+    }
+
+    #[test]
+    fn verified_continuation_protects_an_ended_owners_objects_from_adoption() {
+        let w = World::new();
+        let (old, o) = w.session("old", Some(123), true);
+        let (new, _) = w.session("new", Some(456), true);
+        w.svc()
+            .session_link(
+                &human(),
+                &SessionRef::Id(new),
+                LinkKind::Continues,
+                &SessionRef::Id(old),
+            )
+            .unwrap();
+        store::write(&w.store, |tx| {
+            tx.set_session_liveness(old, Liveness::Ended, "t")
+        })
+        .unwrap();
+        let outsider = agent("outsider");
+        assert_eq!(
+            w.svc().object_adopt(&outsider, o).unwrap_err().code,
+            ErrorCode::TrustRefused
+        );
+        // An old shell cannot rely on the direct-owner fast path after
+        // the session ends and a verified continuation takes over.
+        for (session, expected) in [("old", false), ("new", true)] {
+            assert_eq!(
+                super::super::scope::caller_has_disposal_authority(
+                    &w.svc(),
+                    &agent(session),
+                    false,
+                    o,
+                    &w.live,
+                    &crate::config::Config::default(),
+                )
+                .unwrap(),
+                expected,
+                "{session}"
+            );
+        }
+        assert!(w.svc().object_adopt(&agent("new"), o).is_ok());
+    }
+
+    #[test]
+    fn a_borrowers_continuation_owns_the_hold_until_released_or_confirmed_stale() {
+        let w = World::new();
+        let (former, o) = w.session("old", Some(101), true);
+        let (current, _) = w.session("new", Some(102), true);
+        let (_, shared) = w.session("owner", Some(103), true);
+        let owner = agent("owner");
+        let hold = || {
+            w.svc()
+                .blocker_add(
+                    &agent("old"),
+                    shared,
+                    &crate::service::BlockerSpec::Agent {
+                        text: "worker needs it".to_owned(),
+                        reference: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .id
+        };
+        let first = hold();
+        let second = hold();
+        w.svc()
+            .session_link(
+                &human(),
+                &SessionRef::Id(current),
+                LinkKind::Continues,
+                &SessionRef::Id(former),
+            )
+            .unwrap();
+        store::write(&w.store, |tx| {
+            tx.set_session_liveness(former, Liveness::Ended, "t")
+        })
+        .unwrap();
+        let probe = Some(RecoveryProbe {
+            port: &w.live,
+            stale_after: DEFAULT_STALE_AFTER,
+        });
+        assert_eq!(
+            w.svc()
+                .blocker_resolve_checked(&owner, first, None, probe)
+                .unwrap_err()
+                .code,
+            ErrorCode::TrustRefused
+        );
+        w.svc()
+            .blocker_resolve_checked(&agent("new"), first, None, probe)
+            .unwrap();
+        assert!(w.svc().object_adopt_checked(&owner, o, probe).is_err());
+        assert!(
+            w.svc()
+                .session_adopt_checked(&owner, &SessionRef::Id(former), probe)
+                .is_err()
+        );
+        w.live.modified_at("/w/new.jsonl", hours_ago(7));
+        w.svc()
+            .blocker_resolve_checked(&owner, second, None, probe)
+            .unwrap();
+        w.svc().object_adopt_checked(&owner, o, probe).unwrap();
+        w.svc()
+            .session_adopt_checked(&owner, &SessionRef::Id(former), probe)
+            .unwrap();
+        assert_eq!(w.liveness(current), Liveness::Active);
+    }
+
+    #[test]
+    fn parents_recheck_returning_children_and_their_successors_even_with_one_owner() {
+        for shared in [false, true] {
+            for continued in [false, true] {
+                let w = World::new();
+                let (child, o) = w.session("child", Some(101), true);
+                let (parent, _) = w.session("parent", Some(102), true);
+                let caller = agent("parent");
+                let link = |src, kind, dst| {
+                    w.svc()
+                        .session_link(&human(), &SessionRef::Id(src), kind, &SessionRef::Id(dst))
+                        .unwrap();
+                };
+                link(parent, LinkKind::Spawned, child);
+                if shared {
+                    assert_eq!(w.register("parent", "child"), o);
+                }
+                let (active, path) = if continued {
+                    let (successor, _) = w.session("resumed", Some(103), true);
+                    link(successor, LinkKind::Continues, child);
+                    store::write(&w.store, |tx| {
+                        tx.set_session_liveness(child, Liveness::Ended, "t")
+                    })
+                    .unwrap();
+                    (successor, "/w/resumed.jsonl")
+                } else {
+                    (child, "/w/child.jsonl")
+                };
+                let probe = Some(RecoveryProbe {
+                    port: &w.live,
+                    stale_after: DEFAULT_STALE_AFTER,
+                });
+                let validate = || w.svc().object_validate_checked(&caller, o, false, probe);
+                w.live.modified_at(path, hours_ago(7));
+                w.apply();
+                assert_eq!(w.liveness(active), Liveness::PresumedDead);
+                validate().unwrap();
+                w.live.modified_at(path, hours_ago(1));
+                assert_eq!(
+                    validate().unwrap_err().code,
+                    ErrorCode::TrustRefused,
+                    "shared={shared}, continued={continued}"
+                );
+                if shared {
+                    let view = w
+                        .svc()
+                        .handoff_list_checked(
+                            &caller,
+                            &[o],
+                            crate::config::Ownership::Balanced,
+                            probe,
+                        )
+                        .unwrap();
+                    assert!(!view[0].can_delegate);
+                }
+                assert_eq!(w.liveness(active), Liveness::PresumedDead);
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_owners_heartbeat_keeps_a_decision_but_invalidates_stale_evidence() {
+        let w = World::new();
+        let (owner, _) = w.session("owner", Some(101), true);
+        let mut row = store::read(&w.store, |r| r.session(owner))
+            .unwrap()
+            .unwrap();
+        let snapshot = |session: &SessionRow, state| {
+            SessionChecks(BTreeMap::from([(owner, (session.clone(), state))]))
+        };
+        let live = snapshot(&row, Liveness::Active);
+        let stale = snapshot(&row, Liveness::PresumedDead);
+        row.last_event_at = Some(t0().to_string());
+        let updated = snapshot(&row, Liveness::Active);
+        assert!(live.same_decisions(&updated));
+        assert!(!stale.same_decisions(&updated));
+        assert_eq!(stale.state(&row), Liveness::Active);
+        assert!(!live.same_decisions(&SessionChecks::default()));
+    }
+
+    #[test]
+    fn a_stale_coregistered_successor_cannot_block_or_replace_a_live_owner() {
+        let w = World::new();
+        let (first, o) = w.session("first", Some(101), true);
+        let (second, _) = w.session("second", Some(102), true);
+        w.svc()
+            .session_link(
+                &human(),
+                &SessionRef::Id(second),
+                LinkKind::Continues,
+                &SessionRef::Id(first),
+            )
+            .unwrap();
+        assert_eq!(w.register("second", "first"), o);
+        let probe = Some(RecoveryProbe {
+            port: &w.live,
+            stale_after: DEFAULT_STALE_AFTER,
+        });
+        let view = || {
+            w.svc()
+                .handoff_list_checked(
+                    &agent("first"),
+                    &[o],
+                    crate::config::Ownership::Balanced,
+                    probe,
+                )
+                .unwrap()
+        };
+        assert_eq!(view()[0].principal, Some(second));
+        w.live.modified_at("/w/second.jsonl", hours_ago(7));
+        assert_eq!(view()[0].principal, Some(first));
+        assert!(view()[0].can_delegate);
+        // Probe evidence used to identify a delegate cannot implicitly
+        // transfer ordinary management rights between co-registrants.
+        assert_eq!(
+            w.svc()
+                .object_validate_checked(&agent("first"), o, false, probe)
+                .unwrap_err()
+                .code,
+            ErrorCode::TrustRefused
+        );
+        w.live.modified_at("/w/second.jsonl", hours_ago(1));
+        assert_eq!(view()[0].principal, Some(second));
+    }
+
+    #[test]
+    fn loss_of_an_old_transcript_does_not_undo_a_confirmed_verdict() {
+        let w = World::new();
+        let (first, o) = w.session("first", Some(101), true);
+        let last = agent("last");
+        let after_retention = FakeLiveness::new();
+        let probe = Some(RecoveryProbe {
+            port: &after_retention,
+            stale_after: DEFAULT_STALE_AFTER,
+        });
+        let adopt = || w.svc().object_adopt_checked(&last, o, probe);
+        assert_eq!(
+            adopt().unwrap_err().code,
+            ErrorCode::TrustRefused,
+            "missing was never stale"
+        );
+        w.live.modified_at("/w/first.jsonl", hours_ago(7));
+        w.apply();
+        assert_eq!(w.liveness(first), Liveness::PresumedDead);
+        after_retention.process(101, STARTED);
+        assert_eq!(adopt().unwrap_err().code, ErrorCode::TrustRefused);
+        after_retention
+            .kill(101)
+            .native_list(Harness::ClaudeCode, &["first"]);
+        assert_eq!(adopt().unwrap_err().code, ErrorCode::TrustRefused);
+        after_retention.native_list(Harness::ClaudeCode, &[]);
+        adopt().unwrap();
+        after_retention.fail();
+        assert_eq!(
+            w.svc()
+                .object_validate_checked(&last, o, false, probe)
+                .unwrap_err()
+                .code,
+            ErrorCode::TrustRefused
+        );
+    }
+
+    #[test]
+    fn a_stale_continuation_cannot_hide_a_returning_owner_from_a_later_adopter() {
+        let w = World::new();
+        let (first, o) = w.session("first", Some(101), true);
+        let (second, _) = w.session("second", Some(102), true);
+        w.svc()
+            .session_link(
+                &human(),
+                &SessionRef::Id(second),
+                LinkKind::Continues,
+                &SessionRef::Id(first),
+            )
+            .unwrap();
+        w.svc().object_adopt(&agent("second"), o).unwrap();
+        let probe = Some(RecoveryProbe {
+            port: &w.live,
+            stale_after: DEFAULT_STALE_AFTER,
+        });
+        w.live.modified_at("/w/second.jsonl", hours_ago(7));
+        let resumed = w
+            .svc()
+            .handoff_list_checked(
+                &agent("first"),
+                &[o],
+                crate::config::Ownership::Balanced,
+                probe,
+            )
+            .unwrap();
+        assert_eq!(resumed[0].principal, Some(first));
+        assert!(
+            resumed[0].can_delegate,
+            "a stale adopter cannot block its own predecessor"
+        );
+        let last = agent("last");
+        w.live.modified_at("/w/first.jsonl", hours_ago(7));
+        w.svc().object_adopt_checked(&last, o, probe).unwrap();
+        let can_delegate = || {
+            w.svc()
+                .handoff_list_checked(&last, &[o], crate::config::Ownership::Balanced, probe)
+                .unwrap()[0]
+                .can_delegate
+        };
+        assert!(can_delegate());
+        w.live.modified_at("/w/first.jsonl", hours_ago(1));
+        assert!(!can_delegate(), "stale successor masked a live predecessor");
+        assert_eq!(
+            w.svc()
+                .object_validate_checked(&last, o, false, probe)
+                .unwrap_err()
+                .code,
+            ErrorCode::TrustRefused
+        );
+        assert_eq!(w.liveness(first), Liveness::Active);
+        assert_eq!(w.liveness(second), Liveness::Active);
+    }
+
+    #[test]
+    fn session_adoption_checks_coowners_without_touching_unrelated_sessions() {
+        let w = World::new();
+        let (former, o) = w.session("former", Some(101), true);
+        let (peer, _) = w.session("peer", Some(102), true);
+        let (other, _) = w.session("other", Some(103), true);
+        assert_eq!(w.register("peer", "former"), o);
+        let new = agent("replacement");
+        let from = SessionRef::Id(former);
+        let probe = Some(RecoveryProbe {
+            port: &w.live,
+            stale_after: DEFAULT_STALE_AFTER,
+        });
+        w.live.modified_at("/w/former.jsonl", hours_ago(7));
+        assert_eq!(
+            w.svc()
+                .session_adopt_checked(&new, &from, probe)
+                .unwrap_err()
+                .code,
+            ErrorCode::TrustRefused
+        );
+        w.live.modified_at("/w/peer.jsonl", hours_ago(7));
+        let adopted = w.svc().session_adopt_checked(&new, &from, probe).unwrap();
+        assert_eq!(adopted.objects.len(), 1);
+        assert_eq!(adopted.objects[0].id, o);
+        assert_eq!(w.liveness(peer), Liveness::Active);
+        assert_eq!(w.liveness(other), Liveness::Active);
+    }
+
     /// P03-TS04: PID gone plus a stale transcript gives `presumed-dead`;
     /// its objects become `orphaned`; `session adopt` clears it, and a
     /// later pass does not flag it again.
@@ -641,12 +1191,22 @@ mod tests {
         let actions = store::read(&w.store, |r| r.actions(Some(o))).unwrap();
         let adopt = actions.iter().find(|a| a.action == Action::Adopt).unwrap();
         assert_eq!(adopt.session_id, Some(heir.id));
+        let visible = || {
+            w.svc()
+                .handoff_list(&agent("heir"), &[o], crate::config::Ownership::Balanced)
+                .unwrap()
+        };
+        assert!(visible()[0].can_delegate);
+        assert_eq!(visible()[0].principal, Some(heir.id));
 
         assert!(w.apply().orphaned.is_empty());
         assert!(
             !w.orphaned(o),
             "a later pass leaves the adopted object alone"
         );
+        w.svc().object_note(&agent("dead"), o, "back").unwrap();
+        assert_eq!(w.liveness(s), Liveness::Active);
+        assert!(!visible()[0].can_delegate);
     }
 
     #[test]
@@ -711,9 +1271,9 @@ mod tests {
         assert_eq!(w.liveness(s), Liveness::PresumedDead);
     }
 
-    /// An object a live session also has in scope has an owner.
+    /// Visibility through a note does not keep a dead owner alive.
     #[test]
-    fn objects_a_live_session_still_sees_are_not_orphaned() {
+    fn note_from_a_live_session_does_not_prevent_orphan_detection() {
         let w = World::new();
         let (_, shared) = w.session("dead", Some(101), true);
         w.live.modified_at("/w/dead.jsonl", hours_ago(7));
@@ -726,8 +1286,8 @@ mod tests {
             .unwrap();
         let only = w.register("dead", "only-dead");
         let report = w.apply();
-        assert_eq!(report.orphaned, vec![only]);
-        assert!(!w.orphaned(shared));
+        assert_eq!(report.orphaned, vec![shared, only]);
+        assert!(w.orphaned(shared));
     }
 
     /// A `presumed-dead` session that acts again is alive: the action's

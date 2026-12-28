@@ -255,6 +255,18 @@ pub(crate) fn table(r: &StatusSweepReport, out: &mut dyn Write) -> io::Result<()
     let summary_line = format_summary(r);
     row!(out, "Summary: {summary_line}")?;
 
+    for item in &r.items {
+        if let Some(last) = item.handoffs.iter().rev().find(|a| a.current_lifetime) {
+            row!(
+                out,
+                "Handoff for {}  (full history: brot handoff list {})",
+                item.id,
+                item.id
+            )?;
+            crate::handoff::receipt_line(last, out)?;
+        }
+    }
+
     if r.explain.is_some() || r.details {
         for item in &r.items {
             write_detailed_item(item, out)?;

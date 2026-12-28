@@ -318,6 +318,9 @@ pub struct CanonicalEffect {
 /// `brot object clean` and `brot sweep`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CanonicalTarget {
+    /// Exact worker, receipt and object generation on a delegated preview.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<crate::service::handoff::Binding>,
     /// Target object ID.
     pub id: ObjectId,
     /// Object type key (`file`, `directory`, `worktree`, `branch`, `remote-branch`, `pr`, `cloud`, `custom`).
@@ -355,6 +358,7 @@ impl CanonicalTarget {
     #[must_use]
     pub fn matches_sweep_approved(&self, actual: &Self) -> bool {
         if self.id != actual.id
+            || self.handoff != actual.handoff
             || self.type_key != actual.type_key
             || self.canonical_locator != actual.canonical_locator
             || self.ignored_loss != actual.ignored_loss
@@ -1427,6 +1431,7 @@ mod tests {
         let cm1 = hash_walk_manifest(&fs, root, Some(&m1)).unwrap();
 
         let target = |id: i64, manifest: CanonicalRootManifest| CanonicalTarget {
+            handoff: None,
             id: ObjectId(id),
             type_key: "directory".to_owned(),
             canonical_locator: format!("directory:/w/dir-{id}"),

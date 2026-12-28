@@ -40,7 +40,10 @@ fn l1b_e2e_quarantine_recreate_clean_restore_and_live_slot_brot507() {
     let id1 = r1["object"]["id"].as_str().unwrap().to_owned();
     assert_eq!(id1, "obj_1");
 
-    sb.cmd(&["object", "clean", &id1, "--yes"])
+    // An anonymous process cannot consume the live agent's registration.
+    sb.cmd(&["object", "clean", &id1, "--yes"]).assert().code(4);
+    assert!(f.exists());
+    agent_cmd(&sb, &["object", "clean", &id1, "--yes"])
         .assert()
         .success();
     assert!(!f.exists(), "file moved into quarantine");
@@ -53,7 +56,9 @@ fn l1b_e2e_quarantine_recreate_clean_restore_and_live_slot_brot507() {
     assert_eq!(r2["object"]["status"], "active");
 
     // Restoring `obj_1` while `obj_2` holds the live slot refuses BROT507 naming `obj_2`!
-    let refused = sb.cmd(&["object", "restore", &id1]).assert().code(5);
+    let refused = agent_cmd(&sb, &["object", "restore", &id1])
+        .assert()
+        .code(5);
     let stderr = String::from_utf8_lossy(&refused.get_output().stderr);
     assert!(
         stderr.contains("BROT507") && stderr.contains(&id2),
@@ -64,13 +69,15 @@ fn l1b_e2e_quarantine_recreate_clean_restore_and_live_slot_brot507() {
     assert_eq!(i1["object"]["status"], "quarantined");
 
     // Hard-clean `obj_2` -> frees live slot!
-    sb.cmd(&["object", "clean", &id2, "--mode", "hard", "--yes"])
+    agent_cmd(&sb, &["object", "clean", &id2, "--mode", "hard", "--yes"])
         .assert()
         .success();
     assert!(!f.exists());
 
     // Now `brot object restore obj_1` succeeds and restores `original-v1`!
-    sb.cmd(&["object", "restore", &id1]).assert().success();
+    agent_cmd(&sb, &["object", "restore", &id1])
+        .assert()
+        .success();
     assert_eq!(std::fs::read(&f).unwrap(), b"original-v1");
     let i1_after = run_json(&sb, &["object", "view", &id1]);
     assert_eq!(i1_after["object"]["status"], "active");
@@ -116,9 +123,12 @@ fn l1b_e2e_two_part_pre_v8_guard_db_prune_protection_and_backup_id_floor_aba() {
         ],
     );
     let old_id = reg["object"]["id"].as_str().unwrap().to_owned();
-    sb.cmd(&["object", "clean", &old_id, "--mode", "backup-ref", "--yes"])
-        .assert()
-        .success();
+    agent_cmd(
+        &sb,
+        &["object", "clean", &old_id, "--mode", "backup-ref", "--yes"],
+    )
+    .assert()
+    .success();
 
     // Read the backup ref details and simulate Step 3b / runtime detachment onto a historical
     // disposed `hist_id`, logging `backup_ref_detached = true` on `old_id`.
@@ -179,7 +189,9 @@ fn l1b_e2e_two_part_pre_v8_guard_db_prune_protection_and_backup_id_floor_aba() {
     let _ = (&bref_name, &bref_sha);
 
     // (a) While `hist_id` exists, `restore old_id` MUST refuse BROT301.
-    let err_a = sb.cmd(&["object", "restore", &old_id]).assert().code(3);
+    let err_a = agent_cmd(&sb, &["object", "restore", &old_id])
+        .assert()
+        .code(3);
     assert!(
         String::from_utf8_lossy(&err_a.get_output().stderr).contains("BROT301"),
         "{:?}",
@@ -188,7 +200,7 @@ fn l1b_e2e_two_part_pre_v8_guard_db_prune_protection_and_backup_id_floor_aba() {
 
     // Purge `hist_id`'s backup ref, then `db prune` `hist_id` completely (while `old_id`
     // has its `2095` doctor-fix action newer than the `2090` cutoff so ONLY `hist_id` prunes).
-    sb.cmd(&["quarantine", "purge", "--yes", &hist_id])
+    agent_cmd(&sb, &["quarantine", "purge", "--yes", &hist_id])
         .assert()
         .success();
     let pruned = run_json(
@@ -204,7 +216,9 @@ fn l1b_e2e_two_part_pre_v8_guard_db_prune_protection_and_backup_id_floor_aba() {
     assert_eq!(pruned_ids, vec![hist_id.as_str()]);
 
     // (b) Even AFTER `hist_id` is purged & pruned, `restore old_id` MUST STILL refuse BROT301!
-    let err_b = sb.cmd(&["object", "restore", &old_id]).assert().code(3);
+    let err_b = agent_cmd(&sb, &["object", "restore", &old_id])
+        .assert()
+        .code(3);
     assert!(
         String::from_utf8_lossy(&err_b.get_output().stderr).contains("BROT301"),
         "pre-v8 fallback must stay blocked after hist_id prune: {:?}",
@@ -228,9 +242,12 @@ fn l1b_e2e_two_part_pre_v8_guard_db_prune_protection_and_backup_id_floor_aba() {
         ],
     );
     let aba_id = reg_aba["object"]["id"].as_str().unwrap().to_owned();
-    sb.cmd(&["object", "clean", &aba_id, "--mode", "backup-ref", "--yes"])
-        .assert()
-        .success();
+    agent_cmd(
+        &sb,
+        &["object", "clean", &aba_id, "--mode", "backup-ref", "--yes"],
+    )
+    .assert()
+    .success();
     {
         let conn = Connection::open(&sb.db).unwrap();
         let new_bid: i64 = conn
@@ -308,7 +325,7 @@ fn l1b_e2e_two_part_pre_v8_guard_db_prune_protection_and_backup_id_floor_aba() {
         "db prune must protect unpurged pre-v8 branch backup: {prune2}"
     );
     // And `object restore` materializes a backup_refs row and restores the branch in Git!
-    sb2.cmd(&["object", "restore", &prev8_id])
+    agent_cmd(&sb2, &["object", "restore", &prev8_id])
         .assert()
         .success();
     assert_eq!(
@@ -354,9 +371,12 @@ fn l1b_e2e_doctor_discover_recreated_branch_and_worktree_after_quarantine_or_cle
         ],
     );
     let bid = rb["object"]["id"].as_str().unwrap().to_owned();
-    sb.cmd(&["object", "clean", &bid, "--mode", "backup-ref", "--yes"])
-        .assert()
-        .success();
+    agent_cmd(
+        &sb,
+        &["object", "clean", &bid, "--mode", "backup-ref", "--yes"],
+    )
+    .assert()
+    .success();
 
     // 2. Register and archive worktree `wt-disc` (`archive` -> `quarantined`).
     let wt_path = sb.dir.join("wt-disc");
@@ -369,9 +389,12 @@ fn l1b_e2e_doctor_discover_recreated_branch_and_worktree_after_quarantine_or_cle
         ],
     );
     let wtid = rwt["object"]["id"].as_str().unwrap().to_owned();
-    sb.cmd(&["object", "clean", &wtid, "--mode", "archive", "--yes"])
-        .assert()
-        .success();
+    agent_cmd(
+        &sb,
+        &["object", "clean", &wtid, "--mode", "archive", "--yes"],
+    )
+    .assert()
+    .success();
     assert!(!wt_path.exists());
 
     // 3. Recreate BOTH the branch and the worktree at their original locators!
@@ -430,9 +453,12 @@ fn l1b_e2e_git_restoring_crash_recovery_variants() {
     );
     let bid = rb["object"]["id"].as_str().unwrap().to_owned();
     let bnum: i64 = bid.strip_prefix("obj_").unwrap().parse().unwrap();
-    sb.cmd(&["object", "clean", &bid, "--mode", "backup-ref", "--yes"])
-        .assert()
-        .success();
+    agent_cmd(
+        &sb,
+        &["object", "clean", &bid, "--mode", "backup-ref", "--yes"],
+    )
+    .assert()
+    .success();
 
     let set_restoring_bref = |db: &std::path::Path, obj_num: i64| {
         let conn = Connection::open(db).unwrap();
@@ -464,7 +490,9 @@ fn l1b_e2e_git_restoring_crash_recovery_variants() {
     let life_b = get_lifetime(&sb.db, bnum);
     set_restoring_bref(&sb.db, bnum);
     // Calling `object restore` while restoring MUST refuse BROT509 naming doctor --fix.
-    let r_refused = sb.cmd(&["object", "restore", &bid]).assert().code(5);
+    let r_refused = agent_cmd(&sb, &["object", "restore", &bid])
+        .assert()
+        .code(5);
     let r_err = String::from_utf8_lossy(&r_refused.get_output().stderr);
     assert!(
         r_err.contains("BROT509") && r_err.contains("doctor --fix"),
@@ -528,9 +556,12 @@ fn l1b_e2e_git_restoring_crash_recovery_variants() {
     );
     let waid = rwa["object"]["id"].as_str().unwrap().to_owned();
     let wanum: i64 = waid.strip_prefix("obj_").unwrap().parse().unwrap();
-    sb.cmd(&["object", "clean", &waid, "--mode", "archive", "--yes"])
-        .assert()
-        .success();
+    agent_cmd(
+        &sb,
+        &["object", "clean", &waid, "--mode", "archive", "--yes"],
+    )
+    .assert()
+    .success();
 
     let life_wa = get_lifetime(&sb.db, wanum);
     {
@@ -568,7 +599,9 @@ fn l1b_e2e_git_restoring_crash_recovery_variants() {
         "quarantined"
     );
     // Retry `object restore` succeeds!
-    sb.cmd(&["object", "restore", &waid]).assert().success();
+    agent_cmd(&sb, &["object", "restore", &waid])
+        .assert()
+        .success();
     assert!(wt_arch.exists());
 
     // --- C. Worktree backup-ref restoring: rollback when absent, complete when checkout matches ---
@@ -589,9 +622,12 @@ fn l1b_e2e_git_restoring_crash_recovery_variants() {
     );
     let wbid = rwb["object"]["id"].as_str().unwrap().to_owned();
     let wbnum: i64 = wbid.strip_prefix("obj_").unwrap().parse().unwrap();
-    sb.cmd(&["object", "clean", &wbid, "--mode", "backup-ref", "--yes"])
-        .assert()
-        .success();
+    agent_cmd(
+        &sb,
+        &["object", "clean", &wbid, "--mode", "backup-ref", "--yes"],
+    )
+    .assert()
+    .success();
 
     let life_wb = get_lifetime(&sb.db, wbnum);
     set_restoring_bref(&sb.db, wbnum);

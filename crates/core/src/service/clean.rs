@@ -4,6 +4,7 @@
 //! `object_clean` runs every object through the pipeline on its own
 //! ([`pipeline`]), with the step-10 host in [`host`].
 
+mod access;
 mod host;
 mod pipeline;
 #[cfg(test)]
@@ -992,7 +993,7 @@ impl Services<'_> {
         id: ObjectId,
         ports: &CleanPorts<'_>,
     ) -> Result<Restored, BrotError> {
-        self.restore(caller, id, ports)
+        self.object_restore_checked(caller, id, ports, None)
     }
 }
 

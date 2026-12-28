@@ -210,6 +210,35 @@ fn stdout(out: &Output) -> String {
 }
 
 #[test]
+fn detached_refresh_uses_the_event_session_even_in_a_nested_shell() {
+    for (label, key, parent) in [
+        ("refresh-parent", "CODEX_THREAD_ID", "outer"),
+        ("refresh-selector", "BROT_SESSION", "claude-code:outer"),
+    ] {
+        let env = Env::new(label).with_pr_blocker();
+        // A regular CLI call still cannot override the parent's identity.
+        env.cmd()
+            .env(key, parent)
+            .args(["blocker", "evaluate", "--session", "ses_1"])
+            .assert()
+            .code(4);
+        assert_eq!(env.gh_calls(), 0);
+        let payload = serde_json::json!({
+            "session_id": "S1", "source": "resume", "cwd": env.dir.display().to_string()
+        });
+        env.cmd()
+            .env(key, parent)
+            .args(["hook", "claude-code", "session-start"])
+            .write_stdin(payload.to_string())
+            .assert()
+            .success();
+        env.wait_for_refresh();
+        assert_eq!(env.gh_calls(), 1, "missed event session with {key}");
+        assert_eq!(env.blocker_state(), "satisfied");
+    }
+}
+
+#[test]
 fn the_hook_returns_before_a_slow_refresh_finishes() {
     let env = Env::new_gated("refresh-detached").with_pr_blocker();
     let (out, took) = env.start();

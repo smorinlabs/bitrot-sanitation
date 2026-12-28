@@ -51,7 +51,7 @@ optional pre-tool raw-delete guard (`G*`). This guide is 100% pure static: run
 |---|---|
 | Register missed objects, validate captures, inspect `brot status`, or link sessions | `brot skill view registration -o table` |
 | Add, evaluate, list, or resolve checked and free-text blockers | `brot skill view blockers -o table` |
-| Run `brot sweep`, `brot check list`, `brot object clean`, `[clean] policy`, `reconcile`, restore, purge | `brot skill view cleanup -o table` |
+| Review `brot handoff list`, `brot sweep`, `brot check list`, `brot object clean`, `[clean] policy`, `reconcile`, restore, purge | `brot skill view cleanup -o table` |
 | Diagnose missing `brot`, uninitialized DB, broken hooks, or attribution gaps | `brot skill view degraded-modes -o table` |
 | Wrap up ("tie this off", "done for today") with `brot session report -o json` | `brot skill view end-report -o table` |
 | Inspect or explain built-in and custom capture/close/guard hook rules | `brot skill view rules -o table` |

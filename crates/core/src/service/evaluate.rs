@@ -222,11 +222,41 @@ impl Services<'_> {
         forge: &dyn ForgePort,
         checks: Checks<'_>,
     ) -> Result<(Vec<BlockerEvaluation>, usize), BrotError> {
+        self.refresh_selected(caller, forge, checks, |r| {
+            Self::scoped_objects(r, caller, scope)
+        })
+    }
+
+    /// Re-evaluate only one object's checked conditions. This lets a
+    /// borrower refresh the exact dependency without using machine-wide
+    /// scope or manually releasing another session's hold.
+    ///
+    /// # Errors
+    /// As for [`Self::blocker_refresh`], plus `BROT301` for an unknown ID.
+    pub fn blocker_refresh_object(
+        &self,
+        caller: &Caller,
+        id: ObjectId,
+        forge: &dyn ForgePort,
+        checks: Checks<'_>,
+    ) -> Result<(Vec<BlockerEvaluation>, usize), BrotError> {
+        self.refresh_selected(caller, forge, checks, |r| {
+            Ok(vec![super::require_object(r, id)?])
+        })
+    }
+
+    fn refresh_selected(
+        &self,
+        caller: &Caller,
+        forge: &dyn ForgePort,
+        checks: Checks<'_>,
+        select: impl Fn(&dyn StoreRead) -> Result<Vec<ObjectRow>, BrotError>,
+    ) -> Result<(Vec<BlockerEvaluation>, usize), BrotError> {
         // Resolve the caller first, read-only, so an unknown session fails
         // before any check (and any network call) runs (review N5).
         let (actor, mut candidates, objects) = store::read(self.store, |r| {
             let actor = super::doctor_core::observed_actor(r, caller)?;
-            let objects = Self::scoped_objects(r, caller, scope)?;
+            let objects = select(r)?;
             Ok((actor, evaluation_candidates(r, &objects)?, objects))
         })?;
         let cloud = CloudChecks::new(checks, caller, "blocker-evaluate", &objects);
@@ -948,7 +978,11 @@ mod tests {
     #[test]
     fn resolving_a_satisfied_blocker_ends_its_evaluation() {
         let w = World::new();
-        let a = w.object();
+        let agent = Caller {
+            session: Some(SessionRef::from_harness(Harness::ClaudeCode, "s1")),
+            source: Source::Agent,
+        };
+        let a = w.register_file(&agent, FILE);
         let b = w.block(a, ConditionKind::PathAbsent, "/r/x/src/later.rs");
         w.evaluate(&human(), Scope::All);
         assert_eq!(w.row(b).state, BlockerState::Satisfied);
@@ -958,10 +992,6 @@ mod tests {
                 .iter()
                 .filter(|x| x.action == kind)
                 .count()
-        };
-        let agent = Caller {
-            session: Some(SessionRef::from_harness(Harness::ClaudeCode, "s1")),
-            source: Source::Agent,
         };
         let v = w.svc().blocker_resolve(&agent, b, Some("shipped")).unwrap();
         assert_eq!(v.state, BlockerState::Resolved);

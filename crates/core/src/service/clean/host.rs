@@ -126,7 +126,9 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
         // P36 Q2 Step 10b re-verification of local-only merge GitHub open-PR /
         // offline and `tip != creation_sha` checks when invoked from `sweep` or
         // auto-qualifying a `needs_validation` row.
-        let effective_proof = if (self.run.req.from_sweep || c.plan.auto_validated_proof.is_some())
+        let effective_proof = if (self.run.req.from_sweep
+            || c.plan.access.handoff.is_some()
+            || c.plan.auto_validated_proof.is_some())
             && matches!(
                 check.proof,
                 Some(crate::clean::EndOfLifeProof::LocalAncestor { .. })
@@ -137,6 +139,7 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
                 check.proof.as_ref(),
                 &cports,
                 self.run.svc.ports.fs,
+                c.plan.access.handoff.is_some(),
             )
             .map_err(|e| {
                 changed(format!(
@@ -148,28 +151,17 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
             check.proof.clone()
         };
 
-        // P36 Q3 Step 10b re-verification for `brot sweep`: verify caller
-        // disposal authority over the leader AND every same-path claim-group
-        // member (even on validated objects) so concurrent adoption or same-path
-        // co-ownership by another active session releases the claim cleanly.
-        if self.run.req.from_sweep {
-            for member_id in
-                std::iter::once(c.view.id).chain(c.plan.contained.joining.iter().copied())
-            {
-                if !crate::service::scope::caller_has_disposal_authority(
-                    self.run.svc,
-                    self.run.caller,
-                    self.run.req.human_tty_session_target,
-                    member_id,
-                    self.run.req.liveness,
-                    self.run.req.config,
-                )? {
-                    return Err(changed(format!(
-                        "{member_id} is outside caller disposal authority on Step 10b recheck; the claim was released"
-                    )));
-                }
-            }
-        }
+        c.plan.access.verify_live(self.run)?;
+        c.plan
+            .access
+            .verify_git(
+                self.run,
+                c.view.locator,
+                c.approved.plan(),
+                &check,
+                effective_proof.as_ref(),
+            )
+            .map_err(|e| changed(e.message))?;
 
         // P36 Rung 4 Step 10b re-verification for live remote-branch deletion
         // under `brot sweep`: re-confirm protected globs, <=1 merged PR reuse,
@@ -264,14 +256,15 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
         // satisfies every gate (disposal authority, exact merged PR SHA / local
         // merge / low risk).
         if c.plan.auto_validated_proof.is_some() {
-            let has_disposal_authority = crate::service::scope::caller_has_disposal_authority(
-                self.run.svc,
-                self.run.caller,
-                self.run.req.human_tty_session_target,
-                c.view.id,
-                self.run.req.liveness,
-                self.run.req.config,
-            )?;
+            let has_disposal_authority = c.plan.access.handoff.is_some()
+                || crate::service::scope::caller_has_disposal_authority(
+                    self.run.svc,
+                    self.run.caller,
+                    self.run.req.human_tty_session_target,
+                    c.view.id,
+                    self.run.req.liveness,
+                    self.run.req.config,
+                )?;
             let reversible_effect = c.plan.is_zero_deletion
                 || !matches!(
                     c.approved.plan().mode,
@@ -301,7 +294,9 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
         // and removal (applies to `brot sweep` and auto-qualified worktrees).
         if c.t.key() == "worktree"
             && !c.plan.stale_entry
-            && (self.run.req.from_sweep || c.plan.auto_validated_proof.is_some())
+            && (self.run.req.from_sweep
+                || c.plan.access.handoff.is_some()
+                || c.plan.auto_validated_proof.is_some())
             && let Err(reason) = super::pipeline::verify_worktree_b1_ignored(
                 c.view.locator,
                 self.run.req.config,
@@ -471,7 +466,10 @@ impl ExecHost for PipelineHost<'_, '_, '_> {
     fn mark(&self, marker: PhaseMarker) -> Result<(), BrotError> {
         let id = self.require()?.view.id;
         match marker {
-            PhaseMarker::EffectStarted => self.write(|tx, now| tx.set_effect_started(id, now)),
+            PhaseMarker::EffectStarted => self.write(|tx, now| {
+                self.require()?.plan.access.recheck(self.run, tx, true)?;
+                tx.set_effect_started(id, now)
+            }),
             PhaseMarker::Verified | PhaseMarker::DestroyStarted => {
                 let item = self.item()?;
                 let m = if marker == PhaseMarker::Verified {

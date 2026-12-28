@@ -12,6 +12,7 @@ mod clean;
 mod cloud;
 mod db;
 mod doctor;
+mod handoff;
 mod hook;
 mod hook_stats;
 mod v16;
@@ -105,6 +106,7 @@ pub fn assert_store_contract<S: Store>(make: impl Fn() -> S) {
     clean::run(&make);
     db::run(&make);
     doctor::run(&make);
+    handoff::run(&make);
     hook::run(&make);
     hook_stats::run(&make);
     v16::run(&make);
@@ -1298,8 +1300,8 @@ fn scope_and_liveness_services(store: &dyn Store) {
         .expect("apply");
     assert_eq!(
         report.orphaned,
-        vec![o4],
-        "obj_1 is not an orphan: B is active and has it in scope"
+        vec![o1, o4],
+        "an inferred continuation does not make B an owner of obj_1"
     );
     assert!(
         read(store, |r| r.object(o4))
@@ -1314,7 +1316,12 @@ fn scope_and_liveness_services(store: &dyn Store) {
             .liveness,
         Liveness::PresumedDead
     );
-    write(store, |tx| tx.set_orphaned(o1, true, T0)).expect("flag");
+    assert!(
+        read(store, |r| r.object(o1))
+            .expect("read")
+            .expect("o1")
+            .orphaned
+    );
     let adopted = svc
         .session_adopt(&caller(Source::Agent, Some("F")), &SessionRef::Id(a))
         .expect("adopt");
@@ -2316,6 +2323,32 @@ fn v13_hook_with_note_or_blocker_never_revives_terminal_pr(store: &dyn Store) {
             .expect("plain repeat on terminal PR");
         assert!(plain.deduplicated);
         assert_eq!(plain.object.status, terminal_status);
+
+        // A different harness observing the same closed PR does not
+        // revive the PR or strip the original session of its history.
+        let observer = caller(Source::Hook, Some("observer"));
+        let seen = svc
+            .register(
+                &observer,
+                &RegisterRequest {
+                    type_key: "pr".to_owned(),
+                    raw: RawLocator::new(&url, PathBuf::from("/w")),
+                    origin: "post-tool-use:shell.gh-pr-create".to_owned(),
+                    note: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .expect("observed terminal PR");
+        assert_eq!(seen.object.id, created.object.id);
+        let history = svc
+            .handoff_list(
+                &hook_c,
+                &[created.object.id],
+                crate::config::Ownership::Balanced,
+            )
+            .expect("historic registration");
+        assert!(history[0].owned);
+        assert!(!history[0].can_delegate);
     }
 }
 

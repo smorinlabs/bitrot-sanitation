@@ -1188,12 +1188,20 @@ fn liveness_orphans_adopt_and_link() {
         "obj_1\n"
     );
 
+    // The fake clock advances on every read, including recovery probes.
+    // The rendered start time must be the one stored before linking.
+    let started = store::read(h.store.as_ref(), |r| r.session(SessionId(2)))
+        .unwrap()
+        .unwrap()
+        .started_at;
     assert_eq!(
         h.ok(&["brot", "session", "link", "ses_2", "--continues", "ses_1"]),
-        "ses_2  claude-code  heir  active  outstanding  1 object\n  \
-         started: 2026-11-12T09:00:00.008Z\n  \
+        format!(
+            "ses_2  claude-code  heir  active  outstanding  1 object\n  \
+         started: {started}\n  \
          ses_2 continues ses_1 (human: brot session link)\n  \
          object: obj_1\n"
+        )
     );
     assert_eq!(
         h.err(&[

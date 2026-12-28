@@ -181,6 +181,9 @@ pub enum Command {
     /// List and inspect sessions
     #[command(subcommand)]
     Session(SessionCmd),
+    /// Inspect ownership, report completion, or claim targeted Git cleanup
+    #[command(subcommand)]
+    Handoff(crate::handoff::HandoffCmd),
     /// Initialize, export, import, and prune the database
     #[command(subcommand)]
     Db(DbCmd),
@@ -1256,6 +1259,9 @@ pub enum BlockerCmd {
         /// Blockers on every object on the machine
         #[arg(long)]
         all: bool,
+        /// Refresh only this object's checked blockers, even outside my scope
+        #[arg(long, value_parser = object_id, conflicts_with_all = ["mine", "all"], value_name = "OBJ")]
+        object: Option<ObjectId>,
         /// The evaluation trigger this run answers to; set to
         /// session-start by the session-start hook's background refresh
         #[arg(long, value_enum, default_value_t)]
@@ -1289,7 +1295,7 @@ pub enum SessionCmd {
         /// Session
         id: String,
     },
-    /// Adopt every related object of another session, typically a dead one
+    /// Adopt directly owned objects of another session when no other owner is active
     Adopt {
         /// Session (ses_<n> or <harness>:<id>)
         id: String,
@@ -1403,6 +1409,13 @@ pub struct Call<'a> {
 }
 
 impl Call<'_> {
+    pub(crate) fn recovery_probe(&self) -> bitrot_sanitation_core::service::RecoveryProbe<'_> {
+        bitrot_sanitation_core::service::RecoveryProbe {
+            port: self.liveness,
+            stale_after: self.config.liveness.stale_after.duration,
+        }
+    }
+
     /// The check commands this process may run (FR-CLOUD-6).
     fn checks(&self) -> Checks<'_> {
         self.command.map_or(
@@ -1419,6 +1432,7 @@ impl Call<'_> {
 pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rendered, BrotError> {
     let caller = call.caller;
     Ok(match cmd {
+        Command::Handoff(cmd) => crate::handoff::run(cmd, svc, call)?,
         Command::Object(ObjectCmd::Register(a)) => {
             let input = match (a.cloud.locator()?, a.locator) {
                 (Some(l), _) | (None, Some(l)) => l,
@@ -1501,11 +1515,19 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                     UpdateStatus::Keep => Status::Keep,
                     UpdateStatus::Active => Status::Active,
                 };
-                Rendered::Object(svc.object_update(caller, a.id, s)?)
+                Rendered::Object(svc.object_update_checked(
+                    caller,
+                    a.id,
+                    s,
+                    Some(call.recovery_probe()),
+                )?)
             }
-            None => {
-                Rendered::Object(svc.object_update_commands(caller, a.id, &a.commands.update()?)?)
-            }
+            None => Rendered::Object(svc.object_update_commands_checked(
+                caller,
+                a.id,
+                &a.commands.update()?,
+                Some(call.recovery_probe()),
+            )?),
         },
         Command::Object(ObjectCmd::Note { id, text }) => {
             Rendered::Object(svc.object_note(caller, id, &text)?)
@@ -1515,14 +1537,30 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         }
         Command::Object(ObjectCmd::Validate { ids, keep }) => {
             if ids.len() == 1 {
-                Rendered::Object(svc.object_validate(caller, ids[0], keep)?)
+                Rendered::Object(svc.object_validate_checked(
+                    caller,
+                    ids[0],
+                    keep,
+                    Some(call.recovery_probe()),
+                )?)
             } else {
-                Rendered::Objects(svc.object_validate_many(caller, &ids, keep)?)
+                Rendered::Objects(svc.object_validate_many_checked(
+                    caller,
+                    &ids,
+                    keep,
+                    Some(call.recovery_probe()),
+                )?)
             }
         }
-        Command::Object(ObjectCmd::MarkCleaned { id, note }) => Rendered::MarkCleaned(
-            svc.object_mark_cleaned(caller, id, note.as_deref(), call.checks())?,
-        ),
+        Command::Object(ObjectCmd::MarkCleaned { id, note }) => {
+            Rendered::MarkCleaned(svc.object_mark_cleaned_checked(
+                caller,
+                id,
+                note.as_deref(),
+                call.checks(),
+                Some(call.recovery_probe()),
+            )?)
+        }
         Command::Blocker(BlockerCmd::Add {
             object,
             condition,
@@ -1562,6 +1600,7 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
         Command::Blocker(BlockerCmd::Evaluate {
             mine: _,
             all,
+            object,
             trigger,
         }) => {
             let command = match trigger {
@@ -1575,23 +1614,26 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 TriggerArg::SessionStart => Checks::Skip(REFRESH_SKIPS_CHECKS),
             };
             let scope = if all { Scope::All } else { Scope::Caller };
-            let (done, left) = svc.blocker_refresh(caller, scope, call.forge, checks)?;
+            let (done, left) = match object {
+                Some(id) => svc.blocker_refresh_object(caller, id, call.forge, checks)?,
+                None => svc.blocker_refresh(caller, scope, call.forge, checks)?,
+            };
             if left > 0 {
                 (call.warn)(&format!(
                     "background refresh deadline: {} checked, {left} left for the next refresh",
                     done.len()
                 ));
             }
-            let hints = if Services::is_unresolved_attribution(caller, scope) {
+            let hints = if object.is_none() && Services::is_unresolved_attribution(caller, scope) {
                 vec![bitrot_sanitation_core::service::Hint::unresolved_attribution()]
             } else {
                 Vec::new()
             };
             Rendered::with_hints(Rendered::Evaluations(done, left), hints)
         }
-        Command::Blocker(BlockerCmd::Resolve { id, note }) => {
-            Rendered::Blocker(svc.blocker_resolve(caller, id, note.as_deref())?)
-        }
+        Command::Blocker(BlockerCmd::Resolve { id, note }) => Rendered::Blocker(
+            svc.blocker_resolve_checked(caller, id, note.as_deref(), Some(call.recovery_probe()))?,
+        ),
         Command::Session(SessionCmd::Current | SessionCmd::Report(_)) => {
             return Err(BrotError::new(
                 bitrot_sanitation_core::ErrorCode::Unexpected,
@@ -1673,10 +1715,17 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 "'hook' must be the first argument: brot hook <harness> <event>",
             ));
         }
-        Command::Object(ObjectCmd::Adopt { id }) => Rendered::Object(svc.object_adopt(caller, id)?),
-        Command::Session(SessionCmd::Adopt { id }) => {
-            Rendered::Objects(svc.session_adopt(caller, &SessionRef::parse(&id)?)?.objects)
+        Command::Object(ObjectCmd::Adopt { id }) => {
+            Rendered::Object(svc.object_adopt_checked(caller, id, Some(call.recovery_probe()))?)
         }
+        Command::Session(SessionCmd::Adopt { id }) => Rendered::Objects(
+            svc.session_adopt_checked(
+                caller,
+                &SessionRef::parse(&id)?,
+                Some(call.recovery_probe()),
+            )?
+            .objects,
+        ),
         Command::Session(SessionCmd::Link(a)) => {
             let (kind, dst) = match (a.continues, a.forked_from, a.spawned) {
                 (Some(d), _, _) => (LinkKind::Continues, d),

@@ -6,6 +6,7 @@ expression: value
   "config": {
     "clean": {
       "check_pr_merge": "auto",
+      "ownership": "balanced",
       "policy": "auto"
     },
     "close": {
@@ -41,6 +42,10 @@ expression: value
     },
     "origins": {
       "clean.check-pr-merge": {
+        "layer": "default",
+        "path": null
+      },
+      "clean.ownership": {
         "layer": "default",
         "path": null
       },

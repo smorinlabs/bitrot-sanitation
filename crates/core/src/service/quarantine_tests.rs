@@ -337,7 +337,7 @@ impl World {
     }
 
     fn restore(&self, id: ObjectId) -> Result<super::super::Restored, BrotError> {
-        self.svc().restore(&human(), id, &self.ports())
+        self.svc().object_restore(&human(), id, &self.ports())
     }
 
     fn purge(&self, ids: &[ObjectId], older_than: Option<jiff::SignedDuration>) -> PurgeReport {
@@ -1051,6 +1051,108 @@ fn ts05_a_failed_identity_check_changes_nothing() {
         let row = w.live(id).unwrap();
         assert!(row.restore_started_at.is_none() && row.destroy_started_at.is_none());
     }
+}
+
+#[test]
+fn a_human_registration_survives_capture_after_restore() {
+    let w = World::new();
+    w.fs.write("/w/file", b"payload");
+    let id = w.register("file", "/w/file");
+    w.clean(id, DeleteMode::Quarantine).unwrap();
+    w.restore(id).unwrap();
+    let capture = RegisterRequest {
+        type_key: "file".to_owned(),
+        raw: RawLocator::new("/w/file", "/w"),
+        origin: "observed after restore".to_owned(),
+        note: None,
+        blockers: Vec::new(),
+    };
+    let hook = Caller {
+        session: Some(crate::context::SessionRef::from_harness(
+            crate::model::Harness::Codex,
+            "worker",
+        )),
+        source: Source::Hook,
+    };
+    let worker = Caller {
+        source: Source::Agent,
+        ..hook.clone()
+    };
+    let svc = w.svc();
+    assert_eq!(svc.register(&hook, &capture).unwrap().object.id, id);
+    assert_eq!(
+        svc.object_validate(&worker, id, false).unwrap_err().code,
+        ErrorCode::TrustRefused
+    );
+    assert!(w.exists("/w/file"));
+}
+
+#[test]
+fn a_human_registration_protects_restore_and_manual_purge_including_previews() {
+    let w = World::new();
+    w.fs.write("/w/file", b"payload");
+    let id = w.register("file", "/w/file");
+    let worker = Caller {
+        session: Some(crate::context::SessionRef::from_harness(
+            crate::model::Harness::Codex,
+            "worker",
+        )),
+        source: Source::Agent,
+    };
+    let capture = RegisterRequest {
+        type_key: "file".to_owned(),
+        raw: RawLocator::new("/w/file", "/w"),
+        origin: "hook capture".to_owned(),
+        note: None,
+        blockers: Vec::new(),
+    };
+    let hook = Caller {
+        source: Source::Hook,
+        ..worker.clone()
+    };
+    assert_eq!(w.svc().register(&hook, &capture).unwrap().object.id, id);
+    w.clean(id, DeleteMode::Quarantine).unwrap();
+    let path = item_path(&w, id);
+    w.clock.advance(jiff::SignedDuration::from_hours(48));
+    let svc = w.svc();
+    assert_eq!(
+        svc.object_restore(&worker, id, &w.ports())
+            .unwrap_err()
+            .code,
+        ErrorCode::TrustRefused
+    );
+    for dry_run in [true, false] {
+        let req = PurgeRequest {
+            older_than: None,
+            dry_run,
+            yes: true,
+            no_input: true,
+            stdin_tty: false,
+            ids: &[id],
+            retention: jiff::SignedDuration::from_hours(24 * 14),
+            max_size_bytes: None,
+            confirm: &|_| panic!("no consent prompt"),
+        };
+        assert_eq!(
+            svc.quarantine_purge(&worker, &req, &w.ports())
+                .unwrap_err()
+                .code,
+            ErrorCode::TrustRefused
+        );
+        let by_age = PurgeRequest {
+            ids: &[],
+            older_than: Some(jiff::SignedDuration::from_hours(24)),
+            ..req
+        };
+        let report = svc.quarantine_purge(&worker, &by_age, &w.ports()).unwrap();
+        assert!(report.purged.is_empty());
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].0, id);
+        assert_eq!(report.skipped[0].1, "BROT402");
+    }
+    assert!(w.exists(path));
+    w.restore(id).unwrap();
+    assert!(w.exists("/w/file"));
 }
 
 /// P05-TS05: purge honors retention, writes `destroy_started_at` before

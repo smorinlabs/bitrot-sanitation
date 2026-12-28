@@ -395,6 +395,32 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Who may take responsibility for another session's Git cleanup.
+/// Consent, validation, and data checks still apply independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Ownership {
+    /// Record a worker's completion and leave disposal to an owner.
+    Strict,
+    /// Require the owner's assignment or a recorded user instruction.
+    #[default]
+    Balanced,
+    /// Accept a worker's evidence-backed assertion without an assignment.
+    Permissive,
+}
+
+impl Ownership {
+    /// Spelling in `[clean]`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Balanced => "balanced",
+            Self::Permissive => "permissive",
+        }
+    }
+}
+
 /// `clean.policy` values (design §9, §13; P22, T4 C-2/SK-17/DEP-14).
 ///
 /// Ordered strictly from most confirmation required to most autonomous:
@@ -529,6 +555,8 @@ impl std::fmt::Display for CheckPrMerge {
 pub struct CleanConfig {
     /// `clean.policy`; default `auto`.
     pub policy: CleanPolicy,
+    /// `clean.ownership` defaults to `balanced`.
+    pub ownership: Ownership,
     /// `clean.check-pr-merge`; default `auto`.
     pub check_pr_merge: CheckPrMerge,
 }
@@ -1707,6 +1735,31 @@ fn apply_clean(config: &mut Config, cx: &Ctx<'_>, t: &Table) -> Result<(), BrotE
     for (k, v) in t {
         let key = format!("clean.{k}");
         match k.as_str() {
+            "ownership" => {
+                let level = match cx.string(&key, v)? {
+                    "strict" => Ownership::Strict,
+                    "balanced" => Ownership::Balanced,
+                    "permissive" => Ownership::Permissive,
+                    other => {
+                        return Err(cx.invalid(
+                            &key,
+                            format!("invalid ownership '{other}' (strict, balanced, permissive)"),
+                        ));
+                    }
+                };
+                if cx.layer == Layer::Project && level > config.clean.ownership {
+                    return Err(BrotError::new(
+                        ErrorCode::ConfigInvalid,
+                        format!(
+                            "{key} in {}: project config may not loosen clean.ownership from '{}' to '{}'",
+                            cx.origin,
+                            config.clean.ownership.as_str(),
+                            level.as_str()
+                        ),
+                    ));
+                }
+                config.clean.ownership = level;
+            }
             "policy" => {
                 let raw = cx.string(&key, v)?;
                 let parsed = CleanPolicy::parse(raw).ok_or_else(|| {
@@ -3586,6 +3639,33 @@ mod tests {
     #[test]
     fn a_non_table_document_is_invalid() {
         invalid(&[user(json!([1, 2]))]);
+    }
+
+    #[test]
+    fn ownership_is_independent_of_consent_and_projects_can_only_tighten() {
+        use super::Ownership::{Balanced, Permissive, Strict};
+        assert_eq!(resolve(&[]).unwrap().clean.ownership, Balanced);
+        for u in [Strict, Balanced, Permissive] {
+            for p in [Strict, Balanced, Permissive] {
+                let layers = [
+                    user(json!({"clean": {"ownership": u.as_str(), "policy": "confirm-each"}})),
+                    project(json!({"clean": {"ownership": p.as_str()}})),
+                ];
+                if p <= u {
+                    let c = resolve(&layers).unwrap();
+                    assert_eq!(c.clean.ownership, p);
+                    assert_eq!(c.clean.policy, CleanPolicy::ConfirmEach);
+                    assert_eq!(c.origin_layers["clean.ownership"], Layer::Project);
+                } else {
+                    assert!(invalid(&layers).message.contains("loosen"));
+                }
+            }
+        }
+        assert!(
+            invalid(&[user(json!({"clean":{"ownership": "none"}}))])
+                .message
+                .contains("ownership")
+        );
     }
 
     /// P22-TS01: `[clean] policy` defaults to `auto`, accepts all five values

@@ -103,6 +103,13 @@ fn sandboxed_item(label: &str) -> (Sandbox, Real, bitrot_sanitation_core::model:
     std::fs::write(&f, b"x").expect("test step");
     let (id, out) = w.clean(&f, "file", DeleteMode::Quarantine);
     out.expect("test step");
+    // Real registers as a human. Establish the recovery session before
+    // testing non-interactive CLI restore and purge.
+    sb.cmd(&["object", "adopt", &id.to_string(), "--on-behalf-of", "user"])
+        .env("BROT_DB", &w.env.db_file)
+        .env("CODEX_THREAD_ID", "recovery")
+        .assert()
+        .success();
     (sb, w, id)
 }
 
@@ -116,6 +123,7 @@ fn ts05_list_and_dry_run_through_the_binary() {
     let out = sb
         .cmd(&["quarantine", "list"])
         .env("BROT_DB", &db)
+        .env("CODEX_THREAD_ID", "recovery")
         .assert()
         .success();
     let text = String::from_utf8(out.get_output().stdout.clone()).expect("test step");
@@ -127,6 +135,7 @@ fn ts05_list_and_dry_run_through_the_binary() {
     let out = sb
         .cmd(&["quarantine", "purge", "--dry-run", "--older-than", "1s"])
         .env("BROT_DB", &db)
+        .env("CODEX_THREAD_ID", "recovery")
         .assert()
         .success();
     let text = String::from_utf8(out.get_output().stdout.clone()).expect("test step");
@@ -135,6 +144,7 @@ fn ts05_list_and_dry_run_through_the_binary() {
     let other = w.register("file", &sb.dir.join("w/none"));
     sb.cmd(&["quarantine", "purge", "--yes", &other.to_string()])
         .env("BROT_DB", &db)
+        .env("CODEX_THREAD_ID", "recovery")
         .assert()
         .code(3);
     assert_eq!(w.live(id).expect("test step").state, QuarantineState::Held);
@@ -149,6 +159,7 @@ fn ts05_restore_and_purge_through_the_binary() {
     let db = w.env.db_file.clone();
     sb.cmd(&["object", "restore", &id.to_string()])
         .env("BROT_DB", &db)
+        .env("CODEX_THREAD_ID", "recovery")
         .assert()
         .success();
     assert!(sb.dir.join("w/f").exists());
@@ -156,6 +167,7 @@ fn ts05_restore_and_purge_through_the_binary() {
     let db = w.env.db_file.clone();
     sb.cmd(&["quarantine", "purge", "--yes", &id.to_string()])
         .env("BROT_DB", &db)
+        .env("CODEX_THREAD_ID", "recovery")
         .assert()
         .success();
     assert_eq!(w.status(id), Status::Cleaned);

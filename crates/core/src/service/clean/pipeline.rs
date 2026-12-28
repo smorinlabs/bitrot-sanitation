@@ -269,6 +269,7 @@ impl CleanOneErr {
 /// What stages 1 to 7 produced for one object (before Stage 9 seals an
 /// [`ApprovedPlan`]).
 pub(super) struct Planned {
+    pub access: super::access::Access,
     pub row: ObjectRow,
     pub stored: Locator,
     /// The plan as stage 5 returned it (before clearing variants), which step
@@ -753,6 +754,7 @@ impl Run<'_, '_> {
             })
             .collect();
         Ok(policy::CanonicalTarget {
+            handoff: None,
             id: row.id,
             type_key: row.type_key.clone(),
             canonical_locator: row.locator_key.clone(),
@@ -786,6 +788,7 @@ impl Run<'_, '_> {
             let pg = pre_gate_from_error(stage, &err);
             let risk = RiskClass::for_error(err.code);
             let target = policy::CanonicalTarget {
+                handoff: None,
                 id,
                 type_key: row.map_or_else(String::new, |r| r.type_key.clone()),
                 canonical_locator: row.map_or_else(String::new, |r| r.locator_key.clone()),
@@ -857,6 +860,10 @@ impl Run<'_, '_> {
             return Ok(make_early_refusal(Some(&row), "stage-1", err));
         }
         let t = svc.types.get(&row.type_key)?;
+        let mut access = match self.access(&row) {
+            Ok(a) => a,
+            Err(e) => return Ok(make_early_refusal(Some(&row), "eligibility", e)),
+        };
         let stored = Locator::from_stored(
             t.key(),
             row.subtype.clone(),
@@ -1018,35 +1025,24 @@ impl Run<'_, '_> {
             let stale = stale_unevaluated(&fresh.not_evaluated, svc.clock.now());
             let collected: Vec<Refusal> = unevaluated_refusal(&stale).into_iter().collect();
             let gate = overrides::gate(&collected, self.req.overrides);
-            if self.req.from_sweep
-                && !crate::service::scope::caller_has_disposal_authority(
-                    svc,
-                    self.caller,
-                    self.req.human_tty_session_target,
-                    id,
-                    self.req.liveness,
-                    self.req.config,
-                )?
-            {
+            if access.handoff.is_some() {
                 record_pre_gate(
                     &mut pre_gate,
                     &mut primary_err,
                     "eligibility",
-                    BrotError::new(
-                        ErrorCode::TargetChanged,
-                        format!("{id} is outside caller disposal authority during sweep"),
-                    ),
+                    handoff_gone(id),
                 );
             }
             if fresh.needs_validation && may_auto {
-                let has_disposal_authority = crate::service::scope::caller_has_disposal_authority(
-                    svc,
-                    self.caller,
-                    self.req.human_tty_session_target,
-                    id,
-                    self.req.liveness,
-                    self.req.config,
-                )?;
+                let has_disposal_authority = access.handoff.is_some()
+                    || crate::service::scope::caller_has_disposal_authority(
+                        svc,
+                        self.caller,
+                        self.req.human_tty_session_target,
+                        id,
+                        self.req.liveness,
+                        self.req.config,
+                    )?;
                 if let EligibilityDecision::Gated { reason } =
                     eligibility::evaluate(&EligibilityInput {
                         row: &row,
@@ -1257,7 +1253,7 @@ impl Run<'_, '_> {
             )
         });
         if let Some(loss) = &ignored_loss
-            && (self.req.from_sweep || fresh.needs_validation)
+            && (self.req.from_sweep || access.handoff.is_some() || fresh.needs_validation)
             && let Some(reason) = b1_refusal_reason(&stored, loss)
         {
             record_pre_gate(
@@ -1281,7 +1277,9 @@ impl Run<'_, '_> {
         let preview_plan = plan.clone().with_cleared_variants(&gate.cleared);
 
         // P36 Q2 local-only merge check.
-        let effective_proof = if (self.req.from_sweep || fresh.needs_validation)
+        let effective_proof = if (self.req.from_sweep
+            || access.handoff.is_some()
+            || fresh.needs_validation)
             && matches!(
                 fresh.check.proof,
                 Some(crate::clean::EndOfLifeProof::LocalAncestor { .. })
@@ -1292,6 +1290,7 @@ impl Run<'_, '_> {
                 fresh.check.proof.as_ref(),
                 &self.check_ports_with(plan_git, plan_forge, mode),
                 svc.ports.fs,
+                access.handoff.is_some(),
             ) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1303,30 +1302,19 @@ impl Run<'_, '_> {
             fresh.check.proof.clone()
         };
 
-        // P36 Q3 sweep disposal authority check.
-        if self.req.from_sweep {
-            for member_id in std::iter::once(id).chain(contained.joining.iter().copied()) {
-                if !crate::service::scope::caller_has_disposal_authority(
-                    svc,
-                    self.caller,
-                    self.req.human_tty_session_target,
-                    member_id,
-                    self.req.liveness,
-                    self.req.config,
-                )? {
-                    record_pre_gate(
-                        &mut pre_gate,
-                        &mut primary_err,
-                        "eligibility",
-                        BrotError::new(
-                            ErrorCode::TargetChanged,
-                            format!(
-                                "{member_id} is outside caller disposal authority during sweep"
-                            ),
-                        ),
-                    );
-                }
-            }
+        if let Err(e) = access
+            .include_peers(self, &contained.joining)
+            .and_then(|()| {
+                access.verify_git(
+                    self,
+                    &stored,
+                    &preview_plan,
+                    &fresh.check,
+                    effective_proof.as_ref(),
+                )
+            })
+        {
+            record_pre_gate(&mut pre_gate, &mut primary_err, "eligibility", e);
         }
 
         // P36 Q1 auto-eligibility check when `may_auto` deferred Stage 3.
@@ -1337,14 +1325,15 @@ impl Run<'_, '_> {
         let reversible_effect =
             is_zero_deletion || !matches!(preview_plan.mode, Some(DeleteMode::Hard));
         if fresh.needs_validation && may_auto {
-            let has_disposal_authority = crate::service::scope::caller_has_disposal_authority(
-                svc,
-                self.caller,
-                self.req.human_tty_session_target,
-                id,
-                self.req.liveness,
-                self.req.config,
-            )?;
+            let has_disposal_authority = access.handoff.is_some()
+                || crate::service::scope::caller_has_disposal_authority(
+                    svc,
+                    self.caller,
+                    self.req.human_tty_session_target,
+                    id,
+                    self.req.liveness,
+                    self.req.config,
+                )?;
             let all_checks_low_risk = collected.is_empty()
                 && fresh.check.forge_unknown.is_none()
                 && !fresh.check.rate_limited;
@@ -1392,7 +1381,7 @@ impl Run<'_, '_> {
             "clean"
         };
         let stale_canonical: Vec<String> = stale.iter().map(|s| s.canonical.clone()).collect();
-        let target = match self.build_canonical_target(
+        let mut target = match self.build_canonical_target(
             &row,
             Some(&stored),
             &preview_plan,
@@ -1430,6 +1419,7 @@ impl Run<'_, '_> {
                 )?
             }
         };
+        target.handoff = access.handoff;
         view.risk_class = target.risk_class;
         let mut res = if let Some(err) = primary_err {
             CleanResult::new(
@@ -1605,6 +1595,18 @@ impl Run<'_, '_> {
             &row.locator_json,
         )?;
         let worktree_listed = self.resolve(&row, t, &stored)?;
+        let mut access = self.access(&row)?;
+        if access.handoff.is_some() && (!self.req.yes || self.req.expect_plan.is_none()) {
+            return Err(BrotError::new(
+                ErrorCode::ConsentUnavailable,
+                format!(
+                    "{id} handoff cleanup needs --yes and --expect-plan from an approved dry run"
+                ),
+            )
+            .with_hint(format!(
+                "review 'brot object clean {id} --dry-run' before confirming"
+            )));
+        }
 
         // Validate the delete mode for this object type before stage 2 so an
         // invalid `--mode` (`BROT201`) or unsupported mode (`BROT203`) fails
@@ -1673,30 +1675,19 @@ impl Run<'_, '_> {
             } else {
                 Vec::new()
             };
-            if self.req.from_sweep
-                && !crate::service::scope::caller_has_disposal_authority(
-                    svc,
-                    self.caller,
-                    self.req.human_tty_session_target,
-                    id,
-                    self.req.liveness,
-                    self.req.config,
-                )?
-            {
-                return Err(BrotError::new(
-                    ErrorCode::TargetChanged,
-                    format!("{id} is outside caller disposal authority during sweep"),
-                ));
+            if access.handoff.is_some() {
+                return Err(handoff_gone(id));
             }
             let auto_validated_proof = if fresh.needs_validation {
-                let has_disposal_authority = crate::service::scope::caller_has_disposal_authority(
-                    svc,
-                    self.caller,
-                    self.req.human_tty_session_target,
-                    id,
-                    self.req.liveness,
-                    self.req.config,
-                )?;
+                let has_disposal_authority = access.handoff.is_some()
+                    || crate::service::scope::caller_has_disposal_authority(
+                        svc,
+                        self.caller,
+                        self.req.human_tty_session_target,
+                        id,
+                        self.req.liveness,
+                        self.req.config,
+                    )?;
                 match eligibility::evaluate(&EligibilityInput {
                     row: &row,
                     validation_reason,
@@ -1742,6 +1733,7 @@ impl Run<'_, '_> {
             )?;
             let machine_id = store::read(svc.store, |r| r.machine_id())?;
             return Ok(Planned {
+                access,
                 row,
                 stored,
                 stage5,
@@ -1862,7 +1854,7 @@ impl Run<'_, '_> {
         // `needs_validation` worktree (closing TOCTOU windows and matching
         // `status`/`sweep` identically).
         if let Some(loss) = &ignored_loss
-            && (self.req.from_sweep || fresh.needs_validation)
+            && (self.req.from_sweep || access.handoff.is_some() || fresh.needs_validation)
             && let Some(reason) = b1_refusal_reason(&stored, loss)
         {
             return Err(BrotError::new(ErrorCode::SanityRefused, reason));
@@ -1871,7 +1863,9 @@ impl Run<'_, '_> {
         // P36 Q2: when invoked from `brot sweep` OR auto-qualifying a
         // `needs_validation` branch/worktree, verify local-only merges against
         // GitHub open-PR / offline rules and `tip != creation_sha`.
-        let effective_proof = if (self.req.from_sweep || fresh.needs_validation)
+        let effective_proof = if (self.req.from_sweep
+            || access.handoff.is_some()
+            || fresh.needs_validation)
             && matches!(
                 fresh.check.proof,
                 Some(crate::clean::EndOfLifeProof::LocalAncestor { .. })
@@ -1882,32 +1876,20 @@ impl Run<'_, '_> {
                 fresh.check.proof.as_ref(),
                 &self.check_ports_with(plan_git, plan_forge, mode),
                 svc.ports.fs,
+                access.handoff.is_some(),
             )?
         } else {
             fresh.check.proof.clone()
         };
 
-        // P36 Q3: when invoked from `brot sweep`, verify caller disposal
-        // authority over the leader AND every same-path claim-group member
-        // (even for validated objects) so sweep never sweeps a co-owned or
-        // same-path object outside the caller's authority.
-        if self.req.from_sweep {
-            for member_id in std::iter::once(id).chain(contained.joining.iter().copied()) {
-                if !crate::service::scope::caller_has_disposal_authority(
-                    svc,
-                    self.caller,
-                    self.req.human_tty_session_target,
-                    member_id,
-                    self.req.liveness,
-                    self.req.config,
-                )? {
-                    return Err(BrotError::new(
-                        ErrorCode::TargetChanged,
-                        format!("{member_id} is outside caller disposal authority during sweep"),
-                    ));
-                }
-            }
-        }
+        access.include_peers(self, &contained.joining)?;
+        access.verify_git(
+            self,
+            &stored,
+            &preview_plan,
+            &fresh.check,
+            effective_proof.as_ref(),
+        )?;
 
         let is_zero_deletion = preview_plan
             .effects
@@ -1920,14 +1902,15 @@ impl Run<'_, '_> {
         // disposal authority, low-risk checks with no unknown/overrides, reversible mode) or
         // zero-deletion auto-reconcile.
         let auto_validated_proof = if fresh.needs_validation {
-            let has_disposal_authority = crate::service::scope::caller_has_disposal_authority(
-                svc,
-                self.caller,
-                self.req.human_tty_session_target,
-                id,
-                self.req.liveness,
-                self.req.config,
-            )?;
+            let has_disposal_authority = access.handoff.is_some()
+                || crate::service::scope::caller_has_disposal_authority(
+                    svc,
+                    self.caller,
+                    self.req.human_tty_session_target,
+                    id,
+                    self.req.liveness,
+                    self.req.config,
+                )?;
             let all_checks_low_risk = collected.is_empty()
                 && fresh.check.forge_unknown.is_none()
                 && !fresh.check.rate_limited;
@@ -1971,7 +1954,7 @@ impl Run<'_, '_> {
             "clean"
         };
         let stale_canonical: Vec<String> = stale.iter().map(|s| s.canonical.clone()).collect();
-        let canonical_target = self.build_canonical_target(
+        let mut canonical_target = self.build_canonical_target(
             &row,
             Some(&stored),
             &preview_plan,
@@ -1986,7 +1969,9 @@ impl Run<'_, '_> {
             Vec::new(),
             &stale_canonical,
         )?;
+        canonical_target.handoff.clone_from(&access.handoff);
         Ok(Planned {
+            access,
             row,
             stored,
             stage5,
@@ -2238,6 +2223,7 @@ impl Run<'_, '_> {
         let fp_for_log = self.req.sweep_plan_fingerprint.unwrap_or(plan_fp);
         let write_res = store::write(self.svc.store, |tx| {
             let cur = require_object(tx, id)?;
+            p.access.recheck(self, tx, false)?;
             // `(object_id, revision)` CAS guard.
             if cur.revision != p.row.revision {
                 return Err(BrotError::new(
@@ -2506,6 +2492,7 @@ impl Run<'_, '_> {
         let item = store::write(svc.store, |tx| {
             // Item 1: what stages 3 and 6e approved.
             let cur = require_object(tx, id)?;
+            p.access.recheck(self, tx, false)?;
             let validation_disallowed = if cur.needs_validation {
                 match &p.auto_validated_proof {
                     None => true,
@@ -2758,6 +2745,9 @@ impl Run<'_, '_> {
             return Err(self.release(id, e));
         }
         ports.checkpoints.reach(Checkpoint::AfterReverify);
+        if let Err(e) = p.access.verify_live(self) {
+            return Err(self.release(id, e));
+        }
         // Step 10c.
         let cx = ExecCx {
             ports,
@@ -2809,6 +2799,9 @@ impl Run<'_, '_> {
             json!(self.req.sweep_plan_fingerprint.unwrap_or(plan_fp)),
         );
         detail.insert("cleared".to_owned(), json!(approved.cleared()));
+        if let Some(binding) = &p.access.handoff {
+            detail.insert("handoff".to_owned(), json!(binding));
+        }
         if let Some(branch) = &approved.plan().lists.preserved_branch {
             detail.insert("preserved_branch".to_owned(), json!(branch));
         }
@@ -3039,6 +3032,14 @@ fn ago(age: jiff::SignedDuration) -> String {
     }
 }
 
+fn handoff_gone(id: ObjectId) -> BrotError {
+    BrotError::new(
+        ErrorCode::TrustRefused,
+        format!("{id} is already absent. A handoff cannot reconcile it"),
+    )
+    .with_hint("leave a completion receipt for the owner to verify and reconcile")
+}
+
 /// Stage 4: a never-overridable key, or `submodules` in the stale-entry
 /// plan, stops the run at once, listing every key found.
 fn stage4(check: &TypeCheck) -> Result<(), BrotError> {
@@ -3148,6 +3149,7 @@ pub(super) fn verify_local_merge_q2(
     proof: Option<&crate::clean::EndOfLifeProof>,
     check_ports: &CheckPorts<'_>,
     fs: &dyn crate::ports::FsPort,
+    delegated: bool,
 ) -> Result<Option<crate::clean::EndOfLifeProof>, BrotError> {
     let Some(crate::clean::EndOfLifeProof::LocalAncestor { base, tip_sha }) = proof else {
         return Ok(proof.cloned());
@@ -3226,6 +3228,14 @@ pub(super) fn verify_local_merge_q2(
 
     // Local-only merge qualifies ONLY when `creation_sha` is present and
     // `tip_sha != creation_sha` (Q2).
+    let remedy = if delegated {
+        format!(
+            "leave {} for owner review and record 'brot handoff complete' with the reason",
+            row.id
+        )
+    } else {
+        format!("run 'brot object validate {}'", row.id)
+    };
     match row.provenance.creation_sha.as_deref() {
         Some(created) if !created.is_empty() && created != tip_sha.as_str() => {
             Ok(Some(crate::clean::EndOfLifeProof::LocalAncestor {
@@ -3235,17 +3245,11 @@ pub(super) fn verify_local_merge_q2(
         }
         Some(_) => Err(BrotError::new(
             ErrorCode::TypeCheckRefused,
-            format!(
-                "branch tip {tip_sha} has not advanced past creation_sha; run 'brot object validate {}'",
-                row.id
-            ),
+            format!("branch tip {tip_sha} has not advanced past creation_sha. {remedy}"),
         )),
         None => Err(BrotError::new(
             ErrorCode::TypeCheckRefused,
-            format!(
-                "local-only merge has no creation_sha recorded (legacy branch fails safe to review); run 'brot object validate {}'",
-                row.id
-            ),
+            format!("local-only merge has no creation_sha recorded. {remedy}"),
         )),
     }
 }

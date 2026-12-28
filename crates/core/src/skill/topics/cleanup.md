@@ -90,6 +90,44 @@ is an audit hint only and never weakens policy. Never pass `--expect-plan <fp>
   `brot reconcile --verify-only` rather than `brot object mark-cleaned` so
   verification and bypass metadata stay intact.
 
+## Handoffs between local sessions
+
+Use `brot handoff list -o json` to find your objects and assignments. Inspect
+an inherited object by exact ID with `brot handoff list <obj> -o json`.
+The `owners` field lists direct owners. An object's visibility in another
+session is insufficient authority. Keep the calling session's own identity.
+In a nested harness, check `ambient_harnesses` in `brot session current -o json`
+and select the worker's own verified identity before proceeding.
+
+- A worker can finish without cleanup. Run
+  `brot handoff complete <obj> --reason "Assigned work finished" --evidence "PR 42 merged"`
+  to leave an attributed receipt. Read the receipt ID in `recorded`. The
+  parent can retrieve it even after the worker exits.
+- An owner can use `brot handoff assign <obj> --to ses_2 --reason "Finish the fix"`
+  or withdraw with `brot handoff revoke <obj> --reason "Work resumed"`.
+  Use the real local worker ID. For multiple users, preserve other workers'
+  blockers until each finishes. An assignment does not create a blocker.
+- `[clean] ownership` defaults to `balanced`. Only an explicit assignment or
+  a user instruction about the exact target can support a claim. Record the
+  latter with `--on-behalf-of user`. In `strict` mode leave a completion
+  receipt. In `permissive` mode a reasoned claim needs neither assignment.
+  All modes preserve the independent consent and data checks.
+- For targeted cleanup of a Git worktree or branch, use
+  `brot handoff claim <obj> --reason "Assigned cleanup" --evidence "PR 42 merged" --head <sha>`
+  with the actual full head commit. No hook or prior registration by the
+  worker is required. A claim also reports completion. Check `recorded`
+  against `candidate`. On deferral, keep the object and report the reason.
+- If a PR merged since the last check, `brot blocker evaluate --object <obj>`
+  refreshes just that object's checked conditions. Retry the claim once if
+  they pass. Leave other sessions' holds in place. A verified continuation
+  can release its own hold.
+- Use the exact object's `archive` or `backup-ref` preview with
+  `brot object clean <obj> --dry-run -o json`. After explicit approval run
+  `brot object clean <obj> --yes --expect-plan <fp>` using the matching
+  `clean.plan_fingerprint`. Reject changed tips or effects. No overrides,
+  hard deletion, sweeps or adoption through a claim. A completed handoff
+  never means the artifact is gone. Verify the final Git and registry state.
+
 ## Cleanup sequence
 
 1. **Plan:** Run `brot object clean <obj> --dry-run -o json` (never omit
