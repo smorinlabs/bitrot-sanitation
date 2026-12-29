@@ -140,3 +140,19 @@ fn watch_session_end_is_observed_only_by_explicit_runner() {
     assert_eq!(watch(&s, VIEW)["state"], "waiting");
     assert_eq!(watch(&s, ONCE)["state"], "done");
 }
+
+#[test]
+fn watch_callback_adapter_isolates_environment_cwd_and_kills_timeout() {
+    use bitrot_sanitation::command::SystemProcess;
+    use bitrot_sanitation_core::ports::CommandExit;
+    use bitrot_sanitation_core::service::watch::WatchHost;
+    let host = SystemProcess::default();
+    let result=host.callback(&["/bin/sh", "-c", r#"test -z "${HOME+x}" && test "$PWD" = / && test "$PATH" = /usr/bin:/bin && printf '%s' "$1""#,"helper","$PID"].map(str::to_owned),Duration::from_secs(5));
+    assert_eq!(result.exit, CommandExit::Code(0));
+    assert_eq!(result.stdout, "$PID");
+    let result = host.callback(
+        &["/bin/sleep".into(), "10".into()],
+        Duration::from_millis(60),
+    );
+    assert_eq!(result.exit, CommandExit::TimedOut);
+}

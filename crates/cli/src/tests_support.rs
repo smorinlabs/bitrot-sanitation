@@ -2538,3 +2538,75 @@ fn watch_cancel_and_expiry_are_terminal() {
         );
     }
 }
+
+#[test]
+fn watch_callback_needs_an_unambiguous_human_tty_and_explicit_consent() {
+    let mut h = Harness::new();
+    h.live.process(18, "started");
+    let argv = r#"["/Users/s/tmp/out.csv","$(touch no)","$PID"]"#;
+    let args = [
+        "brot",
+        "watch",
+        "add",
+        "--pid",
+        "18",
+        "--callback",
+        argv,
+        "--yes",
+    ];
+    assert_eq!(h.err(&args[..7]), "BROT205");
+    h.env.stdin_tty = false;
+    assert_eq!(h.err(&args), "BROT402");
+    h.env.stdin_tty = true;
+    h.env.brot_session = Some("codex:owner".into());
+    assert_eq!(h.err(&args), "BROT402");
+    assert_eq!(h.err(&[&args[..], &["--as-human"]].concat()), "BROT402");
+    h.env.brot_session = None;
+    h.command.answer(
+        "/Users/s/tmp/out.csv",
+        bitrot_sanitation_core::ports::CommandExit::Code(0),
+    );
+    h.ok(&args);
+    h.live.kill(18);
+    assert!(h.command.calls().is_empty());
+    h.ok(&["brot", "watch", "view", "watch_1"]);
+    assert!(h.command.calls().is_empty());
+    for _ in 0..2 {
+        let result = json(&h.ok(&["brot", "watch", "run", "watch_1", "--once", "-o", "json"]));
+        assert_eq!(result["state"], "done", "{result}");
+        assert_eq!(result["result"]["exit"], 0);
+    }
+    assert_eq!(
+        h.command.calls(),
+        [vec!["/Users/s/tmp/out.csv", "$(touch no)", "$PID"]]
+    );
+}
+
+#[test]
+fn watch_callback_timeout_is_logged_and_never_replayed() {
+    let h = Harness::new();
+    h.live.process(18, "started");
+    h.command.answer(
+        "/Users/s/tmp/out.csv",
+        bitrot_sanitation_core::ports::CommandExit::TimedOut,
+    );
+    h.ok(&[
+        "brot",
+        "watch",
+        "add",
+        "--pid",
+        "18",
+        "--callback",
+        r#"["/Users/s/tmp/out.csv"]"#,
+        "--timeout",
+        "1",
+        "--yes",
+    ]);
+    h.live.kill(18);
+    for _ in 0..2 {
+        let result = json(&h.ok(&["brot", "watch", "run", "watch_1", "--once", "-o", "json"]));
+        assert_eq!(result["state"], "failed");
+        assert_eq!(result["result"]["exit"], "timeout");
+    }
+    assert_eq!(h.command.timeouts(), [std::time::Duration::from_secs(1)]);
+}
