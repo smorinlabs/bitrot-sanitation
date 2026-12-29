@@ -23,6 +23,32 @@ const SELECTING: [&str; 6] = [
     "GIT_NAMESPACE",
 ];
 
+/// Full set of Git repository-selection environment variables scrubbed from
+/// fixture subprocesses so tests stay isolated even when run under a git hook.
+pub const HOOK_ISOLATION_VARS: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
+
+/// Scrub inherited Git repository-selection and user/system configuration
+/// variables from `cmd` so fixture commands never target or mutate a parent
+/// repository (for example, when invoked from a `pre-push` or `pre-commit`
+/// hook).
+pub fn scrub_git_env(cmd: &mut Command) -> &mut Command {
+    for key in HOOK_ISOLATION_VARS {
+        cmd.env_remove(key);
+    }
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+}
+
 /// `git -C <dir>` with the test identity and no user or system
 /// configuration.
 pub fn git_cmd(dir: &Path) -> Command {

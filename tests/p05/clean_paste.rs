@@ -113,11 +113,12 @@ fn shells() -> Vec<(&'static str, &'static str, Vec<&'static str>, bool)> {
             vec!["--norc", "--noprofile", "-c"],
             false,
         ),
-        // Interactive, so `!!` would expand from the history.
+        // Interactive, so `!!` would expand from the history; `+m` disables
+        // job-control `tcsetpgrp` so non-foreground PTY runners never hang on SIGTTOU.
         (
             "bash -i",
             "/bin/bash",
-            vec!["--norc", "--noprofile", "-i"],
+            vec!["--norc", "--noprofile", "+m", "-i"],
             true,
         ),
     ];
@@ -128,7 +129,9 @@ fn shells() -> Vec<(&'static str, &'static str, Vec<&'static str>, bool)> {
     );
     if zsh {
         v.push(("zsh", "/bin/zsh", vec!["-f", "-c"], false));
-        v.push(("zsh -i", "/bin/zsh", vec!["-f", "-i"], true));
+        // `+Z` disables ZLE and `+m` disables job control while keeping `-i` (`BANG_HIST`),
+        // preventing `/dev/tty` SIGTTIN/SIGTTOU stalls in non-foreground PTY runners.
+        v.push(("zsh -i", "/bin/zsh", vec!["-f", "-i", "+Z", "+m"], true));
     }
     v
 }
