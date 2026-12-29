@@ -326,6 +326,121 @@ mod cleanup {
         }
     }
 
+    fn session(c: &Case, event: &str, cwd: &std::path::Path) {
+        let name = if event == "end" {
+            "session-end"
+        } else {
+            "session-start"
+        };
+        c.s.cmd(&["hook", "claude-code", name])
+            .write_stdin(
+                serde_json::json!({
+                    "session_id":"guest","source":event,"reason":"other","cwd":cwd
+                })
+                .to_string(),
+            )
+            .assert()
+            .success();
+    }
+
+    fn authorize(c: &Case, extra: &[&str]) -> Value {
+        let invoke = |args: &[&str]| {
+            let o = c
+                .cmd()
+                .args(PAIR)
+                .args(extra)
+                .args(args)
+                .args(["-o", "json"])
+                .assert()
+                .success();
+            serde_json::from_slice::<Value>(&o.get_output().stdout).expect("fixture")["watch"]
+                .clone()
+        };
+        let preview = invoke(&["--dry-run"]);
+        invoke(&[
+            "--yes",
+            "--expect-plan",
+            preview["plan_fingerprint"].as_str().expect("fixture"),
+        ])
+    }
+
+    #[test]
+    fn watch_safety_session_alias_and_retargeted_alias() {
+        let c = Case::new();
+        let alias = c.s.dir.join("shortcut");
+        std::os::unix::fs::symlink(c.wt.join("sub"), &alias).expect("fixture");
+        session(&c, "startup", &alias);
+        c.arm();
+        c.end();
+        assert_eq!(watch(&c.s, ONCE)["state"], "waiting");
+        fs::remove_file(&alias).expect("fixture");
+        std::os::unix::fs::symlink(&c.repo.path, &alias).expect("fixture");
+        assert_eq!(watch(&c.s, ONCE)["state"], "waiting");
+        c.intact();
+    }
+
+    #[test]
+    fn watch_safety_private_git_directory_blocks_even_after_owner_exit() {
+        let c = Case::new();
+        let admin = crate::support::repo::git(&c.wt, &["rev-parse", "--absolute-git-dir"]);
+        let mut p = Command::new("/bin/sh")
+            .current_dir(&admin)
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("fixture");
+        c.arm();
+        c.end();
+        let w = watch(&c.s, ONCE);
+        drop(p.stdin.take());
+        p.wait().expect("fixture");
+        assert_eq!(w["state"], "waiting");
+        assert!(
+            w["reason"]
+                .as_str()
+                .expect("fixture")
+                .contains(&p.id().to_string())
+        );
+        c.intact();
+        assert_eq!(watch(&c.s, ONCE)["state"], "completed");
+    }
+
+    #[test]
+    fn watch_safety_named_session_resume_invalidates_delivery() {
+        let c = Case::new();
+        session(&c, "startup", &c.repo.path);
+        authorize(&c, &["--session-ended", "ses_2"]);
+        session(&c, "end", &c.repo.path);
+        assert_eq!(watch(&c.s, ONCE)["state"], "waiting");
+        session(&c, "resume", &c.repo.path);
+        c.end();
+        let wait = watch(&c.s, ONCE);
+        assert_eq!(wait["state"], "waiting");
+        assert!(wait["reason"].as_str().expect("fixture").contains("ses_2"));
+        c.intact();
+    }
+
+    #[test]
+    fn watch_safety_audits_wait_changes_once() {
+        let c = Case::new();
+        session(&c, "startup", &c.wt);
+        c.arm();
+        watch(&c.s, ONCE);
+        c.end();
+        watch(&c.s, ONCE);
+        let w = watch(&c.s, ONCE);
+        assert_eq!(
+            w["history"]
+                .as_array()
+                .expect("fixture")
+                .iter()
+                .filter(|e| e["reason"].as_str().expect("fixture").contains("ses_2"))
+                .count(),
+            1
+        );
+        c.intact();
+    }
+
     #[test]
     fn watch_archives_only_after_owner_and_parent_shell_exit_then_backs_up_branch() {
         let c = Case::new();

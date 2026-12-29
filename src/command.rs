@@ -342,3 +342,19 @@ impl CommandPort for SystemProcess {
         self.signal.as_ref().and_then(|s| s())
     }
 }
+
+#[cfg(test)]
+mod watch_probe_tests {
+    #[test]
+    fn watch_safety_interrupted_inventory_is_incomplete() {
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("read failed"))
+            }
+        }
+        let (sink, reader) = super::drain(Some(Broken));
+        reader.join().expect("reader");
+        assert!(super::take(&sink).1);
+    }
+}
