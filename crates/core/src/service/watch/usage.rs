@@ -17,6 +17,13 @@ pub(in crate::service) struct Observation {
     pub omitted: usize,
 }
 impl Observation {
+    pub(super) fn identify(&mut self, live: &dyn crate::ports::LivenessPort) {
+        for user in &mut self.users {
+            if let Some(pid) = user["pid"].as_i64() {
+                user["started"] = json!(live.process_started(pid).ok().flatten());
+            }
+        }
+    }
     fn add(&mut self, user: Value, reason: String) {
         self.status = "busy".into();
         self.reason.get_or_insert(reason);

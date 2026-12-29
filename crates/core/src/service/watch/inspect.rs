@@ -64,11 +64,7 @@ fn report(svc: &Services<'_>, runner: &Runner<'_>, foot: &Footprint<'_>) -> Valu
         .and_then(|host| foot.check(svc, host))
     {
         Ok((_, mut observation)) => {
-            for user in &mut observation.users {
-                if let Some(pid) = user["pid"].as_i64() {
-                    user["started"] = json!(runner.live.process_started(pid).ok().flatten());
-                }
-            }
+            observation.identify(runner.live);
             json!(observation)
         }
         Err(e) => json!({"status":"unknown","reason":e.to_string(),"users":[]}),
@@ -107,6 +103,12 @@ impl Services<'_> {
     pub fn watch_explain(&self, runner: &Runner<'_>, id: &str) -> Result<Value, BrotError> {
         let w: Watch = store::read(self.store, |r| get(r, id))?;
         store::read(self.store, |r| w.verify_binding(runner, r))?;
+        if w.state.pending()
+            && let Some(obj) = &w.registered
+            && Registered::bind(self, ObjectId(obj.id))? != *obj
+        {
+            return Err(changed("worktree changed since observation request"));
+        }
         let live = w.footprint()?.map(|foot| report(self, runner, &foot));
         let trigger = if let Some(event) = &w.event {
             event.clone()
@@ -122,7 +124,8 @@ impl Services<'_> {
         Ok(
             json!({"v":1,"id":id,"observed_at":self.now(),"saved_state":w.state,"saved_reason":w.reason,
             "expires_at":w.policy.expires_at,"past_expiry":self.clock.now()>=w.expires()?,
-            "trigger":trigger,"usage":live,"cleanup_authorized_by_inspection":false}),
+            "trigger":trigger,"usage":live,"last_usage":w.observation,"unused_for":w.unused_for,
+            "trigger_deadline":w.policy.trigger_deadline,"evaluate_on_timeout":w.policy.evaluate_on_timeout,"cleanup_authorized_by_inspection":false}),
         )
     }
 }

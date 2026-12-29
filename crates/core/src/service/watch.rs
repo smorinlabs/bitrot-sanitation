@@ -2,6 +2,9 @@
 //! transition authorizes a runner. Losing the final receipt cannot re-arm it.
 
 mod inspect;
+mod quiet;
+mod request;
+pub use quiet::SampleWindow;
 pub(super) mod usage;
 use std::path::{Path, PathBuf};
 
@@ -60,14 +63,19 @@ enum Trigger {
     Processes {
         processes: Vec<Process>,
         any: bool,
-    },
-    SessionEnded {
-        session: i64,
-        started: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        harness_process: Option<super::SessionProcessEvidence>,
+        requires_session: Option<SessionCondition>,
     },
+    SessionEnded(SessionCondition),
     Unused,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionCondition {
+    session: i64,
+    started: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness_process: Option<super::SessionProcessEvidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +94,9 @@ impl Directory {
         let path = fs.realpath(path).map_err(changed)?;
         if fs.lstat(&path).map_err(changed)? != Some(FileKind::Dir) {
             return Err(changed("expected an existing directory"));
+        }
+        if path.to_str().is_none() {
+            return Err(usage("watch paths must be UTF-8"));
         }
         let id = fs
             .file_id(&path)
@@ -160,6 +171,18 @@ struct Policy {
 pub struct Watch {
     pub id: String,
     pub name: Option<String>,
+    #[serde(
+        skip_deserializing,
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub replayed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registered: Option<inspect::Registered>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unused_for: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idempotency_key: Option<String>,
     revision: u64,
     binding: String,
     runner: Option<Process>,
@@ -184,6 +207,9 @@ pub struct Add<'a> {
     pub session_ended: Option<SessionId>,
     pub unused: Option<&'a Path>,
     pub expires_in: u32,
+    pub object_unused: Option<ObjectId>,
+    pub unused_for: Option<u32>,
+    pub idempotency_key: Option<&'a str>,
     pub name: Option<&'a str>,
     pub trigger_timeout: Option<u32>,
     pub evaluate_on_timeout: bool,
@@ -274,22 +300,38 @@ impl Watch {
     pub fn objects(&self) -> Vec<String> {
         match &self.action {
             Delivery::Cleanup { pair } => pair.targets(),
-            _ => vec![],
+            _ => self
+                .registered
+                .iter()
+                .map(|r| ObjectId(r.id).to_string())
+                .collect(),
         }
     }
     #[must_use]
     pub fn watches_pid(&self, pid: i64) -> bool {
         matches!(&self.trigger,Trigger::Processes{processes,..} if processes.iter().any(|p|p.pid==pid))
     }
-    fn named_session(&self) -> Option<SessionId> {
-        match self.trigger {
-            Trigger::SessionEnded { session, .. } => Some(SessionId(session)),
-            _ => None,
+    fn session_requirement(&self) -> Option<&SessionCondition> {
+        match &self.trigger {
+            Trigger::SessionEnded(s) => Some(s),
+            Trigger::Processes {
+                requires_session, ..
+            } => requires_session.as_ref(),
+            Trigger::Unused => None,
         }
+    }
+    fn named_session(&self) -> Option<SessionId> {
+        self.session_requirement().map(|s| SessionId(s.session))
     }
     fn footprint(&self) -> Result<Option<usage::Footprint<'_>>, BrotError> {
         if let Delivery::Cleanup { pair } = &self.action {
             return pair.footprint(self.named_session()).map(Some);
+        }
+        if let Some(registered) = &self.registered {
+            return Ok(Some(usage::Footprint {
+                session: self.named_session(),
+                ..registered.footprint()
+            }));
         }
         Ok(self.unused.as_ref().map(|dir| usage::Footprint {
             directory: dir,
@@ -298,23 +340,31 @@ impl Watch {
             session: self.named_session(),
         }))
     }
+    fn observe(
+        &self,
+        svc: &Services<'_>,
+        runner: &Runner<'_>,
+    ) -> Result<Option<usage::Observation>, BrotError> {
+        self.footprint()?
+            .map(|foot| {
+                let (_, mut o) = foot.check(
+                    svc,
+                    runner
+                        .host
+                        .ok_or_else(|| changed("path probe unavailable"))?,
+                )?;
+                o.identify(runner.live);
+                Ok(o)
+            })
+            .transpose()
+    }
+
     fn blocked(
         &self,
         svc: &Services<'_>,
         runner: &Runner<'_>,
     ) -> Result<Option<String>, BrotError> {
-        if let Some(footprint) = self.footprint()? {
-            return Ok(footprint
-                .check(
-                    svc,
-                    runner
-                        .host
-                        .ok_or_else(|| changed("path probe unavailable"))?,
-                )?
-                .1
-                .reason);
-        }
-        Ok(None)
+        Ok(self.observe(svc, runner)?.and_then(|o| o.reason))
     }
     fn owner(&self) -> Result<Caller, BrotError> {
         Ok(Caller {
@@ -340,6 +390,21 @@ impl Watch {
         Ok(())
     }
     fn fingerprint(&self, runner: &Runner<'_>, scope: Value) -> String {
+        // Keep the original byte representation for unextended P47 requests.
+        let scope = if self.unused_for.is_some()
+            || self.registered.is_some()
+            || self.idempotency_key.is_some()
+        {
+            json!([
+                "conditions-v2",
+                self.registered,
+                self.unused_for,
+                self.idempotency_key,
+                scope
+            ])
+        } else {
+            scope
+        };
         let payload = json!([
             "watch-v1",
             self.revision,
@@ -390,10 +455,43 @@ impl Services<'_> {
                 "trigger timeout must precede expiry. Only approved cleanup may evaluate on timeout",
             ));
         }
+        if [
+            spec.unused,
+            spec.callback_cwd,
+            spec.config,
+            spec.clean.and(spec.cwd),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|p| p.to_str().is_none())
+        {
+            return Err(usage("watch paths must be UTF-8"));
+        }
         if spec.name.is_some_and(|s| {
             s.trim().is_empty() || s.len() > 128 || s.chars().any(char::is_control)
         }) {
             return Err(usage("expected a printable watch name of 1–128 bytes"));
+        }
+        if spec.object_unused.is_some()
+            && (spec.clean.is_some() || spec.callback.is_some() || spec.unused.is_some())
+        {
+            return Err(usage(
+                "--object-unused is a record-only alternative to --path-unused",
+            ));
+        }
+        if spec.unused_for.is_some_and(|d| {
+            d == 0
+                || d >= spec.expires_in
+                || (spec.clean.is_none() && spec.unused.is_none() && spec.object_unused.is_none())
+        }) {
+            return Err(usage(
+                "--unused-for needs a directory or worktree and a positive duration shorter than expiry",
+            ));
+        }
+        if spec.evaluate_on_timeout && !spec.pids.is_empty() && spec.session_ended.is_some() {
+            return Err(usage(
+                "combined session and process requirements cannot be replaced by a timeout",
+            ));
         }
         let flags = OverrideFlags {
             human: caller.source == Source::Human,
@@ -408,7 +506,7 @@ impl Services<'_> {
                 "approval and overrides apply only to a native cleanup",
             ));
         }
-        let action = if let Some(argv) = &spec.callback {
+        if let Some(argv) = &spec.callback {
             if caller.source != Source::Human
                 || !ctx.stdin_tty
                 || ctx.has_ambient_agent_env
@@ -431,6 +529,16 @@ impl Services<'_> {
             if argv.iter().any(|v| v.contains('\0')) {
                 return Err(usage("NUL is forbidden in callback arguments"));
             }
+        }
+        let request = store::read(self.store, |r| {
+            request::Request::new(spec, caller, runner, r)
+        })?;
+        if let Some(key) = &request
+            && let Some(w) = store::read(self.store, |r| key.lookup(r, runner))?
+        {
+            return Ok(w);
+        }
+        let action = if let Some(argv) = &spec.callback {
             let cwd = Directory::bind(self.ports.fs, spec.callback_cwd.unwrap_or(Path::new("/")))?;
             let digest = program_digest(at, argv)?;
             Delivery::Callback {
@@ -473,20 +581,24 @@ impl Services<'_> {
         if spec.any && spec.pids.len() < 2 {
             return Err(usage("--any needs at least two PIDs"));
         }
-        let trigger = if let Some(id) = spec.session_ended {
-            if !spec.pids.is_empty() {
-                return Err(usage("choose either --session-ended or --pid"));
-            }
+        let required = if let Some(id) = spec.session_ended {
             let s = store::read(self.store, |r| r.session(id))?.ok_or_else(|| not_found(id))?;
             if s.liveness == Liveness::Ended {
                 return Err(changed(format!("{id} has already ended")));
             }
-            Trigger::SessionEnded {
+            Some(SessionCondition {
                 harness_process: store::read(self.store, |r| super::session_process(r, &s))?,
                 session: id.0,
                 started: s.started_at,
-            }
-        } else if !spec.pids.is_empty() {
+            })
+        } else {
+            None
+        };
+        let registered = spec
+            .object_unused
+            .map(|id| inspect::Registered::bind(self, id))
+            .transpose()?;
+        let trigger = if !spec.pids.is_empty() {
             let mut processes = Vec::new();
             for &pid in spec.pids {
                 if !(1..=i64::from(i32::MAX)).contains(&pid)
@@ -504,11 +616,16 @@ impl Services<'_> {
             Trigger::Processes {
                 processes,
                 any: spec.any,
+                requires_session: required,
             }
-        } else if spec.unused.is_some() || spec.clean.is_some() {
+        } else if let Some(needed) = required {
+            Trigger::SessionEnded(needed)
+        } else if spec.unused.is_some() || spec.clean.is_some() || registered.is_some() {
             Trigger::Unused
         } else {
-            return Err(usage("supply --pid, --session-ended or --path-unused"));
+            return Err(usage(
+                "supply --pid, --session-ended, --path-unused or --object-unused",
+            ));
         };
         let unused = match &action {
             Delivery::Cleanup { pair } => {
@@ -545,6 +662,10 @@ impl Services<'_> {
         let mut draft = Watch {
             id: "preview".into(),
             name: spec.name.map(str::to_owned),
+            replayed: false,
+            registered,
+            unused_for: spec.unused_for,
+            idempotency_key: spec.idempotency_key.map(str::to_owned),
             revision: 1,
             binding: String::new(),
             runner: None,
@@ -574,16 +695,22 @@ impl Services<'_> {
             draft.plan_fingerprint = Some(fp);
         }
         let mut arm_reason = "armed".to_owned();
-        if spec.check_on_create && matches!(draft.action, Delivery::Cleanup { .. }) {
-            if let Some(reason) = draft.blocked(self, runner)? {
-                draft.reason = format!("would wait. {reason}");
-                arm_reason = format!("armed, waiting. {reason}");
-            }
+        if spec.check_on_create
+            && matches!(draft.action, Delivery::Cleanup { .. })
+            && let Some(reason) = draft.blocked(self, runner)?
+        {
+            draft.reason = format!("would wait. {reason}");
+            arm_reason = format!("armed, waiting. {reason}");
         }
         if spec.dry_run {
             return Ok(draft);
         }
         store::write(self.store, |tx| {
+            if let Some(key) = &request
+                && let Some(w) = key.lookup(tx, runner)?
+            {
+                return Ok(w);
+            }
             let next = count(tx)?
                 .checked_add(1)
                 .ok_or_else(|| invalid("watch IDs exhausted"))?;
@@ -602,6 +729,9 @@ impl Services<'_> {
                 return Err(changed("owner changed since preview"));
             }
             w.binding = w.binding(runner, tx)?;
+            if let Some(key) = &request {
+                key.remember(tx, &w.id)?;
+            }
             self.save(tx, &mut w, State::Armed, &arm_reason)?;
             Ok(w)
         })
@@ -618,7 +748,10 @@ impl Services<'_> {
         let log = w.state != state
             || w.history.is_empty()
             || state != State::Waiting
-            || w.reason != reason;
+            || w.reason != reason
+            || w.history
+                .last()
+                .is_some_and(|r| r["usage"] != json!(w.observation));
         w.reason = reason.to_owned();
         w.state = state;
         if log {
@@ -635,6 +768,9 @@ impl Services<'_> {
             }
             if state == State::Armed {
                 receipt["policy"] = json!(w.policy);
+                receipt["trigger"] = json!(w.trigger);
+                receipt["unused_for"] = json!(w.unused_for);
+                receipt["idempotency_key"] = json!(w.idempotency_key);
                 if matches!(w.action, Delivery::Cleanup { .. }) {
                     receipt["approval"] = json!(w.action);
                 }
@@ -798,7 +934,12 @@ impl Services<'_> {
 
     /// Evaluate outside the writer. Cancellation, expiry and another runner's
     /// claim all take precedence when the transaction starts.
-    pub fn watch_tick(&self, id: &str, runner: &Runner<'_>) -> Result<Watch, BrotError> {
+    pub fn watch_tick(
+        &self,
+        id: &str,
+        runner: &Runner<'_>,
+        window: &mut SampleWindow,
+    ) -> Result<Watch, BrotError> {
         let mut w = store::read(self.store, |r| get(r, id))?;
         if w.state == State::Running {
             return self.recover_watch(w, runner);
@@ -806,13 +947,19 @@ impl Services<'_> {
         if !w.state.pending() {
             return Ok(w);
         }
+        if let Some((binding, n)) = &window.generation
+            && (*binding != w.binding || *n != w.history.len())
+        {
+            window.clear();
+        }
+        let previous_history = w.history.len();
         let expires = w.expires()?;
         let previous = w.event.clone();
         let prior_usage = w.observation.clone();
         let decision = if self.clock.now() >= expires {
             Decision::Expire
         } else {
-            self.evaluate_watch(&mut w, runner)
+            self.evaluate_watch(&mut w, runner, window)
                 .unwrap_or_else(|e| Decision::Hold(e.to_string()))
         };
         if let Decision::Wait(reason) = &decision
@@ -820,6 +967,7 @@ impl Services<'_> {
             && w.event == previous
             && w.observation == prior_usage
         {
+            window.generation = Some((w.binding.clone(), w.history.len()));
             return Ok(w);
         }
         let worker = if matches!(decision, Decision::Ready) {
@@ -844,52 +992,56 @@ impl Services<'_> {
                 || !current.state.pending()
                 || current.revision != w.revision
                 || current.event != previous
+                || current.history.len() != previous_history
                 || current.observation != prior_usage
             {
+                window.clear();
                 return Ok((current, false));
             }
-            let changed_users = current.observation != w.observation;
             current.observation.clone_from(&w.observation);
-            if changed_users && current.state == State::Waiting {
-                current.reason.clear();
-            }
-            let (state, reason) = if self.clock.now() >= expires
-                || matches!(decision, Decision::Expire)
-            {
-                (
-                    State::Expired,
-                    format!(
-                        "expired before delivery, no action. Last observation: {}",
-                        current.reason
-                    ),
-                )
-            } else {
-                if current.event != w.event {
-                    current.event.clone_from(&w.event);
-                    if let Some(event) = &w.event {
-                        self.save(tx, &mut current, State::Waiting, event)?;
+            let (state, reason) =
+                if self.clock.now() >= expires || matches!(decision, Decision::Expire) {
+                    (
+                        State::Expired,
+                        format!(
+                            "expired before delivery, no action. Last observation: {}",
+                            current.reason
+                        ),
+                    )
+                } else {
+                    if current.event != w.event {
+                        current.event.clone_from(&w.event);
+                        if let Some(event) = &w.event {
+                            self.save(tx, &mut current, State::Waiting, event)?;
+                        }
                     }
-                }
-                match &decision {
-                    Decision::Expire => (State::Expired, "expired, no action".into()),
-                    Decision::TimedOut => (State::TimedOut, "trigger timeout, no action".into()),
-                    Decision::Hold(reason) => (State::Held, reason.clone()),
-                    Decision::Wait(reason) | Decision::Observed(reason) => {
-                        (State::Waiting, reason.clone())
+                    match &decision {
+                        Decision::Expire => (State::Expired, "expired, no action".into()),
+                        Decision::TimedOut => (
+                            State::TimedOut,
+                            format!(
+                                "trigger timeout, no action. Last observation: {}",
+                                current.reason
+                            ),
+                        ),
+                        Decision::Hold(reason) => (State::Held, reason.clone()),
+                        Decision::Wait(reason) | Decision::Observed(reason) => {
+                            (State::Waiting, reason.clone())
+                        }
+                        Decision::Ready => {
+                            current.verify_binding(runner, tx)?;
+                            current.runner.clone_from(&worker);
+                            (
+                                State::Running,
+                                "delivery claimed, never replay without a receipt".into(),
+                            )
+                        }
                     }
-                    Decision::Ready => {
-                        current.verify_binding(runner, tx)?;
-                        current.runner.clone_from(&worker);
-                        (
-                            State::Running,
-                            "delivery claimed, never replay without a receipt".into(),
-                        )
-                    }
-                }
-            };
+                };
             self.save(tx, &mut current, state, &reason)?;
             Ok((current, state == State::Running))
         })?;
+        window.generation = Some((w.binding.clone(), w.history.len()));
         if won {
             let (state, reason) = self.deliver(&mut w, runner, expires).unwrap_or_else(|e| {
                 let partial = w
@@ -993,6 +1145,13 @@ impl Services<'_> {
                 if let Some(reason) = w.blocked(self, runner)? {
                     return Err(changed(reason));
                 }
+                if w.session_requirement().is_some()
+                    && !matches!(self.trigger(w, runner.live)?, Decision::Observed(_))
+                {
+                    return Err(changed(
+                        "session or process requirement no longer satisfied",
+                    ));
+                }
                 let data=event_stdin.then(||format!("{}\n",json!({"v":1,"watch":w.id,"event":event,"trigger":w.trigger,"path":w.unused})));
                 if self.clock.now() >= expires {
                     return Ok((State::Expired, "expired before callback, no action".into()));
@@ -1015,8 +1174,21 @@ impl Services<'_> {
     }
 
     fn trigger(&self, w: &Watch, live: &dyn LivenessPort) -> Result<Decision, BrotError> {
+        let session = if let Some(condition) = w.session_requirement() {
+            let id = SessionId(condition.session);
+            let row = store::read(self.store, |r| r.session(id))?.ok_or_else(|| not_found(id))?;
+            if row.started_at != condition.started {
+                return Err(changed(format!("{id} changed")));
+            }
+            if row.liveness != Liveness::Ended {
+                return Ok(Decision::Wait(format!("awaiting explicit end of {id}")));
+            }
+            format!("{id} ended")
+        } else {
+            String::new()
+        };
         let event = match &w.trigger {
-            Trigger::Processes { processes, any } => {
+            Trigger::Processes { processes, any, .. } => {
                 let mut exits = Vec::new();
                 for p in processes {
                     if let Some(reason) = liveness::process_exit(live, p.pid, Some(&p.started))
@@ -1032,28 +1204,23 @@ impl Services<'_> {
                         processes.len()
                     )));
                 }
+                if !session.is_empty() {
+                    exits.push(session);
+                }
                 format!("{} (exit status unknown)", exits.join(", "))
             }
-            Trigger::SessionEnded {
-                session, started, ..
-            } => {
-                let id = SessionId(*session);
-                let row =
-                    store::read(self.store, |r| r.session(id))?.ok_or_else(|| not_found(id))?;
-                if row.started_at != *started {
-                    return Err(changed(format!("{id} changed")));
-                }
-                if row.liveness != Liveness::Ended {
-                    return Ok(Decision::Wait(format!("awaiting explicit end of {id}")));
-                }
-                format!("{id} ended")
-            }
+            Trigger::SessionEnded(_) => session,
             Trigger::Unused => "directory unused".to_owned(),
         };
         Ok(Decision::Observed(event))
     }
 
-    fn evaluate_watch(&self, w: &mut Watch, runner: &Runner<'_>) -> Result<Decision, BrotError> {
+    fn evaluate_watch(
+        &self,
+        w: &mut Watch,
+        runner: &Runner<'_>,
+        window: &mut SampleWindow,
+    ) -> Result<Decision, BrotError> {
         store::read(self.store, |r| w.verify_binding(runner, r))?;
         if w.event.is_none() {
             let due = w
@@ -1075,20 +1242,22 @@ impl Services<'_> {
                 }
             }
         }
-        w.observation = w
-            .footprint()?
-            .map(|foot| {
-                foot.check(
-                    self,
-                    runner
-                        .host
-                        .ok_or_else(|| changed("path probe unavailable"))?,
-                )
-                .map(|(_, o)| o)
-            })
-            .transpose()?;
+        if let Some(obj) = &w.registered
+            && inspect::Registered::bind(self, ObjectId(obj.id))? != *obj
+        {
+            return Err(changed("worktree changed since observation request"));
+        }
+        w.observation = w.observe(self, runner)?;
         if let Some(reason) = w.observation.as_ref().and_then(|o| o.reason.clone()) {
+            window.clear();
             return Ok(Decision::Wait(reason));
+        }
+        if let Some(seconds) = w.unused_for
+            && !window.ready(seconds, self.clock.now())
+        {
+            return Ok(Decision::Wait(format!(
+                "sampling unused directory for {seconds}s"
+            )));
         }
         w.event.get_or_insert_with(|| "directory unused".into());
         if w.policy.check_on_trigger
@@ -1097,7 +1266,9 @@ impl Services<'_> {
             pair.revalidate(self, runner, &w.owner()?)?;
             // Planning can take time. If another user appeared, continue
             // waiting without taking a delivery claim.
-            if let Some(reason) = w.blocked(self, runner)? {
+            w.observation = w.observe(self, runner)?;
+            if let Some(reason) = w.observation.as_ref().and_then(|o| o.reason.clone()) {
+                window.clear();
                 return Ok(Decision::Wait(reason));
             }
         }

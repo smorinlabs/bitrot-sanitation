@@ -26,7 +26,8 @@ pub enum WatchCmd {
   brot watch create --session-ended ses_2 --action clean --object obj_1 --dry-run
   brot watch create --pid 123 --exec /usr/bin/printf --yes -- '%s' done
 
-Choose a PID group or one session. Add --path-unused to wait for other users too.
+Combine --pid and --session-ended to require both. --any applies only to PIDs.
+Add --path-unused or --object-unused to wait for other users too.
 Process exit gives no exit status. A shell can leave the directory without exiting.
 Native cleanup always checks the worktree. Start outside it and review --dry-run.
 Use --detach when waiting for your own session. Inspect the returned ID with watch view.
@@ -41,6 +42,13 @@ Changing --check-at never disables native cleanup safeguards. Watches expire in 
     },
     /// Compare saved state with a fresh observation. Never dispatch an action
     Explain { id: String },
+    /// Block for an existing runner's result. Local timeout exits 124 without cancelling or delivering
+    Wait {
+        id: String,
+        /// How long this caller waits, independently of watch expiry (1s to 24h)
+        #[arg(long, default_value = "5m")]
+        timeout: String,
+    },
     /// List pending watches without polling or dispatching
     List {
         /// Include terminal watches
@@ -99,7 +107,7 @@ pub struct Create {
     #[arg(long)]
     name: Option<String>,
     /// Bind a live PID to its start time. Repeat to wait for all exits
-    #[arg(long, conflicts_with = "session_ended")]
+    #[arg(long)]
     pid: Vec<i64>,
     /// Trigger on the first exit among multiple PIDs
     #[arg(long, requires = "pid")]
@@ -113,6 +121,15 @@ pub struct Create {
     /// Wait for a clear session and process check under DIR, even on the first poll
     #[arg(long, value_name = "DIR")]
     path_unused: Option<PathBuf>,
+    /// Record when a registered linked worktree and its private Git directory are free
+    #[arg(long,conflicts_with_all=["path_unused","exec"],value_name="obj_N")]
+    object_unused: Option<ObjectId>,
+    /// Require clear samples spanning this interval. Restarts and busy samples reset it
+    #[arg(long, value_name = "DURATION")]
+    unused_for: Option<String>,
+    /// Retry an identical registration under the same caller without creating another watch
+    #[arg(long, value_name = "KEY")]
+    idempotency_key: Option<String>,
     /// Hard deadline from creation, at most 24h
     #[arg(long, default_value = "1h")]
     expires_in: String,
@@ -208,6 +225,9 @@ impl Create {
         explicit: Option<&Path>,
     ) -> Result<Watch, BrotError> {
         let absolute = |p: &PathBuf| {
+            if p.to_str().is_none() {
+                return Err(usage("watch paths must be UTF-8"));
+            }
             if p.is_absolute() {
                 Ok(p.clone())
             } else {
@@ -250,6 +270,9 @@ impl Create {
                 any: self.any,
                 session_ended: self.session_ended,
                 unused: path.as_deref(),
+                object_unused: self.object_unused,
+                unused_for: self.unused_for.as_deref().map(seconds).transpose()?,
+                idempotency_key: self.idempotency_key.as_deref(),
                 name: self.name.as_deref(),
                 expires_in: seconds(&self.expires_in)?,
                 trigger_timeout: self.trigger_timeout.as_deref().map(seconds).transpose()?,
@@ -321,6 +344,7 @@ pub fn run(
                         | WatchCmd::Review { .. }
                         | WatchCmd::Inspect { .. }
                         | WatchCmd::Explain { .. }
+                        | WatchCmd::Wait { .. }
                 ) {
                 rt.open_read_only
             } else {
@@ -384,6 +408,27 @@ fn run_watch(
         WatchCmd::Inspect { .. } | WatchCmd::Explain { .. } => {
             return Err(usage("inspection expects read-only mode"));
         }
+        WatchCmd::Wait { id, timeout } => {
+            let limit = seconds(timeout)?;
+            if !(1..=86400).contains(&limit) {
+                return Err(usage("wait timeout must be 1s to 24h"));
+            }
+            let until = Instant::now() + Duration::from_secs(limit.into());
+            loop {
+                if let Some(code) = rt.clean.signals.pending() {
+                    return Err(BrotError::new(code, "wait interrupted. Watch unchanged"));
+                }
+                let rows = svc.watches(Some(id))?;
+                if !rows.iter().any(waiting) || Instant::now() >= until {
+                    return Ok(rows);
+                }
+                std::thread::sleep(
+                    until
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(250)),
+                );
+            }
+        }
         WatchCmd::List {
             all,
             state,
@@ -441,7 +486,7 @@ fn run_watch(
         }
         WatchCmd::Create(a) => {
             let w = a.add(rt, ctx, &svc, &runner, explicit)?;
-            if a.no_start || preview {
+            if a.no_start || preview || w.replayed {
                 return Ok(vec![w]);
             }
             (w.id, false, a.detach)
@@ -459,11 +504,12 @@ fn run_watch(
         return Ok(rows);
     }
     let start = Instant::now();
+    let mut window = Default::default();
     loop {
         if let Some(code) = rt.clean.signals.pending() {
             return Err(BrotError::new(code, "runner interrupted"));
         }
-        let w = svc.watch_tick(&id, &runner)?;
+        let w = svc.watch_tick(&id, &runner, &mut window)?;
         if once || !w.state.pending() || start.elapsed() >= Duration::from_secs(86400) {
             return Ok(vec![w]);
         }
@@ -544,12 +590,29 @@ pub fn print_observation(
     )
 }
 
+fn waiting(w: &Watch) -> bool {
+    w.state.pending() || w.state == State::Running
+}
 pub fn print(
     cmd: &WatchCmd,
     rows: &[Watch],
     format: OutputFormat,
     out: &mut dyn Write,
 ) -> io::Result<()> {
+    if let WatchCmd::Wait { timeout, .. } = cmd
+        && let Some(w) = rows.first()
+    {
+        let outcome = if waiting(w) { "timed-out" } else { "finished" };
+        if matches!(format, OutputFormat::Json | OutputFormat::Jsonl) {
+            return render::json_line(
+                out,
+                &json!({"v":1,"wait":{"outcome":outcome,"timeout":timeout},"watch":w}),
+            );
+        }
+        if format == OutputFormat::Table && waiting(w) {
+            render::row!(out, "Wait timed out after {timeout}. Watch unchanged.")?;
+        }
+    }
     let history = matches!(cmd, WatchCmd::History { .. });
     let list = matches!(cmd, WatchCmd::List { .. });
     if format == OutputFormat::Json {
@@ -607,10 +670,18 @@ pub fn print(
 }
 
 pub fn exit(cmd: &WatchCmd, rows: &[Watch], format: OutputFormat) -> Result<(), crate::CliError> {
-    if matches!(cmd, WatchCmd::Create(_) | WatchCmd::Run { .. })
-        && let Some(w) = rows.first()
+    if matches!(
+        cmd,
+        WatchCmd::Create(_) | WatchCmd::Run { .. } | WatchCmd::Wait { .. }
+    ) && let Some(w) = rows.first()
     {
         let (status, code) = match w.state {
+            _ if matches!(cmd, WatchCmd::Wait { .. }) && waiting(w) => {
+                (124, ErrorCode::TargetChanged)
+            }
+            State::Cancelled if matches!(cmd, WatchCmd::Wait { .. }) => {
+                (5, ErrorCode::TargetChanged)
+            }
             State::Failed | State::Partial => (1, ErrorCode::ExternalTool),
             State::Expired | State::TimedOut | State::Held | State::Uncertain => {
                 (5, ErrorCode::TargetChanged)
@@ -670,22 +741,40 @@ fn details(w: &Watch, v: &serde_json::Value, out: &mut dyn Write) -> io::Result<
                 p["started"].as_str().unwrap_or_default()
             )?;
         }
-    } else if let Some(id) = trigger["session"].as_i64() {
+    }
+    let session = if trigger["requires_session"].is_null() {
+        trigger
+    } else {
+        &trigger["requires_session"]
+    };
+    if let Some(id) = session["session"].as_i64() {
         render::row!(out, "  trigger  ses_{id} ends")?;
     }
-    if let Some(pid) = trigger["harness_process"]["pid"].as_i64() {
+    if let Some(pid) = session["harness_process"]["pid"].as_i64() {
         render::row!(
             out,
             "  recorded agent PID {pid}  started {}  {}  session end required",
-            trigger["harness_process"]["started"]
+            session["harness_process"]["started"]
                 .as_str()
                 .unwrap_or_default(),
-            if trigger["harness_process"]["shared"] == true {
+            if session["harness_process"]["shared"] == true {
                 "shared"
             } else {
                 "exclusive use unproven"
             }
         )?;
+    }
+    if w.replayed {
+        render::row!(
+            out,
+            "  existing registration returned. No new runner started."
+        )?;
+    }
+    if let Some(id) = v["registered"]["id"].as_i64() {
+        render::row!(out, "  observe obj_{id} including private Git directory")?;
+    }
+    if let Some(s) = v["unused_for"].as_u64() {
+        render::row!(out, "  require clear samples for {s}s")?;
     }
     if let Some(path) = v["unused"]["path"].as_str() {
         render::row!(out, "  requires unused directory  {path}")?;
