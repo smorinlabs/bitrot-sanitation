@@ -588,4 +588,85 @@ mod cleanup {
         assert!(!c.wt.exists());
         assert!(!c.repo.git(&["branch", "--list", "topic"]).is_empty());
     }
+
+    #[test]
+    fn watch_partial_archive_receipt_survives_a_failed_branch_claim() {
+        let c = Case::new();
+        c.arm();
+        c.end();
+        let db = rusqlite::Connection::open(&c.s.db).expect("db");
+        db.execute_batch(
+            "CREATE TRIGGER stop_branch BEFORE INSERT ON clean_claims
+            WHEN NEW.object_id = 2 BEGIN SELECT RAISE(ABORT,'injected claim failure'); END;",
+        )
+        .expect("inject");
+        c.s.cmd(&["watch", "run", "watch_1", "--once"])
+            .assert()
+            .code(1);
+        let w = watch(&c.s, VIEW);
+        assert_eq!(w["state"], "partial", "{w}");
+        assert_eq!(w["result"]["clean"][0]["outcome"], "quarantined");
+        assert!(!c.wt.exists());
+        db.execute_batch("DROP TRIGGER stop_branch")
+            .expect("restore");
+        c.s.cmd(&["watch", "run", "watch_1", "--once"])
+            .assert()
+            .code(1);
+        c.cmd()
+            .args(["watch", "review", "watch_1"])
+            .assert()
+            .failure();
+        assert_eq!(watch(&c.s, VIEW), w);
+        assert!(!c.repo.git(&["branch", "--list", "topic"]).is_empty());
+    }
+
+    #[test]
+    fn watch_deferred_preflight_still_requires_an_exact_override() {
+        let c = Case::new();
+        let linked = Repo::at(&c.repo.root, &c.wt);
+        for n in 0..11 {
+            std::os::unix::fs::symlink(format!("../outside-{n}"), c.wt.join(format!("link-{n}")))
+                .expect("link");
+        }
+        linked.git(&["add", "."]);
+        linked.git(&["commit", "-m", "links"]);
+        c.repo.git(&["merge", "--ff-only", "topic"]);
+        let preview = c
+            .cmd()
+            .args(PAIR)
+            .args(["--check-at", "trigger", "--dry-run", "-o", "json"])
+            .assert()
+            .success();
+        let v: Value = serde_json::from_slice(&preview.get_output().stdout).expect("preview");
+        let w = &v["watch"];
+        assert_eq!(
+            w["action"]["pair"]["links"]
+                .as_array()
+                .expect("complete evidence")
+                .len(),
+            11
+        );
+        c.cmd()
+            .args(PAIR)
+            .args([
+                "--check-at",
+                "trigger",
+                "--yes",
+                "--expect-plan",
+                w["plan_fingerprint"].as_str().expect("fp"),
+            ])
+            .assert()
+            .success();
+        c.end();
+        let held = watch(&c.s, ONCE);
+        assert_eq!(held["state"], "held", "{held}");
+        assert!(
+            held["reason"]
+                .as_str()
+                .expect("reason")
+                .contains("BROT506:escaping-symlink")
+        );
+        assert!(!held["history"].to_string().contains("running"));
+        c.intact();
+    }
 }
