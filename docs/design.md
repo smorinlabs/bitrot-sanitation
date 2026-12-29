@@ -1489,9 +1489,45 @@ As built (P04-T02, P04-T03), the spawns per event, outside the transaction:
 
 ### 10.2 Calling context (FR-HOOK-5, D-14)
 
-`ContextResolver` in core resolves the session in this order: `--session` flag → `BROT_SESSION` → `CLAUDE_CODE_SESSION_ID` → `CODEX_THREAD_ID` → `MUSE_SESSION_ID` → `OPENCODE_SESSION_ID` (OpenCode 2.3.0 sets it in the agent shell; captured, `tests/fixtures/hooks/opencode/tool.execute.after.shell-env.json`) → `ANTIGRAVITY_CONVERSATION_ID` (P19) → `BORG1_SESSION_ID` (Borg One) → `PI_SESSION_ID` (set by Pi in `bash`/`powershell` tool calls) → `DSH_SESSION_ID` (P32, DeepSeek Harness). The harness is taken from whichever source matched. A `--session` or `BROT_SESSION` value can be a `ses_<n>` ID or `<harness>:<harness-session-id>`.
+`ContextResolver` in core resolves the session in this order: `--session` flag → `BROT_SESSION` → the one session the environment names. A `--session` or `BROT_SESSION` value can be a `ses_<n>` ID or `<harness>:<harness-session-id>`.
 
-When none is set:
+**Agent variables.** `session_env::KNOWN_AGENTS` lists the agents that export their session ID to the commands they run. `brot` has hooks for the first eight (`HARNESS_SPECS`). For the others it reads the variable only.
+
+| Harness | Variable |
+|---|---|
+| `claude-code` | `CLAUDE_CODE_SESSION_ID` |
+| `codex` | `CODEX_THREAD_ID` |
+| `opencode` | `OPENCODE_SESSION_ID` (OpenCode 2.3.0 sets it in the agent shell; captured, `tests/fixtures/hooks/opencode/tool.execute.after.shell-env.json`) |
+| `muse` | `MUSE_SESSION_ID` |
+| `pi` | `PI_SESSION_ID` (in `bash`/`powershell` tool calls) |
+| `antigravity` | `ANTIGRAVITY_CONVERSATION_ID` (P19) |
+| `borg1` | `BORG1_SESSION_ID` |
+| `deepseek-harness` | `DSH_SESSION_ID` (P32) |
+| `goose` | `AGENT_SESSION_ID`, only when `GOOSE_TERMINAL` is exactly `1`, because any program may use that name |
+| `cursor` | `CURSOR_CONVERSATION_ID` |
+| `github-copilot` | `COPILOT_AGENT_SESSION_ID` |
+| `grok-build` | `GROK_SESSION_ID` |
+| `kimi-code` | `KIMI_CODE_SESSION_ID` |
+| `qwen-code` | `QWEN_CODE_SESSION_ID` |
+| `hermes-agent` | `HERMES_SESSION_ID` |
+| `kiro` | `KIRO_SESSION_ID` |
+| `amp` | `AMP_CURRENT_THREAD_ID` |
+| `droid` | `FACTORY_SESSION_ID` |
+
+**An agent inside another agent (P47).** The inner agent inherits the outer agent's variable, so the environment can name several sessions. `session_env::calling_sessions` finds the ones that may be calling. It follows §10.5 of the [Program Lineage Protocol](https://github.com/smorinlabs/osc-7601-program-lineage), revision 0.2, whose published test cases are in `crates/core/tests/fixtures/lineage-current-session.json`:
+
+1. A program that follows the protocol declares its session in `PROGRAM_LINEAGE_APP` and `PROGRAM_LINEAGE_ID`. An agent variable with a different ID then belongs to an agent started later, and that agent is calling.
+2. One ID in two variables is one session. The agent's own variable decides its harness, so a launcher that declares `claude:<id>` still resolves to `claude-code:<id>`.
+3. A declared program that is not in the table, such as an editor, counts only without a terminal on stdin. At a terminal, a person is typing.
+4. When several sessions remain, their order is unknown and `brot` picks none. The caller is `unattributed`, also with a TTY on stdin.
+
+In case 4, a command that changes something for the calling session, or answers for it, stops with `BROT402`. The hint lists each session as a `BROT_SESSION=<harness>:<id>` that the caller can paste. This includes `status`, `session report`, `object list`, `blocker list`, `handoff list`, and `reconcile --dry-run`. The same reads run when they have an explicit scope: `--all`, or for `status` also `--repo` or `--explain`, and for `session report` also `--repo`. `session current` runs and lists them (`ambient_harnesses`, `ambient_sessions`). `doctor` runs, because it migrates the database, and reports no objects as the caller's.
+
+`brot`'s background children (refresh, reconcile, auto-purge) start without any of these variables, because they do not work for the session of the shell that started them.
+
+**Known limit.** `BROT_SESSION` is inherited too, and it wins. An agent started from a shell that exports it is credited to that session.
+
+When the environment names no session:
 - stdin is a TTY → actor `human`;
 - otherwise → `unattributed`.
 

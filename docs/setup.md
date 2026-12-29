@@ -549,7 +549,7 @@ brot session list
 
 Under `registrations:`, find the `agent` row and its `brot` session ID, such as `ses_7`. Find the same ID in `brot session list`. The next two columns must match the harness and session ID of the conversation that ran the command. For example, in Codex, expect `codex` and the current thread ID. The `[not verifiable]` message is expected for a custom object.
 
-If the registration has no session ID or points to another session, check which variable reaches the agent's shell. `BROT_SESSION` takes precedence over `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `BORG1_SESSION_ID`, `PI_SESSION_ID`, and `DSH_SESSION_ID`.
+If the registration has no session ID or points to another session, check which variable reaches the agent's shell. `BROT_SESSION` takes precedence over the agent's own variable, such as `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` ([design §10.2](design.md) lists all 18). Do not export `BROT_SESSION` in a shell that starts agents: every agent started there would be credited to that session.
 
 ### Check configuration
 

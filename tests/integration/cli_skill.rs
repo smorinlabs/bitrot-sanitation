@@ -30,13 +30,10 @@ fn brot_in(home: &Path, cwd: &Path) -> Command {
         .env_remove("BROT_CONFIG")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
-        .env_remove("OPENCODE_CONFIG_DIR")
-        .env_remove("BROT_SESSION")
-        .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env_remove("CODEX_THREAD_ID")
-        .env_remove("MUSE_SESSION_ID")
-        .env_remove("OPENCODE_SESSION_ID")
-        .env_remove("ANTIGRAVITY_CONVERSATION_ID");
+        .env_remove("OPENCODE_CONFIG_DIR");
+    for key in crate::support::SESSION_ENV {
+        cmd.env_remove(key);
+    }
     cmd
 }
 

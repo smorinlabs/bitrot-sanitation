@@ -16,11 +16,17 @@ calls as `needs_validation`:
   `str_replace_editor` create; harness paths such as `~/.gemini`, `~/.opencode`,
   `~/.local/state/opencode`, `~/.pi`, and `~/.dsh` are excluded by default).
 
-Explicit `brot` calls attribute automatically to the current session via harness
-environment variables (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`,
-`MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`,
-`BORG1_SESSION_ID`, `PI_SESSION_ID`, `DSH_SESSION_ID`). Unattributed callers can
-target a live session with `--session <id>` from `brot session list`.
+Explicit `brot` calls attribute automatically to the current session via the
+agent's own environment variable, such as `CLAUDE_CODE_SESSION_ID` or
+`CODEX_THREAD_ID`. Agents without `brot` hooks, such as Goose, Cursor, GitHub
+Copilot, and Amp, are recognized this way too. Unattributed callers can target a
+live session with `--session <id>` from `brot session list`.
+
+If another agent started you, `brot` may find both sessions and stop with
+`BROT402` (`multiple harness sessions are present`). The hint lists the exact
+`BROT_SESSION=<harness>:<id>` values. Put your own, not the one of the agent
+that started you, in front of that one command. Do not export it, because agents
+you start would inherit it.
 
 ## Validating hook captures (`needs_validation`)
 

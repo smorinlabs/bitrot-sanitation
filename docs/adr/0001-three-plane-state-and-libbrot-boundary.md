@@ -295,10 +295,11 @@ We establish clean, enforceable internal Rust boundaries **without** freezing an
 |   |   quarantine,recover,db,cloud,doctor_core}                          |
 |   |-- service.rs (explicit composition-root exemption declaring mods)   |
 |   `-- integrations boundary (one-way seam -> engine only):              |
-|       harness_spec, hook (v1/v2), recognize, rules (incl. runtime rule  |
-|       eval methods), harness_config (incl. HarnessConfigPort,           |
-|       FakeHarnessConfig, IntegrationReport), static skill::catalog +    |
-|       asset generator, service/{hook,guard,close,doctor_hooks},         |
+|       harness_spec, session_env, hook (v1/v2), recognize, rules (incl.  |
+|       runtime rule eval methods), harness_config (incl.                 |
+|       HarnessConfigPort, FakeHarnessConfig, IntegrationReport), static  |
+|       skill::catalog + asset generator,                                 |
+|       service/{hook,guard,close,doctor_hooks},                          |
 |       hook/doctor store contract suites                                 |
 +-------------------------------------------------------------------------+
 ```
@@ -317,7 +318,7 @@ We establish clean, enforceable internal Rust boundaries **without** freezing an
      - Move `HarnessConfigPort` out of `ports.rs` and `FakeHarnessConfig` out of `fakes.rs:774-806` into `harness_config.rs` (integrations). Keep `context.rs` in `engine` using `HarnessSlug` and data-driven env-var resolution without importing `crate::hook` or `crate::harness_config`.
      - Move hook/doctor store contract suites (`store/contract.rs:2725-2726` hook block, `store/contract/doctor.rs:8`) to the integrations side (or `integrations/contract_tests.rs`).
      - Split `service/doctor.rs` into `doctor_core` (engine) and `doctor_hooks` / `IntegrationReport` (integrations), composed at the CLI/facade boundary.
-   - Add an automated internal source-import check inside `tests/integration/workspace_edges.rs` covering the **complete** `engine` module set (`model`, `status`, `error`, `context`, `ports`, `types`, `checks`, `clean`, `cloud`, `store`, `dbio`, `fs_contract`, `config`, and core `service/*` excluding `service/{hook,guard,close,doctor_hooks}` and explicitly exempting the `service.rs` module-declaration composition root) and failing CI if ANY engine file imports from the complete `integrations` set (`crate::harness_spec`, `crate::hook`, `crate::recognize`, `crate::rules`, `crate::harness_config`, `crate::skill`, `crate::service::{hook,guard,close,doctor_hooks}`).
+   - Add an automated internal source-import check inside `tests/integration/workspace_edges.rs` covering the **complete** `engine` module set (`model`, `status`, `error`, `context`, `ports`, `types`, `checks`, `clean`, `cloud`, `store`, `dbio`, `fs_contract`, `config`, and core `service/*` excluding `service/{hook,guard,close,doctor_hooks}` and explicitly exempting the `service.rs` module-declaration composition root) and failing CI if ANY engine file imports from the complete `integrations` set (`crate::harness_spec`, `crate::session_env`, `crate::hook`, `crate::recognize`, `crate::rules`, `crate::harness_config`, `crate::skill`, `crate::service::{hook,guard,close,doctor_hooks}`).
 3. **Update workspace graph, `deny.toml`, `justfile`, and CI shards:**
    - In `tests/integration/workspace_edges.rs`, derive `workspace_names()` dynamically from `cargo metadata` (`workspace_members`) rather than a hardcoded 3-package array, asserting exact edges:
      - `bitrot-sanitation-core` -> `[]` (external allowlist remains `["jiff", "serde", "serde_json", "shell-words", "thiserror"]`)

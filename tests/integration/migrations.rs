@@ -448,7 +448,11 @@ fn a_newer_schema_is_refused_with_brot501() {
     assert_eq!(err.code, ErrorCode::SchemaTooNew);
     assert!(err.message.contains("v99"), "{}", err.message);
 
-    let out = Command::new(env!("CARGO_BIN_EXE_brot"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_brot"));
+    for key in support::SESSION_ENV {
+        cmd.env_remove(key);
+    }
+    let out = cmd
         .args(["object", "list", "--json"])
         .env("BROT_DB", &db)
         .envs(support::config_env())

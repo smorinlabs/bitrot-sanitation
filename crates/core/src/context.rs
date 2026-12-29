@@ -8,9 +8,9 @@
 use crate::error::{BrotError, ErrorCode};
 use crate::model::{Harness, HarnessSlug, SessionId, Source};
 
-/// One ambient harness session environment variable gathered by the caller in
-/// priority order (populated from `harness_spec::HARNESS_SPECS` at the CLI/facade
-/// boundary so engine code never hardcodes harness tables).
+/// One session that may be calling, as the environment names it (gathered by
+/// [`crate::session_env::calling_sessions`] at the CLI/facade boundary, so
+/// this module never hardcodes harness tables).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessEnvEntry {
     /// Environment variable name (for example `"CLAUDE_CODE_SESSION_ID"`).
@@ -98,6 +98,8 @@ pub enum DetectionSource {
     AsHumanFlag,
     /// Interactive terminal with no session variable.
     Tty,
+    /// The environment names several agent sessions and the caller named none.
+    SeveralSessions,
     /// Neither a session nor a terminal.
     Unattributed,
 }
@@ -111,6 +113,7 @@ impl DetectionSource {
             DetectionSource::EnvVar(name) => name,
             DetectionSource::AsHumanFlag => "--as-human",
             DetectionSource::Tty => "tty",
+            DetectionSource::SeveralSessions => "several agent sessions",
             DetectionSource::Unattributed => "no session, no tty",
         }
     }
@@ -150,7 +153,7 @@ pub struct ContextInputs {
     pub flag: Option<String>,
     /// `BROT_SESSION`.
     pub brot_session: Option<String>,
-    /// Ambient harness session environment variables in priority order.
+    /// The sessions the environment says may be calling: none, one, or several.
     pub harness_env: Vec<HarnessEnvEntry>,
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
@@ -164,18 +167,41 @@ fn set(v: Option<&String>) -> Option<&str> {
     v.map(String::as_str).filter(|s| !s.is_empty())
 }
 
+/// The error for a caller that must name its own session, because the
+/// environment names all of `found`.
+///
+/// The hint gives each value ready to paste. A harness slug cannot be guessed
+/// from its variable name, and a wrong one would start a second session.
+#[must_use]
+pub fn several_sessions(found: &[HarnessEnvEntry]) -> BrotError {
+    let choices: Vec<String> = found
+        .iter()
+        .map(|e| format!("BROT_SESSION={}:{}", e.harness, e.session_id))
+        .collect();
+    BrotError::new(
+        ErrorCode::TrustRefused,
+        "multiple harness sessions are present",
+    )
+    .with_hint(format!(
+        "name this agent's own session, not the one that started it, for this command only: {}",
+        choices.join(" or ")
+    ))
+}
+
 /// Resolve the calling context.
 ///
-/// Session order: `--session` → `BROT_SESSION` → first non-empty entry in
+/// Session order: `--session` → `BROT_SESSION` → the one non-empty entry in
 /// [`ContextInputs::harness_env`]. Trust: `--as-human` (TTY only) gives `human`
 /// with no session; a session gives `agent`, or `agent-requested` with
 /// `--on-behalf-of user`; no session gives `human` with a TTY on stdin and
-/// `unattributed` without one.
+/// `unattributed` without one. Several entries and no named session give
+/// `unattributed` with no session, also with a TTY: an agent is calling.
 ///
 /// # Errors
 /// - `BROT201` for a malformed session value, an `--on-behalf-of` other than
 ///   `user`, `--on-behalf-of` without a session, or both trust flags.
-/// - `BROT402` for `--as-human` without a TTY on stdin.
+/// - `BROT402` for `--as-human` without a TTY on stdin, or `--on-behalf-of`
+///   with several entries and no named session.
 pub fn resolve(inputs: &ContextInputs) -> Result<Caller, BrotError> {
     resolve_detailed(inputs).map(|r| r.caller)
 }
@@ -186,10 +212,12 @@ pub fn resolve(inputs: &ContextInputs) -> Result<Caller, BrotError> {
 /// # Errors
 /// Same as [`resolve`].
 pub fn resolve_detailed(inputs: &ContextInputs) -> Result<ResolvedContext, BrotError> {
-    let first_harness_env = inputs
+    let mut calling = inputs
         .harness_env
         .iter()
-        .find(|entry| !entry.session_id.is_empty());
+        .filter(|entry| !entry.session_id.is_empty());
+    let first_harness_env = calling.next();
+    let has_several = calling.next().is_some();
     let has_ambient_agent_env =
         set(inputs.brot_session.as_ref()).is_some() || first_harness_env.is_some();
     let explicit_session_flag = set(inputs.flag.as_ref()).is_some();
@@ -204,6 +232,8 @@ pub fn resolve_detailed(inputs: &ContextInputs) -> Result<ResolvedContext, BrotE
             Some(SessionRef::parse(v)?),
             Some(DetectionSource::EnvVar("BROT_SESSION")),
         )
+    } else if has_several {
+        (None, Some(DetectionSource::SeveralSessions))
     } else if let Some(entry) = first_harness_env {
         (
             Some(SessionRef::Harness(
@@ -247,6 +277,9 @@ pub fn resolve_detailed(inputs: &ContextInputs) -> Result<ResolvedContext, BrotE
                 format!("invalid --on-behalf-of '{who}': the only accepted value is 'user'"),
             ));
         }
+        if session_via == Some(DetectionSource::SeveralSessions) {
+            return Err(several_sessions(&inputs.harness_env));
+        }
         if session.is_none() {
             return Err(BrotError::new(
                 ErrorCode::Usage,
@@ -270,6 +303,9 @@ pub fn resolve_detailed(inputs: &ContextInputs) -> Result<ResolvedContext, BrotE
             Source::Agent,
             session_via.unwrap_or(DetectionSource::SessionFlag),
         ),
+        (None, _) if session_via == Some(DetectionSource::SeveralSessions) => {
+            (Source::Unattributed, DetectionSource::SeveralSessions)
+        }
         (None, true) => (Source::Human, DetectionSource::Tty),
         (None, false) => (Source::Unattributed, DetectionSource::Unattributed),
     };
@@ -332,14 +368,25 @@ mod tests {
                 Source::Agent,
             ),
             (
-                "first harness env entry wins",
+                "several harness env entries: no session is picked",
                 ContextInputs {
                     flag: None,
                     brot_session: None,
                     ..all.clone()
                 },
-                h(Harness::ClaudeCode, "c"),
-                Source::Agent,
+                None,
+                Source::Unattributed,
+            ),
+            (
+                "several harness env entries at a TTY: not a human",
+                ContextInputs {
+                    flag: None,
+                    brot_session: None,
+                    stdin_tty: true,
+                    ..all.clone()
+                },
+                None,
+                Source::Unattributed,
             ),
             (
                 "empty earlier harness env entry is skipped",
@@ -536,6 +583,34 @@ mod tests {
         );
         assert!(!env_agent.explicit_session_flag);
         assert!(env_agent.has_ambient_agent_env);
+
+        let several = ContextInputs {
+            harness_env: vec![
+                env_entry("CLAUDE_CODE_SESSION_ID", Harness::ClaudeCode, "abc"),
+                env_entry("CODEX_THREAD_ID", Harness::Codex, "d"),
+            ],
+            stdin_tty: true,
+            ..ContextInputs::default()
+        };
+        let unclear = resolve_detailed(&several).unwrap();
+        assert_eq!(unclear.via, DetectionSource::SeveralSessions);
+        assert!(unclear.has_ambient_agent_env);
+        let named = resolve_detailed(&ContextInputs {
+            flag: s("codex:d"),
+            ..several.clone()
+        })
+        .unwrap();
+        assert_eq!(named.via, DetectionSource::SessionFlag);
+        assert!(!named.is_human_tty_session_target());
+        let requested = resolve_detailed(&ContextInputs {
+            on_behalf_of: s("user"),
+            ..several
+        });
+        assert_eq!(
+            requested.map_err(|e| e.code),
+            Err(ErrorCode::TrustRefused),
+            "naming the session is what is missing, not a session"
+        );
 
         let human_tty = resolve_detailed(&ContextInputs {
             stdin_tty: true,

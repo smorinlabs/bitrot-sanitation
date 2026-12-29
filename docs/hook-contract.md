@@ -233,7 +233,7 @@ Details and limits verified against `deepseek-ai/deepseek-harness` commit `9e7a0
 
 ## 3. Environment variables
 
-Inside `brot hook`, the payload's session ID is authoritative, and the session variables of the environment (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `BORG1_SESSION_ID`, `PI_SESSION_ID`, `DSH_SESSION_ID`, `BROT_SESSION`) are ignored, with one exception.
+Inside `brot hook`, the payload's session ID is authoritative, and the session variables of the environment (`BROT_SESSION`, the agent variables and `PROGRAM_LINEAGE_*` in design §10.2) are ignored, with one exception.
 
 | Variable | Read by `brot hook` | Why |
 |---|---|---|
@@ -245,7 +245,7 @@ Inside `brot hook`, the payload's session ID is authoritative, and the session v
 | `XDG_CONFIG_HOME`, `XDG_CONFIG_DIRS`, `BROT_CONFIG` | yes | Configuration (`[guard]`, `[recognize]`, `evaluate.triggers`, `[deny]`) |
 | `BROT_LOG_LEVEL` | yes | The `hook.log` level (default `warn`) |
 
-In the agent's shell (not in the hook), `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `MUSE_SESSION_ID`, `OPENCODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `BORG1_SESSION_ID`, `PI_SESSION_ID`, `DSH_SESSION_ID` and `BROT_SESSION` attribute explicit `brot` calls (design §10.2). Inside a Muse subagent's shell `MUSE_SESSION_ID` is still the root session, so explicit calls there attribute to the root.
+In the agent's shell (not in the hook), `BROT_SESSION` or the agent's own variable attributes explicit `brot` calls. Design §10.2 lists the variables, and says what happens when an agent runs inside another agent. Inside a Muse subagent's shell `MUSE_SESSION_ID` is still the root session, so explicit calls there attribute to the root.
 
 ## 4. What brot prints, and when
 

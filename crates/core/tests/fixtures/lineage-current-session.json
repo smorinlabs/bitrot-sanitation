@@ -1,0 +1,230 @@
+{
+  "source": "https://github.com/smorinlabs/osc-7601-program-lineage/blob/0fa2f9d/test-vectors/env-handoff.json (current_session_cases)",
+  "cases": [
+    {
+      "name": "no_session",
+      "env": {
+        "PATH": "/usr/bin"
+      },
+      "expected": []
+    },
+    {
+      "name": "only_ambient_self",
+      "env": {
+        "PROGRAM_LINEAGE_APP": "claude-code",
+        "PROGRAM_LINEAGE_ID": "c1",
+        "CLAUDE_CODE_SESSION_ID": "c1"
+      },
+      "expected": [
+        {
+          "app": "claude-code",
+          "id": "c1"
+        }
+      ]
+    },
+    {
+      "name": "claude_code_follows_and_started_codex",
+      "env": {
+        "PROGRAM_LINEAGE_APP": "claude-code",
+        "PROGRAM_LINEAGE_ID": "c1",
+        "CLAUDE_CODE_SESSION_ID": "c1",
+        "CODEX_THREAD_ID": "x1"
+      },
+      "expected": [
+        {
+          "app": "codex",
+          "id": "x1"
+        }
+      ]
+    },
+    {
+      "name": "codex_started_claude_code_which_follows",
+      "env": {
+        "PROGRAM_LINEAGE_APP": "claude-code",
+        "PROGRAM_LINEAGE_ID": "c1",
+        "PROGRAM_LINEAGE_ANCESTORS": "codex:x1",
+        "CLAUDE_CODE_SESSION_ID": "c1"
+      },
+      "expected": [
+        {
+          "app": "claude-code",
+          "id": "c1"
+        }
+      ]
+    },
+    {
+      "name": "nobody_follows_so_order_is_unknown",
+      "env": {
+        "CLAUDE_CODE_SESSION_ID": "c1",
+        "CODEX_THREAD_ID": "x1"
+      },
+      "expected": [
+        {
+          "app": "claude-code",
+          "id": "c1"
+        },
+        {
+          "app": "codex",
+          "id": "x1"
+        }
+      ]
+    },
+    {
+      "name": "two_agent_variables_with_one_id_are_one_session",
+      "env": {
+        "CODEX_THREAD_ID": "x1",
+        "OPENCODE_SESSION_ID": "x1"
+      },
+      "expected": [
+        {
+          "app": "codex",
+          "id": "x1"
+        }
+      ]
+    },
+    {
+      "name": "deepseek_harness_started_a_script",
+      "env": {
+        "DSH_SESSION_ID": "d1"
+      },
+      "expected": [
+        {
+          "app": "deepseek-harness",
+          "id": "d1"
+        }
+      ]
+    },
+    {
+      "name": "goose_started_a_script",
+      "env": {
+        "GOOSE_TERMINAL": "1",
+        "AGENT_SESSION_ID": "20260217_5"
+      },
+      "expected": [
+        {
+          "app": "goose",
+          "id": "20260217_5"
+        }
+      ]
+    },
+    {
+      "name": "agent_session_id_without_goose_terminal_is_not_a_session",
+      "env": {
+        "AGENT_SESSION_ID": "20260217_5",
+        "CLAUDE_CODE_SESSION_ID": "c1"
+      },
+      "expected": [
+        {
+          "app": "claude-code",
+          "id": "c1"
+        }
+      ]
+    },
+    {
+      "name": "goose_terminal_must_be_exactly_1",
+      "env": {
+        "GOOSE_TERMINAL": "true",
+        "AGENT_SESSION_ID": "20260217_5"
+      },
+      "expected": []
+    },
+    {
+      "name": "every_known_agent_in_table_order",
+      "env": {
+        "CLAUDE_CODE_SESSION_ID": "s1",
+        "CODEX_THREAD_ID": "s2",
+        "OPENCODE_SESSION_ID": "s3",
+        "MUSE_SESSION_ID": "s4",
+        "PI_SESSION_ID": "s5",
+        "ANTIGRAVITY_CONVERSATION_ID": "s6",
+        "BORG1_SESSION_ID": "s7",
+        "DSH_SESSION_ID": "s8",
+        "AGENT_SESSION_ID": "s9",
+        "CURSOR_CONVERSATION_ID": "s10",
+        "COPILOT_AGENT_SESSION_ID": "s11",
+        "GROK_SESSION_ID": "s12",
+        "KIMI_CODE_SESSION_ID": "s13",
+        "QWEN_CODE_SESSION_ID": "s14",
+        "HERMES_SESSION_ID": "s15",
+        "KIRO_SESSION_ID": "s16",
+        "AMP_CURRENT_THREAD_ID": "s17",
+        "FACTORY_SESSION_ID": "s18",
+        "GOOSE_TERMINAL": "1"
+      },
+      "expected": [
+        {
+          "app": "claude-code",
+          "id": "s1"
+        },
+        {
+          "app": "codex",
+          "id": "s2"
+        },
+        {
+          "app": "opencode",
+          "id": "s3"
+        },
+        {
+          "app": "muse",
+          "id": "s4"
+        },
+        {
+          "app": "pi",
+          "id": "s5"
+        },
+        {
+          "app": "antigravity",
+          "id": "s6"
+        },
+        {
+          "app": "borg1",
+          "id": "s7"
+        },
+        {
+          "app": "deepseek-harness",
+          "id": "s8"
+        },
+        {
+          "app": "goose",
+          "id": "s9"
+        },
+        {
+          "app": "cursor",
+          "id": "s10"
+        },
+        {
+          "app": "github-copilot",
+          "id": "s11"
+        },
+        {
+          "app": "grok-build",
+          "id": "s12"
+        },
+        {
+          "app": "kimi-code",
+          "id": "s13"
+        },
+        {
+          "app": "qwen-code",
+          "id": "s14"
+        },
+        {
+          "app": "hermes-agent",
+          "id": "s15"
+        },
+        {
+          "app": "kiro",
+          "id": "s16"
+        },
+        {
+          "app": "amp",
+          "id": "s17"
+        },
+        {
+          "app": "droid",
+          "id": "s18"
+        }
+      ]
+    }
+  ]
+}

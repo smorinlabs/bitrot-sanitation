@@ -329,13 +329,21 @@ retained records after cleanup. Use `brot handoff list obj_12` to see
 the full history of a specific object. A cleaned branch leaves the
 outstanding list in `brot session report`.
 
-If a worker inherits multiple harness identities, `brot session current -o json`
-lists the variable names in `ambient_harnesses`. For `handoff list` and
-changes, specify the worker's own verified `--session <harness>:<id>` or
-its own `BROT_SESSION`. If the nested harness provides no native session
-variable, set `BROT_SESSION=<harness>:<id>` for that command only. In
-that case `--session` alone cannot override a parent's identity on writes.
-Read-only inspection can still name a different session.
+Brot recognizes the session variables of 18 agents (listed in
+[design §10.2](docs/design.md)). An agent started by another agent inherits
+the outer agent's variable. When brot finds several sessions and cannot tell
+which one is calling, it stops with `BROT402` instead of guessing. That
+applies to changes and to reads about the caller's own session, such as
+`brot status` and `brot object list`. Reads with an explicit scope, such as
+`--all`, still work.
+
+To continue, put the worker's own session in front of that one command:
+`BROT_SESSION=<harness>:<id> brot status`. The error lists the exact values
+it found, and so does `ambient_sessions` in `brot session current -o json`.
+Do the same if the nested agent provides no session variable of its own. In that case
+`--session` alone cannot override a parent's identity on writes. Do not
+export `BROT_SESSION` in a shell that starts agents. They would inherit it,
+and brot would credit their work to that session.
 
 If the worker will handle cleanup, the sole owner can first record
 `brot handoff assign obj_12 --to ses_2 --reason "Finish the fix"`. An owner

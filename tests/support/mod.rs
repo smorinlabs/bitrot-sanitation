@@ -727,7 +727,7 @@ pub fn files_in(dir: &std::path::Path) -> Vec<PathBuf> {
 
 /// The variables that pick the caller's session (design §10.2); binary
 /// tests remove them so they do not depend on the runner's environment.
-pub const SESSION_ENV: [&str; 9] = [
+pub const SESSION_ENV: [&str; 21] = [
     "BROT_SESSION",
     "CLAUDE_CODE_SESSION_ID",
     "CODEX_THREAD_ID",
@@ -737,6 +737,18 @@ pub const SESSION_ENV: [&str; 9] = [
     "BORG1_SESSION_ID",
     "PI_SESSION_ID",
     "DSH_SESSION_ID",
+    "AGENT_SESSION_ID",
+    "CURSOR_CONVERSATION_ID",
+    "COPILOT_AGENT_SESSION_ID",
+    "GROK_SESSION_ID",
+    "KIMI_CODE_SESSION_ID",
+    "QWEN_CODE_SESSION_ID",
+    "HERMES_SESSION_ID",
+    "KIRO_SESSION_ID",
+    "AMP_CURRENT_THREAD_ID",
+    "FACTORY_SESSION_ID",
+    "PROGRAM_LINEAGE_APP",
+    "PROGRAM_LINEAGE_ID",
 ];
 
 /// The variables that locate each harness's own configuration, which
