@@ -62,7 +62,14 @@ fn inside(dir: &Directory, path: &Path, fs: &dyn FsPort) -> Result<bool, BrotErr
     for ancestor in path.ancestors() {
         let resolved = match fs.realpath(ancestor) {
             Ok(p) => p,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
             Err(e) => return Err(changed(format!("cannot resolve session directory: {e}"))),
         };
         if resolved.starts_with(&dir.path) {

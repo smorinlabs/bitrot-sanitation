@@ -470,7 +470,6 @@ impl Pair {
     ) -> Result<(), BrotError> {
         self.revalidate(svc, runner, caller)?;
         let ids = self.ids()?;
-        let config = (runner.load_config)(self.config.as_deref(), Some(&self.origin.path))?;
         let guard = Guard {
             pair: self,
             watch_id,
@@ -491,6 +490,7 @@ impl Pair {
                 )
             };
             guard.check(svc, id, false)?;
+            let config = (runner.load_config)(self.config.as_deref(), Some(&self.origin.path))?;
             let mut req = request(runner, &config, &self.origin.path, &ids[i..=i], mode);
             if i == 0
                 && let Some(e) = &self.exception
@@ -509,17 +509,20 @@ impl Pair {
             let mut exec = run(svc, runner, caller, &req);
             exec.watch = Some(&guard);
             let result = exec.execute_plan_bound(id, p, false, expected)?;
+            let expected_outcome = if i == 0 { "quarantined" } else { "cleaned" };
+            // A signal after finish_tx can accompany a committed effect.
+            if result.outcome == expected_outcome {
+                record(json!({"id":id,"outcome":result.outcome,"plan_fingerprint":expected}))?;
+            }
             if let Some(e) = result.error {
                 return Err(e);
             }
-            let expected_outcome = if i == 0 { "quarantined" } else { "cleaned" };
             if result.outcome != expected_outcome {
                 return Err(changed(format!(
                     "{id} returned {}, expected {expected_outcome}",
                     result.outcome
                 )));
             }
-            record(json!({"id":id,"outcome":result.outcome,"plan_fingerprint":expected}))?;
         }
         Ok(())
     }

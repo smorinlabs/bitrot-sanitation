@@ -557,10 +557,20 @@ fn run_watch(
             return Err(BrotError::new(code, "runner interrupted"));
         }
         let w = svc.watch_tick(&id, &runner, &mut window)?;
-        if once || !w.state.pending() || start.elapsed() >= Duration::from_secs(86400) {
+        if once || !waiting(&w) {
             return Ok(vec![w]);
         }
+        if start.elapsed() >= Duration::from_secs(86400) {
+            return Err(BrotError::new(
+                ErrorCode::TargetChanged,
+                "watch still in progress after 24 hours",
+            ));
+        }
         let poll = Duration::from_secs(1);
+        if w.state == State::Running {
+            std::thread::sleep(poll);
+            continue;
+        }
         if let Some(mut events) = w.subscribe(&runner) {
             let until = Instant::now() + w.wake_after(rt.clock.now())?;
             loop {
