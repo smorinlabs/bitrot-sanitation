@@ -2733,3 +2733,34 @@ fn watch_changed_callback_and_incomplete_directory_probes_hold_without_delivery(
     }
     assert!(h.command.calls().is_empty());
 }
+
+#[test]
+fn watch_modified_saved_arguments_are_never_executed() {
+    use bitrot_sanitation_core::store;
+    let h = Harness::new();
+    h.live.process(91, "build");
+    h.ok(&[
+        "brot",
+        "watch",
+        "create",
+        "--no-start",
+        "--pid",
+        "91",
+        "--exec",
+        "tmp/out.csv",
+        "--yes",
+        "--",
+        "approved",
+    ]);
+    store::write(h.store.as_ref(), |tx| {
+        let key = "watch.v1.1";
+        let mut watch = json(&tx.meta_get(key)?.expect("saved"));
+        watch["action"]["argv"][1] = serde_json::json!("changed");
+        tx.meta_set(key, &watch.to_string())
+    })
+    .expect("corrupt fixed arguments");
+    h.live.kill(91);
+    let (r, out) = h.run_with(&["brot", "watch", "run", "watch_1", "--once"], &INFO);
+    assert!(r.is_err() && out.contains("held"));
+    assert!(h.command.calls().is_empty());
+}
