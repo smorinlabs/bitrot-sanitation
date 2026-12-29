@@ -984,6 +984,74 @@ mod cleanup {
     }
 
     #[test]
+    fn watch_stale_session_ancestor_is_a_file() {
+        let c = Case::new();
+        let stale = c.s.dir.join("old");
+        fs::create_dir_all(stale.join("child")).expect("old cwd");
+        session(&c, "startup", &stale.join("child"));
+        fs::remove_dir(stale.join("child")).expect("remove child");
+        fs::remove_dir(&stale).expect("remove old");
+        fs::write(&stale, b"replaced").expect("ordinary file");
+        c.end();
+        let w = watch(&c.s, &["inspect", "--object", "obj_1"]);
+        assert_eq!(w["usage"]["status"], "clear", "{w}");
+        c.intact();
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn watch_late_interrupt_preserves_archive_receipt() {
+        let c = Case::new();
+        c.arm();
+        c.end();
+        let out =
+            c.s.cmd(&["watch", "run", "watch_1", "--once"])
+                .env("BROT_TEST_CHECKPOINT", "after-finish:sigterm")
+                .assert();
+        assert!(!out.get_output().status.success());
+        let saved = watch(&c.s, VIEW);
+        assert_eq!(saved["state"], "partial", "{saved}");
+        assert_eq!(saved["result"]["clean"][0]["outcome"], "quarantined");
+        assert!(!c.wt.exists());
+        assert!(!c.repo.git(&["branch", "--list", "topic"]).is_empty());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn watch_foreground_waits_for_branch_policy_recheck() {
+        let c = Case::new();
+        c.arm();
+        c.end();
+        let release = c.s.dir.join("release");
+        let mut first = c.s.cmd(&["watch", "run", "watch_1"]);
+        first
+            .env("BROT_TEST_CHECKPOINT", "after-finish:wait")
+            .env("BROT_TEST_CHECKPOINT_RESUME", &release);
+        let mut second = c.s.cmd(&["watch", "run", "watch_1"]);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(move || first.output().expect("run").status.code());
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while c.wt.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let second = scope.spawn(move || second.output().expect("second run").status.code());
+            let policy = c.s.dir.join("config/brot/brot_config.toml");
+            fs::create_dir_all(policy.parent().expect("config")).expect("mkdir");
+            fs::write(policy, "[clean]\npolicy = \"confirm-each\"\n").expect("stricter policy");
+            std::thread::sleep(Duration::from_millis(500));
+            let early = second.is_finished();
+            fs::write(&release, b"go").expect("resume");
+            assert!(!early, "concurrent foreground run returned during delivery");
+            assert_eq!(first.join().expect("delivery"), Some(1));
+            assert_eq!(second.join().expect("wait"), Some(1));
+        });
+        let row = watch(&c.s, VIEW);
+        assert_eq!(row["state"], "partial", "{row}");
+        assert_eq!(row["result"]["clean"][0]["outcome"], "quarantined");
+        assert!(!c.repo.git(&["branch", "--list", "topic"]).is_empty());
+    }
+
+    #[test]
     fn watch_named_session_resumes_during_branch_claim() {
         let c = Case::new();
         session(&c, "startup", &c.repo.path);
