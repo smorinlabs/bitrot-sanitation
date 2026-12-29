@@ -165,3 +165,25 @@ fn users(
 fn users(_: impl FnOnce(&[String]) -> CommandRun, _: &Path) -> Result<Vec<ProcessUse>, BrotError> {
     Err(probe_error("unsupported platform"))
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[test]
+fn watch_kernel_notification_for_disposable_process() {
+    use std::time::Duration;
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "read line"])
+        .current_dir("/")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("shell");
+    let mut notification = subscribe(&[i64::from(child.id())]).expect("subscribe");
+    assert!(
+        !notification
+            .wait(Duration::from_millis(25))
+            .expect("still alive")
+    );
+    drop(child.stdin.take());
+    assert!(notification.wait(Duration::from_secs(3)).expect("exit"));
+    child.wait().expect("reap");
+}

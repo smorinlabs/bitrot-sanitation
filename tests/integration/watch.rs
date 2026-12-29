@@ -52,11 +52,19 @@ fn watch_help_and_skill_route_active_worktrees_to_guarded_cleanup() {
                 "--detach",
                 "K305",
                 "brot watch history",
+                "brot watch inspect",
+                "brot watch wait",
+                "--object-unused",
+                "--unused-for",
             ],
         ),
         (
             &["skill", "view", "end-report", "-o", "table"],
             &["brot watch list", "brot watch history", "partial"],
+            "brot watch inspect",
+            "brot watch wait",
+            "--object-unused",
+            "--unused-for",
         ),
     ] {
         let output = s.cmd(args).assert().success();
@@ -1022,4 +1030,47 @@ mod cleanup {
         assert!(!held["history"].to_string().contains("running"));
         c.intact();
     }
+}
+
+#[test]
+fn watch_cancel_wakes_process_runner_while_child_lives() {
+    let s = Sandbox::new("watch-kernel");
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "read line"])
+        .current_dir(&s.dir)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("live child");
+    watch(
+        &s,
+        &[
+            "create",
+            "--pid",
+            &child.id().to_string(),
+            "--expires-in",
+            "30s",
+            "--no-start",
+        ],
+    );
+    std::thread::scope(|scope| {
+        let runner = scope.spawn(|| {
+            s.cmd(&["watch", "run", "watch_1"])
+                .timeout(Duration::from_secs(10))
+                .assert()
+                .success();
+        });
+        let until = Instant::now() + Duration::from_secs(6);
+        while watch(&s, VIEW)["state"] != "waiting" {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        watch(&s, &["cancel", "watch_1"]);
+        runner.join().expect("cancelled");
+    });
+    assert!(child.try_wait().expect("live").is_none());
+    drop(child.stdin.take());
+    child.wait().expect("reap");
+    assert_eq!(watch(&s, VIEW)["state"], "cancelled");
 }
