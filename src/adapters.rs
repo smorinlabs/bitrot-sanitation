@@ -1253,7 +1253,7 @@ impl ProcessPort for SystemProcesses {
         match (out.status.success(), text.is_empty()) {
             (true, false) => parse_ps_info(&text).map(Some),
             // `ps` exits 1 with no output when no process matches.
-            (false, true) if out.status.code() == Some(1) => Ok(None),
+            (false, true) if out.status.code() == Some(1) && out.stderr.is_empty() => Ok(None),
             _ => Err(io::Error::other(format!(
                 "ps failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()

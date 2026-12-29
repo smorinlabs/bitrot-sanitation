@@ -264,6 +264,7 @@ impl Harness {
             open_store: &open,
             init_logging: &|_| {},
             forge: &self.forge,
+            watch_host: None,
             command: Some(&self.command),
             warn: &|w| self.warnings.borrow_mut().push(w.to_owned()),
             notice: None,
@@ -2492,25 +2493,30 @@ fn maintain_tty_prompt_only_purges_listed_items_when_another_arrives_during_prom
 fn watch_pid_identity_all_any_unknown_and_read_only() {
     let h = Harness::new();
     h.live.process(11, "first").process(12, "second");
-    h.ok(&["watch", "add", "--pid", "11", "--pid", "12"]);
-    h.ok(&["watch", "add", "--pid", "11", "--pid", "12", "--any"]);
+    h.ok(&["brot", "watch", "add", "--pid", "11", "--pid", "12"]);
+    h.ok(&[
+        "brot", "watch", "add", "--pid", "11", "--pid", "12", "--any",
+    ]);
     h.live.process(11, "replacement");
     let opens = h.opens.get();
-    assert!(h.ok(&["watch", "view", "watch_1"]).contains("waiting"));
-    assert!(h.ok(&["watch", "list"]).contains("watch_2"));
-    assert_eq!(opens, h.opens.get());
     assert!(
-        h.ok(&["watch", "run", "watch_1", "--once"])
+        h.ok(&["brot", "watch", "view", "watch_1"])
             .contains("waiting")
     );
-    let done = h.ok(&["watch", "run", "watch_2", "--once"]);
+    assert!(h.ok(&["brot", "watch", "list"]).contains("watch_2"));
+    assert_eq!(opens, h.opens.get());
+    assert!(
+        h.ok(&["brot", "watch", "run", "watch_1", "--once"])
+            .contains("waiting")
+    );
+    let done = h.ok(&["brot", "watch", "run", "watch_2", "--once"]);
     assert!(
         done.contains("reused") && done.contains("unknown"),
         "{done}"
     );
     h.live.fail();
     assert!(
-        h.ok(&["watch", "run", "watch_1", "--once"])
+        h.ok(&["brot", "watch", "run", "watch_1", "--once"])
             .contains("held")
     );
 }
@@ -2520,12 +2526,15 @@ fn watch_cancel_and_expiry_are_terminal() {
     let h = Harness::new();
     h.live.process(11, "original");
     for _ in 0..2 {
-        h.ok(&["watch", "add", "--pid", "11", "--expires-in", "1"]);
+        h.ok(&["brot", "watch", "add", "--pid", "11", "--expires-in", "1"]);
     }
-    h.ok(&["watch", "cancel", "watch_1"]);
+    h.ok(&["brot", "watch", "cancel", "watch_1"]);
     h.live.kill(11);
     h.clock.advance("2s".parse().expect("duration"));
     for (id, state) in [("watch_1", "cancelled"), ("watch_2", "expired")] {
-        assert!(h.ok(&["watch", "run", id, "--once"]).contains(state));
+        assert!(
+            h.ok(&["brot", "watch", "run", id, "--once"])
+                .contains(state)
+        );
     }
 }

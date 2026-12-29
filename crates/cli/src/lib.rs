@@ -20,6 +20,7 @@ mod rule;
 mod session;
 mod skill;
 mod status_sweep;
+mod watch;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -230,6 +231,8 @@ pub struct Runtime<'a> {
     /// session-start refresh child). Only `blocker evaluate`, `doctor
     /// --fix` and `object mark-cleaned` are handed it (FR-CLOUD-6).
     pub command: Option<&'a dyn bitrot_sanitation_core::ports::CommandPort>,
+    /// Explicit one-shot runner. Never part of the hook ports.
+    pub watch_host: Option<&'a dyn bitrot_sanitation_core::service::watch::WatchHost>,
     /// Writes one warning line to stderr (the library owns no stream).
     pub warn: &'a dyn Fn(&str),
     /// Writes one concise notice line to stderr without a `warning:` prefix (P29).
@@ -510,6 +513,10 @@ where
     let resolved_ctx = context::resolve_detailed(&inputs).map_err(fail)?;
     let caller = resolved_ctx.caller.clone();
     check_session_selector(&command, &inputs, &caller, rt).map_err(fail)?;
+    if let Command::Watch(cmd) = &command {
+        let rows = watch::run(cmd, rt, &resolved_ctx).map_err(fail)?;
+        return watch::print(cmd, &rows, format, out).map_err(CliError::Stdout);
+    }
     if let Command::Check(c) = &command {
         let rendered = check::run(c).map_err(fail)?;
         return finish(&rendered, format, out);
@@ -789,6 +796,7 @@ fn check_session_selector(
         Command::Handoff(handoff::HandoffCmd::List { .. }) => {
             inputs.flag.is_none() && inputs.brot_session.as_deref().is_none_or(str::is_empty)
         }
+        Command::Watch(watch::WatchCmd::Add(_) | watch::WatchCmd::Cancel { .. }) => true,
         Command::Object(_)
         | Command::Blocker(_)
         | Command::Quarantine(_)

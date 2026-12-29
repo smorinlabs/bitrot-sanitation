@@ -45,6 +45,7 @@ pub mod reconcile;
 mod recover;
 mod scope;
 pub mod status_sweep;
+pub mod watch;
 
 pub use clean::{CleanReport, CleanRequest, Restored};
 pub use clean_fresh::{Fresh, FreshDeps};

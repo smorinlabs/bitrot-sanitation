@@ -172,6 +172,22 @@ impl LivenessPort for CachedLiveness<'_> {
     }
 }
 
+/// Positive evidence that the original process has exited. A missing
+/// start identity can never prove reuse. No exit status can be inferred.
+pub(super) fn process_exit(
+    port: &dyn LivenessPort,
+    pid: i64,
+    recorded: Option<&str>,
+) -> std::io::Result<Option<String>> {
+    Ok(match port.process_started(pid)? {
+        None => Some(format!("PID {pid} gone")),
+        Some(started) if recorded.is_some_and(|r| r != started) => {
+            Some(format!("PID {pid} reused (start time differs)"))
+        }
+        Some(_) => None,
+    })
+}
+
 /// Judge one session (design §10.4). Dead needs all of: the PID
 /// gone or reused (or never recorded), a transcript confirmed older
 /// than `stale_after`, and no native list naming the session. A prior
@@ -186,14 +202,13 @@ fn judge(
     let alive = |why: String| (Liveness::Active, why);
     let pid = match (s.harness_pid, &s.harness_pid_started) {
         (None, _) => "no harness PID recorded".to_owned(),
-        (Some(pid), recorded) => match port.process_started(pid) {
+        (Some(pid), recorded) => match process_exit(port, pid, recorded.as_deref()) {
+            Ok(Some(reason)) => reason,
+            Ok(None) if recorded.is_none() => {
+                return alive(format!("PID {pid} running; start time not recorded"));
+            }
+            Ok(None) => return alive(format!("PID {pid} running")),
             Err(e) => return alive(format!("cannot check PID {pid}: {e}")),
-            Ok(None) => format!("PID {pid} gone"),
-            Ok(Some(started)) => match recorded {
-                Some(r) if *r != started => format!("PID {pid} reused (start time differs)"),
-                Some(_) => return alive(format!("PID {pid} running")),
-                None => return alive(format!("PID {pid} running; start time not recorded")),
-            },
         },
     };
     let Some(path) = &s.transcript_path else {

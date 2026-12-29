@@ -73,7 +73,10 @@ impl Services<'_> {
         let mut tables = snapshot.tables;
         if let Some(meta) = tables.get_mut("meta") {
             meta.retain(|r| {
-                r.get("key").and_then(serde_json::Value::as_str) != Some(PRUNE_IN_PROGRESS)
+                // Local delivery rights must never travel in a database dump.
+                r.get("key")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|key| key != PRUNE_IN_PROGRESS && !key.starts_with("watch.v1."))
             });
         }
         Dump {

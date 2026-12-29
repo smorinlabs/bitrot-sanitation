@@ -9,6 +9,7 @@ Usage: brot [OPTIONS] [COMMAND]
 Commands:
   status      Inspect tracked objects, safety checks, and cleanup readiness (strictly read-only)
   sweep       Clean every provably safe object in scope under the configured safety bar and policy
+  watch       Watch process exits, session ends or unused paths and act once
   object      Register, list, and inspect objects
   blocker     Add, list, and resolve blockers
   session     List and inspect sessions
