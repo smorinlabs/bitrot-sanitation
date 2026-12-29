@@ -89,6 +89,29 @@ fn watch_inspect_path_does_not_initialize_store() {
 }
 
 #[test]
+fn watch_one_inventory_per_id_even_with_multiple_runners() {
+    let s = Sandbox::new("watch-lock");
+    let dir = s.dir.join("tree");
+    std::fs::create_dir(&dir).expect("mkdir");
+    let saved = watch(
+        &s,
+        &[
+            "create",
+            "--path-unused",
+            dir.to_str().expect("path"),
+            "--no-start",
+        ],
+    );
+    let locks = s.db.parent().expect("db-dir").join("locks");
+    std::fs::create_dir_all(&locks).expect("locks");
+    let lock = std::fs::File::create(locks.join("watch_1.lock")).expect("lock");
+    lock.try_lock().expect("another runner scanning");
+    assert_eq!(watch(&s, ONCE), saved);
+    drop(lock);
+    assert_eq!(watch(&s, ONCE)["state"], "completed");
+}
+
+#[test]
 fn watch_waits_for_another_shell_in_subdirectory_then_delivers_once() {
     let s = Sandbox::new("watch-shell");
     assert_eq!(watch(&s, &["list"])["watches"], serde_json::json!([]));
@@ -948,6 +971,35 @@ mod cleanup {
         c.end();
         let done = watch(&c.s, ONCE);
         assert_eq!(done["state"], "completed", "{done}");
+        assert!(!c.wt.exists());
+        assert!(!c.repo.git(&["branch", "--list", "topic"]).is_empty());
+    }
+
+    #[test]
+    fn watch_named_session_resumes_during_branch_claim() {
+        let c = Case::new();
+        session(&c, "startup", &c.repo.path);
+        authorize(&c, &["--session-ended", "ses_2"]);
+        session(&c, "end", &c.repo.path);
+        c.end();
+        let db = rusqlite::Connection::open(&c.s.db).expect("db");
+        db.execute_batch(
+            "CREATE TRIGGER resume_session AFTER INSERT ON clean_claims
+            WHEN NEW.object_id = 2 BEGIN
+            UPDATE sessions SET liveness='active', ended_at=NULL, end_reason=NULL WHERE id=2;
+            END;",
+        )
+        .expect("inject late session activity");
+        c.s.cmd(&["watch", "run", "watch_1", "--once"])
+            .assert()
+            .code(1);
+        let w = watch(&c.s, VIEW);
+        assert_eq!(w["state"], "partial", "{w}");
+        assert!(
+            w["reason"].as_str().expect("reason").contains("session"),
+            "{w}"
+        );
+        assert_eq!(w["result"]["clean"][0]["outcome"], "quarantined");
         assert!(!c.wt.exists());
         assert!(!c.repo.git(&["branch", "--list", "topic"]).is_empty());
     }
