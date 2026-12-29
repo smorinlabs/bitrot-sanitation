@@ -142,7 +142,8 @@ pub struct Create {
     /// Bind cleanup to this exact watch preview
     #[arg(long, requires = "yes", value_name = "FINGERPRINT")]
     expect_plan: Option<String>,
-    /// Human terminal only. Fixed program without shell expansion. Pass arguments after --
+    /// Human terminal only. No shell expansion. Pass literal arguments after --.
+    /// Arguments and output are logged. Never include credentials.
     #[arg(long, value_name = "PROGRAM")]
     exec: Option<PathBuf>,
     /// Fixed callback directory (default /)
@@ -390,7 +391,7 @@ pub fn run(
             id, expect_plan, ..
         } => {
             return svc
-                .watch_approve(id, ctx, &runner, expect_plan)
+                .watch_approve(id, ctx, &runner, expect_plan, rt.env.cwd.as_deref())
                 .map(|w| vec![w]);
         }
         WatchCmd::Create(a) => {
@@ -400,7 +401,7 @@ pub fn run(
             }
             (w.id, false, a.detach)
         }
-        WatchCmd::Cancel { id } => return svc.watch_cancel(id, &ctx.caller).map(|w| vec![w]),
+        WatchCmd::Cancel { id } => return svc.watch_cancel(id, ctx).map(|w| vec![w]),
         WatchCmd::Run { id, once, detach } => (id.clone(), *once, *detach),
     };
     if detach {
@@ -453,9 +454,9 @@ pub fn print(
                         out,
                         "{}  {}  {}  {}",
                         w.id,
-                        e["at"],
-                        e["state"],
-                        e["reason"]
+                        e["at"].as_str().unwrap_or_default(),
+                        e["state"].as_str().unwrap_or_default(),
+                        e["reason"].as_str().unwrap_or_default()
                     )?;
                     if !e["result"].is_null() {
                         render::row!(out, "  result  {}", e["result"])?;
@@ -479,14 +480,7 @@ pub fn print(
                     v["policy"]["expires_at"].as_str().unwrap_or_default()
                 )?;
                 if !list {
-                    if let Some(fp) = &w.plan_fingerprint {
-                        render::row!(out, "  plan_fingerprint  {fp}")?;
-                    }
-                    for field in ["trigger", "unused", "action", "policy", "result"] {
-                        if !v[field].is_null() {
-                            render::row!(out, "  {field}  {}", v[field])?;
-                        }
-                    }
+                    details(w, &v, out)?;
                 }
             }
         }
@@ -529,6 +523,99 @@ pub(crate) fn summaries(
             json!(item.state).as_str().unwrap_or_default(),
             item.reason
         )?;
+    }
+    Ok(())
+}
+
+fn details(w: &Watch, v: &serde_json::Value, out: &mut dyn Write) -> io::Result<()> {
+    let policy = &v["policy"];
+    let owner = policy["session"]
+        .as_i64()
+        .map(|id| format!(" ses_{id}"))
+        .unwrap_or_default();
+    render::row!(
+        out,
+        "  owner  {}{}  revision {}",
+        policy["source"].as_str().unwrap_or_default(),
+        owner,
+        v["revision"]
+    )?;
+    let trigger = &v["trigger"];
+    if let Some(processes) = trigger["processes"].as_array() {
+        let mode = if trigger["any"] == true { "any" } else { "all" };
+        render::row!(out, "  trigger  {mode} process exits (status unknown)")?;
+        for p in processes {
+            render::row!(
+                out,
+                "    PID {}  started {}",
+                p["pid"],
+                p["started"].as_str().unwrap_or_default()
+            )?;
+        }
+    } else if let Some(id) = trigger["session"].as_i64() {
+        render::row!(out, "  trigger  ses_{id} ends")?;
+    }
+    if let Some(path) = v["unused"]["path"].as_str() {
+        render::row!(out, "  requires unused directory  {path}")?;
+    }
+    if let Some(t) = policy["trigger_deadline"].as_str() {
+        let mode = if policy["evaluate_on_timeout"] == true {
+            "evaluate cleanup"
+        } else {
+            "record, no action"
+        };
+        render::row!(out, "  trigger deadline  {t}  {mode}")?;
+    }
+    let action = &v["action"];
+    if let Some(program) = action["argv"].as_array() {
+        render::row!(
+            out,
+            "  callback  {}  runtime limit {}s",
+            json!(program),
+            action["timeout"]
+        )?;
+        render::row!(
+            out,
+            "  directory  {}  JSON input {}",
+            action["cwd"]["path"].as_str().unwrap_or_default(),
+            action["event_stdin"]
+        )?;
+    } else if let Some(pair) = action["pair"].as_object() {
+        render::row!(
+            out,
+            "  archive  {}",
+            pair["worktree"]["id"].as_str().unwrap_or_default()
+        )?;
+        if let Some(branch) = pair["branch"]["id"].as_str() {
+            render::row!(out, "  then back up and delete local branch  {branch}")?;
+        } else {
+            render::row!(out, "  preserve local branch")?;
+        }
+        render::row!(
+            out,
+            "  branch  {}  {}",
+            pair["branch_ref"].as_str().unwrap_or_default(),
+            pair["tip"].as_str().unwrap_or_default()
+        )?;
+        render::row!(
+            out,
+            "  preliminary checks  create {}  trigger {}",
+            policy["check_on_create"],
+            policy["check_on_trigger"]
+        )?;
+        for field in ["objections", "links", "exception", "effects"] {
+            if !pair[field].is_null() && !pair[field].as_array().is_some_and(Vec::is_empty) {
+                render::row!(out, "  {field}  {}", pair[field])?;
+            }
+        }
+    } else {
+        render::row!(out, "  action  record")?;
+    }
+    if let Some(fp) = &w.plan_fingerprint {
+        render::row!(out, "  plan_fingerprint  {fp}")?;
+    }
+    if !v["result"].is_null() {
+        render::row!(out, "  result  {}", v["result"])?;
     }
     Ok(())
 }

@@ -674,8 +674,19 @@ impl Services<'_> {
         ctx: &ResolvedContext,
         runner: &Runner<'_>,
         expected: &str,
+        cwd: Option<&Path>,
     ) -> Result<Watch, BrotError> {
         let proposed = self.watch_review(id, runner)?;
+        if let Some(dir) = &proposed.unused
+            && cwd.is_none_or(|p| {
+                crate::clean::sanity::path_contains_cwd(&dir.path, p, self.ports.fs)
+            })
+        {
+            return Err(BrotError::new(
+                ErrorCode::DenyList,
+                "K305: approve from outside the target worktree",
+            ));
+        }
         store::write(self.store, |tx| {
             let current = get(tx, id)?;
             if current.state != State::Held
@@ -713,7 +724,14 @@ impl Services<'_> {
             Ok(w)
         })
     }
-    pub fn watch_cancel(&self, id: &str, caller: &Caller) -> Result<Watch, BrotError> {
+    pub fn watch_cancel(&self, id: &str, ctx: &ResolvedContext) -> Result<Watch, BrotError> {
+        let caller = &ctx.caller;
+        if caller.source == Source::Human && ctx.has_ambient_agent_env {
+            return Err(BrotError::new(
+                ErrorCode::TrustRefused,
+                "cancel as the original agent or from a human terminal",
+            ));
+        }
         store::write(self.store, |tx| {
             let mut w = get(tx, id)?;
             if caller.source != Source::Human
@@ -725,7 +743,9 @@ impl Services<'_> {
                     "only the creator or a human can cancel this watch",
                 ));
             }
-            if !w.state.pending() && w.state != State::Held {
+            if !w.state.pending()
+                && (w.state != State::Held || w.history.iter().any(|e| e["state"] == "running"))
+            {
                 return Err(changed(format!("{id} is no longer waiting")));
             }
             self.save(tx, &mut w, State::Cancelled, "cancelled before delivery")?;
