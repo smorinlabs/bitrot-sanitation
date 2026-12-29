@@ -30,9 +30,7 @@ fn usage(message: String) -> BrotError {
 /// element (the program) is not blank, or for a NUL byte, which no
 /// argument can carry.
 pub fn parse_argv(flag: &str, text: &str) -> Result<Vec<String>, BrotError> {
-    let example = if flag == "--callback" {
-        r#"'["/usr/bin/printf","done"]'"#
-    } else if flag == "--check-command" {
+    let example = if flag == "--check-command" {
         // Never a raw provider call: most exit 1 for an expired login too,
         // and 1 means gone (design §11).
         r#"'["/Users/you/bin/check-api-gone"]' (a script that exits 1 only when the resource is confirmed absent)"#

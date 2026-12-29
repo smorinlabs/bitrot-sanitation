@@ -144,6 +144,7 @@ pub struct Watch {
     pub id: String,
     pub name: Option<String>,
     revision: u64,
+    binding: String,
     runner: Option<Process>,
     event: Option<String>,
     pub plan_fingerprint: Option<String>,
@@ -269,6 +270,20 @@ impl Watch {
     }
     fn expires(&self) -> Result<jiff::Timestamp, BrotError> {
         self.policy.expires_at.parse().map_err(invalid)
+    }
+    // Detect corruption or accidental edits to the saved action between
+    // authorization and delivery. Local database writers are trusted.
+    fn binding(&self, runner: &Runner<'_>, r: &dyn StoreRead) -> Result<String, BrotError> {
+        Ok(self.fingerprint(
+            runner,
+            json!([r.machine_id()?, self.id, self.plan_fingerprint, self.policy]),
+        ))
+    }
+    fn verify_binding(&self, runner: &Runner<'_>, r: &dyn StoreRead) -> Result<(), BrotError> {
+        if self.binding != self.binding(runner, r)? {
+            return Err(changed("saved authorization or machine identity changed"));
+        }
+        Ok(())
     }
     fn fingerprint(&self, runner: &Runner<'_>, scope: Value) -> String {
         let payload = json!([
@@ -476,6 +491,7 @@ impl Services<'_> {
             id: "preview".into(),
             name: spec.name.map(str::to_owned),
             revision: 1,
+            binding: String::new(),
             runner: None,
             event: None,
             trigger,
@@ -501,6 +517,22 @@ impl Services<'_> {
             }
             draft.plan_fingerprint = Some(fp);
         }
+        let mut arm_reason = "armed".to_owned();
+        if spec.check_on_create
+            && let Delivery::Cleanup { pair } = &draft.action
+        {
+            let active = store::read(self.store, |r| pair.busy(r))?;
+            let users = pair.directory.check(
+                self.ports.fs,
+                runner
+                    .host
+                    .ok_or_else(|| changed("path probe unavailable"))?,
+            )?;
+            if let Some(reason) = active.or(users) {
+                draft.reason = format!("would wait. {reason}");
+                arm_reason = format!("armed, waiting. {reason}");
+            }
+        }
         if spec.dry_run {
             return Ok(draft);
         }
@@ -522,7 +554,8 @@ impl Services<'_> {
             if spec.clean.is_some() && w.policy.session != session {
                 return Err(changed("owner changed since preview"));
             }
-            self.save(tx, &mut w, State::Armed, "armed")?;
+            w.binding = w.binding(runner, tx)?;
+            self.save(tx, &mut w, State::Armed, &arm_reason)?;
             Ok(w)
         })
     }
@@ -542,7 +575,11 @@ impl Services<'_> {
         w.reason = reason.to_owned();
         w.state = state;
         if log {
-            let mut receipt = json!({"watch":w.id,"revision":w.revision,"state":state,"at":now,"reason":reason,"owner":w.policy.session,"event":w.event,"objects":w.objects(),"plan_fingerprint":w.plan_fingerprint});
+            let mut receipt = json!({
+                "watch":w.id,"revision":w.revision,"state":state,"at":now,
+                "reason":reason,"owner":w.policy.session,"event":w.event,
+                "objects":w.objects(),"plan_fingerprint":w.plan_fingerprint
+            });
             if let Some(result) = &w.result {
                 receipt["result"] = result.clone();
             }
@@ -585,6 +622,7 @@ impl Services<'_> {
     /// Even a known partial result is past the point where rearming is safe.
     pub fn watch_review(&self, id: &str, runner: &Runner<'_>) -> Result<Watch, BrotError> {
         let mut w = store::read(self.store, |r| get(r, id))?;
+        store::read(self.store, |r| w.verify_binding(runner, r))?;
         if !matches!(w.state, State::Armed | State::Waiting | State::Held)
             || w.history.iter().any(|e| e["state"] == "running")
             || self.clock.now() >= w.expires()?
@@ -607,6 +645,7 @@ impl Services<'_> {
         w.action = Delivery::Cleanup {
             pair: Box::new(fresh),
         };
+        w.binding.clear();
         w.state = State::Preview;
         w.reason = busy
             .or(in_use)
@@ -662,7 +701,9 @@ impl Services<'_> {
                 .as_deref()
                 .ok_or_else(|| invalid("missing plan fingerprint"))?;
             crate::clean::policy::verify_expected_plan(expected, fp)?;
+            current.verify_binding(runner, tx)?;
             let mut w = proposed.clone();
+            w.binding = w.binding(runner, tx)?;
             self.save(
                 tx,
                 &mut w,
@@ -734,7 +775,8 @@ impl Services<'_> {
         };
         let (mut w, won) = store::write(self.store, |tx| {
             let mut current = get(tx, id)?;
-            if !current.state.pending()
+            if current.binding != w.binding
+                || !current.state.pending()
                 || current.revision != w.revision
                 || current.event != previous
             {
@@ -765,6 +807,7 @@ impl Services<'_> {
                         (State::Waiting, reason.clone())
                     }
                     Decision::Ready => {
+                        current.verify_binding(runner, tx)?;
                         current.runner.clone_from(&worker);
                         (
                             State::Running,
@@ -931,6 +974,7 @@ impl Services<'_> {
     }
 
     fn evaluate_watch(&self, w: &mut Watch, runner: &Runner<'_>) -> Result<Decision, BrotError> {
+        store::read(self.store, |r| w.verify_binding(runner, r))?;
         if w.event.is_none() {
             let due = w
                 .policy
@@ -957,6 +1001,21 @@ impl Services<'_> {
             return Ok(Decision::Wait(reason));
         }
         if let Some(dir) = &w.unused
+            && !matches!(w.action, Delivery::Cleanup { .. })
+        {
+            let session = store::read(self.store, |r| {
+                Ok(r.sessions()?.into_iter().find(|s| {
+                    s.liveness != Liveness::Ended
+                        && s.start_cwd
+                            .as_deref()
+                            .is_some_and(|cwd| Path::new(cwd).starts_with(&dir.path))
+                }))
+            })?;
+            if let Some(s) = session {
+                return Ok(Decision::Wait(format!("{} has not explicitly ended", s.id)));
+            }
+        }
+        if let Some(dir) = &w.unused
             && let Some(reason) = dir.check(
                 self.ports.fs,
                 runner
@@ -971,6 +1030,19 @@ impl Services<'_> {
             && let Delivery::Cleanup { pair } = &w.action
         {
             pair.revalidate(self, runner, &w.owner()?)?;
+            // Planning can take time. If another user appeared, continue
+            // waiting without taking a delivery claim.
+            if let Some(reason) = store::read(self.store, |r| pair.busy(r))? {
+                return Ok(Decision::Wait(reason));
+            }
+            if let Some(reason) = pair.directory.check(
+                self.ports.fs,
+                runner
+                    .host
+                    .ok_or_else(|| changed("path probe unavailable"))?,
+            )? {
+                return Ok(Decision::Wait(reason));
+            }
         }
         Ok(Decision::Ready)
     }

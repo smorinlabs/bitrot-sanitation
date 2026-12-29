@@ -67,6 +67,9 @@ pub(in crate::service) struct Pair {
     branch: Option<Target>,
     exception: Option<Exception>,
     objections: Value,
+    // The native diagnostic caps its examples. A future exception requires
+    // review of every path and exact target in the content-hashed plan.
+    links: Vec<Value>,
     pub(in crate::service) directory: Directory,
     common: Directory,
     admin: Directory,
@@ -202,7 +205,12 @@ fn acceptable(p: &Planned, check: bool) -> Result<(), BrotError> {
     if let Some(e) = p.gate.error()
         && (check || !scoped)
     {
-        return Err(e.with_hint(if scoped {"review the exact symlink evidence before using --override BROT506:escaping-symlink with --reason and the appropriate force flag"} else {"resolve the refusal before scheduling cleanup"}));
+        let hint = if scoped {
+            "inspect all link paths and targets with --dry-run --no-check-on-create before using --override BROT506:escaping-symlink with --reason and the appropriate force flag"
+        } else {
+            "resolve the refusal before scheduling cleanup"
+        };
+        return Err(e.with_hint(hint));
     }
     if !p.contained.joining.is_empty()
         || p.stale_entry
@@ -335,6 +343,27 @@ impl Pair {
         } else {
             None
         };
+        let links = if p
+            .canonical_target
+            .refusals
+            .iter()
+            .any(|r| r.key == RefusalKey::EscapingSymlink)
+        {
+            let entries: Vec<_> = p
+                .canonical_target
+                .manifests
+                .iter()
+                .flat_map(|m| &m.entries)
+                .filter(|e| e.kind == "symlink")
+                .map(|e| json!(e))
+                .collect();
+            if entries.is_empty() || entries.iter().any(|e| e["link_target_hex"].is_null()) {
+                return Err(changed("incomplete symlink evidence"));
+            }
+            entries
+        } else {
+            Vec::new()
+        };
         let archive_plan = fingerprint(&p.canonical_target, runner, wt_req.overrides);
         Ok(Self {
             worktree,
@@ -350,6 +379,7 @@ impl Pair {
             archive_plan,
             branch_plan,
             objections: json!(p.canonical_target.refusals),
+            links,
             exception,
             effects: json!(effects),
         })
