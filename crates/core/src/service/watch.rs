@@ -39,6 +39,11 @@ pub trait ExitNotifications {
 
 /// OS operations available only at the explicit watch command boundary.
 pub trait WatchHost {
+    /// Positive OS evidence for a process still listed after exit.
+    /// False leaves the ordinary PID and start-time check in control.
+    fn exited(&self, _pid: i64) -> bool {
+        false
+    }
     /// None means use bounded polling, including on unsupported platforms.
     fn subscribe(&self, _pids: &[i64]) -> Option<Box<dyn ExitNotifications>> {
         None
@@ -65,6 +70,18 @@ pub trait WatchHost {
 struct Process {
     pid: i64,
     started: String,
+}
+
+impl Process {
+    fn exit_reason(&self, runner: &Runner<'_>) -> std::io::Result<Option<String>> {
+        let reason = liveness::process_exit(runner.live, self.pid, Some(&self.started))?;
+        Ok(reason.or_else(|| {
+            runner
+                .host
+                .is_some_and(|host| host.exited(self.pid))
+                .then(|| format!("PID {} exited", self.pid))
+        }))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,10 +351,7 @@ impl Watch {
         }
         let mut live = Vec::new();
         for p in processes {
-            if liveness::process_exit(runner.live, p.pid, Some(&p.started))
-                .ok()?
-                .is_none()
-            {
+            if p.exit_reason(runner).ok()?.is_none() {
                 live.push(p.pid);
             } else if *any {
                 return None;
@@ -348,10 +362,7 @@ impl Watch {
         }
         let notification = runner.host?.subscribe(&live)?;
         for p in processes.iter().filter(|p| live.contains(&p.pid)) {
-            if liveness::process_exit(runner.live, p.pid, Some(&p.started))
-                .ok()?
-                .is_some()
-            {
+            if p.exit_reason(runner).ok()?.is_some() {
                 return None;
             }
         }
@@ -677,7 +688,7 @@ impl Services<'_> {
                 let started = live
                     .process_started(pid)
                     .map_err(changed)?
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && !runner.host.is_some_and(|host| host.exited(pid)))
                     .ok_or_else(|| changed(format!("cannot bind PID {pid}")))?;
                 processes.push(Process { pid, started });
             }
@@ -1230,7 +1241,7 @@ impl Services<'_> {
                     return Err(changed(reason));
                 }
                 if w.session_requirement().is_some()
-                    && !matches!(self.trigger(w, runner.live)?, Decision::Observed(_))
+                    && !matches!(self.trigger(w, runner)?, Decision::Observed(_))
                 {
                     return Err(changed(
                         "session or process requirement no longer satisfied",
@@ -1257,7 +1268,7 @@ impl Services<'_> {
         }
     }
 
-    fn trigger(&self, w: &Watch, live: &dyn LivenessPort) -> Result<Decision, BrotError> {
+    fn trigger(&self, w: &Watch, runner: &Runner<'_>) -> Result<Decision, BrotError> {
         let session = if let Some(condition) = w.session_requirement() {
             let id = SessionId(condition.session);
             let row = store::read(self.store, |r| r.session(id))?.ok_or_else(|| not_found(id))?;
@@ -1275,7 +1286,8 @@ impl Services<'_> {
             Trigger::Processes { processes, any, .. } => {
                 let mut exits = Vec::new();
                 for p in processes {
-                    if let Some(reason) = liveness::process_exit(live, p.pid, Some(&p.started))
+                    if let Some(reason) = p
+                        .exit_reason(runner)
                         .map_err(|e| changed(format!("cannot check PID {}: {e}", p.pid)))?
                     {
                         exits.push(reason);
@@ -1320,7 +1332,7 @@ impl Services<'_> {
                 }
                 w.event = Some("trigger timeout, evaluate approved cleanup".into());
             } else if !matches!(w.trigger, Trigger::Unused) {
-                match self.trigger(w, runner.live)? {
+                match self.trigger(w, runner)? {
                     Decision::Observed(event) => w.event = Some(event),
                     other => return Ok(other),
                 }

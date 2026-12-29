@@ -108,6 +108,26 @@ fn users(
     Ok(found)
 }
 
+/// A zombie still has a PID and a start time. Ask the kernel about
+/// the entire thread group. A permission error or a failed poll is
+/// never itself evidence of exit.
+#[cfg(target_os = "linux")]
+pub(crate) fn exited(pid: i64, timeout: std::time::Duration) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    let Ok(fd) = pidfd_open(pid, PidfdFlags::empty()) else {
+        return false;
+    };
+    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+    let Ok(limit) = Timespec::try_from(timeout) else {
+        return false;
+    };
+    matches!(poll(&mut fds, Some(&limit)), Ok(1)) && fds[0].revents().contains(PollFlags::IN)
+}
+
 #[cfg(target_os = "linux")]
 fn users(
     _: impl FnOnce(&[String]) -> CommandRun,
@@ -117,11 +137,6 @@ fn users(
     use std::os::unix::fs::MetadataExt;
     let mut found = Vec::new();
     let uid = rustix::process::getuid().as_raw();
-    let points_inside = |link: &Path| match fs::read_link(link) {
-        Ok(p) => Ok(p.starts_with(path)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(probe_error(e)),
-    };
     for entry in fs::read_dir("/proc").map_err(probe_error)? {
         let entry = entry.map_err(probe_error)?;
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
@@ -133,32 +148,43 @@ fn users(
             Err(e) => return Err(probe_error(e)),
             _ => {}
         }
-        if points_inside(&entry.path().join("cwd"))? {
-            found.push(ProcessUse { pid, kind: "cwd" });
-            continue;
-        }
-        if points_inside(&entry.path().join("exe"))? {
-            found.push(ProcessUse {
-                pid,
-                kind: "executable",
-            });
-            continue;
-        }
-        let fds = match fs::read_dir(entry.path().join("fd")) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            other => other.map_err(probe_error)?,
-        };
-        for fd in fds {
-            if points_inside(&fd.map_err(probe_error)?.path())? {
-                found.push(ProcessUse {
-                    pid,
-                    kind: "open-resource",
-                });
-                break;
-            }
+        let dir = entry.path();
+        match linux_use(&dir, path) {
+            Ok(Some(kind)) => found.push(ProcessUse { pid, kind }),
+            Ok(None) => {}
+            // An unreaped process can return EACCES for its now absent
+            // descriptor table. It must have exited or vanished to skip it.
+            // During exit, Linux can close the fd table just before the
+            // pidfd becomes readable. Allow a brief wait for positive proof.
+            Err(_)
+                if exited(pid.into(), std::time::Duration::from_millis(25))
+                    || matches!(dir.try_exists(), Ok(false)) => {}
+            Err(e) => return Err(probe_error(format!("PID {pid}: {e}"))),
         }
     }
     Ok(found)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_use(dir: &Path, path: &Path) -> std::io::Result<Option<&'static str>> {
+    use std::fs;
+    let points_inside = |link: &Path| match fs::read_link(link) {
+        Ok(p) => Ok(p.starts_with(path)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    if points_inside(&dir.join("cwd"))? {
+        return Ok(Some("cwd"));
+    }
+    if points_inside(&dir.join("exe"))? {
+        return Ok(Some("executable"));
+    }
+    for fd in fs::read_dir(dir.join("fd"))? {
+        if points_inside(&fd?.path())? {
+            return Ok(Some("open-resource"));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

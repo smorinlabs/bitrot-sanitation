@@ -115,7 +115,7 @@ impl Services<'_> {
         } else if matches!(w.trigger, super::Trigger::Unused) {
             "directory use condition".into()
         } else {
-            match self.trigger(&w, runner.live) {
+            match self.trigger(&w, runner) {
                 Ok(Decision::Observed(t) | Decision::Wait(t)) => t,
                 Err(e) => format!("unknown: {e}"),
                 _ => "unknown".into(),

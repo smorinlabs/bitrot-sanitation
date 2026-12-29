@@ -319,6 +319,11 @@ impl SystemProcess {
 }
 
 impl WatchHost for SystemProcess {
+    #[cfg(target_os = "linux")]
+    fn exited(&self, pid: i64) -> bool {
+        crate::watch::exited(pid, Duration::ZERO)
+    }
+
     fn subscribe(
         &self,
         pids: &[i64],
