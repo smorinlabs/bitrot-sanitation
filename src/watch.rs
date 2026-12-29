@@ -15,12 +15,17 @@ fn probe_error(e: impl ToString) -> BrotError {
 }
 
 impl WatchHost for SystemProcess {
+    fn runner_pid(&self) -> Option<i64> {
+        Some(std::process::id().into())
+    }
     fn callback(
         &self,
         argv: &[String],
         timeout: std::time::Duration,
+        cwd: &Path,
+        event: Option<String>,
     ) -> bitrot_sanitation_core::ports::CommandRun {
-        self.execute(argv, timeout, true)
+        self.execute(argv, timeout, true, cwd, event)
     }
 
     fn user(&self, path: &Path) -> Result<Option<String>, BrotError> {
@@ -78,7 +83,13 @@ fn users(process: &SystemProcess, path: &Path) -> Result<Option<String>, BrotErr
         path.to_str().ok_or_else(|| probe_error("non-UTF-8 path"))?,
     ]
     .map(str::to_owned);
-    let r = process.execute(&argv, std::time::Duration::from_secs(15), true);
+    let r = process.execute(
+        &argv,
+        std::time::Duration::from_secs(15),
+        true,
+        Path::new("/"),
+        None,
+    );
     if !matches!(r.exit, CommandExit::Code(0 | 1)) || !r.stderr.is_empty() {
         return Err(probe_error(format!("lsof {:?} {}", r.exit, r.stderr)));
     }

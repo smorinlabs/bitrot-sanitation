@@ -479,13 +479,13 @@ impl ExecHost for PipelineHost<'_, '_, '_> {
         {
             // Archive creation may be slow. Recheck after backup and before
             // the destructive marker, with no SQLite writer held.
-            guard.check(self.run.svc, id)?;
+            guard.check(self.run.svc, id, true)?;
             self.verify_at(true)?;
         }
         match marker {
             PhaseMarker::EffectStarted => self.write(|tx, now| {
                 if let Some(guard) = self.run.watch {
-                    guard.stored(tx, id)?;
+                    guard.stored(tx, id, true)?;
                 }
                 self.require()?.plan.access.recheck(self.run, tx, true)?;
                 tx.set_effect_started(id, now)

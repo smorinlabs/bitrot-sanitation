@@ -1,4 +1,4 @@
-//! Explicit, bounded one-shot delivery. Only a committed waiting → claimed
+//! Explicit, bounded one-shot delivery. Only a committed armed or waiting → running
 //! transition authorizes a runner. Losing the final receipt cannot re-arm it.
 
 use std::path::{Path, PathBuf};
@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::clean::deferred::Pair;
+use super::clean::deferred::{Exception, Pair, Review};
 use super::{Actor, Services, liveness, not_found, usage};
+use crate::clean::overrides::OverrideFlags;
 use crate::context::SessionRef;
 use crate::context::{Caller, ResolvedContext};
 use crate::model::ObjectId;
@@ -21,7 +22,17 @@ use crate::{BrotError, ErrorCode};
 /// OS operations available only at the explicit watch command boundary.
 pub trait WatchHost {
     /// No inherited environment, shell expansion, input or event interpolation.
-    fn callback(&self, argv: &[String], timeout: std::time::Duration) -> CommandRun;
+    fn callback(
+        &self,
+        argv: &[String],
+        timeout: std::time::Duration,
+        cwd: &Path,
+        event: Option<String>,
+    ) -> CommandRun;
+    /// Identify a runner that may disappear before recording its result.
+    fn runner_pid(&self) -> Option<i64> {
+        None
+    }
     /// A process using this directory tree, or a positive absence.
     fn user(&self, path: &Path) -> Result<Option<String>, BrotError>;
     /// Start a bounded runner independent of this terminal.
@@ -93,17 +104,23 @@ enum Delivery {
         argv: Vec<String>,
         timeout: u32,
         digest: [u8; 32],
+        cwd: Directory,
+        event_stdin: bool,
     },
 }
 
-/// Durable outcomes. Claimed is never retried, even after a crash.
+/// Durable outcomes. Running is never retried, even after a crash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum State {
     Preview,
     Waiting,
-    Claimed,
-    Done,
+    Armed,
+    Running,
+    Completed,
+    Partial,
+    Uncertain,
+    TimedOut,
     Failed,
     Held,
     Cancelled,
@@ -115,12 +132,20 @@ struct Policy {
     source: String,
     session: Option<i64>,
     expires_at: String,
+    trigger_deadline: Option<String>,
+    evaluate_on_timeout: bool,
+    check_on_create: bool,
+    check_on_trigger: bool,
 }
 
 /// A local subscription and its delivery receipts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Watch {
     pub id: String,
+    pub name: Option<String>,
+    revision: u64,
+    runner: Option<Process>,
+    event: Option<String>,
     pub plan_fingerprint: Option<String>,
     trigger: Trigger,
     unused: Option<Directory>,
@@ -128,7 +153,7 @@ pub struct Watch {
     policy: Policy,
     pub state: State,
     pub reason: String,
-    history: Vec<Value>,
+    pub history: Vec<Value>,
     result: Option<Value>,
 }
 
@@ -139,15 +164,26 @@ pub struct Add<'a> {
     pub session_ended: Option<SessionId>,
     pub unused: Option<&'a Path>,
     pub expires_in: u32,
-    pub callback: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub trigger_timeout: Option<u32>,
+    pub evaluate_on_timeout: bool,
+    pub check_on_create: bool,
+    pub check_on_trigger: bool,
+    pub flags: OverrideFlags<'a>,
+    pub callback: Option<Vec<String>>,
+    pub callback_cwd: Option<&'a Path>,
+    pub event_stdin: bool,
     pub timeout: u32,
     pub yes: bool,
-    pub clean: Option<[ObjectId; 2]>,
+    pub clean: Option<&'a [ObjectId]>,
     pub cwd: Option<&'a Path>,
     pub config: Option<&'a Path>,
     pub dry_run: bool,
     pub expect_plan: Option<&'a str>,
 }
+
+type ConfigLoader<'a> =
+    dyn Fn(Option<&Path>, Option<&Path>) -> Result<crate::config::Config, BrotError> + 'a;
 
 /// Execution capabilities passed explicitly, never reachable from a hook.
 pub struct Runner<'a> {
@@ -155,8 +191,7 @@ pub struct Runner<'a> {
     pub host: Option<&'a dyn WatchHost>,
     pub clean: &'a CleanPorts<'a>,
     pub forge: &'a dyn ForgePort,
-    pub load_config:
-        &'a dyn Fn(Option<&Path>, Option<&Path>) -> Result<crate::config::Config, BrotError>,
+    pub load_config: &'a ConfigLoader<'a>,
 }
 
 fn program_digest(at: &dyn FsAtPort, argv: &[String]) -> Result<[u8; 32], BrotError> {
@@ -207,6 +242,56 @@ fn get(r: &dyn StoreRead, id: &str) -> Result<Watch, BrotError> {
     Ok(watch)
 }
 
+impl State {
+    #[must_use]
+    pub const fn pending(self) -> bool {
+        matches!(self, Self::Armed | Self::Waiting)
+    }
+}
+
+impl Watch {
+    #[must_use]
+    pub fn objects(&self) -> Vec<String> {
+        match &self.action {
+            Delivery::Cleanup { pair } => pair.targets(),
+            _ => vec![],
+        }
+    }
+    #[must_use]
+    pub fn watches_pid(&self, pid: i64) -> bool {
+        matches!(&self.trigger,Trigger::Processes{processes,..} if processes.iter().any(|p|p.pid==pid))
+    }
+    fn owner(&self) -> Result<Caller, BrotError> {
+        Ok(Caller {
+            source: self.policy.source.parse().map_err(invalid)?,
+            session: self.policy.session.map(|id| SessionRef::Id(SessionId(id))),
+        })
+    }
+    fn expires(&self) -> Result<jiff::Timestamp, BrotError> {
+        self.policy.expires_at.parse().map_err(invalid)
+    }
+    fn fingerprint(&self, runner: &Runner<'_>, scope: Value) -> String {
+        let payload = json!([
+            "watch-v1",
+            self.revision,
+            self.trigger,
+            self.unused,
+            self.action,
+            self.policy.source,
+            self.policy.session,
+            self.policy.check_on_create,
+            self.policy.check_on_trigger,
+            self.policy.evaluate_on_timeout,
+            scope
+        ]);
+        let hash = runner.clean.digest.sha256(payload.to_string().as_bytes());
+        format!(
+            "sha256:{}",
+            hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        )
+    }
+}
+
 impl Services<'_> {
     pub fn watches(&self, id: Option<&str>) -> Result<Vec<Watch>, BrotError> {
         store::read(self.store, |r| match id {
@@ -226,7 +311,35 @@ impl Services<'_> {
         let live = runner.live;
         let at = runner.clean.at;
         let caller = &ctx.caller;
-        let action = if let Some(text) = spec.callback {
+        if spec
+            .trigger_timeout
+            .is_some_and(|n| n == 0 || n >= spec.expires_in)
+            || (spec.evaluate_on_timeout
+                && (spec.clean.is_none() || spec.trigger_timeout.is_none()))
+        {
+            return Err(usage(
+                "trigger timeout must precede expiry. Only approved cleanup may evaluate on timeout",
+            ));
+        }
+        if spec.name.is_some_and(|s| {
+            s.trim().is_empty() || s.len() > 128 || s.chars().any(char::is_control)
+        }) {
+            return Err(usage("expected a printable watch name of 1–128 bytes"));
+        }
+        let flags = OverrideFlags {
+            human: caller.source == Source::Human,
+            stdin_tty: ctx.stdin_tty,
+            ..spec.flags
+        };
+        let exception = Exception::authorize(&flags)?;
+        if (spec.clean.is_none() && (spec.expect_plan.is_some() || exception.is_some()))
+            || (spec.clean.is_some() && spec.callback.is_some())
+        {
+            return Err(usage(
+                "approval and overrides apply only to a native cleanup",
+            ));
+        }
+        let action = if let Some(argv) = &spec.callback {
             if caller.source != Source::Human
                 || !ctx.stdin_tty
                 || ctx.has_ambient_agent_env
@@ -237,7 +350,7 @@ impl Services<'_> {
                     "only a human at a terminal outside an agent session can authorize a callback",
                 ));
             }
-            if !spec.yes {
+            if !spec.yes && !spec.dry_run {
                 return Err(BrotError::new(
                     ErrorCode::ConsentUnavailable,
                     "review the callback and pass --yes",
@@ -246,10 +359,15 @@ impl Services<'_> {
             if !(1..=600).contains(&spec.timeout) {
                 return Err(usage("--timeout must be 1–600 seconds"));
             }
-            let argv = crate::cloud::parse_argv("--callback", text)?;
-            let digest = program_digest(at, &argv)?;
+            if argv.iter().any(|v| v.contains('\0')) {
+                return Err(usage("NUL is forbidden in callback arguments"));
+            }
+            let cwd = Directory::bind(self.ports.fs, spec.callback_cwd.unwrap_or(Path::new("/")))?;
+            let digest = program_digest(at, argv)?;
             Delivery::Callback {
-                argv,
+                argv: argv.clone(),
+                cwd,
+                event_stdin: spec.event_stdin,
                 digest,
                 timeout: spec.timeout,
             }
@@ -264,7 +382,18 @@ impl Services<'_> {
             }
             let cwd = spec.cwd.ok_or_else(|| changed("unknown caller cwd"))?;
             Delivery::Cleanup {
-                pair: Box::new(Pair::preview(self, runner, caller, ids, cwd, spec.config)?),
+                pair: Box::new(Pair::preview(
+                    self,
+                    runner,
+                    caller,
+                    Review {
+                        ids,
+                        cwd,
+                        config: spec.config,
+                        exception,
+                        check: spec.check_on_create,
+                    },
+                )?),
             }
         } else {
             Delivery::Record
@@ -309,10 +438,17 @@ impl Services<'_> {
         } else if spec.unused.is_some() || spec.clean.is_some() {
             Trigger::Unused
         } else {
-            return Err(usage("supply --pid, --session-ended or --unused"));
+            return Err(usage("supply --pid, --session-ended or --path-unused"));
         };
         let unused = match &action {
-            Delivery::Cleanup { pair } => Some(pair.directory.clone()),
+            Delivery::Cleanup { pair } => {
+                if let Some(path) = spec.unused
+                    && Directory::bind(self.ports.fs, path)? != pair.directory
+                {
+                    return Err(changed("--path-unused must match the authorized worktree"));
+                }
+                Some(pair.directory.clone())
+            }
             _ => spec
                 .unused
                 .map(|p| Directory::bind(self.ports.fs, p))
@@ -320,56 +456,54 @@ impl Services<'_> {
         };
         let session =
             store::read(self.store, |r| super::scope::caller_session(r, caller))?.map(|id| id.0);
-        let expires = self
-            .clock
-            .now()
-            .checked_add(jiff::SignedDuration::from_secs(spec.expires_in.into()))
-            .map_err(invalid)?;
+
+        let now = self.clock.now();
+        let deadline = |secs: u32| {
+            now.checked_add(jiff::SignedDuration::from_secs(secs.into()))
+                .map(format_ts)
+                .map_err(invalid)
+        };
         let policy = Policy {
             source: caller.source.to_string(),
             session,
-            expires_at: format_ts(expires),
+            expires_at: deadline(spec.expires_in)?,
+            trigger_deadline: spec.trigger_timeout.map(deadline).transpose()?,
+            evaluate_on_timeout: spec.evaluate_on_timeout,
+            check_on_create: spec.check_on_create,
+            check_on_trigger: spec.check_on_trigger,
         };
-        let plan_fingerprint = if matches!(action, Delivery::Cleanup { .. }) {
-            let approval = json!([
-                "watch-clean-v1",
-                trigger,
-                unused,
-                action,
-                policy.source,
-                session,
-                spec.expires_in
-            ]);
-            let hash = runner.clean.digest.sha256(approval.to_string().as_bytes());
-            let fp = format!(
-                "sha256:{}",
-                hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
-            );
-            if spec.dry_run {
-                return Ok(Watch {
-                    id: "preview".into(),
-                    trigger,
-                    unused,
-                    action,
-                    policy,
-                    plan_fingerprint: Some(fp),
-                    state: State::Preview,
-                    reason: "no watch created".into(),
-                    history: Vec::new(),
-                    result: None,
-                });
+        let mut draft = Watch {
+            id: "preview".into(),
+            name: spec.name.map(str::to_owned),
+            revision: 1,
+            runner: None,
+            event: None,
+            trigger,
+            unused,
+            action,
+            policy,
+            plan_fingerprint: None,
+            state: State::Preview,
+            reason: "no watch created".into(),
+            history: Vec::new(),
+            result: None,
+        };
+        if spec.clean.is_some() {
+            let fp = draft.fingerprint(runner, json!([spec.expires_in, spec.trigger_timeout]));
+            if !spec.dry_run {
+                let expected = spec.expect_plan.filter(|_| spec.yes).ok_or_else(|| {
+                    BrotError::new(
+                        ErrorCode::ConsentUnavailable,
+                        "review --dry-run, then supply --expect-plan and --yes",
+                    )
+                })?;
+                crate::clean::policy::verify_expected_plan(expected, &fp)?;
             }
-            let expected = spec.expect_plan.filter(|_| spec.yes).ok_or_else(|| {
-                BrotError::new(
-                    ErrorCode::ConsentUnavailable,
-                    "review --dry-run, then supply --expect-plan and --yes",
-                )
-            })?;
-            crate::clean::policy::verify_expected_plan(expected, &fp)?;
-            Some(fp)
-        } else {
-            None
-        };
+            draft.plan_fingerprint = Some(fp);
+        }
+        if spec.dry_run {
+            return Ok(draft);
+        }
         store::write(self.store, |tx| {
             let next = count(tx)?
                 .checked_add(1)
@@ -379,25 +513,16 @@ impl Services<'_> {
                 return Err(invalid("duplicate watch ID"));
             }
             tx.meta_set(COUNT, &next.to_string())?;
-            let actor = self.actor(tx, caller, &self.now())?;
-            let mut policy = policy.clone();
-            policy.session = actor.session_id().map(|id| id.0);
-            if spec.clean.is_some() && policy.session != session {
+            let mut w = draft.clone();
+            w.id = id;
+            w.policy.session = self
+                .actor(tx, caller, &self.now())?
+                .session_id()
+                .map(|id| id.0);
+            if spec.clean.is_some() && w.policy.session != session {
                 return Err(changed("owner changed since preview"));
             }
-            let mut w = Watch {
-                id,
-                plan_fingerprint: plan_fingerprint.clone(),
-                trigger: trigger.clone(),
-                unused: unused.clone(),
-                action: action.clone(),
-                result: None,
-                policy,
-                state: State::Waiting,
-                reason: String::new(),
-                history: Vec::new(),
-            };
-            self.save(tx, &mut w, State::Waiting, "armed")?;
+            self.save(tx, &mut w, State::Armed, "armed")?;
             Ok(w)
         })
     }
@@ -410,31 +535,45 @@ impl Services<'_> {
         reason: &str,
     ) -> Result<(), BrotError> {
         let now = self.now();
+        let log = w.state != state
+            || w.history.is_empty()
+            || state != State::Waiting
+            || w.event.as_deref() == Some(reason);
         w.reason = reason.to_owned();
         w.state = state;
-        // Polling must not grow the ledger. Only durable transitions get receipts.
-        if w.history.is_empty() || state != State::Waiting {
-            let mut receipt = json!({"watch":w.id, "state":state, "at":now, "reason":reason, "owner":w.policy.session});
-            w.history.push(receipt.clone());
-            let mut log_action = Action::Update;
+        if log {
+            let mut receipt = json!({"watch":w.id,"revision":w.revision,"state":state,"at":now,"reason":reason,"owner":w.policy.session,"event":w.event,"objects":w.objects(),"plan_fingerprint":w.plan_fingerprint});
             if let Some(result) = &w.result {
-                if matches!(w.action, Delivery::Callback { .. }) {
-                    log_action = Action::CheckRun;
-                }
                 receipt["result"] = result.clone();
             }
-            let source = w.policy.source.parse().map_err(invalid)?;
-            self.log(
-                tx,
-                &Actor {
-                    session: None,
-                    source,
-                },
-                log_action,
-                None,
-                &receipt,
-                &now,
-            )?;
+            if state == State::Armed {
+                receipt["policy"] = json!(w.policy);
+            }
+            w.history.push(receipt.clone());
+            let action = if w.result.is_some() && matches!(w.action, Delivery::Callback { .. }) {
+                Action::CheckRun
+            } else {
+                Action::Update
+            };
+            let actor = Actor {
+                session: None,
+                source: w.policy.source.parse().map_err(invalid)?,
+            };
+            // A receipt must never grant disposal authority via a new session edge.
+            if let Delivery::Cleanup { pair } = &w.action {
+                for id in pair.targets() {
+                    self.log(
+                        tx,
+                        &actor,
+                        action,
+                        Some(id.parse().map_err(invalid)?),
+                        &receipt,
+                        &now,
+                    )?;
+                }
+            } else {
+                self.log(tx, &actor, action, None, &receipt, &now)?;
+            }
         }
         tx.meta_set(&key(&w.id)?, &serde_json::to_string(w).map_err(invalid)?)
     }
@@ -451,7 +590,7 @@ impl Services<'_> {
                     "only the creator or a human can cancel this watch",
                 ));
             }
-            if w.state != State::Waiting {
+            if !w.state.pending() && w.state != State::Held {
                 return Err(changed(format!("{id} is no longer waiting")));
             }
             self.save(tx, &mut w, State::Cancelled, "cancelled before delivery")?;
@@ -459,116 +598,208 @@ impl Services<'_> {
         })
     }
 
-    /// Evaluate without holding a writer. Under the writer, cancellation and
-    /// expiry take precedence and exactly one runner can win the claim.
+    /// Evaluate outside the writer. Cancellation, expiry and another runner's
+    /// claim all take precedence when the transaction starts.
     pub fn watch_tick(&self, id: &str, runner: &Runner<'_>) -> Result<Watch, BrotError> {
-        let host = runner.host;
-        let at = runner.clean.at;
-        let w = store::read(self.store, |r| get(r, id))?;
-        if w.state != State::Waiting {
+        let mut w = store::read(self.store, |r| get(r, id))?;
+        if w.state == State::Running {
+            return self.recover_watch(w, runner);
+        }
+        if !w.state.pending() {
             return Ok(w);
         }
-        let expires = w
-            .policy
-            .expires_at
-            .parse::<jiff::Timestamp>()
-            .map_err(invalid)?;
+        let expires = w.expires()?;
+        let previous = w.event.clone();
         let decision = if self.clock.now() >= expires {
             Decision::Expire
         } else {
-            self.evaluate_watch(&w, runner.live, host)
+            self.evaluate_watch(&mut w, runner)
                 .unwrap_or_else(|e| Decision::Hold(e.to_string()))
         };
         if let Decision::Wait(reason) = &decision
             && w.reason == *reason
+            && w.event == previous
         {
             return Ok(w);
         }
+        let worker = if matches!(decision, Decision::Ready) {
+            runner
+                .host
+                .and_then(WatchHost::runner_pid)
+                .map(|pid| {
+                    let started = runner
+                        .live
+                        .process_started(pid)
+                        .map_err(changed)?
+                        .ok_or_else(|| changed("cannot identify the watch runner"))?;
+                    Ok::<_, BrotError>(Process { pid, started })
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let (mut w, won) = store::write(self.store, |tx| {
             let mut current = get(tx, id)?;
-            if current.state != State::Waiting {
+            if !current.state.pending()
+                || current.revision != w.revision
+                || current.event != previous
+            {
                 return Ok((current, false));
             }
-            let (state, reason) = if self.clock.now() >= expires {
-                (State::Expired, "expired before delivery")
-            } else {
-                match &decision {
-                    Decision::Expire => (State::Expired, "expired before delivery"),
-                    Decision::Hold(reason) => (State::Held, reason.as_str()),
-                    Decision::Wait(reason) => (State::Waiting, reason.as_str()),
-                    Decision::Ready(_) => (
-                        State::Claimed,
-                        "delivery claimed, outcome unknown until receipt. Never replay",
+            let (state, reason) = if self.clock.now() >= expires
+                || matches!(decision, Decision::Expire)
+            {
+                (
+                    State::Expired,
+                    format!(
+                        "expired before delivery, no action. Last observation: {}",
+                        current.reason
                     ),
-                }
-            };
-            self.save(tx, &mut current, state, reason)?;
-            Ok((current, state == State::Claimed))
-        })?;
-        if won && let Decision::Ready(event) = decision {
-            let (state, reason) = match &w.action {
-                Delivery::Record => (State::Done, event),
-                Delivery::Cleanup { pair } => {
-                    let caller = Caller {
-                        source: w.policy.source.parse().map_err(invalid)?,
-                        session: w.policy.session.map(|id| SessionRef::Id(SessionId(id))),
-                    };
-                    match pair.deliver(self, runner, &caller, expires) {
-                        Ok(result) => {
-                            w.result = Some(result);
-                            (
-                                State::Done,
-                                format!(
-                                    "{event}, worktree archived and local branch backed up and removed"
-                                ),
-                            )
-                        }
-                        Err(e) => (
-                            State::Held,
-                            format!(
-                                "{e}. Inspect both objects and quarantine before further action"
-                            ),
-                        ),
+                )
+            } else {
+                if current.event != w.event {
+                    current.event.clone_from(&w.event);
+                    if let Some(event) = &w.event {
+                        self.save(tx, &mut current, State::Waiting, event)?;
                     }
                 }
-                Delivery::Callback {
-                    argv,
-                    timeout,
-                    digest,
-                } => {
-                    let approved = w.policy.source == "human"
-                        && w.policy.session.is_none()
-                        && (1..=600).contains(timeout)
-                        && program_digest(at, argv).as_ref() == Ok(digest);
-                    if let Some(host) = host.filter(|_| approved) {
-                        let run =
-                            host.callback(argv, std::time::Duration::from_secs((*timeout).into()));
-                        let state = if run.exit == CommandExit::Code(0) {
-                            State::Done
-                        } else {
-                            State::Failed
-                        };
-                        w.result = Some(crate::cloud::command_detail(argv, &run, "watch-callback"));
-                        (state, format!("{event}, callback {:?}", run.exit))
-                    } else {
+                match &decision {
+                    Decision::Expire => (State::Expired, "expired, no action".into()),
+                    Decision::TimedOut => (State::TimedOut, "trigger timeout, no action".into()),
+                    Decision::Hold(reason) => (State::Held, reason.clone()),
+                    Decision::Wait(reason) | Decision::Observed(reason) => {
+                        (State::Waiting, reason.clone())
+                    }
+                    Decision::Ready => {
+                        current.runner.clone_from(&worker);
                         (
-                            State::Held,
-                            "callback approval, executable or runner changed".to_owned(),
+                            State::Running,
+                            "delivery claimed, never replay without a receipt".into(),
                         )
                     }
                 }
             };
+            self.save(tx, &mut current, state, &reason)?;
+            Ok((current, state == State::Running))
+        })?;
+        if won {
+            let (state, reason) = self.deliver(&mut w, runner, expires).unwrap_or_else(|e| {
+                let partial = w
+                    .result
+                    .as_ref()
+                    .is_some_and(|v| v["clean"].as_array().is_some_and(|r| !r.is_empty()));
+                (
+                    if partial { State::Partial } else { State::Held },
+                    format!("{e}. Inspect the action history and quarantine before further action"),
+                )
+            });
             store::write_record(self.store, |tx| self.save(tx, &mut w, state, &reason))?;
         }
         Ok(w)
     }
 
-    fn evaluate_watch(
+    fn recover_watch(&self, w: Watch, runner: &Runner<'_>) -> Result<Watch, BrotError> {
+        if let Some(p) = &w.runner {
+            match liveness::process_exit(runner.live, p.pid, Some(&p.started)) {
+                Ok(None) => return Ok(w),
+                Err(e) => {
+                    return Err(changed(format!(
+                        "runner liveness unknown: {e}. Never replay"
+                    )));
+                }
+                Ok(Some(_)) => {}
+            }
+        }
+        store::write(self.store, |tx| {
+            let mut current = get(tx, &w.id)?;
+            if current.state == State::Running {
+                self.save(
+                    tx,
+                    &mut current,
+                    State::Uncertain,
+                    "runner lost after claim. Inspect receipts and effects. Never replay",
+                )?;
+            }
+            Ok(current)
+        })
+    }
+
+    fn deliver(
         &self,
-        w: &Watch,
-        live: &dyn LivenessPort,
-        host: Option<&dyn WatchHost>,
-    ) -> Result<Decision, BrotError> {
+        w: &mut Watch,
+        runner: &Runner<'_>,
+        expires: jiff::Timestamp,
+    ) -> Result<(State, String), BrotError> {
+        let event = w.event.clone().ok_or_else(|| changed("missing event"))?;
+        if self.clock.now() >= expires {
+            return Ok((State::Expired, "expired after claim, no action".into()));
+        }
+        match w.action.clone() {
+            Delivery::Record => Ok((State::Completed, event)),
+            Delivery::Cleanup { pair } => {
+                let caller = w.owner()?;
+                let id = w.id.clone();
+                let mut results = Vec::new();
+                pair.deliver(self, runner, &caller, expires, &id, |result| {
+                    let reason = format!("{} {}", result["id"], result["outcome"]);
+                    results.push(result);
+                    w.result = Some(json!({"clean":results}));
+                    store::write_record(self.store, |tx| self.save(tx, w, State::Running, &reason))
+                })?;
+                let effect = if results.len() == 2 {
+                    "worktree archived and local branch backed up and removed"
+                } else {
+                    "worktree archived"
+                };
+                Ok((State::Completed, format!("{event}, {effect}")))
+            }
+            Delivery::Callback {
+                argv,
+                timeout,
+                digest,
+                cwd,
+                event_stdin,
+            } => {
+                let host = runner
+                    .host
+                    .ok_or_else(|| changed("callback runner unavailable"))?;
+                if w.policy.source != "human"
+                    || w.policy.session.is_some()
+                    || !(1..=600).contains(&timeout)
+                    || program_digest(runner.clean.at, &argv)? != digest
+                    || Directory::bind(self.ports.fs, &cwd.path)? != cwd
+                {
+                    return Err(changed(
+                        "callback approval, executable or working directory changed",
+                    ));
+                }
+                if let Some(dir) = &w.unused
+                    && let Some(reason) = dir.check(self.ports.fs, host)?
+                {
+                    return Err(changed(reason));
+                }
+                let data=event_stdin.then(||format!("{}\n",json!({"v":1,"watch":w.id,"event":event,"trigger":w.trigger,"path":w.unused})));
+                if self.clock.now() >= expires {
+                    return Ok((State::Expired, "expired before callback, no action".into()));
+                }
+                let run = host.callback(
+                    &argv,
+                    std::time::Duration::from_secs(timeout.into()),
+                    &cwd.path,
+                    data,
+                );
+                let state = if run.exit == CommandExit::Code(0) {
+                    State::Completed
+                } else {
+                    State::Failed
+                };
+                w.result = Some(crate::cloud::command_detail(&argv, &run, "watch-callback"));
+                Ok((state, format!("{event}, callback {:?}", run.exit)))
+            }
+        }
+    }
+
+    fn trigger(&self, w: &Watch, live: &dyn LivenessPort) -> Result<Decision, BrotError> {
         let event = match &w.trigger {
             Trigger::Processes { processes, any } => {
                 let mut exits = Vec::new();
@@ -602,6 +833,30 @@ impl Services<'_> {
             }
             Trigger::Unused => "directory unused".to_owned(),
         };
+        Ok(Decision::Observed(event))
+    }
+
+    fn evaluate_watch(&self, w: &mut Watch, runner: &Runner<'_>) -> Result<Decision, BrotError> {
+        if w.event.is_none() {
+            let due = w
+                .policy
+                .trigger_deadline
+                .as_deref()
+                .map(str::parse::<jiff::Timestamp>)
+                .transpose()
+                .map_err(invalid)?;
+            if due.is_some_and(|t| self.clock.now() >= t) {
+                if !w.policy.evaluate_on_timeout {
+                    return Ok(Decision::TimedOut);
+                }
+                w.event = Some("trigger timeout, evaluate approved cleanup".into());
+            } else if !matches!(w.trigger, Trigger::Unused) {
+                match self.trigger(w, runner.live)? {
+                    Decision::Observed(event) => w.event = Some(event),
+                    other => return Ok(other),
+                }
+            }
+        }
         if let Delivery::Cleanup { pair } = &w.action
             && let Some(reason) = store::read(self.store, |r| pair.busy(r))?
         {
@@ -610,18 +865,28 @@ impl Services<'_> {
         if let Some(dir) = &w.unused
             && let Some(reason) = dir.check(
                 self.ports.fs,
-                host.ok_or_else(|| changed("path probe unavailable"))?,
+                runner
+                    .host
+                    .ok_or_else(|| changed("path probe unavailable"))?,
             )?
         {
             return Ok(Decision::Wait(reason));
         }
-        Ok(Decision::Ready(event))
+        w.event.get_or_insert_with(|| "directory unused".into());
+        if w.policy.check_on_trigger
+            && let Delivery::Cleanup { pair } = &w.action
+        {
+            pair.revalidate(self, runner, &w.owner()?)?;
+        }
+        Ok(Decision::Ready)
     }
 }
 
 enum Decision {
     Expire,
+    TimedOut,
     Hold(String),
     Wait(String),
-    Ready(String),
+    Observed(String),
+    Ready,
 }

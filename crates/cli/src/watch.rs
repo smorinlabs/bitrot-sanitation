@@ -1,10 +1,12 @@
-//! The only command that arms or drives watches. No maintenance or hook dispatch.
+//! Watches are driven only by explicit commands. No maintenance or hook dispatch.
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use bitrot_sanitation_core::clean::{RefusalKey, overrides::OverrideFlags};
+use bitrot_sanitation_core::config::DurationValue;
 use bitrot_sanitation_core::context::ResolvedContext;
-use bitrot_sanitation_core::model::{ObjectId, SessionId};
+use bitrot_sanitation_core::model::{ObjectId, SessionId, Source};
 use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::service::Services;
 use bitrot_sanitation_core::service::watch::{Add, Runner, State, Watch};
@@ -16,32 +18,64 @@ use crate::{OutputFormat, Runtime, UnmigratedStore, render};
 
 #[derive(Debug, Subcommand)]
 pub enum WatchCmd {
-    /// Save a watch. By default only record the event, and wait for an explicit run
-    #[command(
-        after_help = "Examples:\n  brot watch add --pid 123 --pid 456 --detach\n  brot watch add --session-ended ses_2 --unused /tmp/build"
-    )]
-    Add(AddArgs),
-    /// List saved watches without polling or dispatching
-    List,
-    /// Inspect trigger, conditions, action, policy and receipts without polling
+    /// Arm a one-shot watch and wait in the foreground. Default action records the event
+    #[command(after_help = "Examples:
+  brot watch create --pid 123 --pid 456 --all --detach
+  brot watch create --session-ended ses_2 --path-unused /tmp/build
+  brot watch create --action clean --object obj_1 --object obj_2 --dry-run
+  brot watch create --pid 123 --exec /usr/bin/printf --yes -- '%s' done
+
+Exit status of a watched PID is unknown. Review --dry-run before approving cleanup.
+Changing --check-at never disables native cleanup safeguards. Watches expire in 1h by default.")]
+    Create(Box<Create>),
+    /// List pending watches without polling or dispatching
+    List {
+        /// Include terminal watches
+        #[arg(long)]
+        all: bool,
+        /// Select a lifecycle state, including terminal states
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long)]
+        pid: Option<i64>,
+        #[arg(long)]
+        object: Option<ObjectId>,
+    },
+    /// Inspect the saved trigger, conditions, action, policy and receipts
     #[command(visible_alias = "show")]
     View { id: String },
-    /// List delivery history, including terminal and ambiguous outcomes
-    History,
-    /// Cancel a waiting watch before its delivery is claimed
+    /// Read transition and action receipts, optionally for a single watch
+    History {
+        id: Option<String>,
+        /// Include only receipts in this state
+        #[arg(long)]
+        outcome: Option<String>,
+        /// Limit to the last duration, for example 2h
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        object: Option<ObjectId>,
+    },
+    /// Cancel before delivery is claimed
     Cancel { id: String },
     /// Poll until delivery, hold, cancellation or expiry. Never replay a claim
     Run {
         id: String,
         /// Evaluate once and return, even if still waiting
-        #[arg(long)]
+        #[arg(long, conflicts_with = "detach")]
         once: bool,
+        /// Start an independent bounded process
+        #[arg(long)]
+        detach: bool,
     },
 }
 
 #[derive(Debug, Args)]
-pub struct AddArgs {
-    /// Bind a live PID to its start time. Repeat to wait for all exits (status unknown)
+pub struct Create {
+    /// Optional descriptive label
+    #[arg(long)]
+    name: Option<String>,
+    /// Bind a live PID to its start time. Repeat to wait for all exits
     #[arg(long, conflicts_with = "session_ended")]
     pid: Vec<i64>,
     /// Trigger on the first exit among multiple PIDs
@@ -54,43 +88,182 @@ pub struct AddArgs {
     #[arg(long, value_name = "ses_N")]
     session_ended: Option<SessionId>,
     /// Require an unused directory tree, alone or after the trigger
-    #[arg(long, visible_alias = "path-unused", value_name = "DIR")]
-    unused: Option<PathBuf>,
-    /// Deadline in seconds from creation (1–86400)
-    #[arg(long, default_value_t = 3600, value_name = "SECONDS")]
-    expires_in: u32,
-    /// Archive a merged linked worktree, then back up and delete its local branch
-    #[arg(long,num_args=2,value_names=["WORKTREE_ID","BRANCH_ID"],conflicts_with="callback")]
-    clean: Vec<ObjectId>,
-    /// Preview both cleanup effects and the approval fingerprint without writing
-    #[arg(long,requires="clean",conflicts_with_all=["detach","expect_plan","yes"])]
+    #[arg(long, value_name = "DIR")]
+    path_unused: Option<PathBuf>,
+    /// Hard deadline from creation, at most 24h
+    #[arg(long, default_value = "1h")]
+    expires_in: String,
+    /// Earlier deadline for observing the trigger
+    #[arg(long)]
+    trigger_timeout: Option<String>,
+    /// Record timeout with no action, or evaluate approved cleanup subject to all guards
+    #[arg(long,requires="trigger_timeout",value_parser=["record","evaluate"])]
+    on_timeout: Option<String>,
+    /// Record an event or use native object cleanup
+    #[arg(long,value_parser=["record","clean"],conflicts_with="exec")]
+    action: Option<String>,
+    /// Worktree to archive. Repeat for its local branch to back up and remove
+    #[arg(long, requires = "action")]
+    object: Vec<ObjectId>,
+    /// Preliminary objection checks for cleanup. Native safety checks always run
+    #[arg(long,value_parser=["both","create","trigger","never"],conflicts_with_all=["no_check_on_create","no_check_on_trigger"])]
+    check_at: Option<String>,
+    /// Defer the preliminary registration check
+    #[arg(long)]
+    no_check_on_create: bool,
+    /// Skip the extra preliminary check before claiming delivery
+    #[arg(long)]
+    no_check_on_trigger: bool,
+    /// Human terminal authorization for a specific reviewed refusal
+    #[arg(long, conflicts_with = "force_agent")]
+    force: bool,
+    /// Owner agent authorization for a specific reviewed refusal
+    #[arg(long)]
+    force_agent: bool,
+    /// Only BROT506:escaping-symlink is eligible
+    #[arg(long = "override", value_name = "KEY")]
+    overrides: Vec<RefusalKey>,
+    /// Required explanation for a scoped override
+    #[arg(long)]
+    reason: Option<String>,
+    /// Preview without writing or starting a runner
+    #[arg(long,conflicts_with_all=["detach","expect_plan","yes"])]
     dry_run: bool,
-    /// Bind cleanup to this exact watch preview (also requires --yes)
-    #[arg(long,requires_all=["clean","yes"],value_name="FINGERPRINT")]
+    /// Bind cleanup to this exact watch preview
+    #[arg(long, requires = "yes", value_name = "FINGERPRINT")]
     expect_plan: Option<String>,
-    /// Human TTY only. Fixed JSON argv with an absolute executable, no shell, from /
-    #[arg(long, value_name = "JSON")]
-    callback: Option<String>,
-    /// Callback time limit in seconds (1–600)
-    #[arg(long, requires = "callback", value_name = "SECONDS")]
-    timeout: Option<u32>,
+    /// Human terminal only. Fixed program without shell expansion. Pass arguments after --
+    #[arg(long, value_name = "PROGRAM")]
+    exec: Option<PathBuf>,
+    /// Fixed callback directory (default /)
+    #[arg(long, requires = "exec")]
+    cwd: Option<PathBuf>,
+    /// Send one JSON event to callback stdin (otherwise closed)
+    #[arg(long, requires = "exec")]
+    event_stdin: bool,
+    /// Callback runtime limit (default 30s, maximum 10m)
+    #[arg(long, requires = "exec")]
+    timeout: Option<String>,
     /// Authorize the exact action
     #[arg(short = 'y', long)]
     yes: bool,
-    /// Start one bounded runner independent of this terminal
-    #[arg(long)]
+    /// Start a bounded runner independent of this terminal
+    #[arg(long, conflicts_with = "no_start")]
     detach: bool,
+    /// Save only. Use watch run to start
+    #[arg(long)]
+    no_start: bool,
+    /// Literal callback arguments
+    #[arg(last = true, requires = "exec")]
+    args: Vec<String>,
+}
+
+fn usage(message: &str) -> BrotError {
+    BrotError::new(ErrorCode::Usage, message)
+}
+fn seconds(text: &str) -> Result<u32, BrotError> {
+    if let Ok(n) = text.parse::<u32>() {
+        return Ok(n);
+    }
+    let d = DurationValue::from_flag(text)?.duration;
+    if d.subsec_nanos() != 0 {
+        return Err(usage("use whole seconds"));
+    }
+    d.as_secs()
+        .try_into()
+        .map_err(|_| usage("duration out of range"))
+}
+
+impl Create {
+    fn add(
+        &self,
+        rt: &Runtime<'_>,
+        ctx: &ResolvedContext,
+        svc: &Services<'_>,
+        runner: &Runner<'_>,
+        explicit: Option<&Path>,
+    ) -> Result<Watch, BrotError> {
+        let absolute = |p: &PathBuf| {
+            if p.is_absolute() {
+                Ok(p.clone())
+            } else {
+                rt.env
+                    .cwd
+                    .as_ref()
+                    .map(|cwd| cwd.join(p))
+                    .ok_or_else(|| usage("cannot resolve relative path"))
+            }
+        };
+        let clean = self.action.as_deref() == Some("clean");
+        if clean && !(1..=2).contains(&self.object.len()) {
+            return Err(usage(
+                "clean needs --object WORKTREE [--object LOCAL_BRANCH]",
+            ));
+        }
+        if !clean
+            && (!self.object.is_empty()
+                || self.check_at.is_some()
+                || self.no_check_on_create
+                || self.no_check_on_trigger)
+        {
+            return Err(usage(
+                "objects and preliminary checks require --action clean",
+            ));
+        }
+        let path = self.path_unused.as_ref().map(absolute).transpose()?;
+        let cwd = self.cwd.as_ref().map(absolute).transpose()?;
+        let callback = self.exec.as_ref().map(absolute).transpose()?.map(|p| {
+            std::iter::once(p.display().to_string())
+                .chain(self.args.iter().cloned())
+                .collect()
+        });
+        let check = self.check_at.as_deref().unwrap_or("both");
+        svc.watch_add(
+            ctx,
+            runner,
+            &Add {
+                pids: &self.pid,
+                any: self.any,
+                session_ended: self.session_ended,
+                unused: path.as_deref(),
+                name: self.name.as_deref(),
+                expires_in: seconds(&self.expires_in)?,
+                trigger_timeout: self.trigger_timeout.as_deref().map(seconds).transpose()?,
+                evaluate_on_timeout: self.on_timeout.as_deref() == Some("evaluate"),
+                check_on_create: !self.no_check_on_create && matches!(check, "both" | "create"),
+                check_on_trigger: !self.no_check_on_trigger && matches!(check, "both" | "trigger"),
+                flags: OverrideFlags {
+                    force: self.force,
+                    force_agent: self.force_agent,
+                    reason: self.reason.as_deref(),
+                    overrides: &self.overrides,
+                    human: ctx.caller.source == Source::Human,
+                    stdin_tty: ctx.stdin_tty,
+                },
+                callback,
+                callback_cwd: cwd.as_deref(),
+                event_stdin: self.event_stdin,
+                timeout: seconds(self.timeout.as_deref().unwrap_or("30s"))?,
+                clean: clean.then_some(self.object.as_slice()),
+                dry_run: self.dry_run,
+                expect_plan: self.expect_plan.as_deref(),
+                yes: self.yes,
+                cwd: rt.env.cwd.as_deref(),
+                config: explicit,
+            },
+        )
+    }
 }
 
 pub fn run(
     cmd: &WatchCmd,
     rt: &Runtime<'_>,
     ctx: &ResolvedContext,
-    explicit: Option<&std::path::Path>,
+    explicit: Option<&Path>,
 ) -> Result<Vec<Watch>, BrotError> {
-    let preview = matches!(cmd,WatchCmd::Add(a) if a.dry_run);
+    let preview = matches!(cmd,WatchCmd::Create(a) if a.dry_run);
     if let Some(e) = rt.clean_error
-        && matches!(cmd, WatchCmd::Run { .. } | WatchCmd::Add(_))
+        && matches!(cmd, WatchCmd::Run { .. } | WatchCmd::Create(_))
     {
         return Err(e.clone());
     }
@@ -102,12 +275,12 @@ pub fn run(
         load_config: rt.load_config,
     };
     let store = match cmd {
-        WatchCmd::Add(_) if !preview => (rt.open_store)()?,
+        WatchCmd::Create(_) if !preview => (rt.open_store)()?,
         _ => {
             let open = if preview
                 || matches!(
                     cmd,
-                    WatchCmd::List | WatchCmd::History | WatchCmd::View { .. }
+                    WatchCmd::List { .. } | WatchCmd::History { .. } | WatchCmd::View { .. }
                 ) {
                 rt.open_read_only
             } else {
@@ -118,7 +291,15 @@ pub fn run(
                 UnmigratedStore::Behind(v) => {
                     return Err(crate::db_behind(v, (rt.database_facts)().latest));
                 }
-                UnmigratedStore::Missing if matches!(cmd, WatchCmd::List | WatchCmd::History) => {
+                UnmigratedStore::Missing if preview => {
+                    std::sync::Arc::new(bitrot_sanitation_core::store::InMemoryStore::default())
+                }
+                UnmigratedStore::Missing
+                    if matches!(
+                        cmd,
+                        WatchCmd::List { .. } | WatchCmd::History { id: None, .. }
+                    ) =>
+                {
                     return Ok(Vec::new());
                 }
                 UnmigratedStore::Missing => {
@@ -137,68 +318,84 @@ pub fn run(
         clock: rt.clock,
         host: rt.host,
     };
-    let w = match cmd {
-        WatchCmd::List | WatchCmd::History => return svc.watches(None),
-        WatchCmd::View { id } => return svc.watches(Some(id)),
-        WatchCmd::Add(a) => {
-            let path = a
-                .unused
+    let (id, once, detach) = match cmd {
+        WatchCmd::List {
+            all,
+            state,
+            pid,
+            object,
+        } => {
+            let mut rows = svc.watches(None)?;
+            rows.retain(|w| {
+                state.as_ref().map_or(
+                    *all || w.state.pending() || matches!(w.state, State::Running | State::Held),
+                    |s| json!(w.state) == *s,
+                ) && pid.is_none_or(|p| w.watches_pid(p))
+                    && object.is_none_or(|o| w.objects().contains(&o.to_string()))
+            });
+            return Ok(rows);
+        }
+        WatchCmd::History {
+            id,
+            outcome,
+            since,
+            object,
+        } => {
+            let mut rows = svc.watches(id.as_deref())?;
+            let cutoff = since
                 .as_ref()
-                .map(|p| {
-                    if p.is_absolute() {
-                        Ok(p.clone())
-                    } else {
-                        rt.env.cwd.as_ref().map(|cwd| cwd.join(p)).ok_or_else(|| {
-                            BrotError::new(ErrorCode::Io, "cannot resolve relative directory")
-                        })
-                    }
+                .map(|s| DurationValue::from_flag(s))
+                .transpose()?
+                .map(|d| {
+                    rt.clock
+                        .now()
+                        .checked_sub(d.duration)
+                        .map(bitrot_sanitation_core::model::format_ts)
+                        .map_err(|_| usage("duration out of range"))
                 })
                 .transpose()?;
-            let w = svc.watch_add(
-                ctx,
-                &runner,
-                &Add {
-                    pids: &a.pid,
-                    any: a.any,
-                    session_ended: a.session_ended,
-                    unused: path.as_deref(),
-                    expires_in: a.expires_in,
-                    callback: a.callback.as_deref(),
-                    timeout: a.timeout.unwrap_or(30),
-                    yes: a.yes,
-                    clean: a.clean.as_slice().try_into().ok(),
-                    dry_run: a.dry_run,
-                    expect_plan: a.expect_plan.as_deref(),
-                    cwd: rt.env.cwd.as_deref(),
-                    config: explicit,
-                },
-            )?;
-            if a.detach {
-                rt.watch_host
-                    .ok_or_else(|| BrotError::new(ErrorCode::Io, "runner unavailable"))?
-                    .detach(&w.id, &rt.clean.env.db_file)?;
+            for w in &mut rows {
+                w.history.retain(|e| {
+                    outcome.as_ref().is_none_or(|s| e["state"] == *s)
+                        && cutoff.as_ref().is_none_or(|t| e["at"].as_str() >= Some(t))
+                });
             }
-            w
+            rows.retain(|w| {
+                !w.history.is_empty() && object.is_none_or(|o| w.objects().contains(&o.to_string()))
+            });
+            return Ok(rows);
         }
-        WatchCmd::Cancel { id } => svc.watch_cancel(id, &ctx.caller)?,
-        WatchCmd::Run { id, once } => {
-            let start = Instant::now();
-            loop {
-                if let Some(code) = rt.clean.signals.pending() {
-                    return Err(BrotError::new(code, "runner interrupted"));
-                }
-                let w = svc.watch_tick(id, &runner)?;
-                if *once
-                    || w.state != State::Waiting
-                    || start.elapsed() >= Duration::from_secs(86400)
-                {
-                    break w;
-                }
-                std::thread::sleep(Duration::from_secs(1));
+        WatchCmd::View { id } => return svc.watches(Some(id)),
+        WatchCmd::Create(a) => {
+            let w = a.add(rt, ctx, &svc, &runner, explicit)?;
+            if a.no_start || preview {
+                return Ok(vec![w]);
             }
+            (w.id, false, a.detach)
         }
+        WatchCmd::Cancel { id } => return svc.watch_cancel(id, &ctx.caller).map(|w| vec![w]),
+        WatchCmd::Run { id, once, detach } => (id.clone(), *once, *detach),
     };
-    Ok(vec![w])
+    if detach {
+        let rows = svc.watches(Some(&id))?;
+        if rows.iter().any(|w| w.state.pending()) {
+            rt.watch_host
+                .ok_or_else(|| BrotError::new(ErrorCode::Io, "runner unavailable"))?
+                .detach(&id, &rt.clean.env.db_file)?;
+        }
+        return Ok(rows);
+    }
+    let start = Instant::now();
+    loop {
+        if let Some(code) = rt.clean.signals.pending() {
+            return Err(BrotError::new(code, "runner interrupted"));
+        }
+        let w = svc.watch_tick(&id, &runner)?;
+        if once || !w.state.pending() || start.elapsed() >= Duration::from_secs(86400) {
+            return Ok(vec![w]);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 pub fn print(
@@ -207,11 +404,39 @@ pub fn print(
     format: OutputFormat,
     out: &mut dyn Write,
 ) -> io::Result<()> {
-    let list = matches!(cmd, WatchCmd::List | WatchCmd::History);
-    if format == OutputFormat::Json && list {
-        return render::json_line(out, &json!({"v":1,"watches":rows}));
+    let history = matches!(cmd, WatchCmd::History { .. });
+    let list = matches!(cmd, WatchCmd::List { .. });
+    if format == OutputFormat::Json {
+        return if history {
+            let receipts = rows.iter().flat_map(|w| &w.history).collect::<Vec<_>>();
+            render::json_line(out, &json!({"v":1,"history":receipts}))
+        } else if list {
+            render::json_line(out, &json!({"v":1,"watches":rows}))
+        } else {
+            render::json_line(out, &json!({"v":1,"watch":rows.first()}))
+        };
     }
     for w in rows {
+        if history && format != OutputFormat::Name {
+            for e in &w.history {
+                if format == OutputFormat::Jsonl {
+                    render::json_line(out, e)?;
+                } else {
+                    render::row!(
+                        out,
+                        "{}  {}  {}  {}",
+                        w.id,
+                        e["at"],
+                        e["state"],
+                        e["reason"]
+                    )?;
+                    if !e["result"].is_null() {
+                        render::row!(out, "  result  {}", e["result"])?;
+                    }
+                }
+            }
+            continue;
+        }
         match format {
             OutputFormat::Json | OutputFormat::Jsonl => render::json_line(out, w)?,
             OutputFormat::Name => render::row!(out, "{}", w.id)?,
@@ -219,20 +444,18 @@ pub fn print(
                 let v = json!(w);
                 render::row!(
                     out,
-                    "{} {}  {}  expires {}",
+                    "{}  {}  {}  {}  expires {}",
                     w.id,
+                    w.name.as_deref().unwrap_or_default(),
                     v["state"].as_str().unwrap_or_default(),
                     w.reason,
                     v["policy"]["expires_at"].as_str().unwrap_or_default()
                 )?;
-                if matches!(cmd, WatchCmd::History) {
-                    render::row!(out, "  {}", v["history"])?;
-                }
                 if !list {
                     if let Some(fp) = &w.plan_fingerprint {
                         render::row!(out, "  plan_fingerprint  {fp}")?;
                     }
-                    for field in ["trigger", "unused", "action", "policy", "history", "result"] {
+                    for field in ["trigger", "unused", "action", "policy", "result"] {
                         if !v[field].is_null() {
                             render::row!(out, "  {field}  {}", v[field])?;
                         }
@@ -240,6 +463,27 @@ pub fn print(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+pub fn exit(cmd: &WatchCmd, rows: &[Watch], format: OutputFormat) -> Result<(), crate::CliError> {
+    if matches!(cmd, WatchCmd::Create(_) | WatchCmd::Run { .. })
+        && let Some(w) = rows.first()
+    {
+        let (status, code) = match w.state {
+            State::Failed | State::Partial => (1, ErrorCode::ExternalTool),
+            State::Expired | State::TimedOut | State::Held | State::Uncertain => {
+                (5, ErrorCode::TargetChanged)
+            }
+            _ => return Ok(()),
+        };
+        return Err(crate::CliError::Reported {
+            error: BrotError::new(code, &w.reason),
+            format,
+            exit: Some(status),
+            emit_stderr: format == OutputFormat::Name,
+        });
     }
     Ok(())
 }

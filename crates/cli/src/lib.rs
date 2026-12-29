@@ -521,7 +521,8 @@ where
             g.config.as_deref().or(rt.env.brot_config.as_deref()),
         )
         .map_err(fail)?;
-        return watch::print(cmd, &rows, format, out).map_err(CliError::Stdout);
+        watch::print(cmd, &rows, format, out).map_err(CliError::Stdout)?;
+        return watch::exit(cmd, &rows, format);
     }
     if let Command::Check(c) = &command {
         let rendered = check::run(c).map_err(fail)?;
@@ -802,7 +803,7 @@ fn check_session_selector(
         Command::Handoff(handoff::HandoffCmd::List { .. }) => {
             inputs.flag.is_none() && inputs.brot_session.as_deref().is_none_or(str::is_empty)
         }
-        Command::Watch(watch::WatchCmd::Add(_) | watch::WatchCmd::Cancel { .. }) => true,
+        Command::Watch(watch::WatchCmd::Create(_) | watch::WatchCmd::Cancel { .. }) => true,
         Command::Object(_)
         | Command::Blocker(_)
         | Command::Quarantine(_)

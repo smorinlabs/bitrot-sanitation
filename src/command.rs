@@ -187,9 +187,16 @@ fn signal_of(_status: std::process::ExitStatus) -> Option<i32> {
 }
 
 impl SystemProcess {
-    pub(crate) fn execute(&self, argv: &[String], timeout: Duration, isolated: bool) -> CommandRun {
+    pub(crate) fn execute(
+        &self,
+        argv: &[String],
+        timeout: Duration,
+        isolated: bool,
+        directory: &std::path::Path,
+        event: Option<String>,
+    ) -> CommandRun {
         let start = Instant::now();
-        let cwd = Some(CHECK_CWD.to_owned());
+        let cwd = Some(directory.display().to_string());
         let resolved = argv.first().map(|p| {
             std::fs::canonicalize(p).map_or_else(|_| p.clone(), |r| r.display().to_string())
         });
@@ -219,8 +226,12 @@ impl SystemProcess {
                 .env("LC_ALL", "C");
         }
         cmd.args(args)
-            .current_dir(CHECK_CWD)
-            .stdin(Stdio::null())
+            .current_dir(directory)
+            .stdin(if event.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
@@ -232,6 +243,12 @@ impl SystemProcess {
             Ok(c) => c,
             Err(e) => return not_started(e.to_string()),
         };
+        if let (Some(mut input), Some(event)) = (child.stdin.take(), event) {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = input.write_all(event.as_bytes());
+            });
+        }
         let (stdout, out_thread) = drain(child.stdout.take());
         let (stderr, err_thread) = drain(child.stderr.take());
         let deadline = start + timeout;
@@ -292,7 +309,7 @@ impl SystemProcess {
 
 impl CommandPort for SystemProcess {
     fn run(&self, argv: &[String], timeout: Duration) -> CommandRun {
-        self.execute(argv, timeout, false)
+        self.execute(argv, timeout, false, std::path::Path::new(CHECK_CWD), None)
     }
 
     fn signal(&self) -> Option<ErrorCode> {

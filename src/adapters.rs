@@ -1450,7 +1450,7 @@ impl LivenessPort for SystemLiveness {
         if pid <= 0 {
             return Err(io::Error::other(format!("invalid PID {pid}")));
         }
-        let out = Command::new("ps")
+        let out = Command::new("/bin/ps")
             .args(["-o", "lstart=", "-p", &pid.to_string()])
             .env("LC_ALL", "C")
             .env("TZ", "UTC")
@@ -1460,7 +1460,7 @@ impl LivenessPort for SystemLiveness {
         match (out.status.success(), text.is_empty()) {
             (true, false) => Ok(Some(text)),
             // `ps` exits 1 with no output when no process matches.
-            (false, true) if out.status.code() == Some(1) => Ok(None),
+            (false, true) if out.status.code() == Some(1) && out.stderr.is_empty() => Ok(None),
             _ => Err(io::Error::other(format!(
                 "ps failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()

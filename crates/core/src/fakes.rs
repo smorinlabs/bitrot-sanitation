@@ -888,7 +888,13 @@ impl crate::ports::CommandPort for FakeCommand {
 }
 
 impl crate::service::watch::WatchHost for FakeCommand {
-    fn callback(&self, argv: &[String], timeout: std::time::Duration) -> crate::ports::CommandRun {
+    fn callback(
+        &self,
+        argv: &[String],
+        timeout: std::time::Duration,
+        _: &Path,
+        _: Option<String>,
+    ) -> crate::ports::CommandRun {
         crate::ports::CommandPort::run(self, argv, timeout)
     }
     fn user(&self, _: &Path) -> Result<Option<String>, crate::BrotError> {
