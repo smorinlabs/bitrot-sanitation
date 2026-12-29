@@ -252,6 +252,47 @@ fn watch_session_end_is_observed_only_by_explicit_runner() {
     assert_eq!(watch(&s, ONCE)["state"], "completed");
 }
 
+fn prepare<'a>(
+    host: &'a bitrot_sanitation::command::SystemProcess,
+    argv: &'a [String],
+    cwd: &'a std::path::Path,
+) -> impl FnOnce(Duration, Option<String>) -> bitrot_sanitation_core::ports::CommandRun + 'a {
+    use bitrot_sanitation_core::service::watch::WatchHost;
+    move |timeout, event| host.callback(argv, timeout, cwd, event)
+}
+
+#[test]
+fn watch_callback_uses_verified_image_and_directory_after_replacement() {
+    use bitrot_sanitation::command::SystemProcess;
+    use bitrot_sanitation_core::ports::CommandExit;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let s = Sandbox::new("watch-pinned");
+    let cwd = s.dir.join("approved");
+    let program = s.dir.join("notify");
+    fs::create_dir(&cwd).expect("fixture");
+    fs::write(cwd.join("marker"), b"approved").expect("fixture");
+    fs::write(
+        &program,
+        b"#!/bin/sh\nprintf 'original:'\n/bin/cat marker\n",
+    )
+    .expect("fixture");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).expect("fixture");
+    let host = SystemProcess::default();
+    let argv = [program.display().to_string()];
+    let run = prepare(&host, &argv, &cwd);
+    fs::rename(&cwd, s.dir.join("moved")).expect("fixture");
+    fs::create_dir(&cwd).expect("fixture");
+    fs::write(cwd.join("marker"), b"substitute").expect("fixture");
+    fs::write(&program, b"#!/bin/sh\nprintf 'overwritten'\n").expect("fixture");
+    fs::rename(&program, s.dir.join("old")).expect("fixture");
+    fs::write(&program, b"#!/bin/sh\nprintf 'replacement'\n").expect("fixture");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).expect("fixture");
+    let result = run(Duration::from_secs(5), None);
+    assert_eq!(result.exit, CommandExit::Code(0), "{result:?}");
+    assert_eq!(result.stdout, "original:approved");
+}
+
 #[test]
 fn watch_callback_adapter_isolates_environment_cwd_and_kills_timeout() {
     use bitrot_sanitation::command::SystemProcess;
