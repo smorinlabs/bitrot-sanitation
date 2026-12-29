@@ -1288,6 +1288,146 @@ mod lifecycle {
         }
     }
 
+    const PR: &str = "https://github.com/org/app/pull/42";
+    const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const MERGE: &[&str] = &[
+        "create",
+        "--pr-merged",
+        "obj_1",
+        "--head",
+        HEAD,
+        "--no-start",
+    ];
+
+    fn pull_request(s: &Sandbox) {
+        use std::os::unix::fs::PermissionsExt;
+        as_session(s, "owner", &["object", "register", "--type", "pr", PR]);
+        let gh = s.dir.join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/calls"
+test -e "$HOME/answer" || exit 1
+/bin/cat "$HOME/answer"
+"#,
+        )
+        .expect("fake gh");
+        std::fs::set_permissions(gh, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    fn reconcile(s: &Sandbox, answer: &Value, dry: bool) {
+        if !answer.is_null() {
+            std::fs::write(s.dir.join("answer"), answer.to_string()).expect("fake response");
+        }
+        let mut cmd = s.cmd(&["reconcile", "--open-only", "--network"]);
+        if dry {
+            cmd.arg("--dry-run");
+        }
+        cmd.env("PATH", &s.dir)
+            .env("BROT_SESSION", "claude-code:owner")
+            .assert()
+            .success();
+        let calls = std::fs::read_to_string(s.dir.join("calls")).expect("authorized forge probe");
+        assert!(
+            calls
+                .lines()
+                .all(|c| c.contains("headRefOid") && c.contains("mergedAt") && c.ends_with(PR)),
+            "{calls}"
+        );
+    }
+
+    fn merged() -> Value {
+        serde_json::json!({"state":"MERGED","url":PR,"headRefOid":HEAD,"mergedAt":jiff::Timestamp::now().to_string()})
+    }
+
+    #[test]
+    fn watch_merge_requires_a_committed_forge_observation_of_the_reviewed_head() {
+        let s = Sandbox::new("watch-merge");
+        pull_request(&s);
+        for invalid in ["HEAD", "abcd", "0000000000000000000000000000000000000000"] {
+            s.cmd(&[
+                "watch",
+                "create",
+                "--pr-merged",
+                "obj_1",
+                "--head",
+                invalid,
+                "--no-start",
+            ])
+            .assert()
+            .failure();
+        }
+        watch(&s, MERGE);
+        let waiting = watch(&s, ONCE);
+        assert_eq!(waiting["state"], "waiting");
+        assert!(!s.dir.join("calls").exists());
+        reconcile(&s, &merged(), true);
+        assert_eq!(watch(&s, ONCE), waiting);
+        reconcile(
+            &s,
+            &serde_json::json!({"state":"OPEN","url":PR,"headRefOid":HEAD,"mergedAt":null}),
+            false,
+        );
+        assert_eq!(watch(&s, ONCE)["state"], "waiting");
+        reconcile(&s, &merged(), false);
+        assert_eq!(watch(&s, VIEW)["state"], "waiting");
+        let done = watch(&s, ONCE);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert_eq!(done["result"]["url"], PR);
+        assert_eq!(done["result"]["head"], HEAD);
+        assert_eq!(done["result"]["event"], "pr-merged");
+        assert_eq!(watch(&s, ONCE), done);
+        s.cmd(&["watch"]).args(MERGE).assert().failure();
+        assert_eq!(
+            std::fs::read_to_string(s.dir.join("calls"))
+                .expect("calls")
+                .lines()
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn watch_merge_never_accepts_closure_drift_or_an_old_or_missing_merge_time() {
+        for (key, value) in [
+            ("state", Value::from("CLOSED")),
+            ("headRefOid", Value::from("b".repeat(40))),
+            ("mergedAt", Value::Null),
+            ("mergedAt", Value::from("2001-01-01T00:00:00Z")),
+            ("url", Value::from("https://github.com/org/other/pull/42")),
+        ] {
+            let s = Sandbox::new("watch-closed");
+            pull_request(&s);
+            watch(&s, MERGE);
+            let mut answer = merged();
+            answer[key] = value;
+            reconcile(&s, &answer, false);
+            let held = watch(&s, ONCE);
+            assert_eq!(held["state"], "held", "{answer} {held}");
+        }
+    }
+
+    #[test]
+    fn watch_merge_waits_on_unavailable_forge_and_holds_on_open_head_drift() {
+        for missing in [true, false] {
+            let s = Sandbox::new("watch-pr-drift");
+            pull_request(&s);
+            watch(&s, MERGE);
+            let answer = if missing {
+                Value::Null
+            } else {
+                serde_json::json!({"state":"OPEN","url":PR,"headRefOid":"b".repeat(40)})
+            };
+            reconcile(&s, &answer, false);
+            let row = watch(&s, ONCE);
+            assert_eq!(
+                row["state"],
+                if missing { "waiting" } else { "held" },
+                "{row}"
+            );
+        }
+    }
+
     fn file(s: &Sandbox) -> PathBuf {
         let path = s.dir.join("report.txt");
         std::fs::write(&path, "keep").expect("file");
