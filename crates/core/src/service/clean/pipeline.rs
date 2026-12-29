@@ -2496,6 +2496,7 @@ impl Run<'_, '_> {
         let item = store::write(svc.store, |tx| {
             if let Some(guard) = self.watch {
                 guard.stored(tx, id, false)?;
+                guard.deadline(self.svc)?;
             }
             // Item 1: what stages 3 and 6e approved.
             let cur = require_object(tx, id)?;

@@ -150,6 +150,8 @@ pub enum HookFacts {
     Nothing,
     /// A session start.
     Start {
+        /// Physical cwd at event time, before a symlink can be retargeted.
+        physical_cwd: Option<std::path::PathBuf>,
         /// The harness process, when it could be determined.
         process: Option<HarnessProcess>,
         /// The fork parent's harness session ID, from the harness's own
@@ -1327,6 +1329,28 @@ impl HookHandler<'_> {
             ),
         };
         Self::started(tx, &row, effective_source, event.cwd.as_deref())?;
+        if let HookFacts::Start {
+            physical_cwd: Some(cwd),
+            ..
+        } = facts
+        {
+            // Retain both the original and latest physical start, even if the
+            // harness resumes the same session through another path.
+            let key = super::watch::usage::cwd_key(row.id);
+            let mut paths = tx
+                .meta_get(&key)?
+                .and_then(|s| serde_json::from_str::<(String, Vec<std::path::PathBuf>)>(&s).ok())
+                .filter(|(started, _)| *started == row.started_at)
+                .map(|(_, p)| p)
+                .unwrap_or_default();
+            paths.truncate(1);
+            if !paths.contains(cwd) {
+                paths.push(cwd.clone());
+            }
+            if let Ok(data) = serde_json::to_string(&(&row.started_at, paths)) {
+                tx.meta_set(&key, &data)?;
+            }
+        }
         let effective_cwd = row
             .start_cwd
             .clone()
@@ -1575,6 +1599,10 @@ impl HookDispatcher for HookHandler<'_> {
                     None
                 };
                 HookFacts::Start {
+                    physical_cwd: event
+                        .cwd
+                        .as_deref()
+                        .and_then(|p| self.svc.ports.fs.realpath(p).ok()),
                     process: harness_process_for_event(event, &self.ports),
                     // A parent the payload names is used as is (`hook`); the
                     // harness's records are read only without one.

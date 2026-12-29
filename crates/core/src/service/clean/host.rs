@@ -472,6 +472,13 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
 }
 
 impl ExecHost for PipelineHost<'_, '_, '_> {
+    fn before_ref_update(&self) -> Result<(), BrotError> {
+        if let Some(guard) = self.run.watch {
+            guard.check(self.run.svc, self.require()?.view.id, true)?;
+        }
+        Ok(())
+    }
+
     fn mark(&self, marker: PhaseMarker) -> Result<(), BrotError> {
         let id = self.require()?.view.id;
         if matches!(marker, PhaseMarker::EffectStarted)
@@ -479,13 +486,14 @@ impl ExecHost for PipelineHost<'_, '_, '_> {
         {
             // Archive creation may be slow. Recheck after backup and before
             // the destructive marker, with no SQLite writer held.
-            guard.check(self.run.svc, id, true)?;
             self.verify_at(true)?;
+            guard.check(self.run.svc, id, true)?;
         }
         match marker {
             PhaseMarker::EffectStarted => self.write(|tx, now| {
                 if let Some(guard) = self.run.watch {
                     guard.stored(tx, id, true)?;
+                    guard.deadline(self.run.svc)?;
                 }
                 self.require()?.plan.access.recheck(self.run, tx, true)?;
                 tx.set_effect_started(id, now)

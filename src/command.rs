@@ -112,6 +112,7 @@ impl SystemProcess {
 struct Bounded {
     bytes: Vec<u8>,
     more: bool,
+    complete: bool,
 }
 
 type Sink = Arc<Mutex<Bounded>>;
@@ -124,6 +125,9 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> (Sink, JoinHandle<()>) {
         let mut chunk = [0_u8; 8192];
         while let Ok(n) = p.read(&mut chunk) {
             if n == 0 {
+                if let Ok(mut b) = into.lock() {
+                    b.complete = true;
+                }
                 break;
             }
             if let Ok(mut b) = into.lock() {
@@ -138,8 +142,13 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> (Sink, JoinHandle<()>) {
 
 fn take(sink: &Sink) -> (String, bool) {
     sink.lock().map_or_else(
-        |_| (String::new(), false),
-        |b| (String::from_utf8_lossy(&b.bytes).into_owned(), b.more),
+        |_| (String::new(), true),
+        |b| {
+            (
+                String::from_utf8_lossy(&b.bytes).into_owned(),
+                b.more || !b.complete,
+            )
+        },
     )
 }
 

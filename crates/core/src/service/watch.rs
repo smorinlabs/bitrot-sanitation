@@ -1,6 +1,7 @@
 //! Explicit, bounded one-shot delivery. Only a committed armed or waiting → running
 //! transition authorizes a runner. Losing the final receipt cannot re-arm it.
 
+pub(super) mod usage;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -262,6 +263,40 @@ impl Watch {
     pub fn watches_pid(&self, pid: i64) -> bool {
         matches!(&self.trigger,Trigger::Processes{processes,..} if processes.iter().any(|p|p.pid==pid))
     }
+    fn named_session(&self) -> Option<SessionId> {
+        match self.trigger {
+            Trigger::SessionEnded { session, .. } => Some(SessionId(session)),
+            _ => None,
+        }
+    }
+    fn footprint(&self) -> Result<Option<usage::Footprint<'_>>, BrotError> {
+        if let Delivery::Cleanup { pair } = &self.action {
+            return pair.footprint(self.named_session()).map(Some);
+        }
+        Ok(self.unused.as_ref().map(|dir| usage::Footprint {
+            directory: dir,
+            admin: None,
+            objects: vec![],
+            session: self.named_session(),
+        }))
+    }
+    fn blocked(
+        &self,
+        svc: &Services<'_>,
+        runner: &Runner<'_>,
+    ) -> Result<Option<String>, BrotError> {
+        if let Some(footprint) = self.footprint()? {
+            return Ok(footprint
+                .check(
+                    svc,
+                    runner
+                        .host
+                        .ok_or_else(|| changed("path probe unavailable"))?,
+                )?
+                .1);
+        }
+        Ok(None)
+    }
     fn owner(&self) -> Result<Caller, BrotError> {
         Ok(Caller {
             source: self.policy.source.parse().map_err(invalid)?,
@@ -518,17 +553,8 @@ impl Services<'_> {
             draft.plan_fingerprint = Some(fp);
         }
         let mut arm_reason = "armed".to_owned();
-        if spec.check_on_create
-            && let Delivery::Cleanup { pair } = &draft.action
-        {
-            let active = store::read(self.store, |r| pair.busy(r))?;
-            let users = pair.directory.check(
-                self.ports.fs,
-                runner
-                    .host
-                    .ok_or_else(|| changed("path probe unavailable"))?,
-            )?;
-            if let Some(reason) = active.or(users) {
+        if spec.check_on_create && matches!(draft.action, Delivery::Cleanup { .. }) {
+            if let Some(reason) = draft.blocked(self, runner)? {
                 draft.reason = format!("would wait. {reason}");
                 arm_reason = format!("armed, waiting. {reason}");
             }
@@ -571,7 +597,7 @@ impl Services<'_> {
         let log = w.state != state
             || w.history.is_empty()
             || state != State::Waiting
-            || w.event.as_deref() == Some(reason);
+            || w.reason != reason;
         w.reason = reason.to_owned();
         w.state = state;
         if log {
@@ -635,20 +661,13 @@ impl Services<'_> {
             return Err(usage("review requires native cleanup"));
         };
         let fresh = pair.inspect(self, runner, &w.owner()?)?;
-        let busy = store::read(self.store, |r| fresh.busy(r))?;
-        let in_use = fresh.directory.check(
-            self.ports.fs,
-            runner
-                .host
-                .ok_or_else(|| changed("path probe unavailable"))?,
-        )?;
         w.action = Delivery::Cleanup {
             pair: Box::new(fresh),
         };
         w.binding.clear();
         w.state = State::Preview;
-        w.reason = busy
-            .or(in_use)
+        w.reason = w
+            .blocked(self, runner)?
             .unwrap_or_else(|| "reviewed without dispatch".into());
         w.revision = w
             .revision
@@ -897,12 +916,21 @@ impl Services<'_> {
                 let caller = w.owner()?;
                 let id = w.id.clone();
                 let mut results = Vec::new();
-                pair.deliver(self, runner, &caller, expires, &id, |result| {
-                    let reason = format!("{} {}", result["id"], result["outcome"]);
-                    results.push(result);
-                    w.result = Some(json!({"clean":results}));
-                    store::write_record(self.store, |tx| self.save(tx, w, State::Running, &reason))
-                })?;
+                pair.deliver(
+                    self,
+                    runner,
+                    &caller,
+                    expires,
+                    (&id, w.named_session()),
+                    |result| {
+                        let reason = format!("{} {}", result["id"], result["outcome"]);
+                        results.push(result);
+                        w.result = Some(json!({"clean":results}));
+                        store::write_record(self.store, |tx| {
+                            self.save(tx, w, State::Running, &reason)
+                        })
+                    },
+                )?;
                 let effect = if results.len() == 2 {
                     "worktree archived and local branch backed up and removed"
                 } else {
@@ -930,9 +958,7 @@ impl Services<'_> {
                         "callback approval, executable or working directory changed",
                     ));
                 }
-                if let Some(dir) = &w.unused
-                    && let Some(reason) = dir.check(self.ports.fs, host)?
-                {
+                if let Some(reason) = w.blocked(self, runner)? {
                     return Err(changed(reason));
                 }
                 let data=event_stdin.then(||format!("{}\n",json!({"v":1,"watch":w.id,"event":event,"trigger":w.trigger,"path":w.unused})));
@@ -1015,34 +1041,7 @@ impl Services<'_> {
                 }
             }
         }
-        if let Delivery::Cleanup { pair } = &w.action
-            && let Some(reason) = store::read(self.store, |r| pair.busy(r))?
-        {
-            return Ok(Decision::Wait(reason));
-        }
-        if let Some(dir) = &w.unused
-            && !matches!(w.action, Delivery::Cleanup { .. })
-        {
-            let session = store::read(self.store, |r| {
-                Ok(r.sessions()?.into_iter().find(|s| {
-                    s.liveness != Liveness::Ended
-                        && s.start_cwd
-                            .as_deref()
-                            .is_some_and(|cwd| Path::new(cwd).starts_with(&dir.path))
-                }))
-            })?;
-            if let Some(s) = session {
-                return Ok(Decision::Wait(format!("{} has not explicitly ended", s.id)));
-            }
-        }
-        if let Some(dir) = &w.unused
-            && let Some(reason) = dir.check(
-                self.ports.fs,
-                runner
-                    .host
-                    .ok_or_else(|| changed("path probe unavailable"))?,
-            )?
-        {
+        if let Some(reason) = w.blocked(self, runner)? {
             return Ok(Decision::Wait(reason));
         }
         w.event.get_or_insert_with(|| "directory unused".into());
@@ -1052,15 +1051,7 @@ impl Services<'_> {
             pair.revalidate(self, runner, &w.owner()?)?;
             // Planning can take time. If another user appeared, continue
             // waiting without taking a delivery claim.
-            if let Some(reason) = store::read(self.store, |r| pair.busy(r))? {
-                return Ok(Decision::Wait(reason));
-            }
-            if let Some(reason) = pair.directory.check(
-                self.ports.fs,
-                runner
-                    .host
-                    .ok_or_else(|| changed("path probe unavailable"))?,
-            )? {
+            if let Some(reason) = w.blocked(self, runner)? {
                 return Ok(Decision::Wait(reason));
             }
         }

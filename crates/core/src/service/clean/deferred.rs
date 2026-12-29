@@ -15,7 +15,8 @@ use crate::clean::policy::{self, CanonicalTarget, PlanFingerprintInput};
 use crate::clean::{Effect, EndOfLifeProof, RefusalKey, RiskClass, TypeCheck};
 use crate::config::{Config, DeleteMode};
 use crate::context::Caller;
-use crate::model::{Liveness, ObjectId, Status};
+use crate::model::{ObjectId, SessionId, Status};
+use crate::service::watch::usage::{Footprint, Sessions};
 use crate::service::watch::{Directory, Runner, WatchHost, changed};
 use crate::service::{require_object, scope};
 use crate::store::{self, StoreRead};
@@ -385,23 +386,16 @@ impl Pair {
         })
     }
 
-    pub(in crate::service) fn busy(&self, r: &dyn StoreRead) -> Result<Option<String>, BrotError> {
-        let mut owners = scope::object_owners(r, self.worktree.id()?)?;
-        if let Some(br) = &self.branch {
-            owners.extend(scope::object_owners(r, br.id()?)?);
-        }
-        let users = scope::verified_successors(r, owners)?;
-        for s in r.sessions()? {
-            if s.liveness != Liveness::Ended
-                && (users.contains(&s.id)
-                    || s.start_cwd
-                        .as_ref()
-                        .is_some_and(|cwd| Path::new(cwd).starts_with(&self.directory.path)))
-            {
-                return Ok(Some(format!("{} has not explicitly ended", s.id)));
-            }
-        }
-        Ok(None)
+    pub(in crate::service) fn footprint(
+        &self,
+        session: Option<SessionId>,
+    ) -> Result<Footprint<'_>, BrotError> {
+        Ok(Footprint {
+            directory: &self.directory,
+            admin: Some(&self.admin),
+            objects: self.ids()?,
+            session,
+        })
     }
 
     pub(in crate::service) fn targets(&self) -> Vec<String> {
@@ -471,7 +465,7 @@ impl Pair {
         runner: &Runner<'_>,
         caller: &Caller,
         expires: jiff::Timestamp,
-        watch_id: &str,
+        (watch_id, session): (&str, Option<SessionId>),
         mut record: impl FnMut(Value) -> Result<(), BrotError>,
     ) -> Result<(), BrotError> {
         self.revalidate(svc, runner, caller)?;
@@ -480,6 +474,8 @@ impl Pair {
         let guard = Guard {
             pair: self,
             watch_id,
+            session,
+            snapshot: std::cell::RefCell::default(),
             host: runner.host.ok_or_else(|| changed("missing use probe"))?,
             expires,
         };
@@ -532,6 +528,8 @@ impl Pair {
 pub(super) struct Guard<'a> {
     pair: &'a Pair,
     pub(super) watch_id: &'a str,
+    session: Option<SessionId>,
+    snapshot: std::cell::RefCell<Option<Sessions>>,
     host: &'a dyn WatchHost,
     expires: jiff::Timestamp,
 }
@@ -543,8 +541,8 @@ impl Guard<'_> {
         id: ObjectId,
         claimed: bool,
     ) -> Result<(), BrotError> {
-        if let Some(reason) = self.pair.busy(r)? {
-            return Err(changed(reason));
+        if Some(&self.pair.footprint(self.session)?.read(r)?) != self.snapshot.borrow().as_ref() {
+            return Err(changed("session use changed since final check"));
         }
         let wt = self.pair.worktree.id()?;
         if r.machine_id()? != self.pair.machine {
@@ -595,17 +593,35 @@ impl Guard<'_> {
         if Directory::bind(fs, &p.common.path)? != p.common {
             return Err(changed("repository identity changed"));
         }
-        if id == p.worktree.id()? {
-            if Directory::bind(fs, &p.admin.path)? != p.admin {
-                return Err(changed("worktree registration changed"));
-            }
-            if let Some(reason) = p.directory.check(fs, self.host)? {
+        let footprint = p.footprint(self.session)?;
+        let snapshot = if id == p.worktree.id()? {
+            let (snapshot, reason) = footprint.check(svc, self.host)?;
+            if let Some(reason) = reason {
                 return Err(changed(reason));
             }
-        } else if fs.lstat(&p.directory.path).map_err(changed)?.is_some() {
-            return Err(changed("worktree path still occupied"));
+            snapshot
+        } else {
+            if fs.lstat(&p.directory.path).map_err(changed)?.is_some()
+                || fs.lstat(&p.admin.path).map_err(changed)?.is_some()
+            {
+                return Err(changed("worktree or private Git path still occupied"));
+            }
+            let snapshot = store::read(svc.store, |r| footprint.read(r))?;
+            if !footprint.session_users(fs, &snapshot)?.is_empty() {
+                return Err(changed("worktree session active again"));
+            }
+            snapshot
+        };
+        self.snapshot.replace(Some(snapshot));
+        store::read(svc.store, |r| self.stored(r, id, claimed))?;
+        self.deadline(svc)
+    }
+
+    pub(super) fn deadline(&self, svc: &Services<'_>) -> Result<(), BrotError> {
+        if svc.clock.now() >= self.expires {
+            return Err(changed("deadline passed before cleanup"));
         }
-        store::read(svc.store, |r| self.stored(r, id, claimed))
+        Ok(())
     }
 
     pub(super) fn proof(&self, check: &TypeCheck) -> Result<(), BrotError> {
