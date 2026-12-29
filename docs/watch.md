@@ -576,6 +576,12 @@ and timed-out execution returns 5 with the watch result on stdout.
 
 ## Limits and extension points
 
+In Linux CI, the integration and diagnostic jobs use
+`scripts/linux_test_namespace.sh` for a private process list. This keeps
+unrelated runner processes out of the test fixtures. Namespace setup drops
+privileges before running tests. Never hide processes to unblock a real
+cleanup. Run Brot where it can see the people and programs using the tree.
+
 The macOS probe uses `lsof` with a positive control. Linux checks visible
 same-user processes through `/proc`, including working directories,
 executables and open descriptors. Incomplete probes fail closed. Visibility

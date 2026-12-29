@@ -1170,11 +1170,17 @@ fn watch_exited_unreaped_process_releases_directory() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
     }
-    let report = watch(&s, &["inspect", "--path", tree.to_str().expect("path")]);
-    let outcome = watch(&s, ONCE);
-    s.cmd(&["watch"]).args(args).assert().failure();
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+    // Without pidfd evidence an unreadable fd table must keep holding.
+    // In that case observe the first poll after the parent reaps the PID.
+    if pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).is_ok() {
+        let report = watch(&s, &["inspect", "--path", tree.to_str().expect("path")]);
+        assert_eq!(report["usage"]["status"], "clear", "{report}");
+        assert_eq!(watch(&s, ONCE)["state"], "completed");
+        s.cmd(&["watch"]).args(args).assert().failure();
+    }
     assert_eq!(child.wait().expect("reap").code(), Some(7));
-    assert_eq!(report["usage"]["status"], "clear", "{report}");
+    let outcome = watch(&s, ONCE);
     assert_eq!(outcome["state"], "completed", "{outcome}");
     assert!(
         outcome["event"]
