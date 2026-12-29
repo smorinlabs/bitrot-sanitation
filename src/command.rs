@@ -22,8 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use bitrot_sanitation_core::ErrorCode;
 use bitrot_sanitation_core::ports::{CHECK_OUTPUT_LIMIT, CommandExit, CommandPort, CommandRun};
+use bitrot_sanitation_core::service::watch::WatchHost;
+use bitrot_sanitation_core::{BrotError, ErrorCode};
+use std::path::Path;
 
 use crate::adapters::Cancel;
 
@@ -187,7 +189,7 @@ fn signal_of(_status: std::process::ExitStatus) -> Option<i32> {
 }
 
 impl SystemProcess {
-    pub(crate) fn execute(
+    fn execute(
         &self,
         argv: &[String],
         timeout: Duration,
@@ -307,6 +309,30 @@ impl SystemProcess {
     }
 }
 
+impl WatchHost for SystemProcess {
+    fn runner_pid(&self) -> Option<i64> {
+        Some(std::process::id().into())
+    }
+    fn callback(
+        &self,
+        argv: &[String],
+        timeout: std::time::Duration,
+        cwd: &Path,
+        event: Option<String>,
+    ) -> bitrot_sanitation_core::ports::CommandRun {
+        self.execute(argv, timeout, true, cwd, event)
+    }
+
+    fn user(&self, path: &Path) -> Result<Option<String>, BrotError> {
+        crate::watch::user(path, |argv| {
+            self.execute(argv, Duration::from_secs(15), true, Path::new("/"), None)
+        })
+    }
+
+    fn detach(&self, id: &str, db: &Path) -> Result<(), BrotError> {
+        crate::watch::detach(id, db)
+    }
+}
 impl CommandPort for SystemProcess {
     fn run(&self, argv: &[String], timeout: Duration) -> CommandRun {
         self.execute(argv, timeout, false, std::path::Path::new(CHECK_CWD), None)

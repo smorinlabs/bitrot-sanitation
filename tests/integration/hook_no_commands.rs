@@ -60,6 +60,9 @@ fn the_cloud_type_carries_no_port() {
 
 const FORBIDDEN: &[&str] = &[
     "CommandPort",
+    "WatchHost",
+    "watch_tick",
+    "watch_add",
     "CommandRun",
     "CommandExit",
     "SystemProcess",
