@@ -34,6 +34,10 @@ fn watch_help_and_skill_route_active_worktrees_to_guarded_cleanup() {
             &[
                 "--path-unused",
                 "--session-ended",
+                "--blocker-cleared",
+                "--handoff-completed",
+                "--pr-merged",
+                "brot reconcile",
                 "--action clean",
                 "--dry-run",
             ][..],
@@ -56,6 +60,9 @@ fn watch_help_and_skill_route_active_worktrees_to_guarded_cleanup() {
                 "brot watch wait",
                 "--object-unused",
                 "--unused-for",
+                "--handoff-completed",
+                "--pr-merged",
+                "--blocker-cleared",
             ],
         ),
         (
@@ -65,6 +72,7 @@ fn watch_help_and_skill_route_active_worktrees_to_guarded_cleanup() {
                 "brot watch history",
                 "partial",
                 "brot watch explain",
+                "result.receipt",
                 "124",
             ],
         ),
@@ -1426,6 +1434,99 @@ test -e "$HOME/answer" || exit 1
                 "{row}"
             );
         }
+    }
+
+    #[test]
+    fn watch_merge_waits_for_verification_after_a_hook_close() {
+        let s = Sandbox::new("watch-hook-close");
+        pull_request(&s);
+        watch(&s, MERGE);
+        let payload = serde_json::json!({
+            "session_id":"owner","tool_use_id":"merge","cwd":s.dir,
+            "tool_name":"Bash","tool_input":{"command":format!("gh pr merge {PR} --merge")},
+            "tool_response":{"stdout":"Merged","stderr":"","interrupted":false}
+        });
+        s.cmd(&["hook", "claude-code", "post-tool-use"])
+            .env("PATH", &s.dir)
+            .write_stdin(payload.to_string())
+            .assert()
+            .success();
+        let verified: String = rusqlite::Connection::open(&s.db)
+            .expect("db")
+            .query_row("SELECT close_verified FROM objects WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .expect("hook close");
+        assert_eq!(verified, "unverified");
+        assert_eq!(watch(&s, ONCE)["state"], "waiting");
+        assert!(!s.dir.join("calls").exists());
+        std::fs::write(s.dir.join("answer"), merged().to_string()).expect("response");
+        s.cmd(&["reconcile", "--verify-only", "--network"])
+            .env("PATH", &s.dir)
+            .env("BROT_SESSION", "claude-code:owner")
+            .assert()
+            .success();
+        let result = watch(&s, ONCE);
+        assert_eq!(result["state"], "completed", "{result}");
+    }
+
+    #[test]
+    fn watch_blocker_stops_if_the_latest_check_is_unknown() {
+        let s = Sandbox::new("watch-check-again");
+        file(&s);
+        let sentinel = s.dir.join("absent");
+        as_session(
+            &s,
+            "owner",
+            &[
+                "blocker",
+                "add",
+                "obj_1",
+                "--condition",
+                "path-absent",
+                "--ref",
+                sentinel.to_str().expect("path"),
+            ],
+        );
+        watch(&s, &["create", "--blocker-cleared", "blk_1", "--no-start"]);
+        as_session(&s, "owner", &["blocker", "evaluate", "--object", "obj_1"]);
+        // An unknown recheck preserves the previous state (see next_state).
+        let n = rusqlite::Connection::open(&s.db)
+            .expect("db")
+            .execute(
+                "UPDATE blockers SET last_result='unknown' WHERE state='satisfied'",
+                [],
+            )
+            .expect("unknown probe");
+        assert_eq!(n, 1);
+        assert_eq!(watch(&s, ONCE)["state"], "held");
+    }
+
+    #[test]
+    fn watch_cancel_and_expiry_precede_late_lifecycle_events() {
+        let s = Sandbox::new("watch-late");
+        file(&s);
+        as_session(&s, "owner", &["blocker", "add", "obj_1", "--text", "QA"]);
+        for _ in 0..2 {
+            watch(
+                &s,
+                &[
+                    "create",
+                    "--blocker-cleared",
+                    "blk_1",
+                    "--expires-in",
+                    "1s",
+                    "--no-start",
+                ],
+            );
+        }
+        watch(&s, &["cancel", "watch_1"]);
+        as_session(&s, "owner", &["blocker", "resolve", "blk_1"]);
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(watch(&s, ONCE)["state"], "cancelled");
+        let expired = watch(&s, &["run", "watch_2", "--once"]);
+        assert_eq!(expired["state"], "expired");
+        assert!(expired["result"].is_null());
     }
 
     fn file(s: &Sandbox) -> PathBuf {

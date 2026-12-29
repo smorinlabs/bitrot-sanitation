@@ -62,6 +62,7 @@ const FORBIDDEN: &[&str] = &[
     "CommandPort",
     "WatchHost",
     "watch_tick",
+    "lifecycle_tick",
     "watch_add",
     "CommandRun",
     "CommandExit",
