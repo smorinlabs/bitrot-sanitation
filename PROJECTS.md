@@ -2168,18 +2168,22 @@ just seed-target ../bitrot-sanitation
 - A daemon, scheduler, hook delivery, project-defined commands, remote deletion and automatic replay. Future triggers could observe blocker clearance or Git state.
 
 ### Tests & Tasks
-- [ ] [P47-TS01] Fake PID identity, isolated CLI, lifecycle, cancellation, expiry, read-only inspection, concurrency, restart and a real disposable shell
-- [ ] [P47-T01] Durable state, probes, read and write commands, bounded foreground and detached runners
-- [ ] [P47-TS02] Human-only callback approval, literal arguments, environment, timeout and result history
-- [ ] [P47-T02] Isolated callback adapter with fixed working directory and bounded output
-- [ ] [P47-TS03] Disposable Git pair, active sessions and shells, drift, approval and undo evidence
-- [ ] [P47-T03] Bind both targets, archive first and recheck before local branch backup and deletion
-- [ ] [P47-T04] Help, examples, safety boundaries and operational recovery
+- [x] [P47-TS01] Fake PID identity, isolated CLI, lifecycle, cancellation, expiry, read-only inspection, concurrency, restart and a real disposable shell
+- [x] [P47-T01] Durable state, probes, read and write commands, bounded foreground and detached runners
+- [x] [P47-TS02] Human-only callback approval, literal arguments, environment, timeout and result history
+- [x] [P47-T02] Isolated callback adapter with fixed working directory and bounded output
+- [x] [P47-TS03] Disposable Git pair, active sessions and shells, drift, approval and undo evidence
+- [x] [P47-T03] Bind both targets, archive first and recheck before local branch backup and deletion
+- [ ] [P47-TS04] Registration and trigger checks, scoped refusals, deadlines and receipts
+- [ ] [P47-T04] Configurable preflight, reviewed exceptions and versioned delivery history
+- [ ] [P47-TS05] Reapproval, recovery and object status integration
+- [ ] [P47-T05] Inspect, review and approve without replaying attempted actions
+- [ ] [P47-T06] Help, examples, safety boundaries and operational recovery
 - [ ] Regression Test Status
 
 ### Deliverable
 ```sh
-brot watch add --pid 1234 --detach
+brot watch create --pid 1234 --detach
 brot watch list
 ```
 

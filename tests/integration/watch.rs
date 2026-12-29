@@ -5,13 +5,21 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn watch(s: &Sandbox, args: &[&str]) -> Value {
-    let output = s
-        .cmd(&["watch"])
-        .args(args)
-        .args(["-o", "json"])
-        .assert()
-        .success();
-    serde_json::from_slice(&output.get_output().stdout).expect("json")
+    let output = s.cmd(&["watch"]).args(args).args(["-o", "json"]).assert();
+    let v: Value = serde_json::from_slice(&output.get_output().stdout)
+        .unwrap_or_else(|_| panic!("{output:?}"));
+    let row = v.get("watch").unwrap_or(&v);
+    let expected = if args[0] == "run"
+        && matches!(
+            row["state"].as_str(),
+            Some("held" | "expired" | "uncertain")
+        ) {
+        5
+    } else {
+        0
+    };
+    output.code(expected);
+    row.clone()
 }
 
 const ONCE: &[&str] = &["run", "watch_1", "--once"];
@@ -39,8 +47,9 @@ fn watch_waits_for_another_shell_in_subdirectory_then_delivers_once() {
     watch(
         &s,
         &[
-            "add",
-            "--unused",
+            "create",
+            "--no-start",
+            "--path-unused",
             root.to_str().expect("path"),
             "--pid",
             &child.id().to_string(),
@@ -57,13 +66,13 @@ fn watch_waits_for_another_shell_in_subdirectory_then_delivers_once() {
         }
     });
     let result = watch(&s, VIEW);
-    assert_eq!(result["state"], "done", "{result}");
+    assert_eq!(result["state"], "completed", "{result}");
     assert_eq!(
         result["history"]
             .as_array()
             .expect("history")
             .iter()
-            .filter(|e| e["state"] == "claimed")
+            .filter(|e| e["state"] == "running")
             .count(),
         1
     );
@@ -81,7 +90,7 @@ fn watch_detached_worker_survives_parent_and_observes_exit() {
     watch(
         &s,
         &[
-            "add",
+            "create",
             "--pid",
             &child.id().to_string(),
             "--expires-in",
@@ -92,7 +101,7 @@ fn watch_detached_worker_survives_parent_and_observes_exit() {
     drop(child.stdin.take());
     child.wait().expect("reap");
     let until = Instant::now() + Duration::from_secs(8);
-    while watch(&s, VIEW)["state"] != "done" {
+    while watch(&s, VIEW)["state"] != "completed" {
         assert!(Instant::now() < until, "worker did not deliver");
         std::thread::sleep(Duration::from_millis(80));
     }
@@ -103,23 +112,31 @@ fn watch_restart_after_claim_does_not_repeat_effect() {
     let s = Sandbox::new("watch-restart");
     let path = s.dir.join("empty");
     std::fs::create_dir(&path).expect("empty");
-    watch(&s, &["add", "--unused", path.to_str().expect("path")]);
+    watch(
+        &s,
+        &[
+            "create",
+            "--no-start",
+            "--path-unused",
+            path.to_str().expect("path"),
+        ],
+    );
     let db = rusqlite::Connection::open(&s.db).expect("db");
     assert_eq!(
         db.execute(
-            "UPDATE meta SET value=json_set(value,'$.state','claimed') WHERE key='watch.v1.1'",
+            "UPDATE meta SET value=json_set(value,'$.state','running') WHERE key='watch.v1.1'",
             []
         )
         .expect("claim"),
         1
     );
-    assert_eq!(watch(&s, ONCE)["state"], "claimed");
+    assert_eq!(watch(&s, ONCE)["state"], "uncertain");
     assert_eq!(
         watch(&s, VIEW)["history"]
             .as_array()
             .expect("history")
             .len(),
-        1
+        2
     );
 }
 
@@ -134,11 +151,11 @@ fn watch_session_end_is_observed_only_by_explicit_runner() {
             .success();
     };
     hook("session-start");
-    watch(&s, &["add", "--session-ended", "ses_1"]);
+    watch(&s, &["create", "--no-start", "--session-ended", "ses_1"]);
     assert_eq!(watch(&s, ONCE)["state"], "waiting");
     hook("session-end");
     assert_eq!(watch(&s, VIEW)["state"], "waiting");
-    assert_eq!(watch(&s, ONCE)["state"], "done");
+    assert_eq!(watch(&s, ONCE)["state"], "completed");
 }
 
 #[test]
@@ -163,7 +180,17 @@ mod cleanup {
     use std::fs;
     use std::path::PathBuf;
 
-    const PAIR: &[&str] = &["watch", "add", "--clean", "obj_1", "obj_2"];
+    const PAIR: &[&str] = &[
+        "watch",
+        "create",
+        "--no-start",
+        "--action",
+        "clean",
+        "--object",
+        "obj_1",
+        "--object",
+        "obj_2",
+    ];
     struct Case {
         s: Sandbox,
         repo: Repo,
@@ -218,7 +245,7 @@ mod cleanup {
                 .assert()
                 .success();
             let plan: Value = serde_json::from_slice(&out.get_output().stdout).expect("preview");
-            plan["plan_fingerprint"]
+            plan["watch"]["plan_fingerprint"]
                 .as_str()
                 .expect("fingerprint")
                 .to_owned()
@@ -264,7 +291,7 @@ mod cleanup {
         assert_eq!(wait["state"], "waiting", "{wait}");
         c.intact();
         let done = watch(&c.s, ONCE);
-        assert_eq!(done["state"], "done", "{done}");
+        assert_eq!(done["state"], "completed", "{done}");
         assert!(!c.wt.exists());
         assert!(c.repo.git(&["branch", "--list", "topic"]).is_empty());
         for id in ["1", "2"] {
@@ -323,5 +350,150 @@ mod cleanup {
             assert_eq!(held["state"], "held", "{held}");
             c.intact();
         }
+    }
+
+    #[test]
+    fn watch_trigger_timeout_records_evaluation_and_still_waits_for_users() {
+        let c = Case::new();
+        let extra = [
+            "--session-ended",
+            "ses_1",
+            "--trigger-timeout",
+            "1s",
+            "--on-timeout",
+            "evaluate",
+        ];
+        let preview = c
+            .cmd()
+            .args(PAIR)
+            .args(extra)
+            .args(["--dry-run", "-o", "json"])
+            .assert()
+            .success();
+        let v: Value = serde_json::from_slice(&preview.get_output().stdout).expect("preview");
+        c.cmd()
+            .args(PAIR)
+            .args(extra)
+            .args([
+                "--yes",
+                "--expect-plan",
+                v["watch"]["plan_fingerprint"].as_str().expect("fp"),
+            ])
+            .assert()
+            .success();
+        std::thread::sleep(Duration::from_millis(1150));
+        let wait = watch(&c.s, ONCE);
+        assert_eq!(wait["state"], "waiting");
+        c.intact();
+        c.end();
+        let done = watch(&c.s, ONCE);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert!(done["history"].to_string().contains("trigger timeout"));
+        assert_eq!(done["result"]["clean"].as_array().expect("steps").len(), 2);
+        assert!(
+            watch(&c.s, &["history", "watch_1", "--object", "obj_1"])
+                .to_string()
+                .contains("quarantined")
+        );
+    }
+
+    #[test]
+    fn watch_scoped_overrides_are_explicit_and_do_not_widen() {
+        let c = Case::new();
+        let link = c.wt.join("link");
+        std::os::unix::fs::symlink("../outside", &link).expect("link");
+        let linked = Repo::at(&c.repo.root, &c.wt);
+        linked.git(&["add", "link"]);
+        linked.git(&["commit", "-m", "link"]);
+        c.repo.git(&["merge", "--ff-only", "topic"]);
+        c.cmd()
+            .args(PAIR)
+            .arg("--dry-run")
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("BROT506:escaping-symlink"));
+        c.cmd()
+            .args(PAIR)
+            .args([
+                "--dry-run",
+                "--force-agent",
+                "--override",
+                "BROT504:dirty-tree",
+                "--reason",
+                "any",
+            ])
+            .assert()
+            .failure();
+        let over = [
+            "--force-agent",
+            "--override",
+            "BROT506:escaping-symlink",
+            "--reason",
+            "reviewed outside link",
+        ];
+        let preview = c
+            .cmd()
+            .args(PAIR)
+            .args(over)
+            .args(["--dry-run", "-o", "json"])
+            .assert()
+            .success();
+        let v: Value = serde_json::from_slice(&preview.get_output().stdout).expect("preview");
+        c.cmd()
+            .args(PAIR)
+            .args(over)
+            .args([
+                "--yes",
+                "--expect-plan",
+                v["watch"]["plan_fingerprint"].as_str().expect("fp"),
+            ])
+            .assert()
+            .success();
+        c.end();
+        let done = watch(&c.s, ONCE);
+        assert_eq!(done["state"], "completed", "{done}");
+        let db = rusqlite::Connection::open(&c.s.db).expect("db");
+        let n:i64=db.query_row("SELECT count(*) FROM action_log WHERE action='override' AND object_id=1 AND session_id=1",[],|r|r.get(0)).expect("override action");
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn watch_disabling_both_prechecks_does_not_disable_cleanup_safety() {
+        let c = Case::new();
+        let single = &PAIR[..7];
+        let preview = c
+            .cmd()
+            .args(single)
+            .args(["--check-at", "never", "--dry-run", "-o", "json"])
+            .assert()
+            .success();
+        let v: Value = serde_json::from_slice(&preview.get_output().stdout).expect("preview");
+        c.cmd()
+            .args(single)
+            .args([
+                "--no-check-on-create",
+                "--no-check-on-trigger",
+                "--yes",
+                "--expect-plan",
+                v["watch"]["plan_fingerprint"].as_str().expect("fp"),
+            ])
+            .assert()
+            .success();
+        c.end();
+        fs::write(c.wt.join("local"), "untracked").expect("new file");
+        let held = watch(&c.s, ONCE);
+        assert_eq!(held["state"], "held", "{held}");
+        c.intact();
+        c.cmd()
+            .args([
+                "watch",
+                "approve",
+                "watch_1",
+                "--yes",
+                "--expect-plan",
+                "wrong",
+            ])
+            .assert()
+            .failure();
     }
 }
