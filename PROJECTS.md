@@ -2205,3 +2205,16 @@ brot watch list
 
 ### Manual Verification
 - A disposable pseudo-terminal approved a detached `/bin/cat` callback. The JSON event recorded an unknown exit status after the watched process exited with code 17. A second run left the receipt unchanged. The noninteractive and ambient-agent attempts were refused.
+
+## [~] Project P48: Watch safety, observation and agent waiting
+**Goal**: Close the [P47 review findings](docs/reviews/2026-12-28-p47-watch.md).
+An agent can register one observation, wait for a bounded period and then
+request a fresh cleanup preview. A timer never grants disposal authority.
+Keep P47 approval, ownership, action and recovery boundaries.
+
+- [ ] [P48-TS01/T01] Reproduce and fix alias, private Git use, resume, final guard, incomplete probe and history problems
+- [ ] [P48-TS02/T02] Inspect path or object use and explain a saved watch without dispatch. Report session process evidence
+- [ ] [P48-TS03/T03] Combine triggers, observe objects, sample inactivity, deduplicate requests and support bounded waiting
+- [ ] [P48-TS04/T04] Native exit notification with safe fallback and cancellation, guidance and local verification
+
+Later work may observe blocker clearance, verified merges or handoff receipts.
