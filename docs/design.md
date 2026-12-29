@@ -1681,6 +1681,7 @@ Per the `cli-standards` skill (plan mode), this section is the interface spec, a
 |---|---|---|
 | `brot watch create`, `run`, `cancel`, `approve` | Register, drive, withdraw or reauthorize a bounded one-shot watch (§12.4) | P47, FR-DEL-4, FR-CLOUD-7 |
 | `brot watch list`, `view`, `history`, `review` | Inspect saved requests, outcomes and current native cleanup evidence | P47, FR-STAT-5 |
+| `brot watch inspect`, `explain`, `wait` | Sample visible use, compare a watch or block for a saved outcome without dispatch | P48, FR-STAT-5 |
 | `brot object register <locator> --type T` | Register or merge an object (idempotent) | FR-OBJ-1, 2, 5, 8, 10 |
 | `brot object list` | Outstanding objects in scope, grouped by status (`--status`, `--type`, `--all`, `--session`) | FR-STAT-1, 2, FR-OBJ-13 |
 | `brot object view <id>` | One object: registrations, trust, blockers, links, notes, history | FR-OBJ-3, 11 |
@@ -1787,7 +1788,7 @@ R2.1 allows a domain verb when no core verb fits. Each verb below is either indu
 
 ---
 
-### 12.4 One-shot event delivery (P47)
+### 12.4 One-shot event delivery (P47 and P48)
 
 [The watch command reference](watch.md) defines the flags and the state
 transitions. The core `service::watch` module separates a bound trigger,
@@ -1800,12 +1801,27 @@ read boundary and OOS-6 exclusion of a daemon or scheduled job.
 The local store uses versioned `meta` keys `watch.v1.count` and
 `watch.v1.N`. A short writer transaction reserves each ID. Export excludes
 the executable state and import only accepts existing ID-floor metadata.
-Action log receipts can be exported as ordinary history. Only state changes,
-observed events and delivery steps require audit entries. Repeated identical
+Caller-scoped registration keys use `watch.v1.request.*` in the same
+transaction as creation. Session directory evidence uses `watch.v1.cwd.*`.
+Both are local. Action log receipts can be exported as ordinary history.
+State changes, new wait evidence, events and delivery steps are recorded. Repeated identical
 polls produce no rows. A watch receipt names its owner in the detail field
 without adding an object ownership edge. Native cleanup still logs its
 actual session, override and watch ID. The three object state planes remain
 authoritative. A watch is neither a blocker nor a new object status.
+
+The OS boundary can subscribe to an exit via macOS kqueue or a Linux
+process descriptor. A wakeup prompts the same identity check as polling.
+The in-memory quiet interval requires a continuous sequence of clear
+observations from a single runner. No worker inherits time from an earlier
+process. A separate caller can block on the persisted result with its own
+timeout. It cannot claim delivery by waiting.
+
+One evaluation holds the advisory lock `<db-dir>/locks/watch_<id>.lock`.
+This keeps simultaneous recursive scans of the same watch from observing
+each other opening directories. Contenders can still read and cancel.
+The runner releases the lock before sleeping. An interrupted process
+releases its lock, but the durable claim still prevents redispatch.
 
 A worker probes outside SQLite's writer and checks pending state, revision,
 observed event, expiry and saved authorization before committing a delivery
@@ -1821,6 +1837,13 @@ the later real plan. A fresh §9 cleanup executes each step. Checks repeat
 at the native claim and effect boundaries. The worktree archive must be
 held and the path absent before the branch can be removed. Preliminary
 checks and scoped exceptions cannot suppress this sequence.
+
+Path and worktree checks share the same session containment logic.
+Registered linked worktrees additionally bind private Git data and
+owner relationships. A writer compares the session snapshot after any
+filesystem work. A named session resuming invalidates continued inactivity.
+Before the branch transaction the checkout and private Git paths must
+still be absent. The deadline applies to both effects.
 
 ---
 

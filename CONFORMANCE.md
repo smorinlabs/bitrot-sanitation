@@ -100,17 +100,21 @@ Every check run appends one `check-run` action. The command that runs the check 
 - The session-start refresh running no check command, and hook isolation. `tests/cli_cloud.rs::the_session_start_refresh_runs_no_check_command` and `tests/hook_no_commands.rs` cover them.
 - `doctor --fix` across the whole machine, with its count of check commands in the network warning. This pass ran `doctor --fix --object <id>`.
 
-## The P47 watch commands
+## The P47 and P48 watch commands
 
 `brot watch create` defaults to recording an event and waiting in the
 foreground. `--no-start` saves a request and `--detach` launches a bounded
 child. `run` is effectful even with `--once`. `list`, `view` (alias `show`),
-`history`, `review` and `create --dry-run` never dispatch. `cancel` and
+`history`, `review`, `inspect`, `explain`, `wait` and `create --dry-run` never
+dispatch. `cancel` and
 `approve` record decisions. See [watch.md](docs/watch.md) for the complete
 flags, exit mapping and examples.
 
 The command accepts the global table, name, JSON and JSON Lines formats.
-Version 1 JSON uses `watch`, `watches` or `history`. Callback registration
+Version 1 JSON uses `watch`, `watches` or `history`. Live reports have
+`observed_at` and `usage`. A blocking read adds `wait` to the single
+watch envelope. Exit 124 means the waiter's timer elapsed and says
+nothing about watch expiry. Callback registration
 requires a human terminal, explicit consent and no ambient agent identity.
 Arguments and bounded output are logged verbatim. The native plan and
 operator checks are covered by `tests/integration/watch.rs`,

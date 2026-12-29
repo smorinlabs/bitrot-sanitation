@@ -2161,11 +2161,11 @@ just seed-target ../bitrot-sanitation
 - In a new worktree, `just seed-target <checkout>` and then `cargo build` compile only brot's own packages
 
 ## [x] Project P47: One-shot watches (version not assigned)
-**The review recommends holding release.** The
+**Historical review findings.** The
 [adversarial review](docs/reviews/2026-12-28-p47-watch.md) reproduced
 cleanup while a session used a path alias and while a shell occupied the
 private Git directory. The original P47 tasks below are complete.
-The new cases require regression tests and fixes before release.
+P48 below covers these cases with regression tests and shared usage checks.
 
 **Goal/Requirement**: Wait for a process exit, an explicit Brot session end or an unused directory. Deliver one authorized action after fresh checks. A process exit alone proves neither success nor permission to clean.
 - Requirements: FR-STAT-5, FR-DEL-4, FR-CLOUD-7, OOS-6 and ADR-0001 §5.
@@ -2206,7 +2206,7 @@ brot watch list
 ### Manual Verification
 - A disposable pseudo-terminal approved a detached `/bin/cat` callback. The JSON event recorded an unknown exit status after the watched process exited with code 17. A second run left the receipt unchanged. The noninteractive and ambient-agent attempts were refused.
 
-## [~] Project P48: Watch safety, observation and agent waiting
+## [x] Project P48: Watch safety, observation and agent waiting
 **Goal**: Close the [P47 review findings](docs/reviews/2026-12-28-p47-watch.md).
 An agent can register one observation, wait for a bounded period and then
 request a fresh cleanup preview. A timer never grants disposal authority.
@@ -2215,6 +2215,17 @@ Keep P47 approval, ownership, action and recovery boundaries.
 - [x] [P48-TS01/T01] Reproduce and fix alias, private Git use, resume, final guard, incomplete probe and history problems
 - [x] [P48-TS02/T02] Inspect path or object use and explain a saved watch without dispatch. Report session process evidence
 - [x] [P48-TS03/T03] Combine triggers, observe objects, sample inactivity, deduplicate requests and support bounded waiting
-- [ ] [P48-TS04/T04] Native exit notification with safe fallback and cancellation, guidance and local verification
+- [x] [P48-TS04/T04] Native exit notification with safe fallback and cancellation, guidance and local verification
+- [x] [P48-TS05/T05] Serialize competing scans for one watch ID. Test a named session resuming during the branch claim.
 
-Later work may observe blocker clearance, verified merges or handoff receipts.
+### Automated verification
+
+- `make check` and focused tests passed. The first full run revealed concurrent probes observing a transient open resource. P48-TS05/T05 added the per-watch advisory lock while retaining the database claim.
+- `NEXTEST_TEST_THREADS=4 just all` passed on macOS with 1,822 tests passed, 148 skipped, 21 script tests and 3 documentation tests. Linux process descriptors and directory scans were not exercised here.
+
+### Manual verification
+
+- In disposable linked worktrees on macOS, a one-second observer wait returned 124. When a shell changed directory but stayed alive, a later wait completed with both Git targets intact. A fresh native approval then produced `quarantined` for the worktree and `cleaned` for the branch.
+- A second exercise used six simultaneous runners for each of ten isolated watches. Every busy sample waited. Each watch recorded exactly one delivery claim.
+- Reviewed embedded skill routing, cleanup and end reports. The companion plugin loads the embedded guide. Its [hook contract](docs/hook-contract.md) needs no new payload or event. No plugin installation or edits outside this repository.
+- Next, consider [record-only lifecycle events](docs/watch.md#recommended-next-events) for a blocker clearing, a handoff completing and a verified merge, in that order.

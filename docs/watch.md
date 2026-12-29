@@ -15,15 +15,18 @@ IDs, a Brot session ID and paths. Each row shows options for
 | Intent | Options | Reason to choose them |
 |---|---|---|
 | Record when a directory appears free | `--path-unused ./build-output` | The users are unknown or can change. The first clear observation counts, even at startup. |
+| Observe a registered worktree | `--object-unused obj_12 --unused-for 10s` | Include the private Git directory and owners. Wait through a brief gap between commands. |
+| Require an explicit end and a process exit | `--session-ended ses_2 --pid 12345` | The build might outlive the agent, or the session might continue after the build. |
 | Wait for a dedicated agent process | `--pid 12345` | You know which process must exit. A long-lived shared server is a poor substitute for one conversation. |
 | Wait for two particular processes | `--pid 12345 --pid 67890 --all` | Both original processes must exit. Use `--any` only when either exit is sufficient. |
 | Wait for a particular Brot session | `--session-ended ses_2` | The integration reports session ends. One process can host several sessions. |
 | Observe an exit and then wait for a directory | `--pid 12345 --path-unused ./build-output` | A shell or editor may still be using the tree after the process exits. A session trigger can also take this condition. |
 | Archive an approved registered worktree | `--action clean --object obj_12` | Native cleanup always checks that tree, its owners and cleanup eligibility. A PID or session trigger is optional. |
 
-Choose either a PID group or one session as the trigger. Both accept a
-path condition. A path by itself acts as the trigger. A bare PID or
-session watch records the event without inspecting any directory.
+A PID group and a session can be required together. `--any` and `--all`
+apply only to PIDs. The directory check follows the trigger. With no PID
+or session, the first qualifying directory observation is the event.
+A bare PID or session watch records the event without inspecting a tree.
 The global `--session` option identifies the **caller**. Use
 `--session-ended` to identify the **session to observe**.
 
@@ -57,11 +60,10 @@ Suppose `ses_2` owns an attached worktree `obj_12` and its local branch
 its parent shell still has a working directory inside `src`. Removing the
 worktree now could break the next command.
 
-**Known limits under review.** The current session path comparison can
-miss a session that entered through a symlink. The process scan does not
-cover the private Git administrative directory. If either could be in use,
-keep the watch record-only and defer removal. See the
-[adversarial review](reviews/2026-12-28-p47-watch.md) for reproductions.
+Use the registered object for this case. A plain path does not identify
+the owners or the separate directory Git will also remove. The
+[adversarial review](reviews/2026-12-28-p47-watch.md) shows how a shell
+in that second directory exposed the problem.
 
 ### Identify the session and objects
 
@@ -76,6 +78,7 @@ brot session view ses_2 -o json
 brot status --details
 brot object view obj_12 -o json
 brot object view obj_13 -o json
+brot watch inspect --object obj_12
 ```
 
 ### Preview the exact cleanup
@@ -129,12 +132,15 @@ IDs below belong to that test.
 | What happened | Saved state and reason from `watch view` |
 |---|---|
 | The owning session was finishing its work | `waiting` · `awaiting explicit end of ses_1` |
-| The owner ended with a shell still inside the checkout | `waiting` · `directory in use by PID 31001` |
+| The owner ended with a shell still inside the checkout | `waiting` · `directory in use by PID 50608 (cwd)` |
 | The shell changed directories and stayed alive | `completed` · `ses_1 ended, worktree archived and local branch backed up and removed` |
 
 The object records showed `quarantined` for the worktree and `cleaned` for
 the branch. While waiting, `view` shows the latest saved reason.
-History can omit changes between two waiting reasons. If the result is
+History records changes in observed users and reasons. Identical samples
+are coalesced. In this test the recorded session end was followed by the
+shell's working directory (`cwd`), the claim and one receipt per object.
+If the result is
 `partial`, inspect the archive and actual branch before considering any
 further cleanup. An expired watch does not need a forced cleanup. Find the
 remaining user or changed fact and review a new plan if appropriate.
@@ -155,6 +161,69 @@ remaining user or changed fact and review a new plan if appropriate.
   remaining conditions. A replacement process or newly assigned branch
   needs its own review.
 
+## Example 3. Let an independent agent wait for a worktree
+
+Use this when an agent can pause a command and decide what to do after
+another session finishes. It needs access to the same local Brot database.
+The observing agent must be outside the worktree and able to make progress
+independently. An owner waiting for its own session to end will block itself.
+That owner should detach a watch and report its ID before finishing.
+
+Inspect first. Replace `obj_12` with the registered linked worktree.
+This command samples usage without registering a watch or evaluating cleanup.
+
+```sh
+brot watch inspect --object obj_12 -o json
+```
+
+Create a record-only watch. The example requires ten seconds of repeated
+clear samples and lets the background runner operate for up to two hours.
+Choose a new request key for each new intent. Keep it for retries.
+
+```sh
+brot watch create --object-unused obj_12 --unused-for 10s \
+  --idempotency-key build42-tree12 --expires-in 2h --detach -o json
+```
+
+The response contains `watch.id`. Substitute it for `watch_1` below.
+The waiting command returns control to the caller on a result or after five
+minutes. The caller can also start waiting after the watch has finished.
+
+```sh
+brot watch wait watch_1 --timeout 5m -o json
+```
+
+| Wait exit | Meaning | Next action |
+|---|---|---|
+| 0 | The watch completed. In this example Brot saw clear samples. | Check the result. If cleanup is wanted, preview a fresh native plan and obtain approval. |
+| 124 | Only the caller's timer elapsed. | Inspect progress with `brot watch explain watch_1` and wait again if appropriate. |
+| 5 | Held, cancelled, expired, trigger timed out or delivery uncertain. | Read the watch history. Resolve the stated issue before considering another request. |
+| 1 | Failed or partial delivery. | Check both targets and any archive before taking action. |
+
+JSON contains `wait.outcome` (`finished` or `timed-out`), `wait.timeout`
+and the saved `watch`. Read `watch.state` separately. A caller timeout
+does not alter history, cancel the runner or expire the approval. The
+default caller limit is five minutes. Valid limits are one second to
+24 hours. A watch saved with `--no-start` needs an explicit runner.
+`wait` never starts one, runs cleanup or launches an agent. A terminated
+agent cannot be woken by this command.
+
+In a disposable repository, a one-second wait returned
+`{"outcome":"timed-out","timeout":"1s"}` in the `wait` field while a
+shell still occupied the checkout. The shell moved outside and stayed
+alive. A second wait saw `completed` after two seconds of clear samples.
+Both the checkout and branch were still present. Only a separate approved
+native watch archived the checkout and backed up and removed the branch.
+
+For a fresh preview after the owner has ended, omit the already observed
+session. Use the normal authorization steps in Example 2 with this exact
+set of options. A later user will still block delivery.
+
+```sh
+brot watch create --action clean --object obj_12 --object obj_13 \
+  --unused-for 10s --expires-in 2h --dry-run -o json
+```
+
 ## How Brot detects use
 
 ### Which process or session is this?
@@ -173,11 +242,18 @@ nor `--session-ended` automatically subscribes to that PID. The latter
 observes the session's stored end state. A finished response, a quiet
 transcript and `presumed-dead` do not count as explicit ends.
 
-A session can resume with the same ID. An end and resume between polls
-can be missed. Once an end is observed it remains recorded even if the
-session resumes. A resumed owner still blocks native cleanup. An unrelated
-session named only as a trigger might no longer be ended at delivery.
-Do not use the trigger alone to require continued inactivity.
+Look for `harness_process` in `brot session view ses_2 -o json` or the
+session condition in the watch preview. This is recorded hook evidence.
+`shared: true` means another session without an explicit end has the same
+PID and start time. False means no such session was found. It cannot prove
+exclusive use. Omitted evidence means Brot has no recorded identity pair.
+Wait for an explicit session end when a server hosts multiple conversations.
+
+An end and resume between samples can be missed. Once observed, the end
+stays in history. Directory and worktree conditions recheck the named
+session, including verified continuations. A resume while waiting blocks
+cleanup, even for a named session outside the worktree. Native guards
+check again before the effects. An end event alone is never a lease.
 
 ### Which directory is this?
 
@@ -192,15 +268,41 @@ does not redirect the watch. A sibling called `build-old` is outside
 
 | Evidence | What the runner checks | Important limit |
 |---|---|---|
-| Brot sessions | Sessions without an explicit end whose recorded starting directory is at or below the canonical path. Native cleanup also checks owners of the requested objects and verified continuations. | A starting directory is historical. A plain path watch has no object ownership graph. |
+| Brot sessions | Sessions without an explicit end. Brot compares the recorded path, physical paths captured on start or resume and resolved ancestor identities. Worktree watches also check object owners and verified continuations. | A starting directory is historical. A plain path watch has no object ownership graph. |
 | macOS | `lsof +D` searches the tree recursively for visible working directories and open resources. Brot includes its own runner PID to check that the tool reports a known process. | Seeing the runner cannot prove every other process is visible. Warnings, timeouts or a missing control cannot establish absence. |
 | Linux | For visible same-user processes, Brot checks `/proc/<pid>/cwd`, `exe` and `fd` links for paths inside the tree. | Other users, process namespaces and memory mappings without open descriptors can escape this scan. |
+
+A worktree watch checks both the checkout and its private administrative
+directory (shown by `git rev-parse --absolute-git-dir` in that checkout).
+Git can remove both when archiving the tree. Using the shared repository
+alone does not block every worktree. A path watch checks only the chosen
+directory. A shell can release it with a directory change without any file
+modification. File change notifications cannot detect every such release.
+
+For a live sample use `brot watch inspect --path ./build-output` or
+`brot watch inspect --object obj_12`. For a saved watch use
+`brot watch explain watch_1`. It reports saved state separately from live
+evidence, including whether the deadline passed. JSON `usage.status`
+is `busy`, `clear` or `unknown` when there is a directory to inspect.
+Read `observed_at`, `usage.users` (up to 32 examples) and `usage.omitted`.
+Some processes can disappear before a start time is available.
+Run inspection from outside the tree. If Brot's own working directory
+is inside, a single entry for the observer can establish use immediately.
+Success of the query alone does not mean the tree is free. Invalid
+targets or identity changes can return an error instead of a report.
 
 A busy tree normally keeps the watch waiting. Unknown safety holds it.
 If use returns after the delivery claim, inspect the held or partial result.
 An editor can remember a project after closing its files. Another process
-can enter after the final scan. There is no minimum quiet interval. Always
-retain the native checks for cleanup.
+can enter after the final scan. Always retain the native checks for cleanup.
+
+By default one clear sample qualifies. `--unused-for 10s` starts the interval
+on the first clear sample after any required event. Use a positive interval
+shorter than expiry. Observed use, a restart, a backwards clock, or a gap
+over three seconds between samples resets the interval. A slow scan may
+prevent it from completing. A new `--once` process cannot inherit credit.
+Brot measures elapsed time in one continuous runner. Activity entirely
+between samples can still go unseen.
 
 ## Registration and runner options
 
@@ -213,8 +315,14 @@ for one worktree and its optional local branch, or `--exec` for a
 human-approved program. The watch saves the creator, session, reviewed
 action, eligible exception, preliminary checks, timeout behavior and expiry.
 `--name` is a label. Repeating a creation request with the same name
-creates another watch. If a response is lost, inspect `watch list --all`
-and history before registering anything again.
+creates another watch. To make retries safe, supply `--idempotency-key KEY`
+from the first request, including the preview. Use 1–128 ASCII letters,
+digits, dots, underscores or hyphens. Under the same caller source and
+session an identical registration returns the original watch, even after
+delivery or cancellation. It reports `replayed: true` and starts no worker.
+A different intent using the same key is refused. After a lost response
+check whether a runner is needed. Without a key inspect `watch list --all`
+and history before registering again.
 
 These examples record a process exit in the foreground and save a session
 watch without starting it.
@@ -227,8 +335,15 @@ brot watch create --pid 12345 --expires-in 10m
 brot watch create --session-ended ses_2 --no-start
 ```
 
-The runner sleeps about one second between evaluations. A large directory
-or a slow Git check can make the interval longer.
+While waiting for processes, Brot asks macOS for a `kqueue` exit event
+or Linux for a pollable process descriptor (`pidfd`). It checks process
+identity around registration and again on wake. It waits in slices of up to
+one second to check cancellation. After 15 seconds of native waiting it
+resamples identity even without a notification. An unsupported or failed
+subscription falls back to polling. Session, directory and fallback polls
+sleep about one second between evaluations. Large scans can take longer.
+A kernel event prompts a new evaluation. It supplies no cleanup authority.
+
 `--detach` starts an independent process with closed terminal streams.
 `--no-start` saves only. After interruption, logout or reboot, resume a
 pending watch explicitly. No process starts automatically on boot.
@@ -248,6 +363,9 @@ run. Read-only commands always show the saved state and absolute deadline.
 Use positive whole seconds or durations such as `30s`, `10m` or `2h`.
 A trigger timeout must precede expiry. Expiry wins if both have elapsed.
 Once the event is observed, waiting for conditions continues until expiry.
+The separate [caller timer](#example-3-let-an-independent-agent-wait-for-a-worktree)
+applies only to `watch wait`.
+
 For example, to allow evaluation after ten minutes even if the original
 process still exists, include the following options in **both** preview
 and authorization.
@@ -258,9 +376,11 @@ and authorization.
 
 **Leave `--on-timeout` at its default when the event is required.**
 With `evaluate`, a process still running elsewhere can outlive cleanup.
-A live owner session or shell in the tree still delays the archive. At
-expiry the receipt retains the last observation. A timeout never forces a
-branch deletion or starts a callback.
+Combining a session with PIDs rules out this substitution. A named
+session or an owner still active can block cleanup from anywhere. A
+visible shell in either directory also blocks cleanup. At expiry the
+receipt retains the last observation. A timeout never forces a branch
+deletion or starts a callback.
 
 ## What can be approved in advance
 
@@ -388,7 +508,9 @@ watches. `status` includes them on objects already in scope. Watch
 receipts report progress without changing cleanup eligibility. Native
 effects update ordinary object status and history.
 
-To resume, choose one command. `--once` can execute an action.
+To resume, choose one command. `--once` can execute an action. If another
+runner is evaluating this ID, a single poll returns the saved state
+without starting a competing scan. Use `wait` to block for a result.
 
 ```sh
 brot watch run watch_1 --once
@@ -449,7 +571,27 @@ may delay delivery. Use a trusted local database and a stable environment.
 Checksums detect changed records. They do not authenticate another writer
 with the same account's access.
 
-Future event sources could report Git changes or blocker clearance.
+### Recommended next events
+
+These are proposals for a later release. Start each source in record-only
+mode and reuse `watch wait`. Keep the facts that woke the caller separate
+from any subsequent cleanup approval.
+
+| Order | What should wake the observer | Evidence and limits |
+|---|---|---|
+| 1 | A named blocker clears | Bind the blocker ID, creation time, condition and object lifetime. Report `open` to `satisfied` (a check passed) separately from `open` to `resolved` (an explicit decision). Hold on removal or replacement. Recheck for reopening. |
+| 2 | A worker completes a handoff | Match the assignment, worker and object to a new completion receipt. The session can still be active. No ownership changes follow from observing the receipt. |
+| 3 | A pull request merges | Require positive merge evidence for the repository, request and exact head commit. The existing `pr-merged-or-closed` blocker can also clear on closure without a merge. |
+
+Blocker clearance comes first because Brot already stores these decisions.
+Preserve [FR-STAT-5](requirements.md). An observation reads stored results
+and never starts another check command, network refresh or scheduler.
+A watch can miss a quick change and reversal if it sees only current state.
+To support every transition, save the last event sequence number on
+registration and consume each later receipt once. A missing sequence
+requires review. Verify the current facts and approve a fresh native plan
+before disposal.
+
 Successful build completion requires a trusted exit-status source.
 Notifications, automatic retries, recurring schedules and external event
 integrations are outside this release. Any future trigger must preserve

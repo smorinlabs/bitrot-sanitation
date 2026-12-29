@@ -438,9 +438,11 @@ PIDs with `--all` if you need both processes to exit.
 
 * [Observe a directory without deleting anything](docs/watch.md#example-1-tell-me-when-a-directory-is-no-longer-in-use) with `--path-unused`.
 * [Wait for the owning session and clean up afterwards](docs/watch.md#example-2-clean-up-after-an-agent-finishes-in-a-merged-worktree) with `--session-ended`.
-* [Check what counts as use](docs/watch.md#how-brot-detects-use) before
-  approving cleanup. Defer if a session may be using a path alias or the
-  worktree's private Git directory.
+* [Let an independent agent wait for a worktree](docs/watch.md#example-3-let-an-independent-agent-wait-for-a-worktree) with `--object-unused`, `--unused-for` and `watch wait`.
+* [Check what counts as use](docs/watch.md#how-brot-detects-use) with
+  `brot watch inspect --object obj_12`. This includes the private Git
+  directory, registered owners and visible processes. A clear observation
+  alone never authorizes cleanup.
 
 From outside the tree, preview the exact registered worktree and its local
 branch. In this example `12345` is a live process ID, `obj_12` is the

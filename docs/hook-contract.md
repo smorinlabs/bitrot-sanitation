@@ -14,9 +14,19 @@ finishing or an agent process disappearing cannot stand in for a session
 end. Preserve the harness session ID and absolute working directory when
 available. Never invent a PID for a shared server.
 
+On session start or resume Brot can preserve the first and most recent
+resolved working directories alongside the reported path. This helps a
+runner recognize a path alias even if it is retargeted later. For watches
+the hook records facts only. It never inventories users or waits for them.
+Do not launch `watch wait` inside a hook or block on the ending session
+from that same session.
+
 The companion skill loads the embedded guide with `brot skill view -o table`.
 Follow its cleanup topic for deferred work. On a client without
-`brot watch create --help`, leave cleanup pending. These instructions
+`brot watch create --help`, leave cleanup pending. Check support for
+`--object-unused`, `--unused-for` and `brot watch wait --help` before
+suggesting a separate observer. The observer only gets a signal to review
+the object. It acquires no ownership or approval. These instructions
 require no new hook event, payload field or plugin capability.
 
 Each hook runs one process:
