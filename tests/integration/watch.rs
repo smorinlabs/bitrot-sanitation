@@ -1176,3 +1176,174 @@ fn watch_exited_unreaped_process_releases_directory() {
     );
     assert!(tree.exists());
 }
+
+mod lifecycle {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn as_session(s: &Sandbox, session: &str, args: &[&str]) -> Value {
+        let out = s
+            .cmd(args)
+            .env("BROT_SESSION", format!("claude-code:{session}"))
+            .args(["-o", "json"])
+            .assert()
+            .success();
+        serde_json::from_slice(&out.get_output().stdout).expect("JSON")
+    }
+
+    fn file(s: &Sandbox) -> PathBuf {
+        let path = s.dir.join("report.txt");
+        std::fs::write(&path, "keep").expect("file");
+        as_session(
+            s,
+            "owner",
+            &[
+                "object",
+                "register",
+                "--type",
+                "file",
+                path.to_str().expect("path"),
+            ],
+        );
+        path
+    }
+
+    #[test]
+    fn watch_blocker_records_exact_resolution_and_never_evaluates_from_queries() {
+        let s = Sandbox::new("watch-blocker");
+        let path = file(&s);
+        for text in ["QA", "release"] {
+            as_session(&s, "owner", &["blocker", "add", "obj_1", "--text", text]);
+        }
+        let create = [
+            "create",
+            "--blocker-cleared",
+            "blk_1",
+            "--idempotency-key",
+            "qa",
+            "--no-start",
+        ];
+        let w = watch(&s, &create);
+        assert_eq!(w["trigger"]["event"], "blocker-cleared");
+        assert_eq!(w["trigger"]["object"], "obj_1");
+        assert_eq!(
+            watch(&s, &["list", "--object", "obj_1"])["watches"][0]["id"],
+            "watch_1"
+        );
+        as_session(&s, "owner", &["blocker", "resolve", "blk_2"]);
+        let waiting = watch(&s, ONCE);
+        assert_eq!(waiting["state"], "waiting");
+        as_session(
+            &s,
+            "owner",
+            &["blocker", "resolve", "blk_1", "--note", "QA approved"],
+        );
+        assert!(
+            watch(&s, &["explain", "watch_1"])["trigger"]
+                .as_str()
+                .expect("trigger")
+                .contains("resolved")
+        );
+        assert_eq!(watch(&s, VIEW), waiting);
+        let done = watch(&s, ONCE);
+        assert_eq!(done["state"], "completed");
+        assert_eq!(done["result"]["state"], "resolved");
+        assert_eq!(done["result"]["blocker"], "blk_1");
+        assert!(
+            done["result"]["receipt"]
+                .as_str()
+                .expect("id")
+                .starts_with("act_")
+        );
+        assert_eq!(watch(&s, ONCE), done);
+        assert_eq!(watch(&s, &create)["replayed"], true);
+        s.cmd(&[
+            "watch",
+            "create",
+            "--blocker-cleared",
+            "blk_1",
+            "--no-start",
+        ])
+        .assert()
+        .failure();
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn watch_blocker_checks_fresh_satisfaction_and_history_gaps() {
+        for gap in [false, true] {
+            let s = Sandbox::new("watch-check");
+            let path = file(&s);
+            let sentinel = s.dir.join("pending");
+            std::fs::write(&sentinel, "busy").expect("fixture");
+            as_session(
+                &s,
+                "owner",
+                &[
+                    "blocker",
+                    "add",
+                    "obj_1",
+                    "--condition",
+                    "path-absent",
+                    "--ref",
+                    sentinel.to_str().expect("path"),
+                ],
+            );
+            watch(&s, &["create", "--blocker-cleared", "blk_1", "--no-start"]);
+            std::fs::remove_file(sentinel).expect("release");
+            assert_eq!(
+                watch(&s, ONCE)["state"],
+                "waiting",
+                "watch cannot evaluate a blocker"
+            );
+            as_session(&s, "owner", &["blocker", "evaluate", "--object", "obj_1"]);
+            if gap {
+                rusqlite::Connection::open(&s.db)
+                    .expect("db")
+                    .execute("DELETE FROM action_log WHERE action='blocker-evaluate'", [])
+                    .expect("remove receipt");
+                assert_eq!(watch(&s, ONCE)["state"], "held");
+            } else {
+                let done = watch(&s, ONCE);
+                assert_eq!(done["result"]["state"], "satisfied", "{done}");
+                assert_eq!(
+                    done["history"]
+                        .as_array()
+                        .expect("events")
+                        .last()
+                        .expect("receipt")["result"],
+                    done["result"]
+                );
+            }
+            assert!(path.exists());
+        }
+    }
+
+    #[test]
+    fn watch_lifecycle_registration_is_record_only_and_standalone() {
+        let s = Sandbox::new("watch-reject");
+        file(&s);
+        as_session(&s, "owner", &["blocker", "add", "obj_1", "--text", "QA"]);
+        for extra in [
+            &["--exec", "/bin/true", "--yes"][..],
+            &["--path-unused", "."],
+            &["--action", "clean", "--object", "obj_1"],
+            &["--pid", "123456"],
+        ] {
+            s.cmd(&[
+                "watch",
+                "create",
+                "--blocker-cleared",
+                "blk_1",
+                "--no-start",
+            ])
+            .args(extra)
+            .assert()
+            .failure();
+        }
+        assert_eq!(
+            watch(&s, &["list", "--all"])["watches"],
+            serde_json::json!([])
+        );
+    }
+}
