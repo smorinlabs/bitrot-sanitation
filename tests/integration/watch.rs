@@ -156,3 +156,172 @@ fn watch_callback_adapter_isolates_environment_cwd_and_kills_timeout() {
     );
     assert_eq!(result.exit, CommandExit::TimedOut);
 }
+
+mod cleanup {
+    use super::*;
+    use crate::support::repo::Repo;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const PAIR: &[&str] = &["watch", "add", "--clean", "obj_1", "obj_2"];
+    struct Case {
+        s: Sandbox,
+        repo: Repo,
+        wt: PathBuf,
+    }
+
+    impl Case {
+        fn new() -> Self {
+            let s = Sandbox::new("watch-state");
+            let repo = Repo::init("watch-pair");
+            repo.commit(".gitignore", "ignored/\n", "ignore");
+            let wt = repo.add_worktree("linked", "topic");
+            let linked = Repo::at(&repo.root, &wt);
+            fs::create_dir(wt.join("sub")).expect("sub");
+            linked.commit("sub/file", "tracked", "work");
+            repo.git(&["merge", "--ff-only", "topic"]);
+            let c = Self { s, repo, wt };
+            c.cmd()
+                .args([
+                    "object",
+                    "register",
+                    c.wt.to_str().expect("path"),
+                    "--type",
+                    "worktree",
+                ])
+                .assert()
+                .success();
+            c.cmd()
+                .args([
+                    "object",
+                    "register",
+                    "topic",
+                    "--type",
+                    "branch",
+                    "--repo",
+                    c.repo.path.to_str().expect("repo"),
+                ])
+                .assert()
+                .success();
+            c
+        }
+        fn cmd(&self) -> assert_cmd::Command {
+            let mut cmd = self.s.cmd_in(Some(&self.repo.path));
+            cmd.env("BROT_SESSION", "claude-code:watch-owner");
+            cmd
+        }
+        fn preview(&self) -> String {
+            let out = self
+                .cmd()
+                .args(PAIR)
+                .args(["--dry-run", "-o", "json"])
+                .assert()
+                .success();
+            let plan: Value = serde_json::from_slice(&out.get_output().stdout).expect("preview");
+            plan["plan_fingerprint"]
+                .as_str()
+                .expect("fingerprint")
+                .to_owned()
+        }
+        fn arm(&self) {
+            let fp = self.preview();
+            self.cmd()
+                .args(PAIR)
+                .args(["--yes", "--expect-plan", &fp])
+                .assert()
+                .success();
+        }
+        fn end(&self) {
+            self.s
+                .cmd(&["hook", "claude-code", "session-end"])
+                .write_stdin(r#"{"session_id":"watch-owner","reason":"other"}"#)
+                .assert()
+                .success();
+        }
+        fn intact(&self) {
+            assert!(self.wt.join("sub/file").exists());
+            assert!(!self.repo.git(&["branch", "--list", "topic"]).is_empty());
+        }
+    }
+
+    #[test]
+    fn watch_archives_only_after_owner_and_parent_shell_exit_then_backs_up_branch() {
+        let c = Case::new();
+        c.arm();
+        let wait = watch(&c.s, ONCE);
+        assert_eq!(wait["state"], "waiting", "{wait}");
+        assert!(wait["reason"].as_str().expect("reason").contains("ses_1"));
+        c.end();
+        let mut shell = Command::new("/bin/sh")
+            .current_dir(c.wt.join("sub"))
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("parent");
+        let wait = watch(&c.s, ONCE);
+        drop(shell.stdin.take());
+        shell.wait().expect("reap");
+        assert_eq!(wait["state"], "waiting", "{wait}");
+        c.intact();
+        let done = watch(&c.s, ONCE);
+        assert_eq!(done["state"], "done", "{done}");
+        assert!(!c.wt.exists());
+        assert!(c.repo.git(&["branch", "--list", "topic"]).is_empty());
+        for id in ["obj_1", "obj_2"] {
+            let backup = c.repo.git(&[
+                "for-each-ref",
+                "--format=%(objectname)",
+                &format!("refs/brot/backup/{id}/"),
+            ]);
+            assert_eq!(backup.trim(), c.repo.head().trim());
+        }
+        let db = rusqlite::Connection::open(&c.s.db).expect("db");
+        let actions:String=db.query_row("SELECT group_concat(object_id,',') FROM (SELECT object_id FROM action_log WHERE action='clean' AND session_id=1 ORDER BY id)",[],|r|r.get(0)).expect("clean actions");
+        assert_eq!(actions, "1,2");
+        assert_eq!(watch(&c.s, ONCE), done);
+    }
+
+    #[test]
+    fn watch_approval_is_exact_and_never_bypasses_caller_cwd() {
+        let c = Case::new();
+        c.cmd().args(PAIR).arg("--yes").assert().failure();
+        c.cmd()
+            .args(PAIR)
+            .args(["--yes", "--expect-plan", "wrong"])
+            .assert()
+            .failure();
+        c.cmd()
+            .current_dir(c.wt.join("sub"))
+            .args(PAIR)
+            .arg("--dry-run")
+            .assert()
+            .failure();
+        c.cmd()
+            .env("BROT_SESSION", "codex:stranger")
+            .args(PAIR)
+            .arg("--dry-run")
+            .assert()
+            .failure();
+        assert_eq!(watch(&c.s, &["list"])["watches"], serde_json::json!([]));
+        c.intact();
+    }
+
+    #[test]
+    fn watch_holds_on_new_ignored_contents_or_changed_tip() {
+        for ignored in [true, false] {
+            let c = Case::new();
+            c.arm();
+            c.end();
+            if ignored {
+                fs::create_dir(c.wt.join("ignored")).expect("ignored");
+                fs::write(c.wt.join("ignored/local"), "never lose this").expect("ignored data");
+            } else {
+                Repo::at(&c.repo.root, &c.wt).commit("sub/file", "new", "new work");
+                c.repo.git(&["merge", "--ff-only", "topic"]);
+            }
+            let held = watch(&c.s, ONCE);
+            assert_eq!(held["state"], "held", "{held}");
+            c.intact();
+        }
+    }
+}
