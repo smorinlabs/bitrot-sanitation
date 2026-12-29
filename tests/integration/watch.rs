@@ -69,6 +69,16 @@ fn watch_help_and_skill_route_active_worktrees_to_guarded_cleanup() {
 }
 
 #[test]
+fn watch_inspect_path_does_not_initialize_store() {
+    let s = Sandbox::new("watch-usage");
+    let dir = s.dir.join("idle");
+    std::fs::create_dir(&dir).expect("directory");
+    let report = watch(&s, &["inspect", "--path", dir.to_str().expect("path")]);
+    assert_eq!(report["usage"]["status"], "clear", "{report}");
+    assert!(!s.db.exists());
+}
+
+#[test]
 fn watch_waits_for_another_shell_in_subdirectory_then_delivers_once() {
     let s = Sandbox::new("watch-shell");
     assert_eq!(watch(&s, &["list"])["watches"], serde_json::json!([]));
@@ -362,6 +372,37 @@ mod cleanup {
             "--expect-plan",
             preview["plan_fingerprint"].as_str().expect("fixture"),
         ])
+    }
+
+    #[test]
+    fn watch_inspect_registered_use_and_explain_without_dispatch() {
+        let c = Case::new();
+        c.arm();
+        let saved = watch(&c.s, VIEW);
+        let mut p = Command::new("/bin/sh")
+            .current_dir(c.wt.join("sub"))
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("shell");
+        for args in [
+            &["inspect", "--object", "obj_1"][..],
+            &["explain", "watch_1"],
+        ] {
+            let report = watch(&c.s, args);
+            assert_eq!(report["usage"]["status"], "busy", "{report}");
+            let users = &report["usage"]["users"];
+            assert!(users.to_string().contains("ses_1"));
+            assert!(users.to_string().contains(&p.id().to_string()));
+            assert!(users.to_string().contains("cwd"));
+        }
+        drop(p.stdin.take());
+        p.wait().expect("reap");
+        c.end();
+        let report = watch(&c.s, &["explain", "watch_1"]);
+        assert_eq!(report["usage"]["status"], "clear", "{report}");
+        assert_eq!(watch(&c.s, VIEW), saved);
+        c.intact();
     }
 
     #[test]
