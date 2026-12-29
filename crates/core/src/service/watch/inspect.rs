@@ -112,6 +112,9 @@ impl Services<'_> {
         let live = w.footprint()?.map(|foot| report(self, runner, &foot));
         let trigger = if let Some(event) = &w.event {
             event.clone()
+        } else if let super::Trigger::Lifecycle(binding) = &w.trigger {
+            store::read(self.store, |r| binding.observe(r, runner))
+                .map_or_else(|e| format!("unknown: {e}"), |o| o.reason)
         } else if matches!(w.trigger, super::Trigger::Unused) {
             "directory use condition".into()
         } else {

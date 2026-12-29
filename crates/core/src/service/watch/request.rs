@@ -12,7 +12,7 @@ pub(super) struct Request {
     key: String,
     intent: String,
 }
-fn digest(runner: &Runner<'_>, value: &serde_json::Value) -> String {
+pub(super) fn digest(runner: &Runner<'_>, value: &serde_json::Value) -> String {
     runner
         .clean
         .digest
@@ -86,6 +86,10 @@ impl Request {
                 spec.clean.and(spec.config)
             ]),
         );
+        let intent = match spec.lifecycle {
+            Some(event) => digest(runner, &json!([intent, event])),
+            None => intent,
+        };
         Ok(Some(Self { key, intent }))
     }
     pub fn lookup(

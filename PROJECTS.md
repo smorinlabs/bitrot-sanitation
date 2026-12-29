@@ -2240,7 +2240,7 @@ runner. A completed watch releases `watch wait`. Observation gives no
 cleanup authority. Preserve FR-STAT-5 and OOS-6. Do not evaluate blockers,
 run scripts or contact a forge from an observation.
 
-- [ ] [P49-TS01/T01] Bind one open blocker and distinguish automatic satisfaction from explicit resolution. Establish the object and action history checks shared by all three triggers.
+- [x] [P49-TS01/T01] Bind one open blocker and distinguish automatic satisfaction from explicit resolution. Establish the object and action history checks shared by all three triggers.
 - [ ] [P49-TS02/T02] Match a new worker completion to the current assignment. Reject revoked, superseded and unrelated reports.
 - [ ] [P49-TS03/T03] Retain verified PR evidence on existing reconciliation. Require a matching repository, PR, reviewed commit and merge.
 - [ ] [P49-TS04/T04] Verify help, examples, agent guidance, hook boundaries, macOS and Linux behavior.

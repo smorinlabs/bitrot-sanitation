@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 use bitrot_sanitation_core::clean::{RefusalKey, overrides::OverrideFlags};
 use bitrot_sanitation_core::config::DurationValue;
 use bitrot_sanitation_core::context::ResolvedContext;
-use bitrot_sanitation_core::model::{ObjectId, SessionId, Source};
+use bitrot_sanitation_core::model::{BlockerId, ObjectId, SessionId, Source};
 use bitrot_sanitation_core::ports::Ports;
 use bitrot_sanitation_core::service::Services;
-use bitrot_sanitation_core::service::watch::{Add, Runner, State, Watch};
+use bitrot_sanitation_core::service::watch::{Add, Lifecycle, Runner, State, Watch};
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 use clap::{Args, Subcommand};
 use serde_json::json;
@@ -123,6 +123,9 @@ pub struct Create {
     /// Observe an explicit end for a registered session. Does not select its PID
     #[arg(long, value_name = "ses_N")]
     session_ended: Option<SessionId>,
+    /// Record a new resolution or successful check of this open blocker
+    #[arg(long, value_name = "blk_N")]
+    blocker_cleared: Option<BlockerId>,
     /// Wait for a clear session and process check under DIR, even on the first poll
     #[arg(long, value_name = "DIR")]
     path_unused: Option<PathBuf>,
@@ -271,6 +274,7 @@ impl Create {
             ctx,
             runner,
             &Add {
+                lifecycle: self.blocker_cleared.map(Lifecycle::BlockerCleared),
                 pids: &self.pid,
                 any: self.any,
                 session_ended: self.session_ended,
@@ -768,6 +772,19 @@ fn details(w: &Watch, v: &serde_json::Value, out: &mut dyn Write) -> io::Result<
         v["revision"]
     )?;
     let trigger = &v["trigger"];
+    if let Some(event) = trigger["event"].as_str() {
+        render::row!(
+            out,
+            "  trigger  {event}  {}  after act_{}",
+            trigger["object"].as_str().unwrap_or_default(),
+            trigger["after"]
+        )?;
+        for field in ["blocker", "worker", "assignment", "url", "head"] {
+            if let Some(value) = trigger[field].as_str() {
+                render::row!(out, "    {field}  {value}")?;
+            }
+        }
+    }
     if let Some(processes) = trigger["processes"].as_array() {
         let mode = if trigger["any"] == true { "any" } else { "all" };
         render::row!(out, "  trigger  {mode} process exits (status unknown)")?;

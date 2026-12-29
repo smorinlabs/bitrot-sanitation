@@ -2,6 +2,8 @@
 //! transition authorizes a runner. Losing the final receipt cannot re-arm it.
 
 mod inspect;
+mod lifecycle;
+pub use lifecycle::Lifecycle;
 mod quiet;
 mod request;
 pub use quiet::SampleWindow;
@@ -94,6 +96,7 @@ enum Trigger {
         requires_session: Option<SessionCondition>,
     },
     SessionEnded(SessionCondition),
+    Lifecycle(Box<lifecycle::Binding>),
     Unused,
 }
 
@@ -229,6 +232,7 @@ pub struct Watch {
 
 /// User-supplied intent. State, process identities and owner are derived here.
 pub struct Add<'a> {
+    pub lifecycle: Option<Lifecycle>,
     pub pids: &'a [i64],
     pub any: bool,
     pub session_ended: Option<SessionId>,
@@ -327,6 +331,9 @@ impl State {
 impl Watch {
     #[must_use]
     pub fn objects(&self) -> Vec<String> {
+        if let Trigger::Lifecycle(binding) = &self.trigger {
+            return vec![binding.object.clone()];
+        }
         match &self.action {
             Delivery::Cleanup { pair } => pair.targets(),
             _ => self
@@ -396,7 +403,7 @@ impl Watch {
             Trigger::Processes {
                 requires_session, ..
             } => requires_session.as_ref(),
-            Trigger::Unused => None,
+            Trigger::Unused | Trigger::Lifecycle(_) => None,
         }
     }
     fn named_session(&self) -> Option<SessionId> {
@@ -551,6 +558,20 @@ impl Services<'_> {
         }) {
             return Err(usage("expected a printable watch name of 1–128 bytes"));
         }
+        if spec.lifecycle.is_some()
+            && (spec.clean.is_some()
+                || spec.callback.is_some()
+                || !spec.pids.is_empty()
+                || spec.session_ended.is_some()
+                || spec.unused.is_some()
+                || spec.object_unused.is_some()
+                || spec.unused_for.is_some()
+                || spec.evaluate_on_timeout)
+        {
+            return Err(usage(
+                "lifecycle events require one standalone, record-only trigger",
+            ));
+        }
         if spec.object_unused.is_some()
             && (spec.clean.is_some() || spec.callback.is_some() || spec.unused.is_some())
         {
@@ -677,7 +698,11 @@ impl Services<'_> {
             .object_unused
             .map(|id| inspect::Registered::bind(self, id))
             .transpose()?;
-        let trigger = if !spec.pids.is_empty() {
+        let trigger = if let Some(event) = spec.lifecycle {
+            Trigger::Lifecycle(Box::new(store::read(self.store, |r| {
+                event.bind(r, runner)
+            })?))
+        } else if !spec.pids.is_empty() {
             let mut processes = Vec::new();
             for &pid in spec.pids {
                 if !(1..=i64::from(i32::MAX)).contains(&pid)
@@ -806,6 +831,11 @@ impl Services<'_> {
                 .map(|id| id.0);
             if spec.clean.is_some() && w.policy.session != session {
                 return Err(changed("owner changed since preview"));
+            }
+            if let (Some(event), Trigger::Lifecycle(binding)) = (spec.lifecycle, &w.trigger)
+                && event.bind(tx, runner)? != **binding
+            {
+                return Err(changed("lifecycle evidence changed during registration"));
             }
             w.binding = w.binding(runner, tx)?;
             if let Some(key) = &request {
@@ -1041,6 +1071,9 @@ impl Services<'_> {
         }
         if !w.state.pending() {
             return Ok(w);
+        }
+        if matches!(w.trigger, Trigger::Lifecycle(_)) {
+            return self.lifecycle_tick(w, runner);
         }
         if let Some((binding, n)) = &window.generation
             && (*binding != w.binding || *n != w.history.len())
@@ -1304,6 +1337,11 @@ impl Services<'_> {
                     exits.push(session);
                 }
                 format!("{} (exit status unknown)", exits.join(", "))
+            }
+            Trigger::Lifecycle(_) => {
+                return Err(changed(
+                    "lifecycle observation requires its own record transaction",
+                ));
             }
             Trigger::SessionEnded(_) => session,
             Trigger::Unused => "directory unused".to_owned(),

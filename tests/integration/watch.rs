@@ -1296,14 +1296,17 @@ mod lifecycle {
                 "waiting",
                 "watch cannot evaluate a blocker"
             );
-            as_session(&s, "owner", &["blocker", "evaluate", "--object", "obj_1"]);
             if gap {
                 rusqlite::Connection::open(&s.db)
                     .expect("db")
-                    .execute("DELETE FROM action_log WHERE action='blocker-evaluate'", [])
-                    .expect("remove receipt");
+                    .execute(
+                        "UPDATE blockers SET state='satisfied', last_result='true' WHERE id=1",
+                        [],
+                    )
+                    .expect("state drift without a receipt");
                 assert_eq!(watch(&s, ONCE)["state"], "held");
             } else {
+                as_session(&s, "owner", &["blocker", "evaluate", "--object", "obj_1"]);
                 let done = watch(&s, ONCE);
                 assert_eq!(done["result"]["state"], "satisfied", "{done}");
                 assert_eq!(
