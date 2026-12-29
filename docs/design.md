@@ -1810,6 +1810,23 @@ without adding an object ownership edge. Native cleanup still logs its
 actual session, override and watch ID. The three object state planes remain
 authoritative. A watch is neither a blocker nor a new object status.
 
+[Recorded decisions](watch.md#watch-a-recorded-decision) use
+`service::watch::lifecycle`. The trigger stores the object identity,
+lifetime, latest import and last object action ID. It also binds a blocker
+definition, an assignment and worker, or the PR URL and reviewed commit.
+A fresh receipt must agree with the current record. Verified PR closure
+advances the lifetime once. Registration and import changes invalidate
+the binding. An idle runner reads local facts. A completing runner repeats
+the check in the transaction that saves the result. No external delivery
+claim is needed.
+
+The existing authorized reconciliation probe requests `state`, `url`,
+`headRefOid` and `mergedAt` together. Reconciliation retains open-head
+observations and URL mismatches without creating an ownership edge.
+Applied close and verification actions include the PR observation. A
+wrong-target response cannot close an object. Dry runs and superseded
+probes supply no receipts. The runner has no forge dependency.
+
 The OS boundary can subscribe to an exit via macOS kqueue or a Linux
 process descriptor. A wakeup prompts the same identity check as polling.
 The in-memory quiet interval requires a continuous sequence of clear

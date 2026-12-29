@@ -29,6 +29,14 @@ suggesting a separate observer. The observer only gets a signal to review
 the object. It acquires no ownership or approval. These instructions
 require no new hook event, payload field or plugin capability.
 
+For [recorded decisions](watch.md#watch-a-recorded-decision), check create
+help for the requested option. The companion guide routes blocker clearance
+to the blockers topic and worker completion or verified PR merges to the
+cleanup topic. An unverified hook close cannot prove a merge. Never use a
+hook to reconcile on behalf of a watch, authorize a callback, infer a
+worker report or start cleanup. A separate authorized reconciliation can
+supply the merge evidence.
+
 Each hook runs one process:
 
 ```

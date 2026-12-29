@@ -34,13 +34,13 @@ expression: doc
     },
     {
       "slug": "blockers",
-      "summary": "Checked blockers, free-text agent blockers, evaluation, and resolution",
+      "summary": "Checked blockers, free-text agent blockers, evaluation, resolution and watching clearance",
       "title": "Blockers",
       "when_to_read": "Recording what must happen before cleanup, evaluating checked blockers, or resolving agent blockers"
     },
     {
       "slug": "cleanup",
-      "summary": "Front-door brot status/sweep/check, brot watch for deferred cleanup, dry-run plans, [clean] policy, [close] auto-close, brot reconcile, delete modes, refusals (BROT502-BROT505), restore, adopt, and purge",
+      "summary": "Front-door brot status/sweep/check, brot watch for deferred cleanup, handoffs and verified merges, dry-run plans, [clean] policy, [close] auto-close, brot reconcile, delete modes, refusals (BROT502-BROT505), restore, adopt, and purge",
       "title": "Cleanup, policy, auto-close, reconcile, refusals, and restore",
       "when_to_read": "Deferring cleanup of an active worktree, running brot status or brot sweep, inspecting brot check list, planning or running brot object clean, applying [clean] policy, reconciling auto-closes, handling refusals, restoring, adopting orphans, or purging"
     },

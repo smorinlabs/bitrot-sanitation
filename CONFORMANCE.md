@@ -110,6 +110,9 @@ dispatch. `cancel` and
 `approve` record decisions. See [watch.md](docs/watch.md) for the complete
 flags, exit mapping and examples.
 
+The standalone `--blocker-cleared`, `--handoff-completed` with `--worker`
+and `--pr-merged` with `--head` options require the record action.
+A matching receipt appears as `watch.result.receipt` in JSON.
 The command accepts the global table, name, JSON and JSON Lines formats.
 Version 1 JSON uses `watch`, `watches` or `history`. Live reports have
 `observed_at` and `usage`. A blocking read adds `wait` to the single

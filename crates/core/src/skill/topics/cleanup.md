@@ -152,6 +152,24 @@ objects intact and report why cleanup is pending.
   `brot watch inspect --path ./build-output` lacks the ownership graph.
   A visible shell anywhere inside can block. Unknown evidence means stop.
 
+For a recorded decision, check create help for the specific option.
+Choose one standalone trigger with the default record action. Register
+before the event. These examples refer to separate watches.
+
+* `brot watch create --blocker-cleared blk_1 --detach` waits for one
+  open blocker to be resolved or pass a check. It runs no check itself.
+* `brot watch create --handoff-completed obj_12 --worker ses_2 --detach`
+  waits for that assigned worker to report completion. Its session and
+  shell can still be using the worktree.
+* `--pr-merged obj_3 --head <full-commit-id>` needs a registered PR
+  and the exact source commit reviewed. Only an authorized network
+  reconciliation can verify it. Never enable network access just to
+  satisfy a watch. A closed PR or cleared blocker is insufficient.
+
+Use `brot watch wait watch_1 --timeout 5m -o json` outside the releasing
+session. Read the receipt and recheck use, policy and approval before
+cleanup. Never run a watch from a hook or register an external callback.
+
 For observation alone, first check `brot watch wait --help` and the new
 options in create help. An independent agent outside the tree can run
 these commands with the registered object and returned watch ID.

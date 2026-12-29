@@ -386,6 +386,12 @@ impl Binding {
                         }
                         _ => return Err(changed("unexpected blocker transition")),
                     };
+                    // Unknown evaluations keep the previous state. A
+                    // satisfied row alone can still carry a stale result.
+                    if state == BlockerState::Satisfied && b.last_result.as_deref() != Some("true")
+                    {
+                        return Err(changed("latest blocker check did not confirm satisfaction"));
+                    }
                     if b.state != state {
                         return Err(changed("blocker changed again after clearance"));
                     }

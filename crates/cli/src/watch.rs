@@ -24,10 +24,19 @@ pub enum WatchCmd {
   brot watch inspect --object obj_12
   brot watch create --object-unused obj_12 --unused-for 10s --detach
   brot watch wait watch_1 --timeout 5m -o json
+  brot watch create --blocker-cleared blk_1 --detach
+  brot watch create --handoff-completed obj_1 --worker ses_2 --detach
+  brot watch create --pr-merged obj_3 --head <full-commit-id> --detach
   brot watch create --pid 123 --pid 456 --all --detach
   brot watch create --session-ended ses_2 --path-unused /tmp/build
   brot watch create --session-ended ses_2 --action clean --object obj_1 --dry-run
   brot watch create --pid 123 --exec /usr/bin/printf --yes -- '%s' done
+
+Use one lifecycle trigger alone with the default record action.
+--blocker-cleared observes a new check or resolution. It never runs the check.
+--handoff-completed needs an existing assignment and a new report from its worker.
+--pr-merged reads evidence saved by authorized brot reconcile network checks.
+The watch never queries GitHub. A closed PR alone cannot confirm a merge.
 
 Combine --pid and --session-ended to require both. --any applies only to PIDs.
 Add --path-unused or record-only --object-unused to wait for other users too.

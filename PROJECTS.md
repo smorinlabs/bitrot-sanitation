@@ -2231,9 +2231,9 @@ Keep P47 approval, ownership, action and recovery boundaries.
 - In disposable linked worktrees on macOS, a one-second observer wait returned 124. When a shell changed directory but stayed alive, a later wait completed with both Git targets intact. A fresh native approval then produced `quarantined` for the worktree and `cleaned` for the branch.
 - A second exercise used six simultaneous runners for each of ten isolated watches. Every busy sample waited. Each watch recorded exactly one delivery claim.
 - Reviewed embedded skill routing, cleanup and end reports. The companion plugin loads the embedded guide. Its [hook contract](docs/hook-contract.md) needs no new payload or event. No plugin installation or changes to the companion repository.
-- Next, consider [record-only lifecycle events](docs/watch.md#recommended-next-events) for a blocker clearing, a handoff completing and a verified merge, in that order.
+- P49 covers [record-only lifecycle events](docs/watch.md#watch-a-recorded-decision) for a blocker clearing, a handoff completing and a verified merge.
 
-## [~] Project P49: Record lifecycle events with one-shot watches
+## [x] Project P49: Record lifecycle events with one-shot watches
 
 Observe new local evidence through `watch create` and the existing bounded
 runner. A completed watch releases `watch wait`. Observation gives no
@@ -2243,4 +2243,32 @@ run scripts or contact a forge from an observation.
 - [x] [P49-TS01/T01] Bind one open blocker and distinguish automatic satisfaction from explicit resolution. Establish the object and action history checks shared by all three triggers.
 - [x] [P49-TS02/T02] Match a new worker completion to the current assignment. Reject revoked, superseded and unrelated reports.
 - [x] [P49-TS03/T03] Retain verified PR evidence on existing reconciliation. Require a matching repository, PR, reviewed commit and merge.
-- [ ] [P49-TS04/T04] Verify help, examples, agent guidance, hook boundaries, macOS and Linux behavior.
+- [x] [P49-TS04/T04] Verify help, examples, agent guidance, hook boundaries, macOS and Linux behavior.
+
+### Deliverable
+
+[Wait for a recorded decision](docs/watch.md#watch-a-recorded-decision)
+using `--blocker-cleared`, `--handoff-completed` or `--pr-merged`. These
+standalone triggers complete once with a source action ID. The worker
+can still be active and the worktree can still be busy.
+
+Updated create help, the watch guide, machine-output examples, embedded
+routing and the blocker, cleanup and end-report topics. The companion
+skill reads those topics from Brot. Its [hook contract](docs/hook-contract.md)
+explains why no new hook, payload or companion capability is needed.
+An existing authorized reconciliation supplies PR evidence. Tests use a
+fake forge, including the unverified hook close and verification path.
+
+### Automated verification
+
+- `make check`, 83 focused tests and `NEXTEST_TEST_THREADS=4 just all` passed on macOS. The full gate passed 1,833 tests, 3 doctests and 21 script tests. The default suite skipped 148 tests.
+- On Ubuntu 26.04.1 ARM64 in Lima, `cargo test --offline --locked --no-fail-fast --workspace -- --test-threads=1` passed 1,831 tests and 3 doctests. These include 53 watch tests and 3 hook-boundary tests. All 21 Python script tests passed with the pinned Rust toolchain and a disposable rustup home.
+- All 146 additional Linux tests passed separately. The 141 ordinary P05 slow tests and 4 slow integration tests ran as the guest user. The remaining P05 bind-mount test ran alone with a privileged launcher in private guest mount and PID namespaces because Ubuntu restricted unprivileged user namespaces. No system settings changed.
+- The Linux test launcher used a fresh process group inside the PID namespace. An earlier parallel run saw a transient `Text file busy` on an existing command-adapter fixture. The full serial run passed with the original timeout.
+
+### Manual verification
+
+Six Linux runners raced to observe one blocker resolution in an isolated
+registry. The saved history contained one `armed` entry and one `completed`
+entry with the same source receipt on a later run. The disposable file
+remained intact. No real PR, callback or cleanup target was involved.
