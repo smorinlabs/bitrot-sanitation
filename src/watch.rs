@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use bitrot_sanitation_core::ports::CommandRun;
+use bitrot_sanitation_core::service::watch::ProcessUse;
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 
 fn probe_error(e: impl ToString) -> BrotError {
@@ -15,12 +16,15 @@ fn probe_error(e: impl ToString) -> BrotError {
 pub(crate) fn user(
     path: &Path,
     probe: impl FnOnce(&[String]) -> CommandRun,
-) -> Result<Option<String>, BrotError> {
+) -> Result<Vec<ProcessUse>, BrotError> {
     if std::env::current_dir()
         .map_err(probe_error)?
         .starts_with(path)
     {
-        return Ok(Some("runner is inside the watched directory".into()));
+        return Ok(vec![ProcessUse {
+            pid: std::process::id(),
+            kind: "cwd",
+        }]);
     }
     users(probe, path)
 }
@@ -56,7 +60,7 @@ pub(crate) fn detach(id: &str, db: &Path) -> Result<(), BrotError> {
 fn users(
     probe: impl FnOnce(&[String]) -> CommandRun,
     path: &Path,
-) -> Result<Option<String>, BrotError> {
+) -> Result<Vec<ProcessUse>, BrotError> {
     use bitrot_sanitation_core::ports::CommandExit;
     let me = std::process::id();
     let argv = [
@@ -74,30 +78,44 @@ fn users(
         return Err(probe_error(format!("lsof {:?} {}", r.exit, r.stderr)));
     }
     let mut control = false;
+    let mut current = None;
+    let mut found = Vec::new();
     for line in r.stdout.lines() {
         if let Some(pid) = line.strip_prefix('p') {
             let pid = pid.parse::<u32>().map_err(probe_error)?;
+            control |= pid == me;
+            current = None;
             if pid != me {
-                return Ok(Some(format!("directory in use by PID {pid}")));
+                current = Some(found.len());
+                found.push(ProcessUse {
+                    pid,
+                    kind: "open-resource",
+                });
             }
-            control = true;
-        } else if !line.starts_with('f') {
+        } else if let Some(field) = line.strip_prefix('f') {
+            if let Some(index) = current
+                && field == "cwd"
+            {
+                found[index].kind = "cwd";
+            }
+        } else {
             return Err(probe_error("unexpected lsof output"));
         }
     }
     if !control || r.truncated {
         return Err(probe_error("incomplete lsof output"));
     }
-    Ok(None)
+    Ok(found)
 }
 
 #[cfg(target_os = "linux")]
 fn users(
     _: impl FnOnce(&[String]) -> CommandRun,
     path: &Path,
-) -> Result<Option<String>, BrotError> {
+) -> Result<Vec<ProcessUse>, BrotError> {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
+    let mut found = Vec::new();
     let uid = rustix::process::getuid().as_raw();
     let points_inside = |link: &Path| match fs::read_link(link) {
         Ok(p) => Ok(p.starts_with(path)),
@@ -115,9 +133,16 @@ fn users(
             Err(e) => return Err(probe_error(e)),
             _ => {}
         }
-        let used = || Some(format!("directory in use by PID {pid}"));
-        if points_inside(&entry.path().join("cwd"))? || points_inside(&entry.path().join("exe"))? {
-            return Ok(used());
+        if points_inside(&entry.path().join("cwd"))? {
+            found.push(ProcessUse { pid, kind: "cwd" });
+            continue;
+        }
+        if points_inside(&entry.path().join("exe"))? {
+            found.push(ProcessUse {
+                pid,
+                kind: "executable",
+            });
+            continue;
         }
         let fds = match fs::read_dir(entry.path().join("fd")) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -125,14 +150,18 @@ fn users(
         };
         for fd in fds {
             if points_inside(&fd.map_err(probe_error)?.path())? {
-                return Ok(used());
+                found.push(ProcessUse {
+                    pid,
+                    kind: "open-resource",
+                });
+                break;
             }
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn users(_: impl FnOnce(&[String]) -> CommandRun, _: &Path) -> Result<Option<String>, BrotError> {
+fn users(_: impl FnOnce(&[String]) -> CommandRun, _: &Path) -> Result<Vec<ProcessUse>, BrotError> {
     Err(probe_error("unsupported platform"))
 }

@@ -332,7 +332,10 @@ impl WatchHost for SystemProcess {
         self.execute(argv, timeout, true, cwd, event)
     }
 
-    fn user(&self, path: &Path) -> Result<Option<String>, BrotError> {
+    fn users(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<bitrot_sanitation_core::service::watch::ProcessUse>, BrotError> {
         crate::watch::user(path, |argv| {
             self.execute(argv, Duration::from_secs(15), true, Path::new("/"), None)
         })

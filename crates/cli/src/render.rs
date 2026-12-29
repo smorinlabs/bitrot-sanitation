@@ -489,6 +489,19 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::SessionDetail(d) => {
             row!(out, "{}", session_line(&d.summary))?;
             row!(out, "  started: {}", d.summary.started_at)?;
+            if let Some(p) = &d.harness_process {
+                row!(
+                    out,
+                    "  recorded agent PID {}  started {}  {}",
+                    p.pid,
+                    p.started,
+                    if p.shared {
+                        "shared"
+                    } else {
+                        "exclusive use unproven"
+                    }
+                )?;
+            }
             for l in &d.links {
                 row!(
                     out,

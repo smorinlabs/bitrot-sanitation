@@ -5,7 +5,28 @@ use crate::model::{Liveness, ObjectId, SessionId};
 use crate::service::{Services, scope};
 use crate::store::{self, StoreRead};
 use crate::{BrotError, ports::FsPort};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(in crate::service) struct Observation {
+    pub status: String,
+    pub users: Vec<Value>,
+    pub reason: Option<String>,
+    pub omitted: usize,
+}
+impl Observation {
+    fn add(&mut self, user: Value, reason: String) {
+        self.status = "busy".into();
+        self.reason.get_or_insert(reason);
+        if self.users.len() < 32 {
+            self.users.push(user);
+        } else {
+            self.omitted += 1;
+        }
+    }
+}
 use std::path::{Path, PathBuf};
 
 pub(in crate::service) fn cwd_key(id: SessionId) -> String {
@@ -125,20 +146,35 @@ impl Footprint<'_> {
         &self,
         svc: &Services<'_>,
         host: &dyn WatchHost,
-    ) -> Result<(Sessions, Option<String>), BrotError> {
+    ) -> Result<(Sessions, Observation), BrotError> {
         let snapshot = store::read(svc.store, |r| self.read(r))?;
-        let users = self.session_users(svc.ports.fs, &snapshot)?;
-        let reason = if let Some(id) = users.first() {
-            Some(format!("{id} has not explicitly ended"))
-        } else if let Some(reason) = self.directory.check(svc.ports.fs, host)? {
-            Some(reason)
-        } else if let Some(admin) = self.admin {
-            admin
-                .check(svc.ports.fs, host)?
-                .map(|r| format!("private Git {r}"))
-        } else {
-            None
+        let mut usage = Observation {
+            users: vec![],
+            reason: None,
+            status: "clear".into(),
+            omitted: 0,
         };
-        Ok((snapshot, reason))
+        for id in self.session_users(svc.ports.fs, &snapshot)? {
+            let relation = if snapshot.0.iter().any(|s| s.id == id && s.relevant) {
+                "owner, continuation or named session"
+            } else {
+                "starting directory"
+            };
+            usage.add(
+                json!({"session":id,"kind":relation}),
+                format!("{id} has not explicitly ended"),
+            );
+        }
+        for (resource, dir) in std::iter::once(("directory", self.directory))
+            .chain(self.admin.map(|d| ("private Git directory", d)))
+        {
+            for p in dir.check(svc.ports.fs, host)? {
+                usage.add(
+                    json!({"resource":resource,"pid":p.pid,"kind":p.kind}),
+                    format!("{resource} in use by PID {} ({})", p.pid, p.kind),
+                );
+            }
+        }
+        Ok((snapshot, usage))
     }
 }

@@ -1,6 +1,7 @@
 //! Explicit, bounded one-shot delivery. Only a committed armed or waiting → running
 //! transition authorizes a runner. Losing the final receipt cannot re-arm it.
 
+mod inspect;
 pub(super) mod usage;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,13 @@ use crate::ports::{FileKind, FsPort, LivenessPort};
 use crate::store::{self, StoreRead, StoreTx};
 use crate::{BrotError, ErrorCode};
 
+/// An observed process reference, without command lines or file contents.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProcessUse {
+    pub pid: u32,
+    pub kind: &'static str,
+}
+
 /// OS operations available only at the explicit watch command boundary.
 pub trait WatchHost {
     /// No inherited environment, shell expansion, input or event interpolation.
@@ -35,7 +43,7 @@ pub trait WatchHost {
         None
     }
     /// A process using this directory tree, or a positive absence.
-    fn user(&self, path: &Path) -> Result<Option<String>, BrotError>;
+    fn users(&self, path: &Path) -> Result<Vec<ProcessUse>, BrotError>;
     /// Start a bounded runner independent of this terminal.
     fn detach(&self, id: &str, db: &Path) -> Result<(), BrotError>;
 }
@@ -49,8 +57,16 @@ struct Process {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "kind")]
 enum Trigger {
-    Processes { processes: Vec<Process>, any: bool },
-    SessionEnded { session: i64, started: String },
+    Processes {
+        processes: Vec<Process>,
+        any: bool,
+    },
+    SessionEnded {
+        session: i64,
+        started: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness_process: Option<super::SessionProcessEvidence>,
+    },
     Unused,
 }
 
@@ -86,11 +102,11 @@ impl Directory {
         &self,
         fs: &dyn FsPort,
         host: &dyn WatchHost,
-    ) -> Result<Option<String>, BrotError> {
+    ) -> Result<Vec<ProcessUse>, BrotError> {
         if Self::bind(fs, &self.path)? != *self {
             return Err(changed("directory identity changed"));
         }
-        host.user(&self.path)
+        host.users(&self.path)
     }
 }
 
@@ -157,6 +173,8 @@ pub struct Watch {
     pub reason: String,
     pub history: Vec<Value>,
     result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observation: Option<usage::Observation>,
 }
 
 /// User-supplied intent. State, process identities and owner are derived here.
@@ -293,7 +311,8 @@ impl Watch {
                         .host
                         .ok_or_else(|| changed("path probe unavailable"))?,
                 )?
-                .1);
+                .1
+                .reason);
         }
         Ok(None)
     }
@@ -463,6 +482,7 @@ impl Services<'_> {
                 return Err(changed(format!("{id} has already ended")));
             }
             Trigger::SessionEnded {
+                harness_process: store::read(self.store, |r| super::session_process(r, &s))?,
                 session: id.0,
                 started: s.started_at,
             }
@@ -538,6 +558,7 @@ impl Services<'_> {
             reason: "no watch created".into(),
             history: Vec::new(),
             result: None,
+            observation: None,
         };
         if spec.clean.is_some() {
             let fp = draft.fingerprint(runner, json!([spec.expires_in, spec.trigger_timeout]));
@@ -606,6 +627,9 @@ impl Services<'_> {
                 "reason":reason,"owner":w.policy.session,"event":w.event,
                 "objects":w.objects(),"plan_fingerprint":w.plan_fingerprint
             });
+            if let Some(observation) = &w.observation {
+                receipt["usage"] = json!(observation);
+            }
             if let Some(result) = &w.result {
                 receipt["result"] = result.clone();
             }
@@ -784,6 +808,7 @@ impl Services<'_> {
         }
         let expires = w.expires()?;
         let previous = w.event.clone();
+        let prior_usage = w.observation.clone();
         let decision = if self.clock.now() >= expires {
             Decision::Expire
         } else {
@@ -793,6 +818,7 @@ impl Services<'_> {
         if let Decision::Wait(reason) = &decision
             && w.reason == *reason
             && w.event == previous
+            && w.observation == prior_usage
         {
             return Ok(w);
         }
@@ -818,8 +844,14 @@ impl Services<'_> {
                 || !current.state.pending()
                 || current.revision != w.revision
                 || current.event != previous
+                || current.observation != prior_usage
             {
                 return Ok((current, false));
+            }
+            let changed_users = current.observation != w.observation;
+            current.observation.clone_from(&w.observation);
+            if changed_users && current.state == State::Waiting {
+                current.reason.clear();
             }
             let (state, reason) = if self.clock.now() >= expires
                 || matches!(decision, Decision::Expire)
@@ -1002,7 +1034,9 @@ impl Services<'_> {
                 }
                 format!("{} (exit status unknown)", exits.join(", "))
             }
-            Trigger::SessionEnded { session, started } => {
+            Trigger::SessionEnded {
+                session, started, ..
+            } => {
                 let id = SessionId(*session);
                 let row =
                     store::read(self.store, |r| r.session(id))?.ok_or_else(|| not_found(id))?;
@@ -1041,7 +1075,19 @@ impl Services<'_> {
                 }
             }
         }
-        if let Some(reason) = w.blocked(self, runner)? {
+        w.observation = w
+            .footprint()?
+            .map(|foot| {
+                foot.check(
+                    self,
+                    runner
+                        .host
+                        .ok_or_else(|| changed("path probe unavailable"))?,
+                )
+                .map(|(_, o)| o)
+            })
+            .transpose()?;
+        if let Some(reason) = w.observation.as_ref().and_then(|o| o.reason.clone()) {
             return Ok(Decision::Wait(reason));
         }
         w.event.get_or_insert_with(|| "directory unused".into());

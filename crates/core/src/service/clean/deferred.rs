@@ -595,8 +595,8 @@ impl Guard<'_> {
         }
         let footprint = p.footprint(self.session)?;
         let snapshot = if id == p.worktree.id()? {
-            let (snapshot, reason) = footprint.check(svc, self.host)?;
-            if let Some(reason) = reason {
+            let (snapshot, observation) = footprint.check(svc, self.host)?;
+            if let Some(reason) = observation.reason {
                 return Err(changed(reason));
             }
             snapshot

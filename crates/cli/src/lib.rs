@@ -521,6 +521,12 @@ where
             g.config.as_deref().or(rt.env.brot_config.as_deref()),
         )
         .map_err(fail)?;
+        let rows = match rows {
+            watch::Response::Rows(rows) => rows,
+            watch::Response::Observation(report) => {
+                return watch::print_observation(&report, format, out).map_err(CliError::Stdout);
+            }
+        };
         watch::print(cmd, &rows, format, out).map_err(CliError::Stdout)?;
         return watch::exit(cmd, &rows, format);
     }

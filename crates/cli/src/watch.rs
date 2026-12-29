@@ -32,6 +32,15 @@ Native cleanup always checks the worktree. Start outside it and review --dry-run
 Use --detach when waiting for your own session. Inspect the returned ID with watch view.
 Changing --check-at never disables native cleanup safeguards. Watches expire in 1h by default.")]
     Create(Box<Create>),
+    /// Inspect current directory or registered worktree users without creating a watch
+    Inspect {
+        #[arg(long, required_unless_present = "object", conflicts_with = "object")]
+        path: Option<PathBuf>,
+        #[arg(long, required_unless_present = "path")]
+        object: Option<ObjectId>,
+    },
+    /// Compare saved state with a fresh observation. Never dispatch an action
+    Explain { id: String },
     /// List pending watches without polling or dispatching
     List {
         /// Include terminal watches
@@ -270,12 +279,17 @@ impl Create {
     }
 }
 
+pub enum Response {
+    Rows(Vec<Watch>),
+    Observation(serde_json::Value),
+}
+
 pub fn run(
     cmd: &WatchCmd,
     rt: &Runtime<'_>,
     ctx: &ResolvedContext,
     explicit: Option<&Path>,
-) -> Result<Vec<Watch>, BrotError> {
+) -> Result<Response, BrotError> {
     let preview = matches!(cmd,WatchCmd::Create(a) if a.dry_run);
     if let Some(e) = rt.clean_error
         && matches!(
@@ -305,6 +319,8 @@ pub fn run(
                         | WatchCmd::History { .. }
                         | WatchCmd::View { .. }
                         | WatchCmd::Review { .. }
+                        | WatchCmd::Inspect { .. }
+                        | WatchCmd::Explain { .. }
                 ) {
                 rt.open_read_only
             } else {
@@ -315,7 +331,7 @@ pub fn run(
                 UnmigratedStore::Behind(v) => {
                     return Err(crate::db_behind(v, (rt.database_facts)().latest));
                 }
-                UnmigratedStore::Missing if preview => {
+                UnmigratedStore::Missing if preview || matches!(cmd, WatchCmd::Inspect { .. }) => {
                     std::sync::Arc::new(bitrot_sanitation_core::store::InMemoryStore::default())
                 }
                 UnmigratedStore::Missing
@@ -324,7 +340,7 @@ pub fn run(
                         WatchCmd::List { .. } | WatchCmd::History { id: None, .. }
                     ) =>
                 {
-                    return Ok(Vec::new());
+                    return Ok(Response::Rows(Vec::new()));
                 }
                 UnmigratedStore::Missing => {
                     return Err(BrotError::new(ErrorCode::NotFound, "no saved watches"));
@@ -342,7 +358,32 @@ pub fn run(
         clock: rt.clock,
         host: rt.host,
     };
+    let report = match cmd {
+        WatchCmd::Inspect { path, object } => {
+            Some(svc.watch_inspect(&runner, path.as_deref(), *object)?)
+        }
+        WatchCmd::Explain { id } => Some(svc.watch_explain(&runner, id)?),
+        _ => None,
+    };
+    if let Some(report) = report {
+        return Ok(Response::Observation(report));
+    }
+    run_watch(cmd, rt, ctx, explicit, preview, svc, runner).map(Response::Rows)
+}
+
+fn run_watch(
+    cmd: &WatchCmd,
+    rt: &Runtime<'_>,
+    ctx: &ResolvedContext,
+    explicit: Option<&Path>,
+    preview: bool,
+    svc: Services<'_>,
+    runner: Runner<'_>,
+) -> Result<Vec<Watch>, BrotError> {
     let (id, once, detach) = match cmd {
+        WatchCmd::Inspect { .. } | WatchCmd::Explain { .. } => {
+            return Err(usage("inspection expects read-only mode"));
+        }
         WatchCmd::List {
             all,
             state,
@@ -428,6 +469,79 @@ pub fn run(
         }
         std::thread::sleep(Duration::from_secs(1));
     }
+}
+
+pub fn print_observation(
+    report: &serde_json::Value,
+    format: OutputFormat,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    if matches!(format, OutputFormat::Json | OutputFormat::Jsonl) {
+        return render::json_line(out, report);
+    }
+    let evidence = &report["usage"];
+    if format == OutputFormat::Name {
+        return render::row!(
+            out,
+            "{}",
+            report["id"]
+                .as_str()
+                .or(evidence["status"].as_str())
+                .unwrap_or_default()
+        );
+    }
+    if let Some(id) = report["id"].as_str() {
+        render::row!(
+            out,
+            "{}  saved {}  {}  expires {}{}",
+            id,
+            report["saved_state"].as_str().unwrap_or_default(),
+            report["saved_reason"].as_str().unwrap_or_default(),
+            report["expires_at"].as_str().unwrap_or_default(),
+            if report["past_expiry"] == true {
+                " (elapsed)"
+            } else {
+                ""
+            }
+        )?;
+        render::row!(
+            out,
+            "trigger  {}",
+            report["trigger"].as_str().unwrap_or_default()
+        )?;
+    }
+    if !evidence.is_null() {
+        render::row!(
+            out,
+            "{}  {}  observed {}",
+            evidence["status"].as_str().unwrap_or_default(),
+            evidence["directory"]["path"].as_str().unwrap_or_default(),
+            report["observed_at"].as_str().unwrap_or_default()
+        )?;
+        if let Some(why) = evidence["reason"].as_str() {
+            render::row!(out, "  {why}")?;
+        }
+        if let Some(users) = evidence["users"].as_array() {
+            for user in users {
+                render::row!(
+                    out,
+                    "  {}  {}  {}",
+                    user["session"]
+                        .as_str()
+                        .map_or_else(|| format!("PID {}", user["pid"]), str::to_owned),
+                    user["kind"].as_str().unwrap_or_default(),
+                    user["resource"].as_str().unwrap_or_default()
+                )?;
+            }
+        }
+        if evidence["omitted"].as_u64().unwrap_or(0) > 0 {
+            render::row!(out, "  {} more users", evidence["omitted"])?;
+        }
+    }
+    render::row!(
+        out,
+        "Visible use only. Inspection never authorizes cleanup."
+    )
 }
 
 pub fn print(
@@ -558,6 +672,20 @@ fn details(w: &Watch, v: &serde_json::Value, out: &mut dyn Write) -> io::Result<
         }
     } else if let Some(id) = trigger["session"].as_i64() {
         render::row!(out, "  trigger  ses_{id} ends")?;
+    }
+    if let Some(pid) = trigger["harness_process"]["pid"].as_i64() {
+        render::row!(
+            out,
+            "  recorded agent PID {pid}  started {}  {}  session end required",
+            trigger["harness_process"]["started"]
+                .as_str()
+                .unwrap_or_default(),
+            if trigger["harness_process"]["shared"] == true {
+                "shared"
+            } else {
+                "exclusive use unproven"
+            }
+        )?;
     }
     if let Some(path) = v["unused"]["path"].as_str() {
         render::row!(out, "  requires unused directory  {path}")?;

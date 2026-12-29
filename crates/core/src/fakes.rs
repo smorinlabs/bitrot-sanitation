@@ -897,7 +897,7 @@ impl crate::service::watch::WatchHost for FakeCommand {
     ) -> crate::ports::CommandRun {
         crate::ports::CommandPort::run(self, argv, timeout)
     }
-    fn user(&self, _: &Path) -> Result<Option<String>, crate::BrotError> {
+    fn users(&self, _: &Path) -> Result<Vec<crate::service::watch::ProcessUse>, crate::BrotError> {
         Err(crate::BrotError::new(
             crate::ErrorCode::Io,
             "no directory probe",
