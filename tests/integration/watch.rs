@@ -60,11 +60,13 @@ fn watch_help_and_skill_route_active_worktrees_to_guarded_cleanup() {
         ),
         (
             &["skill", "view", "end-report", "-o", "table"],
-            &["brot watch list", "brot watch history", "partial"],
-            "brot watch inspect",
-            "brot watch wait",
-            "--object-unused",
-            "--unused-for",
+            &[
+                "brot watch list",
+                "brot watch history",
+                "partial",
+                "brot watch explain",
+                "124",
+            ],
         ),
     ] {
         let output = s.cmd(args).assert().success();

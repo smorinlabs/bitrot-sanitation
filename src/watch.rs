@@ -166,6 +166,73 @@ fn users(_: impl FnOnce(&[String]) -> CommandRun, _: &Path) -> Result<Vec<Proces
     Err(probe_error("unsupported platform"))
 }
 
+use bitrot_sanitation_core::service::watch::ExitNotifications;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn subscribe(pids: &[i64]) -> Option<Box<dyn ExitNotifications>> {
+    use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
+    struct Exits(Kqueue, KEvent);
+    impl ExitNotifications for Exits {
+        fn wait(&mut self, timeout: std::time::Duration) -> std::io::Result<bool> {
+            let ts = libc::timespec {
+                tv_sec: timeout.as_secs() as libc::time_t,
+                tv_nsec: timeout.subsec_nanos().into(),
+            };
+            Ok(self.0.kevent(&[], &mut [self.1], Some(ts))? > 0)
+        }
+    }
+    let queue = Kqueue::new().ok()?;
+    let changes = pids
+        .iter()
+        .map(|pid| {
+            KEvent::new(
+                *pid as usize,
+                EventFilter::EVFILT_PROC,
+                EvFlags::EV_ADD | EvFlags::EV_ONESHOT,
+                FilterFlag::NOTE_EXIT,
+                0,
+                0,
+            )
+        })
+        .collect::<Vec<_>>();
+    queue.kevent(&changes, &mut [], None).ok()?;
+    Some(Box::new(Exits(queue, *changes.first()?)))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn subscribe(pids: &[i64]) -> Option<Box<dyn ExitNotifications>> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+    struct Exits(Vec<std::os::fd::OwnedFd>);
+    impl ExitNotifications for Exits {
+        fn wait(&mut self, timeout: std::time::Duration) -> std::io::Result<bool> {
+            let mut fds = self
+                .0
+                .iter()
+                .map(|fd| PollFd::new(fd, PollFlags::IN))
+                .collect::<Vec<_>>();
+            let ts = Timespec::try_from(timeout).map_err(std::io::Error::other)?;
+            Ok(poll(&mut fds, Some(&ts))? > 0)
+        }
+    }
+    let fds = pids
+        .iter()
+        .map(|&pid| {
+            pidfd_open(
+                Pid::from_raw(i32::try_from(pid).ok()?)?,
+                PidfdFlags::empty(),
+            )
+            .ok()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Box::new(Exits(fds)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn subscribe(_: &[i64]) -> Option<Box<dyn ExitNotifications>> {
+    None
+}
+
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn watch_kernel_notification_for_disposable_process() {

@@ -31,8 +31,18 @@ pub struct ProcessUse {
     pub kind: &'static str,
 }
 
+/// A hint to poll again. Native notification never supplies an exit status
+/// or replaces an identity check.
+pub trait ExitNotifications {
+    fn wait(&mut self, timeout: std::time::Duration) -> std::io::Result<bool>;
+}
+
 /// OS operations available only at the explicit watch command boundary.
 pub trait WatchHost {
+    /// None means use bounded polling, including on unsupported platforms.
+    fn subscribe(&self, _pids: &[i64]) -> Option<Box<dyn ExitNotifications>> {
+        None
+    }
     /// No inherited environment, shell expansion, input or event interpolation.
     fn callback(
         &self,
@@ -311,6 +321,62 @@ impl Watch {
     pub fn watches_pid(&self, pid: i64) -> bool {
         matches!(&self.trigger,Trigger::Processes{processes,..} if processes.iter().any(|p|p.pid==pid))
     }
+    /// Bind only live members and close the race between sampling and
+    /// registration. Discard the whole subscription on uncertain evidence.
+    pub fn subscribe(&self, runner: &Runner<'_>) -> Option<Box<dyn ExitNotifications>> {
+        let Trigger::Processes { processes, any, .. } = &self.trigger else {
+            return None;
+        };
+        if self.event.is_some() || !self.state.pending() {
+            return None;
+        }
+        let mut live = Vec::new();
+        for p in processes {
+            if liveness::process_exit(runner.live, p.pid, Some(&p.started))
+                .ok()?
+                .is_none()
+            {
+                live.push(p.pid);
+            } else if *any {
+                return None;
+            }
+        }
+        if live.is_empty() {
+            return None;
+        }
+        let notification = runner.host?.subscribe(&live)?;
+        for p in processes.iter().filter(|p| live.contains(&p.pid)) {
+            if liveness::process_exit(runner.live, p.pid, Some(&p.started))
+                .ok()?
+                .is_some()
+            {
+                return None;
+            }
+        }
+        Some(notification)
+    }
+
+    /// Native waits always yield for periodic identity refresh, deadlines
+    /// and cancellation. A competing runner may already have seen an exit.
+    pub fn wake_after(&self, now: jiff::Timestamp) -> Result<std::time::Duration, BrotError> {
+        let end = self
+            .policy
+            .trigger_deadline
+            .as_deref()
+            .map(str::parse::<jiff::Timestamp>)
+            .transpose()
+            .map_err(invalid)?
+            .unwrap_or(self.expires()?)
+            .min(self.expires()?);
+        Ok(std::time::Duration::from_millis(
+            (end.as_millisecond() - now.as_millisecond()).clamp(0, 15000) as u64,
+        ))
+    }
+
+    pub fn same_wait(&self, other: &Self) -> bool {
+        other.state.pending() && other.binding == self.binding && other.event == self.event
+    }
+
     fn session_requirement(&self) -> Option<&SessionCondition> {
         match &self.trigger {
             Trigger::SessionEnded(s) => Some(s),

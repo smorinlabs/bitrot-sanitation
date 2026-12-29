@@ -319,6 +319,12 @@ impl SystemProcess {
 }
 
 impl WatchHost for SystemProcess {
+    fn subscribe(
+        &self,
+        pids: &[i64],
+    ) -> Option<Box<dyn bitrot_sanitation_core::service::watch::ExitNotifications>> {
+        crate::watch::subscribe(pids)
+    }
     fn runner_pid(&self) -> Option<i64> {
         Some(std::process::id().into())
     }

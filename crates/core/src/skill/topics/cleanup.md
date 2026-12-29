@@ -144,9 +144,29 @@ objects intact and report why cleanup is pending.
 * Use `--pid 12345` only for a verified process whose exit matters.
   Check its start time in the preview. Never guess a shared server PID.
   Do not require the parent shell to exit if it can just leave the tree.
-* Native cleanup always checks the worktree. If a session might use a
-  path alias or the private Git administrative directory, defer removal.
-  The current use checks can miss these cases.
+* Require both a session end and a specific process exit by combining
+  the two options. `--any` applies only to the PID group. Never substitute
+  a timeout for a required exit.
+* Use `brot watch inspect --object obj_12` to check the linked worktree,
+  its private Git directory, owners and verified continuations. Plain
+  `brot watch inspect --path ./build-output` lacks the ownership graph.
+  A visible shell anywhere inside can block. Unknown evidence means stop.
+
+For observation alone, first check `brot watch wait --help` and the new
+options in create help. An independent agent outside the tree can run
+these commands with the registered object and returned watch ID.
+
+```sh
+brot watch create --object-unused obj_12 --unused-for 10s --detach
+brot watch wait watch_1 --timeout 5m -o json
+```
+
+The second command blocks the caller until a result or a local timeout.
+Exit 124 leaves the watch unchanged. Inspect `brot watch explain watch_1`
+before waiting again. Do not block on your own session ending or a tree
+you still occupy. Detach and report the ID instead. A completed observation
+permits a fresh preview only. It never grants approval. Reuse the same
+`--idempotency-key` on retries of a keyed registration.
 
 For an approved local cleanup, start outside the worktree (K305). Verify
 the merged commit, contents, owners and both object IDs. For example,

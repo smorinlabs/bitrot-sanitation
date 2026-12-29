@@ -66,7 +66,10 @@ If a tracked worktree is still in use, read
 deadline, last reason, and separate worktree and branch outcomes. A
 detached launch is pending. An expired watch may have done nothing.
 A `partial` result requires checking both objects and the archive.
-Never start a runner to generate a report.
+For a pending watch, `brot watch explain watch_1` compares the saved state
+with a live sample if supported. A local wait timeout (exit 124) leaves the
+watch unchanged. Report a completed observation separately from any actual
+cleanup. Never start a runner to generate a report.
 
 ## Scope boundary
 

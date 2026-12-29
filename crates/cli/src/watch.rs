@@ -21,13 +21,18 @@ pub enum WatchCmd {
     /// Arm a one-shot watch and wait in the foreground. Default action records the event
     #[command(after_help = "Examples:
   brot watch create --path-unused ./build-output --detach
+  brot watch inspect --object obj_12
+  brot watch create --object-unused obj_12 --unused-for 10s --detach
+  brot watch wait watch_1 --timeout 5m -o json
   brot watch create --pid 123 --pid 456 --all --detach
   brot watch create --session-ended ses_2 --path-unused /tmp/build
   brot watch create --session-ended ses_2 --action clean --object obj_1 --dry-run
   brot watch create --pid 123 --exec /usr/bin/printf --yes -- '%s' done
 
 Combine --pid and --session-ended to require both. --any applies only to PIDs.
-Add --path-unused or --object-unused to wait for other users too.
+Add --path-unused or record-only --object-unused to wait for other users too.
+Use the returned ID with watch wait. Exit 124 leaves the watch running.
+Never block on a session or directory your own caller must release.
 Process exit gives no exit status. A shell can leave the directory without exiting.
 Native cleanup always checks the worktree. Start outside it and review --dry-run.
 Use --detach when waiting for your own session. Inspect the returned ID with watch view.
@@ -513,7 +518,37 @@ fn run_watch(
         if once || !w.state.pending() || start.elapsed() >= Duration::from_secs(86400) {
             return Ok(vec![w]);
         }
-        std::thread::sleep(Duration::from_secs(1));
+        let poll = Duration::from_secs(1);
+        if let Some(mut events) = w.subscribe(&runner) {
+            let until = Instant::now() + w.wake_after(rt.clock.now())?;
+            loop {
+                let remaining = until
+                    .saturating_duration_since(Instant::now())
+                    .min(w.wake_after(rt.clock.now())?);
+                if remaining.is_zero() || rt.clean.signals.pending().is_some() {
+                    break;
+                }
+                match events.wait(poll.min(remaining)) {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(_) => {
+                        std::thread::sleep(
+                            poll.min(until.saturating_duration_since(Instant::now())),
+                        );
+                        break;
+                    }
+                }
+                if !svc
+                    .watches(Some(&id))?
+                    .first()
+                    .is_some_and(|other| w.same_wait(other))
+                {
+                    break;
+                }
+            }
+        } else {
+            std::thread::sleep(poll);
+        }
     }
 }
 
@@ -550,6 +585,9 @@ pub fn print_observation(
                 ""
             }
         )?;
+        if let Some(interval) = report["unused_for"].as_u64() {
+            render::row!(out, "required clear interval  {interval}s")?;
+        }
         render::row!(
             out,
             "trigger  {}",
@@ -770,22 +808,29 @@ fn details(w: &Watch, v: &serde_json::Value, out: &mut dyn Write) -> io::Result<
             "  existing registration returned. No new runner started."
         )?;
     }
-    if let Some(id) = v["registered"]["id"].as_i64() {
-        render::row!(out, "  observe obj_{id} including private Git directory")?;
-    }
-    if let Some(s) = v["unused_for"].as_u64() {
-        render::row!(out, "  require clear samples for {s}s")?;
-    }
     if let Some(path) = v["unused"]["path"].as_str() {
         render::row!(out, "  requires unused directory  {path}")?;
     }
     if let Some(t) = policy["trigger_deadline"].as_str() {
         let mode = if policy["evaluate_on_timeout"] == true {
-            "evaluate cleanup"
+            "evaluate cleanup even without this trigger. All use checks remain mandatory"
         } else {
             "record, no action"
         };
         render::row!(out, "  trigger deadline  {t}  {mode}")?;
+    }
+    if let Some(dir) = v["registered"]["directory"]["path"].as_str() {
+        render::row!(
+            out,
+            "  observe obj_{}  {dir} and private Git directory",
+            v["registered"]["id"]
+        )?;
+    }
+    if let Some(seconds) = v["unused_for"].as_u64() {
+        render::row!(out, "  continuous clear samples  {seconds}s")?;
+    }
+    if let Some(key) = v["idempotency_key"].as_str() {
+        render::row!(out, "  idempotency key  {key}")?;
     }
     let action = &v["action"];
     if let Some(program) = action["argv"].as_array() {
