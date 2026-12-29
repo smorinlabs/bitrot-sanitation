@@ -1191,6 +1191,103 @@ mod lifecycle {
         serde_json::from_slice(&out.get_output().stdout).expect("JSON")
     }
 
+    const HANDOFF: &[&str] = &[
+        "create",
+        "--handoff-completed",
+        "obj_1",
+        "--worker",
+        "ses_2",
+        "--no-start",
+    ];
+    const COMPLETE: &[&str] = &["handoff", "complete", "obj_1", "--reason", "done"];
+    const ASSIGN: &[&str] = &[
+        "handoff", "assign", "obj_1", "--to", "ses_2", "--reason", "finish",
+    ];
+    const REVOKE: &[&str] = &["handoff", "revoke", "obj_1", "--reason", "pause"];
+
+    fn team(s: &Sandbox) {
+        file(s);
+        s.cmd(&["hook", "claude-code", "session-start"])
+            .write_stdin(r#"{"session_id":"worker","source":"startup"}"#)
+            .assert()
+            .success();
+    }
+
+    #[test]
+    fn watch_handoff_only_accepts_new_reports_on_this_assignment() {
+        let s = Sandbox::new("watch-team");
+        team(&s);
+        s.cmd(&["watch"]).args(HANDOFF).assert().failure();
+        let assigned = as_session(&s, "owner", ASSIGN);
+        s.cmd(&[
+            "watch",
+            "create",
+            "--handoff-completed",
+            "obj_1",
+            "--worker",
+            "ses_1",
+            "--no-start",
+        ])
+        .assert()
+        .failure();
+        let w = watch(&s, HANDOFF);
+        assert_eq!(
+            w["trigger"]["assignment"],
+            assigned["objects"][0]["recorded"]
+        );
+        as_session(&s, "other", COMPLETE);
+        assert_eq!(watch(&s, ONCE)["state"], "waiting");
+        let report = as_session(&s, "worker", COMPLETE);
+        let done = watch(&s, ONCE);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert_eq!(done["result"]["worker"], "ses_2");
+        assert_eq!(done["result"]["receipt"], report["objects"][0]["recorded"]);
+        assert_eq!(watch(&s, ONCE), done);
+        s.cmd(&["watch"]).args(HANDOFF).assert().failure();
+        as_session(&s, "owner", REVOKE);
+        as_session(&s, "owner", ASSIGN);
+        let next = watch(
+            &s,
+            &[
+                "create",
+                "--handoff-completed",
+                "obj_1",
+                "--worker",
+                "ses_2",
+                "--detach",
+                "--expires-in",
+                "30s",
+            ],
+        );
+        let fresh = as_session(&s, "worker", COMPLETE);
+        assert_ne!(fresh["objects"][0]["recorded"], done["result"]["receipt"]);
+        assert_eq!(
+            as_session(&s, "worker", COMPLETE)["objects"][0]["recorded"],
+            fresh["objects"][0]["recorded"]
+        );
+        let waited = watch(
+            &s,
+            &["wait", next["id"].as_str().expect("id"), "--timeout", "15s"],
+        );
+        assert_eq!(waited["result"]["receipt"], fresh["objects"][0]["recorded"]);
+    }
+
+    #[test]
+    fn watch_handoff_holds_on_revocation_even_if_reassigned_to_same_worker() {
+        for again in [false, true] {
+            let s = Sandbox::new("watch-revoke");
+            team(&s);
+            as_session(&s, "owner", ASSIGN);
+            watch(&s, HANDOFF);
+            as_session(&s, "worker", COMPLETE);
+            as_session(&s, "owner", REVOKE);
+            if again {
+                as_session(&s, "owner", ASSIGN);
+            }
+            assert_eq!(watch(&s, ONCE)["state"], "held");
+        }
+    }
+
     fn file(s: &Sandbox) -> PathBuf {
         let path = s.dir.join("report.txt");
         std::fs::write(&path, "keep").expect("file");
