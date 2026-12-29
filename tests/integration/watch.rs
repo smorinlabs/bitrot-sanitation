@@ -239,6 +239,145 @@ fn watch_callback_adapter_isolates_environment_cwd_and_kills_timeout() {
     assert_eq!(result.cwd, Some(s.dir.display().to_string()));
 }
 
+#[test]
+fn watch_combined_trigger_and_strict_timeout() {
+    let s = Sandbox::new("combined");
+    s.cmd(&["db", "init"]).assert().success();
+    let hook = |name: &str| {
+        s.cmd(&["hook", "claude-code", name])
+            .write_stdin(r#"{"session_id":"agent","source":"startup","reason":"other"}"#)
+            .assert()
+            .success();
+    };
+    hook("session-start");
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "read x"])
+        .stdin(Stdio::piped())
+        .current_dir(&s.dir)
+        .spawn()
+        .expect("child");
+    let pid = child.id().to_string();
+    let args = [
+        "create",
+        "--pid",
+        &pid,
+        "--session-ended",
+        "ses_1",
+        "--no-start",
+    ];
+    s.cmd(&["watch"])
+        .args(args)
+        .args(["--trigger-timeout", "10s", "--on-timeout", "evaluate"])
+        .assert()
+        .failure();
+    watch(&s, &args);
+    hook("session-end");
+    assert_eq!(watch(&s, ONCE)["state"], "waiting");
+    drop(child.stdin.take());
+    child.wait().expect("exit");
+    let done = watch(&s, ONCE);
+    assert_eq!(done["state"], "completed");
+    assert!(done["event"].as_str().expect("event").contains("ses_1"));
+    assert!(done["event"].as_str().expect("event").contains(&pid));
+}
+
+#[test]
+fn watch_duplicate_key_is_atomic_and_terminal_even_after_pid_exit() {
+    let s = Sandbox::new("duplicate");
+    s.cmd(&["db", "init"]).assert().success();
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "read x"])
+        .stdin(Stdio::piped())
+        .current_dir(&s.dir)
+        .spawn()
+        .expect("child");
+    let pid = child.id().to_string();
+    let args = [
+        "create",
+        "--pid",
+        &pid,
+        "--idempotency-key",
+        "req-42",
+        "--no-start",
+    ];
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| assert_eq!(watch(&s, &args)["id"], "watch_1"));
+        }
+    });
+    drop(child.stdin.take());
+    child.wait().expect("exit");
+    let done = watch(&s, ONCE);
+    assert_eq!(watch(&s, &args)["history"], done["history"]);
+    s.cmd(&["watch"])
+        .args(args)
+        .args(["--expires-in", "2h"])
+        .assert()
+        .failure();
+    assert_eq!(
+        watch(&s, &["list", "--all"])["watches"]
+            .as_array()
+            .expect("list")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn watch_quiet_interval_and_wait_are_independent() {
+    let s = Sandbox::new("quiet");
+    let dir = s.dir.join("tree");
+    std::fs::create_dir(&dir).expect("mkdir");
+    let args = [
+        "create",
+        "--path-unused",
+        dir.to_str().expect("path"),
+        "--unused-for",
+        "1s",
+        "--no-start",
+    ];
+    watch(&s, &args);
+    let first = watch(&s, ONCE);
+    assert_eq!(first["state"], "waiting");
+    let timeout = s
+        .cmd(&["watch", "wait", "watch_1", "--timeout", "1s", "-o", "json"])
+        .assert()
+        .code(124);
+    let receipt: Value = serde_json::from_slice(&timeout.get_output().stdout).expect("timeout");
+    assert_eq!(receipt["wait"]["outcome"], "timed-out");
+    assert_eq!(watch(&s, VIEW), first);
+    assert_eq!(
+        watch(&s, ONCE)["state"],
+        "waiting",
+        "a new runner must sample a fresh interval"
+    );
+    watch(&s, &["run", "watch_1", "--detach"]);
+    let out = watch(&s, &["wait", "watch_1", "--timeout", "15s"]);
+    assert_eq!(out["state"], "completed");
+    assert!(dir.exists());
+}
+
+#[test]
+fn watch_wait_never_dispatches_and_reports_cancellation() {
+    let s = Sandbox::new("saved");
+    let dir = s.dir.join("tree");
+    std::fs::create_dir(&dir).expect("mkdir");
+    watch(
+        &s,
+        &[
+            "create",
+            "--path-unused",
+            dir.to_str().expect("path"),
+            "--no-start",
+        ],
+    );
+    watch(&s, &["cancel", "watch_1"]);
+    s.cmd(&["watch", "wait", "watch_1", "--timeout", "5s"])
+        .assert()
+        .code(5);
+    assert_eq!(watch(&s, VIEW)["state"], "cancelled");
+}
+
 mod cleanup {
     use super::*;
     use crate::support::repo::Repo;
@@ -372,6 +511,21 @@ mod cleanup {
             "--expect-plan",
             preview["plan_fingerprint"].as_str().expect("fixture"),
         ])
+    }
+
+    #[test]
+    fn watch_object_unused_is_observation_only() {
+        let c = Case::new();
+        let w = watch(&c.s, &["create", "--object-unused", "obj_1", "--no-start"]);
+        assert_eq!(w["action"]["kind"], "record");
+        assert_eq!(watch(&c.s, ONCE)["state"], "waiting");
+        c.end();
+        assert_eq!(watch(&c.s, ONCE)["state"], "completed");
+        assert_eq!(
+            watch(&c.s, &["list", "--all", "--object", "obj_1"])["watches"][0]["id"],
+            "watch_1"
+        );
+        c.intact();
     }
 
     #[test]
