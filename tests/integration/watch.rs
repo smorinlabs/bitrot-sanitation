@@ -267,7 +267,7 @@ mod cleanup {
         assert_eq!(done["state"], "done", "{done}");
         assert!(!c.wt.exists());
         assert!(c.repo.git(&["branch", "--list", "topic"]).is_empty());
-        for id in ["obj_1", "obj_2"] {
+        for id in ["1", "2"] {
             let backup = c.repo.git(&[
                 "for-each-ref",
                 "--format=%(objectname)",

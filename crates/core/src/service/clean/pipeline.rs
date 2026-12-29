@@ -239,6 +239,7 @@ fn stage1_with_listing(
 
 /// One object's run, with everything the stages share.
 pub(super) struct Run<'r, 'a> {
+    pub watch: Option<&'r super::deferred::Guard<'r>>,
     pub svc: &'r Services<'a>,
     pub caller: &'r Caller,
     pub req: &'r CleanRequest<'r>,

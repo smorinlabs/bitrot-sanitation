@@ -6,9 +6,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::clean::deferred::Pair;
 use super::{Actor, Services, liveness, not_found, usage};
+use crate::context::SessionRef;
 use crate::context::{Caller, ResolvedContext};
+use crate::model::ObjectId;
 use crate::model::{Action, Liveness, SessionId, Source, format_ts};
+use crate::ports::{CleanPorts, ForgePort};
 use crate::ports::{CommandExit, CommandRun, FsAtPort, OpenDir};
 use crate::ports::{FileKind, FsPort, LivenessPort};
 use crate::store::{self, StoreRead, StoreTx};
@@ -39,18 +43,18 @@ enum Trigger {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Directory {
-    path: PathBuf,
+pub(super) struct Directory {
+    pub(super) path: PathBuf,
     dev: u64,
     ino: u64,
 }
 
-fn changed(why: impl ToString) -> BrotError {
+pub(super) fn changed(why: impl ToString) -> BrotError {
     BrotError::new(ErrorCode::TargetChanged, why.to_string())
 }
 
 impl Directory {
-    fn bind(fs: &dyn FsPort, path: &Path) -> Result<Self, BrotError> {
+    pub(super) fn bind(fs: &dyn FsPort, path: &Path) -> Result<Self, BrotError> {
         let path = fs.realpath(path).map_err(changed)?;
         if fs.lstat(&path).map_err(changed)? != Some(FileKind::Dir) {
             return Err(changed("expected an existing directory"));
@@ -66,7 +70,11 @@ impl Directory {
         })
     }
 
-    fn check(&self, fs: &dyn FsPort, host: &dyn WatchHost) -> Result<Option<String>, BrotError> {
+    pub(super) fn check(
+        &self,
+        fs: &dyn FsPort,
+        host: &dyn WatchHost,
+    ) -> Result<Option<String>, BrotError> {
         if Self::bind(fs, &self.path)? != *self {
             return Err(changed("directory identity changed"));
         }
@@ -78,6 +86,9 @@ impl Directory {
 #[serde(rename_all = "kebab-case", tag = "kind")]
 enum Delivery {
     Record,
+    Cleanup {
+        pair: Box<Pair>,
+    },
     Callback {
         argv: Vec<String>,
         timeout: u32,
@@ -89,6 +100,7 @@ enum Delivery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum State {
+    Preview,
     Waiting,
     Claimed,
     Done,
@@ -109,6 +121,7 @@ struct Policy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Watch {
     pub id: String,
+    pub plan_fingerprint: Option<String>,
     trigger: Trigger,
     unused: Option<Directory>,
     action: Delivery,
@@ -129,6 +142,21 @@ pub struct Add<'a> {
     pub callback: Option<&'a str>,
     pub timeout: u32,
     pub yes: bool,
+    pub clean: Option<[ObjectId; 2]>,
+    pub cwd: Option<&'a Path>,
+    pub config: Option<&'a Path>,
+    pub dry_run: bool,
+    pub expect_plan: Option<&'a str>,
+}
+
+/// Execution capabilities passed explicitly, never reachable from a hook.
+pub struct Runner<'a> {
+    pub live: &'a dyn LivenessPort,
+    pub host: Option<&'a dyn WatchHost>,
+    pub clean: &'a CleanPorts<'a>,
+    pub forge: &'a dyn ForgePort,
+    pub load_config:
+        &'a dyn Fn(Option<&Path>, Option<&Path>) -> Result<crate::config::Config, BrotError>,
 }
 
 fn program_digest(at: &dyn FsAtPort, argv: &[String]) -> Result<[u8; 32], BrotError> {
@@ -192,10 +220,11 @@ impl Services<'_> {
     pub fn watch_add(
         &self,
         ctx: &ResolvedContext,
-        at: &dyn FsAtPort,
+        runner: &Runner<'_>,
         spec: &Add<'_>,
-        live: &dyn LivenessPort,
     ) -> Result<Watch, BrotError> {
+        let live = runner.live;
+        let at = runner.clean.at;
         let caller = &ctx.caller;
         let action = if let Some(text) = spec.callback {
             if caller.source != Source::Human
@@ -223,6 +252,19 @@ impl Services<'_> {
                 argv,
                 digest,
                 timeout: spec.timeout,
+            }
+        } else if let Some(ids) = spec.clean {
+            if matches!(caller.source, Source::Unattributed | Source::Hook)
+                || (caller.source == Source::Human && ctx.has_ambient_agent_env)
+            {
+                return Err(BrotError::new(
+                    ErrorCode::TrustRefused,
+                    "cleanup needs an attributed owner or human terminal",
+                ));
+            }
+            let cwd = spec.cwd.ok_or_else(|| changed("unknown caller cwd"))?;
+            Delivery::Cleanup {
+                pair: Box::new(Pair::preview(self, runner, caller, ids, cwd, spec.config)?),
             }
         } else {
             Delivery::Record
@@ -264,15 +306,70 @@ impl Services<'_> {
                 processes,
                 any: spec.any,
             }
-        } else if spec.unused.is_some() {
+        } else if spec.unused.is_some() || spec.clean.is_some() {
             Trigger::Unused
         } else {
             return Err(usage("supply --pid, --session-ended or --unused"));
         };
-        let unused = spec
-            .unused
-            .map(|p| Directory::bind(self.ports.fs, p))
-            .transpose()?;
+        let unused = match &action {
+            Delivery::Cleanup { pair } => Some(pair.directory.clone()),
+            _ => spec
+                .unused
+                .map(|p| Directory::bind(self.ports.fs, p))
+                .transpose()?,
+        };
+        let session =
+            store::read(self.store, |r| super::scope::caller_session(r, caller))?.map(|id| id.0);
+        let expires = self
+            .clock
+            .now()
+            .checked_add(jiff::SignedDuration::from_secs(spec.expires_in.into()))
+            .map_err(invalid)?;
+        let policy = Policy {
+            source: caller.source.to_string(),
+            session,
+            expires_at: format_ts(expires),
+        };
+        let plan_fingerprint = if matches!(action, Delivery::Cleanup { .. }) {
+            let approval = json!([
+                "watch-clean-v1",
+                trigger,
+                unused,
+                action,
+                policy.source,
+                session,
+                spec.expires_in
+            ]);
+            let hash = runner.clean.digest.sha256(approval.to_string().as_bytes());
+            let fp = format!(
+                "sha256:{}",
+                hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            );
+            if spec.dry_run {
+                return Ok(Watch {
+                    id: "preview".into(),
+                    trigger,
+                    unused,
+                    action,
+                    policy,
+                    plan_fingerprint: Some(fp),
+                    state: State::Preview,
+                    reason: "no watch created".into(),
+                    history: Vec::new(),
+                    result: None,
+                });
+            }
+            let expected = spec.expect_plan.filter(|_| spec.yes).ok_or_else(|| {
+                BrotError::new(
+                    ErrorCode::ConsentUnavailable,
+                    "review --dry-run, then supply --expect-plan and --yes",
+                )
+            })?;
+            crate::clean::policy::verify_expected_plan(expected, &fp)?;
+            Some(fp)
+        } else {
+            None
+        };
         store::write(self.store, |tx| {
             let next = count(tx)?
                 .checked_add(1)
@@ -283,18 +380,14 @@ impl Services<'_> {
             }
             tx.meta_set(COUNT, &next.to_string())?;
             let actor = self.actor(tx, caller, &self.now())?;
-            let expires = self
-                .clock
-                .now()
-                .checked_add(jiff::SignedDuration::from_secs(spec.expires_in.into()))
-                .map_err(invalid)?;
-            let policy = Policy {
-                source: caller.source.to_string(),
-                session: actor.session_id().map(|id| id.0),
-                expires_at: format_ts(expires),
-            };
+            let mut policy = policy.clone();
+            policy.session = actor.session_id().map(|id| id.0);
+            if spec.clean.is_some() && policy.session != session {
+                return Err(changed("owner changed since preview"));
+            }
             let mut w = Watch {
                 id,
+                plan_fingerprint: plan_fingerprint.clone(),
                 trigger: trigger.clone(),
                 unused: unused.clone(),
                 action: action.clone(),
@@ -368,13 +461,9 @@ impl Services<'_> {
 
     /// Evaluate without holding a writer. Under the writer, cancellation and
     /// expiry take precedence and exactly one runner can win the claim.
-    pub fn watch_tick(
-        &self,
-        id: &str,
-        live: &dyn LivenessPort,
-        host: Option<&dyn WatchHost>,
-        at: &dyn FsAtPort,
-    ) -> Result<Watch, BrotError> {
+    pub fn watch_tick(&self, id: &str, runner: &Runner<'_>) -> Result<Watch, BrotError> {
+        let host = runner.host;
+        let at = runner.clean.at;
         let w = store::read(self.store, |r| get(r, id))?;
         if w.state != State::Waiting {
             return Ok(w);
@@ -387,7 +476,7 @@ impl Services<'_> {
         let decision = if self.clock.now() >= expires {
             Decision::Expire
         } else {
-            self.evaluate_watch(&w, live, host)
+            self.evaluate_watch(&w, runner.live, host)
                 .unwrap_or_else(|e| Decision::Hold(e.to_string()))
         };
         if let Decision::Wait(reason) = &decision
@@ -419,6 +508,29 @@ impl Services<'_> {
         if won && let Decision::Ready(event) = decision {
             let (state, reason) = match &w.action {
                 Delivery::Record => (State::Done, event),
+                Delivery::Cleanup { pair } => {
+                    let caller = Caller {
+                        source: w.policy.source.parse().map_err(invalid)?,
+                        session: w.policy.session.map(|id| SessionRef::Id(SessionId(id))),
+                    };
+                    match pair.deliver(self, runner, &caller, expires) {
+                        Ok(result) => {
+                            w.result = Some(result);
+                            (
+                                State::Done,
+                                format!(
+                                    "{event}, worktree archived and local branch backed up and removed"
+                                ),
+                            )
+                        }
+                        Err(e) => (
+                            State::Held,
+                            format!(
+                                "{e}. Inspect both objects and quarantine before further action"
+                            ),
+                        ),
+                    }
+                }
                 Delivery::Callback {
                     argv,
                     timeout,
@@ -490,6 +602,11 @@ impl Services<'_> {
             }
             Trigger::Unused => "directory unused".to_owned(),
         };
+        if let Delivery::Cleanup { pair } = &w.action
+            && let Some(reason) = store::read(self.store, |r| pair.busy(r))?
+        {
+            return Ok(Decision::Wait(reason));
+        }
         if let Some(dir) = &w.unused
             && let Some(reason) = dir.check(
                 self.ports.fs,

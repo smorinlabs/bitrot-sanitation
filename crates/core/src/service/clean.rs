@@ -5,6 +5,7 @@
 //! ([`pipeline`]), with the step-10 host in [`host`].
 
 mod access;
+pub(super) mod deferred;
 mod host;
 mod pipeline;
 #[cfg(test)]
@@ -380,6 +381,7 @@ impl Services<'_> {
         for &id in &ordered_ids {
             seen.push(id);
             let run = pipeline::Run {
+                watch: None,
                 svc: self,
                 caller,
                 req,
@@ -446,6 +448,7 @@ impl Services<'_> {
         for &id in ordered_ids {
             seen.push(id);
             let run = pipeline::Run {
+                watch: None,
                 svc: self,
                 caller,
                 req,
@@ -545,6 +548,7 @@ impl Services<'_> {
         for &id in ordered_ids {
             seen.push(id);
             let plan_run = pipeline::Run {
+                watch: None,
                 svc: self,
                 caller,
                 req: &stage_req,
@@ -634,6 +638,7 @@ impl Services<'_> {
             fail_fast: req.fail_fast,
         };
         let exec_run = pipeline::Run {
+            watch: None,
             svc: self,
             caller,
             req,
@@ -805,6 +810,7 @@ impl Services<'_> {
         for &id in ordered_ids {
             seen.push(id);
             let plan_run = pipeline::Run {
+                watch: None,
                 svc: self,
                 caller,
                 req,
@@ -911,6 +917,7 @@ impl Services<'_> {
         }
 
         let exec_run = pipeline::Run {
+            watch: None,
             svc: self,
             caller,
             req,

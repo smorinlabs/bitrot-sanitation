@@ -514,7 +514,13 @@ where
     let caller = resolved_ctx.caller.clone();
     check_session_selector(&command, &inputs, &caller, rt).map_err(fail)?;
     if let Command::Watch(cmd) = &command {
-        let rows = watch::run(cmd, rt, &resolved_ctx).map_err(fail)?;
+        let rows = watch::run(
+            cmd,
+            rt,
+            &resolved_ctx,
+            g.config.as_deref().or(rt.env.brot_config.as_deref()),
+        )
+        .map_err(fail)?;
         return watch::print(cmd, &rows, format, out).map_err(CliError::Stdout);
     }
     if let Command::Check(c) = &command {
