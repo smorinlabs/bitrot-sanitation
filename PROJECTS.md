@@ -2158,3 +2158,30 @@ just seed-target ../bitrot-sanitation
 
 ### Manual Verification
 - In a new worktree, `just seed-target <checkout>` and then `cargo build` compile only brot's own packages
+
+## [~] Project P47: One-shot watches (version not assigned)
+**Goal/Requirement**: Wait for a process exit, an explicit Brot session end or an unused directory. Deliver one authorized action after fresh checks. A process exit alone proves neither success nor permission to clean.
+- Requirements: FR-STAT-5, FR-DEL-4, FR-CLOUD-7, OOS-6 and ADR-0001 §5.
+- Keep the trigger, path and session conditions, action and expiry separate. Only an explicit runner evaluates them. Persist each claim before delivery. Never retry an ambiguous effect.
+
+**Out of Scope**
+- A daemon, scheduler, hook delivery, project-defined commands, remote deletion and automatic replay. Future triggers could observe blocker clearance or Git state.
+
+### Tests & Tasks
+- [ ] [P47-TS01] Fake PID identity, isolated CLI, lifecycle, cancellation, expiry, read-only inspection, concurrency, restart and a real disposable shell
+- [ ] [P47-T01] Durable state, probes, read and write commands, bounded foreground and detached runners
+- [ ] [P47-TS02] Human-only callback approval, literal arguments, environment, timeout and result history
+- [ ] [P47-T02] Isolated callback adapter with fixed working directory and bounded output
+- [ ] [P47-TS03] Disposable Git pair, active sessions and shells, drift, approval and undo evidence
+- [ ] [P47-T03] Bind both targets, archive first and recheck before local branch backup and deletion
+- [ ] [P47-T04] Help, examples, safety boundaries and operational recovery
+- [ ] Regression Test Status
+
+### Deliverable
+```sh
+brot watch add --pid 1234 --detach
+brot watch list
+```
+
+### Automated Verification
+- Run `make check`, focused tests and `just all`. Use isolated databases, repositories and processes.
