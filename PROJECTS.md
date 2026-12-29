@@ -2159,7 +2159,7 @@ just seed-target ../bitrot-sanitation
 ### Manual Verification
 - In a new worktree, `just seed-target <checkout>` and then `cargo build` compile only brot's own packages
 
-## [~] Project P47: One-shot watches (version not assigned)
+## [x] Project P47: One-shot watches (version not assigned)
 **Goal/Requirement**: Wait for a process exit, an explicit Brot session end or an unused directory. Deliver one authorized action after fresh checks. A process exit alone proves neither success nor permission to clean.
 - Requirements: FR-STAT-5, FR-DEL-4, FR-CLOUD-7, OOS-6 and ADR-0001 §5.
 - Keep the trigger, path and session conditions, action and expiry separate. Only an explicit runner evaluates them. Persist each claim before delivery. Never retry an ambiguous effect.
@@ -2174,12 +2174,13 @@ just seed-target ../bitrot-sanitation
 - [x] [P47-T02] Isolated callback adapter with fixed working directory and bounded output
 - [x] [P47-TS03] Disposable Git pair, active sessions and shells, drift, approval and undo evidence
 - [x] [P47-T03] Bind both targets, archive first and recheck before local branch backup and deletion
-- [ ] [P47-TS04] Registration and trigger checks, scoped refusals, deadlines and receipts
-- [ ] [P47-T04] Configurable preflight, reviewed exceptions and versioned delivery history
-- [ ] [P47-TS05] Reapproval, recovery and object status integration
-- [ ] [P47-T05] Inspect, review and approve without replaying attempted actions
-- [ ] [P47-T06] Help, examples, safety boundaries and operational recovery
-- [ ] Regression Test Status
+- [x] [P47-TS04] Registration and trigger checks, scoped refusals, deadlines and receipts
+- [x] [P47-T04] Configurable preflight, reviewed exceptions and versioned delivery history
+- [x] [P47-TS05] Reapproval, recovery and object status integration
+- [x] [P47-T05] Inspect, review and approve without replaying attempted actions
+- [x] [P47-TS06] Partial cleanup, retained claims, saved argument drift and complete link evidence
+- [x] [P47-T06] Help, examples, safety boundaries and operational recovery
+- [x] Regression Test Status
 
 ### Deliverable
 ```sh
@@ -2188,4 +2189,9 @@ brot watch list
 ```
 
 ### Automated Verification
-- Run `make check`, focused tests and `just all`. Use isolated databases, repositories and processes.
+- `make check` passed. All 22 focused watch tests passed with isolated state, repositories, fakes and disposable processes.
+- `NEXTEST_TEST_THREADS=4 just all` passed locally on macOS with 1,804 tests passed, 148 skipped, 21 script tests and 3 documentation tests.
+- The default parallel run exceeded an existing hook deadline. The isolated hook test and the four-worker run passed with the original deadline.
+
+### Manual Verification
+- A disposable pseudo-terminal approved a detached `/bin/cat` callback. The JSON event recorded an unknown exit status after the watched process exited with code 17. A second run left the receipt unchanged. The noninteractive and ambient-agent attempts were refused.

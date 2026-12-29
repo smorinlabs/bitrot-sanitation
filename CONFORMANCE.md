@@ -17,8 +17,8 @@ Seeded by the `cli-standards` skill in plan mode on 2026-11-12. Updated on 2026-
 | Networked (§10) | no | `brot` talks to no remote API itself. Its only network effects come from spawning the user's own `git` and `gh` (NFR-2), and from P06 the user's own check commands, which own auth, TLS, pagination and rate limits. A `gh` auth failure still maps to exit 4 (R6.1) for `pr` cleans, while from P30/P31 GitHub branch PR merge lookups (`gh pr list`, controlled by `[clean] check-pr-merge = "auto" \| "never"`) fail safe to `BROT504:unmerged` (exit 5) with a hint when `gh` is offline, unauthenticated, or missing. From P31, remote-branch cleanup in `backup-ref`/`hard` mode (default `backup-ref` for GitHub remotes; `print` mode stays 100% local) also spawns `git ls-remote`, `git fetch --no-tags --no-write-fetch-head`, and leased `git push --force-with-lease` (plus `ls-remote`/`push` on remote `object restore` and `ls-remote` on remote `doctor --fix`), mapping git transport failures and timeouts to `BROT102` (exit 1). From P36, `brot status` and `brot sweep` reuse those read-only `git ls-remote` / `gh pr list --limit 101` (with repo-wide batching across multi-object GitHub repos) / `gh api` (branch protection & rulesets) probes with bounded concurrency, in-flight deduplication, a 25 s fail-closed reporting time budget (`unknown` + `budget_exceeded`), a GitHub rate-limit circuit breaker (failing closed to `unknown`), non-interactive SSH (`BatchMode=yes`), `--offline` (zero network), `--local-only` (reads PRs, skips remote deletion), and opt-in `brot sweep --fetch` (single `git fetch --no-prune` updating `refs/remotes/*` only). A check command is a program the user names that may reach a provider's API. It runs only in `blocker evaluate` (on-demand trigger), `doctor --fix` and `object mark-cleaned`; never in `status`, `sweep`, `object clean`, a hook, the session-start refresh, or a report-only `doctor`. Each run is bounded by its timeout (30 s default, at most 10 min, `--check-timeout`), and brot never retries it (R9.5) |
 | Destructive ops (§8) | yes | — |
 | Scripted consumers (R7.2/R7.8) | yes | — |
-| Async / long-running | no | Every command is a bounded, synchronous operation; the background blocker evaluation is a detached child process, not a command the user waits on. A command that runs check commands waits for each one, bounded by its timeout (30 s default, at most 10 min) |
-| Streaming / watch | no | No `--watch` or `--follow` command in v1 (OOS-12) |
+| Async / long-running | yes | A watch runs in the foreground, detached or for one evaluation. Expiry and callback timeouts bound execution. |
+| Streaming / watch | yes | One-shot watches return finite results. History can be read as JSON Lines. There is no continuous event stream. |
 | Plugins (R9.11) | no | External object-type loading is deferred (D-20, OOS-5) |
 | Caching / offline (R5.9) | no | Stored blocker results are durable state, not a cache of remote data, and every read shows its "as of" time |
 | Secrets handled (R5.5/R5.6) | no | `brot` defines no secret input and stores no credential (FR-CLOUD-2): a check command uses the provider tool's own login, through the caller's environment. A delete or check command is an argument vector that brot stores and shows verbatim, without redaction: in the registration's recorded `argv:`, `object view` (table and JSON), the `run:` line of `object clean`, the `running the check command of …` warning, `db export`, and the action log. The action log also keeps the first 4096 bytes of each check run's stdout and stderr (observed: a token printed by a check script appears in `object view -o json` and `db export`). So an argument vector must not carry a credential; since the P06 review the help of `--delete-command` and `--check-command` says so. Since P09 (v0.7.0) the database, its `-wal` and `-shm` files, its backups and export files are created mode 0600 (observed: `stat -f '%Lp'` prints `600`); a database created 0644 by an earlier version keeps that mode (design §11, as built P09) |
@@ -99,6 +99,22 @@ Every check run appends one `check-run` action. The command that runs the check 
 - A SIGHUP from a real terminal hang-up; this pass sent `kill -HUP`.
 - The session-start refresh running no check command, and hook isolation. `tests/cli_cloud.rs::the_session_start_refresh_runs_no_check_command` and `tests/hook_no_commands.rs` cover them.
 - `doctor --fix` across the whole machine, with its count of check commands in the network warning. This pass ran `doctor --fix --object <id>`.
+
+## The P47 watch commands
+
+`brot watch create` defaults to recording an event and waiting in the
+foreground. `--no-start` saves a request and `--detach` launches a bounded
+child. `run` is effectful even with `--once`. `list`, `view` (alias `show`),
+`history`, `review` and `create --dry-run` never dispatch. `cancel` and
+`approve` record decisions. See [watch.md](docs/watch.md) for the complete
+flags, exit mapping and examples.
+
+The command accepts the global table, name, JSON and JSON Lines formats.
+Version 1 JSON uses `watch`, `watches` or `history`. Callback registration
+requires a human terminal, explicit consent and no ambient agent identity.
+Arguments and bounded output are logged verbatim. The native plan and
+operator checks are covered by `tests/integration/watch.rs`,
+`crates/cli/src/tests_support.rs` and `tests/integration/hook_no_commands.rs`.
 
 ## Waived SHOULDs
 
