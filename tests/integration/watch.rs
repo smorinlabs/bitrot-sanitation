@@ -174,6 +174,16 @@ fn watch_callback_adapter_isolates_environment_cwd_and_kills_timeout() {
         None,
     );
     assert_eq!(result.exit, CommandExit::TimedOut);
+    let s = Sandbox::new("watch-callback-cwd");
+    let event = r#"{"v":1,"event":"$(exit 1)"}"#;
+    let result = host.callback(
+        &["/bin/cat".into()],
+        Duration::from_secs(5),
+        &s.dir,
+        Some(event.into()),
+    );
+    assert_eq!(result.stdout, event);
+    assert_eq!(result.cwd, Some(s.dir.display().to_string()));
 }
 
 mod cleanup {
@@ -497,5 +507,85 @@ mod cleanup {
             ])
             .assert()
             .failure();
+    }
+
+    #[test]
+    fn watch_review_binds_new_plan_only_before_dispatch_and_reports_objects() {
+        let c = Case::new();
+        c.arm();
+        for cmd in [&["object", "view", "obj_1"][..], &["status", "--offline"]] {
+            c.cmd()
+                .args(cmd)
+                .args(["-o", "json"])
+                .assert()
+                .success()
+                .stdout(predicates::str::contains("watch_1"));
+        }
+        c.end();
+        Repo::at(&c.repo.root, &c.wt).commit("sub/file", "new", "also merged");
+        c.repo.git(&["merge", "--ff-only", "topic"]);
+        assert_eq!(watch(&c.s, ONCE)["state"], "held");
+        let review = watch(&c.s, &["review", "watch_1"]);
+        assert_eq!(review["revision"], 2);
+        assert_eq!(watch(&c.s, VIEW)["revision"], 1);
+        let fp = review["plan_fingerprint"].as_str().expect("fingerprint");
+        let approve = ["watch", "approve", "watch_1", "--yes", "--expect-plan", fp];
+        c.cmd()
+            .env("BROT_SESSION", "codex:stranger")
+            .args(approve)
+            .assert()
+            .failure();
+        c.cmd()
+            .args([
+                "watch",
+                "approve",
+                "watch_1",
+                "--yes",
+                "--expect-plan",
+                "wrong",
+            ])
+            .assert()
+            .failure();
+        c.cmd().args(approve).assert().success();
+        let done = watch(&c.s, ONCE);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert_eq!(done["revision"], 2);
+        c.cmd().args(approve).assert().failure();
+        for (id, status) in [("obj_1", "quarantined"), ("obj_2", "cleaned")] {
+            let view = c
+                .cmd()
+                .args(["object", "view", id, "-o", "json"])
+                .assert()
+                .success();
+            let output = String::from_utf8_lossy(&view.get_output().stdout);
+            assert!(output.contains("watch_1") && output.contains(status));
+        }
+    }
+
+    #[test]
+    fn watch_approval_of_worktree_alone_preserves_the_branch() {
+        let c = Case::new();
+        let single = &PAIR[..7];
+        let preview = c
+            .cmd()
+            .args(single)
+            .args(["--dry-run", "-o", "json"])
+            .assert()
+            .success();
+        let v: Value = serde_json::from_slice(&preview.get_output().stdout).expect("preview");
+        c.cmd()
+            .args(single)
+            .args([
+                "--yes",
+                "--expect-plan",
+                v["watch"]["plan_fingerprint"].as_str().expect("fp"),
+            ])
+            .assert()
+            .success();
+        c.end();
+        let done = watch(&c.s, ONCE);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert!(!c.wt.exists());
+        assert!(!c.repo.git(&["branch", "--list", "topic"]).is_empty());
     }
 }

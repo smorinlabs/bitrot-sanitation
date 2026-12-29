@@ -2701,3 +2701,35 @@ fn watch_timeout_and_expiry_are_distinct_and_auditable() {
             .contains("build")
     );
 }
+
+#[test]
+fn watch_changed_callback_and_incomplete_directory_probes_hold_without_delivery() {
+    let h = Harness::new();
+    h.live.process(11, "first");
+    h.ok(&[
+        "brot",
+        "watch",
+        "create",
+        "--no-start",
+        "--pid",
+        "11",
+        "--exec",
+        "tmp/out.csv",
+        "--yes",
+    ]);
+    h.ok(&[
+        "brot",
+        "watch",
+        "create",
+        "--no-start",
+        "--path-unused",
+        "tmp",
+    ]);
+    h.live.kill(11);
+    h.fs.write("/Users/s/tmp/out.csv", b"replacement");
+    for id in ["watch_1", "watch_2"] {
+        let (r, out) = h.run_with(&["brot", "watch", "run", id, "--once"], &INFO);
+        assert!(r.is_err() && out.contains("held"));
+    }
+    assert!(h.command.calls().is_empty());
+}
