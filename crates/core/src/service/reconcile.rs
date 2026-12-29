@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{Scope, Services};
 use crate::clean::git::remote;
@@ -705,21 +705,54 @@ fn probe_local(svc: &Services<'_>, row: &ObjectRow) -> ProbeOutcome {
     }
 }
 
+/// Only attach a proof to the exact close applied in this transaction.
+/// Unrelated reconciliation receipts retain their existing shape.
+fn with_pr(mut detail: Value, proof: Option<&Value>) -> Value {
+    if let Some(proof) = proof {
+        detail["pull_request"] = proof.clone();
+    }
+    detail
+}
+
 fn probe_network(
     row: &ObjectRow,
     forge: &dyn ForgePort,
     git_run: Option<&dyn GitRunPort>,
+    proofs: &mut BTreeMap<ObjectId, Value>,
 ) -> ProbeOutcome {
     if row.type_key == "pr" {
         let url = serde_json::from_str::<serde_json::Value>(&row.locator_json)
             .ok()
             .and_then(|v| v.get("url").and_then(|u| u.as_str()).map(str::to_owned))
             .unwrap_or_else(|| display_locator(&row.locator_key).to_owned());
-        return match forge.pr_state(&url) {
-            Ok(PrState::Open) => ProbeOutcome::Alive,
-            Ok(PrState::Merged) => ProbeOutcome::Absent("PR merged on forge".to_owned()),
-            Ok(PrState::Closed) => ProbeOutcome::Absent("PR closed on forge".to_owned()),
-            Err(_) => ProbeOutcome::Unknown,
+        let Ok(info) = forge.pr_observation(&url) else {
+            return ProbeOutcome::Unknown;
+        };
+        let reported = info
+            .url
+            .as_deref()
+            .and_then(|u| crate::types::canonical_pr_url(u).ok());
+        let mismatch =
+            info.url.is_some() && (reported.is_none() || reported.as_ref() != Some(&url));
+        let state = match info.state {
+            PrState::Open => "open",
+            PrState::Merged => "merged",
+            PrState::Closed => "closed",
+        };
+        if info.url.is_some() || info.head.is_some() {
+            proofs.insert(
+                row.id,
+                json!({"state":state,"url":reported,"head":info.head,
+                "merged_at":info.merged_at,"mismatch":mismatch}),
+            );
+        }
+        if mismatch {
+            return ProbeOutcome::Unknown;
+        }
+        return match info.state {
+            PrState::Open => ProbeOutcome::Alive,
+            PrState::Merged => ProbeOutcome::Absent("PR merged on forge".to_owned()),
+            PrState::Closed => ProbeOutcome::Absent("PR closed on forge".to_owned()),
         };
     }
     if is_remote_branch_row(row) {
@@ -792,6 +825,7 @@ impl Services<'_> {
         let now = format_ts(now_ts);
         let network_enabled = req.network_override.unwrap_or(req.config.network);
         let max_net = req.config.max_network_checks;
+        let mut proofs = BTreeMap::new();
 
         // Snapshot objects in scope, throttle timestamps, close snapshots, and backoff map.
         let (scoped_objects, last_local, last_network, backoff, close_snaps) =
@@ -891,7 +925,7 @@ impl Services<'_> {
                 }
                 verify_checked += 1;
                 let probe = if needs_net {
-                    probe_network(row, req.forge, req.git_run)
+                    probe_network(row, req.forge, req.git_run, &mut proofs)
                 } else {
                     probe_local(self, row)
                 };
@@ -1063,7 +1097,7 @@ impl Services<'_> {
                 }
                 open_checked += 1;
                 let probe = if needs_net {
-                    probe_network(row, req.forge, req.git_run)
+                    probe_network(row, req.forge, req.git_run, &mut proofs)
                 } else {
                     probe_local(self, row)
                 };
@@ -1289,6 +1323,29 @@ impl Services<'_> {
         } else {
             store::write(self.store, |tx| {
                 let actor = super::doctor_core::observed_actor(tx, caller)?;
+                // Retain open heads and wrong-target answers so a later
+                // merge cannot hide intervening drift. These observations
+                // never assign the caller ownership or close the object.
+                for observed in &scoped_objects {
+                    if let Some(proof) = proofs.get(&observed.id)
+                        && (proof["state"] == "open" || proof["mismatch"] == true)
+                        && tx
+                            .object(observed.id)?
+                            .is_some_and(|cur| cur.revision == observed.revision)
+                    {
+                        self.log(
+                            tx,
+                            &super::Actor {
+                                session: None,
+                                source: actor.source,
+                            },
+                            Action::Reconcile,
+                            Some(observed.id),
+                            &json!({"direction":"pr-observed","pull_request":proof}),
+                            &now,
+                        )?;
+                    }
+                }
                 // Filter backoff updates against live revisions BEFORE applying
                 // Pass 1 / Pass 2 writes so a superseded failed probe never
                 // delays a concurrently mutated or re-registered object (MI05).
@@ -1336,11 +1393,14 @@ impl Services<'_> {
                                 &actor,
                                 Action::ReconcileVerify,
                                 Some(cur.id),
-                                &json!({
-                                    "rule_code": cur.close.rule,
-                                    "verified": "verified",
-                                    "reason": reason,
-                                }),
+                                &with_pr(
+                                    json!({
+                                        "rule_code": cur.close.rule,
+                                        "verified": "verified",
+                                        "reason": reason,
+                                    }),
+                                    proofs.get(&cur.id),
+                                ),
                                 &now,
                             )?;
                             verified_closes.push(VerifiedClose {
@@ -1413,7 +1473,7 @@ impl Services<'_> {
                                 &actor,
                                 row,
                                 *new_status,
-                                reason,
+                                (reason, proofs.get(&row.id)),
                                 &now,
                             )? {
                                 reconciled_open.push(rec);
@@ -1636,7 +1696,14 @@ impl Services<'_> {
                     }
                     if let Some(rec) = store::write(self.store, |tx| {
                         let actor = super::doctor_core::observed_actor(tx, caller)?;
-                        self.apply_open_reconcile_in_tx(tx, &actor, &row, new_status, &reason, &now)
+                        self.apply_open_reconcile_in_tx(
+                            tx,
+                            &actor,
+                            &row,
+                            new_status,
+                            (&reason, None),
+                            &now,
+                        )
                     })? {
                         reconciled_open.push(rec);
                         local_applied += 1;
@@ -1893,7 +1960,7 @@ impl Services<'_> {
         actor: &super::Actor,
         observed: &ObjectRow,
         new_status: Status,
-        reason: &str,
+        (reason, proof): (&str, Option<&Value>),
         now: &str,
     ) -> Result<Option<ReconciledOpen>, BrotError> {
         let Some(cur) = tx.object(observed.id)? else {
@@ -2011,15 +2078,18 @@ impl Services<'_> {
             actor,
             Action::Reconcile,
             Some(cur.id),
-            &json!({
-                "direction": "open-to-closed",
-                "prior_status": prior.as_str(),
-                "new_status": new_status.as_str(),
-                "bypass": bypass,
-                "open_blockers": open_blockers,
-                "missed_hook_candidate": missed_hook_candidate,
-                "reason": reason,
-            }),
+            &with_pr(
+                json!({
+                    "direction": "open-to-closed",
+                    "prior_status": prior.as_str(),
+                    "new_status": new_status.as_str(),
+                    "bypass": bypass,
+                    "open_blockers": open_blockers,
+                    "missed_hook_candidate": missed_hook_candidate,
+                    "reason": reason,
+                }),
+                proof,
+            ),
             now,
         )?;
         Ok(Some(ReconciledOpen {
@@ -3185,7 +3255,7 @@ mod tests {
             planes: ObjectPlanes::ephemeral_unknown(),
         };
         let noop_forge = crate::fakes::FakeForge::default();
-        match probe_network(&rb_row, &noop_forge, Some(&git_run)) {
+        match probe_network(&rb_row, &noop_forge, Some(&git_run), &mut BTreeMap::new()) {
             ProbeOutcome::Absent(reason) => {
                 assert!(
                     !reason.contains("secret") && reason.contains("origin"),

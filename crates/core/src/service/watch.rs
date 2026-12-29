@@ -232,7 +232,7 @@ pub struct Watch {
 
 /// User-supplied intent. State, process identities and owner are derived here.
 pub struct Add<'a> {
-    pub lifecycle: Option<Lifecycle>,
+    pub lifecycle: Option<Lifecycle<'a>>,
     pub pids: &'a [i64],
     pub any: bool,
     pub session_ended: Option<SessionId>,
@@ -698,9 +698,10 @@ impl Services<'_> {
             .object_unused
             .map(|id| inspect::Registered::bind(self, id))
             .transpose()?;
+        let armed = self.clock.now();
         let trigger = if let Some(event) = spec.lifecycle {
             Trigger::Lifecycle(Box::new(store::read(self.store, |r| {
-                event.bind(r, runner)
+                event.bind(r, runner, armed)
             })?))
         } else if !spec.pids.is_empty() {
             let mut processes = Vec::new();
@@ -833,7 +834,7 @@ impl Services<'_> {
                 return Err(changed("owner changed since preview"));
             }
             if let (Some(event), Trigger::Lifecycle(binding)) = (spec.lifecycle, &w.trigger)
-                && event.bind(tx, runner)? != **binding
+                && event.bind(tx, runner, armed)? != **binding
             {
                 return Err(changed("lifecycle evidence changed during registration"));
             }

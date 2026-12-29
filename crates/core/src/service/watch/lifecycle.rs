@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 
 /// One event source for a record-only watch.
 #[derive(Clone, Copy, Serialize)]
-pub enum Lifecycle {
+pub enum Lifecycle<'a> {
+    PrMerged(ObjectId, &'a str),
     BlockerCleared(BlockerId),
     HandoffCompleted(ObjectId, SessionId),
 }
@@ -33,6 +34,11 @@ pub(super) struct Binding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 enum Subject {
+    PrMerged {
+        url: String,
+        head: String,
+        armed: i64,
+    },
     HandoffCompleted {
         worker: String,
         started: String,
@@ -135,9 +141,32 @@ fn assignment(
     })
 }
 
-impl Lifecycle {
-    pub(super) fn bind(self, r: &dyn StoreRead, runner: &Runner<'_>) -> Result<Binding, BrotError> {
+impl Lifecycle<'_> {
+    pub(super) fn bind(
+        self,
+        r: &dyn StoreRead,
+        runner: &Runner<'_>,
+        armed: jiff::Timestamp,
+    ) -> Result<Binding, BrotError> {
         let (row, subject) = match self {
+            Self::PrMerged(id, head) => {
+                let row = require_object(r, id)?;
+                if !matches!(head.len(), 40 | 64)
+                    || !head.bytes().all(|b| b.is_ascii_hexdigit())
+                    || head.bytes().all(|b| b == b'0')
+                {
+                    return Err(super::usage("--head needs the full reviewed commit ID"));
+                }
+                let url = pr_url(&row)?;
+                (
+                    row,
+                    Subject::PrMerged {
+                        url,
+                        head: head.to_ascii_lowercase(),
+                        armed: armed.as_second(),
+                    },
+                )
+            }
             Self::HandoffCompleted(id, worker) => {
                 let row = require_object(r, id)?;
                 let current = assignment(r, &row, worker)?;
@@ -188,11 +217,87 @@ impl Lifecycle {
     }
 }
 
+fn pr_url(row: &ObjectRow) -> Result<String, BrotError> {
+    if row.type_key != "pr" {
+        return Err(super::usage("--pr-merged needs a registered pull request"));
+    }
+    let locator: Value = serde_json::from_str(&row.locator_json).map_err(invalid)?;
+    crate::types::canonical_pr_url(
+        locator["url"]
+            .as_str()
+            .ok_or_else(|| changed("PR URL missing"))?,
+    )
+}
+
+fn observe_pr(
+    row: &ObjectRow,
+    newer: &[ActionRow],
+    lifetime: i64,
+    url: &str,
+    head: &str,
+    armed: i64,
+    now: i64,
+) -> Result<Observation, BrotError> {
+    if row.needs_validation
+        || pr_url(row)? != url
+        || row.lifetime.checked_sub(lifetime) != Some(i64::from(!row.is_live_locator()))
+    {
+        return Err(changed("PR identity, validation or lifetime changed"));
+    }
+    for action in newer {
+        if !matches!(action.action, Action::Reconcile | Action::ReconcileVerify) {
+            continue;
+        }
+        let detail: Value = serde_json::from_str(&action.detail).map_err(invalid)?;
+        let evidence = &detail["pull_request"];
+        if evidence["url"] != url || evidence["mismatch"] != false {
+            return Err(changed("missing or different reconciled PR URL"));
+        }
+        if evidence["head"]
+            .as_str()
+            .is_none_or(|actual| !actual.eq_ignore_ascii_case(head))
+        {
+            return Err(changed("reviewed PR head changed or missing"));
+        }
+        match evidence["state"].as_str() {
+            Some("open") => continue,
+            Some("closed") => return Err(changed("PR closed without merging")),
+            Some("merged") => {}
+            _ => return Err(changed("unknown PR state")),
+        }
+        if row.status != crate::model::Status::Cleaned
+            || row.close.verified != Some(crate::model::CloseVerification::Verified)
+            || !(detail["direction"] == "open-to-closed" || detail["verified"] == "verified")
+        {
+            return Err(changed("merge no longer matches the verified close"));
+        }
+        let merged_at = evidence["merged_at"]
+            .as_str()
+            .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+            .filter(|ts| (armed..=now).contains(&ts.as_second()))
+            .ok_or_else(|| changed("missing merge time or merge outside watch window"))?;
+        return Observation::matched(
+            format!("{url} merged at reviewed head {head}"),
+            json!({
+                "event":"pr-merged","url":url,"head":head,"merged_at":merged_at.to_string()
+            }),
+            action,
+        );
+    }
+    if !row.is_live_locator() && !row.needs_close_verification() {
+        return Err(changed("PR closed without a verified merge receipt"));
+    }
+    Ok(Observation::waiting(format!(
+        "awaiting reconciliation of {url} at {head}"
+    )))
+}
+
 impl Binding {
     pub(super) fn observe(
         &self,
         r: &dyn StoreRead,
         runner: &Runner<'_>,
+        now: jiff::Timestamp,
     ) -> Result<Observation, BrotError> {
         let id: ObjectId = self.object.parse().map_err(invalid)?;
         let row = require_object(r, id)?;
@@ -212,10 +317,22 @@ impl Binding {
         }) {
             return Err(changed("object registration or history changed"));
         }
-        if !row.is_live_locator() || row.lifetime != self.lifetime || row.needs_validation {
-            return Err(changed("object lifetime or validation changed"));
-        }
         match &self.subject {
+            Subject::PrMerged { url, head, armed } => observe_pr(
+                &row,
+                newer,
+                self.lifetime,
+                url,
+                head,
+                *armed,
+                now.as_second(),
+            ),
+            _ if !row.is_live_locator()
+                || row.lifetime != self.lifetime
+                || row.needs_validation =>
+            {
+                Err(changed("object lifetime or validation changed"))
+            }
             Subject::HandoffCompleted {
                 worker,
                 started,
@@ -309,7 +426,7 @@ impl Services<'_> {
                 .map(str::parse::<jiff::Timestamp>)
                 .transpose()
                 .map_err(invalid)?;
-            let observation = source.observe(r, runner);
+            let observation = source.observe(r, runner, self.clock.now());
             let now = self.clock.now();
             if now >= w.expires()? {
                 return Ok((

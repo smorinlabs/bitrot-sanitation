@@ -137,6 +137,12 @@ pub struct Create {
     /// Require a report by exactly this assigned session
     #[arg(long, requires = "handoff_completed", value_name = "ses_N")]
     worker: Option<SessionId>,
+    /// Record a verified merge of the reviewed commit from a new reconciliation
+    #[arg(long, requires="head", conflicts_with_all=["blocker_cleared","handoff_completed"], value_name="obj_N")]
+    pr_merged: Option<ObjectId>,
+    /// Full reviewed source commit ID of this pull request
+    #[arg(long, requires = "pr_merged", value_name = "COMMIT")]
+    head: Option<String>,
     /// Wait for a clear session and process check under DIR, even on the first poll
     #[arg(long, value_name = "DIR")]
     path_unused: Option<PathBuf>,
@@ -292,6 +298,11 @@ impl Create {
                         self.handoff_completed
                             .zip(self.worker)
                             .map(|(id, s)| Lifecycle::HandoffCompleted(id, s))
+                    })
+                    .or_else(|| {
+                        self.pr_merged
+                            .zip(self.head.as_deref())
+                            .map(|(id, head)| Lifecycle::PrMerged(id, head))
                     }),
                 pids: &self.pid,
                 any: self.any,

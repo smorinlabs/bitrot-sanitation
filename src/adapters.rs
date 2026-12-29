@@ -9,7 +9,7 @@ use std::time::Duration;
 use bitrot_sanitation_core::model::Harness;
 use bitrot_sanitation_core::ports::{
     Clock, DigestPort, FileId, FileKind, ForgeFailure, ForgePort, FsPort, GitEnd, GitOutput,
-    GitPort, HarnessRecordsPort, LivenessPort, PrState, ProcessInfo, ProcessPort,
+    GitPort, HarnessRecordsPort, LivenessPort, PrObservation, PrState, ProcessInfo, ProcessPort,
 };
 use bitrot_sanitation_core::service::HostFacts;
 
@@ -795,10 +795,10 @@ fn encode_uri_component(s: &str) -> String {
     out
 }
 
-impl ForgePort for GhCli {
-    fn pr_state(&self, url: &str) -> io::Result<PrState> {
+impl GhCli {
+    fn read_pr(&self, url: &str, fields: &str) -> io::Result<Vec<u8>> {
         let mut cmd = Command::new(&self.program);
-        cmd.args(["pr", "view", "--json", "state", "--", url])
+        cmd.args(["pr", "view", "--json", fields, "--", url])
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1");
         let out = output_within(&mut cmd, self.timeout, &|| self.cancelled()).map_err(|e| {
@@ -817,7 +817,28 @@ impl ForgePort for GhCli {
                 err.lines().next().unwrap_or("gh failed").to_owned(),
             ));
         }
-        parse_pr_state(&out.stdout).ok_or_else(|| io::Error::other("gh printed no PR state"))
+        Ok(out.stdout)
+    }
+}
+
+impl ForgePort for GhCli {
+    fn pr_state(&self, url: &str) -> io::Result<PrState> {
+        parse_pr_state(&self.read_pr(url, "state")?)
+            .ok_or_else(|| io::Error::other("gh printed no PR state"))
+    }
+
+    fn pr_observation(&self, url: &str) -> io::Result<PrObservation> {
+        let bytes = self.read_pr(url, "state,url,headRefOid,mergedAt")?;
+        let state =
+            parse_pr_state(&bytes).ok_or_else(|| io::Error::other("gh printed no PR state"))?;
+        let data: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let field = |name: &str| data[name].as_str().map(str::to_owned);
+        Ok(PrObservation {
+            state,
+            url: field("url"),
+            head: field("headRefOid"),
+            merged_at: field("mergedAt"),
+        })
     }
 
     fn cancelled(&self) -> bool {
