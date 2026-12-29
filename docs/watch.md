@@ -235,6 +235,12 @@ An unreadable identity prevents registration or holds an existing watch.
 Exit code and build success remain unknown. Start times have second-level
 precision, so a rapid reuse can delay observation.
 
+Linux can still list a child after it exits, until its parent collects
+the result. This is called a zombie process. When the PID and start
+time still match, Brot can confirm exit with a fresh Linux process
+descriptor (`pidfd`). It refuses to register a PID already known to have
+exited. A process notification still requires fresh evaluation.
+
 At session start, supported hooks can identify the agent executable from
 the parent process or one level above a shell and store a PID and start
 time. This information may be absent or shared. Neither `--path-unused`
@@ -271,6 +277,14 @@ does not redirect the watch. A sibling called `build-old` is outside
 | Brot sessions | Sessions without an explicit end. Brot compares the recorded path, physical paths captured on start or resume and resolved ancestor identities. Worktree watches also check object owners and verified continuations. | A starting directory is historical. A plain path watch has no object ownership graph. |
 | macOS | `lsof +D` searches the tree recursively for visible working directories and open resources. Brot includes its own runner PID to check that the tool reports a known process. | Seeing the runner cannot prove every other process is visible. Warnings, timeouts or a missing control cannot establish absence. |
 | Linux | For visible same-user processes, Brot checks `/proc/<pid>/cwd`, `exe` and `fd` links for paths inside the tree. | Other users, process namespaces and memory mappings without open descriptors can escape this scan. |
+
+During Linux process exit, the kernel can deny access to the file
+descriptor table just before signaling exit. On a scan error, Brot waits
+up to 25 milliseconds for that process's exit signal. It skips the process
+only if the kernel confirms exit or the process directory has disappeared.
+Otherwise, inspection reports `unknown` and the watch holds. Without
+`pidfd` support, a PID watch can keep waiting until the parent collects
+the child. An unreadable directory inventory still causes a hold.
 
 A worktree watch checks both the checkout and its private administrative
 directory (shown by `git rev-parse --absolute-git-dir` in that checkout).
@@ -573,27 +587,124 @@ with the same account's access.
 
 ### Recommended next events
 
-These are proposals for a later release. Start each source in record-only
-mode and reuse `watch wait`. Keep the facts that woke the caller separate
-from any subsequent cleanup approval.
+**Phase 5 is a proposal for three new trigger options on the existing
+`brot watch create` command.** The three registrations marked
+**proposed** are unavailable today. The commands that report a decision,
+record a handoff and inspect a worktree already exist.
 
-| Order | What should wake the observer | Evidence and limits |
-|---|---|---|
-| 1 | A named blocker clears | Bind the blocker ID, creation time, condition and object lifetime. Report `open` to `satisfied` (a check passed) separately from `open` to `resolved` (an explicit decision). Hold on removal or replacement. Recheck for reopening. |
-| 2 | A worker completes a handoff | Match the assignment, worker and object to a new completion receipt. The session can still be active. No ownership changes follow from observing the receipt. |
-| 3 | A pull request merges | Require positive merge evidence for the repository, request and exact head commit. The existing `pr-merged-or-closed` blocker can also clear on closure without a merge. |
+A **trigger** tells Brot which change to wait for. The **action** tells
+Brot what to do when it sees that change. For these three triggers,
+start with one action, `--action record`. Brot would save the event in
+watch history, mark the watch completed and exit. A caller blocked in
+`brot watch wait` would then get the result. Nothing would launch a new
+agent, run a callback, merge a pull request or remove a worktree.
 
-Blocker clearance comes first because Brot already stores these decisions.
-Preserve [FR-STAT-5](requirements.md). An observation reads stored results
-and never starts another check command, network refresh or scheduler.
-A watch can miss a quick change and reversal if it sees only current state.
-To support every transition, save the last event sequence number on
-registration and consume each later receipt once. A missing sequence
-requires review. Verify the current facts and approve a fresh native plan
-before disposal.
+The examples below use a registered worktree `obj_1`. Each describes a
+separate watch. Register the watch **before** the change you want to see.
 
-Successful build completion requires a trusted exit-status source.
-Notifications, automatic retries, recurring schedules and external event
-integrations are outside this release. Any future trigger must preserve
-explicit authorization, fresh native checks, recorded outcomes and the
-separation of event data from executable instructions.
+#### 1. Wait for one cleanup blocker to clear
+
+A blocker records a reason to keep an object. Suppose the worktree is
+waiting for quality assurance (QA) approval. Its owner already used
+this existing command and received the blocker ID `blk_1`.
+
+```sh
+brot blocker add obj_1 --text "Wait for QA sign-off" -o name
+```
+
+**Proposed registration.** Observe that one outstanding blocker.
+
+```text
+brot watch create --blocker-cleared blk_1 --action record --detach
+```
+
+After QA signs off, an authorized caller records the decision with an
+**existing command**.
+
+```sh
+brot blocker resolve blk_1 --note "QA approved"
+```
+
+The watch would record that `blk_1` changed from `open` to `resolved`
+by explicit decision. For a blocker backed by an automatic check,
+an existing `brot blocker evaluate --object obj_1` run could instead
+record a change from `open` to `satisfied` when the check passes.
+The watch would distinguish these outcomes. Removing or replacing the
+blocker would require review. Other blockers could still prevent cleanup.
+
+#### 2. Wait for one worker to finish an assignment
+
+Suppose the owner asked worker session `ses_2` to finish the fix in
+`obj_1`. This **existing command** records the assignment.
+
+```sh
+brot handoff assign obj_1 --to ses_2 --reason "Finish the fix"
+```
+
+**Proposed registration.** Match a new completion report by that worker
+for this assignment and this worktree.
+
+```text
+brot watch create --handoff-completed obj_1 --worker ses_2 --detach
+```
+
+The worker can report completion with this **existing command**.
+
+```sh
+brot handoff complete obj_1 --reason "Finished the fix"
+```
+
+The watch would record the worker and the ID of the completion receipt.
+The owner could start reviewing the fix while the worker continues its
+session. An old receipt or another worker's report would not qualify.
+
+In a disposable Linux repository, `brot handoff list obj_1 -o json`
+returned completion receipt `act_5` from `ses_2`. At the same time,
+`brot session view ses_2 -o json` showed `active`, and
+`brot watch inspect --object obj_1 -o json` showed `busy`. The owner
+was still active. The proposed trigger would distinguish finishing an
+assignment from ending a session or releasing a directory.
+
+#### 3. Wait for the reviewed pull request to merge
+
+Suppose `obj_3` is the registered pull request (PR) for this work.
+The shell variable `head` contains the full commit ID of the last change
+you reviewed on its source branch.
+
+**Proposed registration.** Require confirmation of a merge for that exact
+commit, repository and PR.
+
+```text
+brot watch create --pr-merged obj_3 --head "$head" --detach
+```
+
+A maintainer merges the PR on GitHub. A future version of an authorized
+Brot refresh would need to save both the merge decision and the PR's
+source commit ID. The watch would wake the caller only on a verified
+match. Closing without merging would not qualify. A different commit
+would require review. Today the `pr-merged-or-closed` blocker accepts
+either outcome, so clearing it alone cannot supply that evidence.
+
+#### What the waiting agent does next
+
+If a proposed registration returned `watch_1`, an agent could block with
+the **existing command** below. Use the actual ID returned at registration.
+
+```sh
+brot watch wait watch_1 --timeout 5m -o json
+```
+
+A completed record would tell the agent which change occurred. The
+agent could use `brot status --explain obj_1` to inspect remaining checks.
+If the goal is to wait for the directory to become free, use the existing
+[worktree observation](#example-3-let-an-independent-agent-wait-for-a-worktree).
+For disposal, obtain a [fresh cleanup preview and approval](#preview-the-exact-cleanup).
+
+**Build blocker clearance first.** Brot already stores the decision and
+its target. Handoffs come next because one worker can have several
+assignments. Verified merges need additional evidence from the hosting
+service. Keep [FR-STAT-5](requirements.md) intact. These watches would
+read recorded changes without starting checks or refreshing the network.
+Save a starting event number when registering each watch. Consume each
+later matching receipt once, and require review if history has gaps.
+Recheck current facts before any later action because a blocker can reopen.

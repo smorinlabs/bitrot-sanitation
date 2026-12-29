@@ -2217,15 +2217,18 @@ Keep P47 approval, ownership, action and recovery boundaries.
 - [x] [P48-TS03/T03] Combine triggers, observe objects, sample inactivity, deduplicate requests and support bounded waiting
 - [x] [P48-TS04/T04] Native exit notification with safe fallback and cancellation, guidance and local verification
 - [x] [P48-TS05/T05] Serialize competing scans for one watch ID. Test a named session resuming during the branch claim.
+- [x] [P48-TS06/T06] Exercise Linux process exit and path probes in Lima. Handle a child whose parent has yet to collect its exit status. Preserve a hold for inaccessible live processes.
 
 ### Automated verification
 
 - `make check` and focused tests passed. The first full run revealed concurrent probes observing a transient open resource. P48-TS05/T05 added the per-watch advisory lock while retaining the database claim.
-- `NEXTEST_TEST_THREADS=4 just all` passed on macOS with 1,822 tests passed, 148 skipped, 21 script tests and 3 documentation tests. Linux process descriptors and directory scans were not exercised here.
+- `NEXTEST_TEST_THREADS=4 just all` passed on macOS with 1,822 tests passed, 148 skipped, 21 script tests and 3 documentation tests.
+- On Ubuntu 26.04.1 ARM64 in Lima, all 42 tests matching `watch` passed on four consecutive runs with four test threads. The last three runs used `cargo test --workspace --offline --locked watch -- --test-threads=4`. The three `hook_no_commands` tests also passed. These focused runs used Rust 1.100.1, a guest-only source snapshot verified against `9966be6`, isolated process and mount namespaces, and disposable repositories.
 
 ### Manual verification
 
+- Linux reported a live open file as busy. A live process that denied inspection produced an unknown result and a held watch. After the process exited, a new inspection was clear. A separate test confirmed that an exited child could release the directory before its parent collected its exit code.
 - In disposable linked worktrees on macOS, a one-second observer wait returned 124. When a shell changed directory but stayed alive, a later wait completed with both Git targets intact. A fresh native approval then produced `quarantined` for the worktree and `cleaned` for the branch.
 - A second exercise used six simultaneous runners for each of ten isolated watches. Every busy sample waited. Each watch recorded exactly one delivery claim.
-- Reviewed embedded skill routing, cleanup and end reports. The companion plugin loads the embedded guide. Its [hook contract](docs/hook-contract.md) needs no new payload or event. No plugin installation or edits outside this repository.
+- Reviewed embedded skill routing, cleanup and end reports. The companion plugin loads the embedded guide. Its [hook contract](docs/hook-contract.md) needs no new payload or event. No plugin installation or changes to the companion repository.
 - Next, consider [record-only lifecycle events](docs/watch.md#recommended-next-events) for a blocker clearing, a handoff completing and a verified merge, in that order.
