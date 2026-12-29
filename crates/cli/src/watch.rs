@@ -126,6 +126,17 @@ pub struct Create {
     /// Record a new resolution or successful check of this open blocker
     #[arg(long, value_name = "blk_N")]
     blocker_cleared: Option<BlockerId>,
+    /// Record a new completion report for the current explicit assignment
+    #[arg(
+        long,
+        requires = "worker",
+        conflicts_with = "blocker_cleared",
+        value_name = "obj_N"
+    )]
+    handoff_completed: Option<ObjectId>,
+    /// Require a report by exactly this assigned session
+    #[arg(long, requires = "handoff_completed", value_name = "ses_N")]
+    worker: Option<SessionId>,
     /// Wait for a clear session and process check under DIR, even on the first poll
     #[arg(long, value_name = "DIR")]
     path_unused: Option<PathBuf>,
@@ -274,7 +285,14 @@ impl Create {
             ctx,
             runner,
             &Add {
-                lifecycle: self.blocker_cleared.map(Lifecycle::BlockerCleared),
+                lifecycle: self
+                    .blocker_cleared
+                    .map(Lifecycle::BlockerCleared)
+                    .or_else(|| {
+                        self.handoff_completed
+                            .zip(self.worker)
+                            .map(|(id, s)| Lifecycle::HandoffCompleted(id, s))
+                    }),
                 pids: &self.pid,
                 any: self.any,
                 session_ended: self.session_ended,

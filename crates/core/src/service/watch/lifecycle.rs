@@ -5,6 +5,8 @@ use super::{
 };
 use crate::BrotError;
 use crate::model::{Action, ActionRow, BlockerId, BlockerRow, BlockerState, ObjectId, ObjectRow};
+use crate::model::{ActionId, SessionId};
+use crate::service::handoff::{Operation, read_receipts};
 use crate::service::require_object;
 use crate::store::{self, StoreRead};
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,7 @@ use serde_json::{Value, json};
 #[derive(Clone, Copy, Serialize)]
 pub enum Lifecycle {
     BlockerCleared(BlockerId),
+    HandoffCompleted(ObjectId, SessionId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,7 +33,15 @@ pub(super) struct Binding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 enum Subject {
-    BlockerCleared { blocker: String, definition: String },
+    HandoffCompleted {
+        worker: String,
+        started: String,
+        assignment: String,
+    },
+    BlockerCleared {
+        blocker: String,
+        definition: String,
+    },
 }
 
 pub(super) struct Observation {
@@ -85,9 +96,65 @@ fn blocker(r: &dyn StoreRead, id: BlockerId) -> Result<BlockerRow, BrotError> {
     r.blocker(id)?.ok_or_else(|| not_found(id))
 }
 
+struct Assignment {
+    id: ActionId,
+    started: String,
+    completion: Option<ActionId>,
+}
+
+fn assignment(
+    r: &dyn StoreRead,
+    row: &ObjectRow,
+    worker: SessionId,
+) -> Result<Assignment, BrotError> {
+    let session = r.session(worker)?.ok_or_else(|| not_found(worker))?;
+    let receipts = read_receipts(r, row)?;
+    let current = receipts
+        .iter()
+        .rev()
+        .find(|a| {
+            a.current_registration && matches!(a.event.op, Operation::Assign | Operation::Revoke)
+        })
+        .filter(|a| {
+            a.event.op == Operation::Assign && a.event.to.as_deref() == Some(&worker.to_string())
+        })
+        .ok_or_else(|| changed(format!("{} has no current assignment to {worker}", row.id)))?;
+    let completion = receipts
+        .iter()
+        .find(|a| {
+            a.current_registration
+                && a.id > current.id
+                && a.actor == worker
+                && a.event.op == Operation::Complete
+        })
+        .map(|a| a.id);
+    Ok(Assignment {
+        id: current.id,
+        started: session.started_at,
+        completion,
+    })
+}
+
 impl Lifecycle {
     pub(super) fn bind(self, r: &dyn StoreRead, runner: &Runner<'_>) -> Result<Binding, BrotError> {
         let (row, subject) = match self {
+            Self::HandoffCompleted(id, worker) => {
+                let row = require_object(r, id)?;
+                let current = assignment(r, &row, worker)?;
+                if current.completion.is_some() {
+                    return Err(changed(
+                        "worker already reported completion for this assignment",
+                    ));
+                }
+                (
+                    row,
+                    Subject::HandoffCompleted {
+                        worker: worker.to_string(),
+                        started: current.started,
+                        assignment: current.id.to_string(),
+                    },
+                )
+            }
             Self::BlockerCleared(id) => {
                 let b = blocker(r, id)?;
                 if b.state != BlockerState::Open {
@@ -149,6 +216,32 @@ impl Binding {
             return Err(changed("object lifetime or validation changed"));
         }
         match &self.subject {
+            Subject::HandoffCompleted {
+                worker,
+                started,
+                assignment: expected,
+            } => {
+                let current = assignment(r, &row, worker.parse().map_err(invalid)?)?;
+                if current.id.to_string() != *expected || current.started != *started {
+                    return Err(changed("assignment or worker identity changed"));
+                }
+                let Some(receipt) = current.completion else {
+                    return Ok(Observation::waiting(format!(
+                        "awaiting completion of {expected} by {worker}"
+                    )));
+                };
+                let action = newer
+                    .iter()
+                    .find(|a| a.id == Some(receipt))
+                    .ok_or_else(|| changed("missing new worker receipt"))?;
+                Observation::matched(
+                    format!("{worker} reported completion of {expected}"),
+                    json!({
+                        "event":"handoff-completed","worker":worker,"assignment":expected
+                    }),
+                    action,
+                )
+            }
             Subject::BlockerCleared {
                 blocker: key,
                 definition: expected,
