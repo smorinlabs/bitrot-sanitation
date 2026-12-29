@@ -58,6 +58,11 @@ def report_tools() -> None:
         print("[ok]      cleanup after a version change is on")
     else:
         print("[missing] cleanup after a version change (run `just hooks-install`)")
+    pre_push = output_of("git", "rev-parse", "--git-path", "hooks/pre-push")
+    if pre_push and "lefthook" in read_if_exists(pre_push):
+        print("[ok]      pre-push tests hook is on")
+    else:
+        print("[missing] pre-push tests hook (run `just hooks-install`)")
 
 
 def report_build_output(limit_mib: int) -> None:

@@ -708,22 +708,25 @@ brot config validate
 ## Development
 
 ```sh
-make check       # verify Rust >= 1.96, just, git, cargo-nextest, cargo-deny
-just all         # fmt-check, tool versions and script tests (need python3), clippy -D warnings, check, nextest + doctests, cargo-deny, no-tokio
-just test-slow   # slow integration, PTY, mount, and hook latency benchmark tests
-just release     # build optimized binary at target/release/brot
-just doctor      # report on the Rust version, the size of target/debug, and leftover worktrees
+make check          # verify Rust >= 1.96, just, git, cargo-nextest, cargo-deny
+just test-changed   # fast inner-loop TIA: run only tests impacted by current changes (optional [base] or --dry-run/--json)
+just all            # fmt-check, tool versions and script tests (need python3), clippy -D warnings, check, nextest + doctests, cargo-deny, no-tokio
+just test-slow      # slow integration, PTY, mount, and hook latency benchmark tests
+just release        # build optimized binary at target/release/brot
+just doctor         # report on the Rust version, the hooks, the size of target/debug, and leftover worktrees
 ```
 
 If you use [mise](https://mise.jdx.dev) or [Flox](https://flox.dev), `mise install` or `flox activate` gives you `just`, `lefthook`, `cargo-nextest`, and `cargo-deny` at pinned versions. Both are optional, and Rust still comes from `rustup`. The Flox environment does not support Intel Macs. If mise already manages your shell, it reads `mise.toml` as soon as you enter the folder, and it can download a listed tool the first time you run it. To change a version, edit `mise.toml` and `.flox/env/manifest.toml`, plus the workflow files if CI pins that tool, and run `flox activate` once to update the lock file. `just check-tool-drift` names any file that still differs.
 
-Everyday builds carry no debug info, to keep `target/` small. For a debugger or complete backtraces, run `just build debugging` (binary at `target/debugging/brot`), or `cargo nextest run --cargo-profile debugging` for tests. For a profiler, `just build profiling` keeps release speed and adds file and line numbers.
+Everyday builds carry no debug info, to keep `target/` small, and embed stable dev build facts (`commit = "dev"`, `built = "1970-01-01T00:00:00Z"`) so commits and checkouts do not force a root recompile; release/profiling builds (or `BROT_EMBED_BUILD_INFO=1` / `SOURCE_DATE_EPOCH`) embed the real 12-char Git commit SHA and UTC timestamp. For a debugger or complete backtraces, run `just build debugging` (binary at `target/debugging/brot`), or `cargo nextest run --cargo-profile debugging` for tests. For a profiler, `just build profiling` keeps release speed and adds file and line numbers.
 
 `rust-toolchain.toml` pins the Rust version for development. `rustup` installs it on the first build, and brot still builds with Rust 1.96.
 
 Cargo never removes old build output, so it piles up with every version:
 
 - `just clean` removes brot's own output and keeps compiled third-party packages. `just clean-all` removes everything. Both wait for a running build.
-- `just hooks-install` turns on an optional Git hook, which needs [lefthook](https://lefthook.dev/install) and `python3`. After a pull that changes brot's version, it does what `just clean` does. It skips the cleanup if a build is running.
+- `just hooks-install` turns on the optional Git hooks in `lefthook.yml` (needs [lefthook](https://lefthook.dev/install) and `python3`):
+  - `post-merge`: after a pull that changes brot's version, cleans this workspace's old build output (skips if a build is running).
+  - `pre-push`: runs the full active workspace test suite + doctests on non-doc pushes while fast-skipping pure docs-only and delete-only pushes (`BROT_PREPUSH_TESTS=changed` runs diff-scoped TIA + doctests; `BROT_PREPUSH_TESTS=0` or `LEFTHOOK_EXCLUDE=test-changed` skips tests with a 1-line rationale).
 - `just seed-target <checkout>`, in a new worktree, copies the third-party packages compiled in another checkout of this repository. The first build then compiles only brot's own packages and any that differ.
 - A finished worktree keeps its own `target/`. Remove the worktree through `brot` once its PR merges.

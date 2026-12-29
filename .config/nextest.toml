@@ -9,7 +9,12 @@ retries = 0
 fail-fast = false
 failure-output = "immediate-final"
 
-# Limit concurrency for timing-asserting tests when CI runs with extra workers.
+[profile.tdd]
+inherits = "default"
+status-level = "fail"
+final-status-level = "fail"
+
+# Limit concurrency for timing-asserting tests when running with many workers.
 [test-groups.timing-sensitive]
 max-threads = 1
 
@@ -24,14 +29,14 @@ test-group = "hook-evals"
 threads-required = 4
 slow-timeout = { period = "60s", terminate-after = 3 }
 
-# Start the longest tests first in every shard so they never tail a run.
-[[profile.ci.overrides]]
+# Start the longest tests first in every profile/shard so they never tail a run.
+[[profile.default.overrides]]
 filter = 'test(ts23_time_limit_kills_the_whole_group_and_reaps) | test(hook_evals::eval_layer_b_) | test(p31_remote_branch_cleanup::) | test(backup_refs::) | test(p30_branch_pr_merge::) | test(clean_soft_delete_modes::) | test(clean_paste::) | test(clean_sanity::)'
 priority = 100
 
 # Only tests with tight wall-clock assertions need max-threads = 1; give them
-# high priority too so the short serial chain starts at t=0.
-[[profile.ci.overrides]]
+# high priority too so the short serial chain starts at t=0 in default, tdd, and ci.
+[[profile.default.overrides]]
 filter = '''
 test(sigterm_interrupts_the_busy_wait)
 | test(sigterm_stops_blocker_evaluate_promptly)

@@ -16,7 +16,9 @@ use bitrot_sanitation_core::recognize::{
 use bitrot_sanitation_core::types::builtin_registry;
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    support::repo::scrub_git_env(&mut cmd);
+    let out = cmd
         .args([
             "-c",
             "user.name=brot-test",
@@ -28,8 +30,6 @@ fn git(dir: &Path, args: &[&str]) {
         .arg("-C")
         .arg(dir)
         .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .output()
         .unwrap();
     assert!(out.status.success(), "git {args:?}: {out:?}");
