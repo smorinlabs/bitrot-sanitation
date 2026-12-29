@@ -2232,3 +2232,15 @@ Keep P47 approval, ownership, action and recovery boundaries.
 - A second exercise used six simultaneous runners for each of ten isolated watches. Every busy sample waited. Each watch recorded exactly one delivery claim.
 - Reviewed embedded skill routing, cleanup and end reports. The companion plugin loads the embedded guide. Its [hook contract](docs/hook-contract.md) needs no new payload or event. No plugin installation or changes to the companion repository.
 - Next, consider [record-only lifecycle events](docs/watch.md#recommended-next-events) for a blocker clearing, a handoff completing and a verified merge, in that order.
+
+## [~] Project P49: Record lifecycle events with one-shot watches
+
+Observe new local evidence through `watch create` and the existing bounded
+runner. A completed watch releases `watch wait`. Observation gives no
+cleanup authority. Preserve FR-STAT-5 and OOS-6. Do not evaluate blockers,
+run scripts or contact a forge from an observation.
+
+- [ ] [P49-TS01/T01] Bind one open blocker and distinguish automatic satisfaction from explicit resolution. Establish the object and action history checks shared by all three triggers.
+- [ ] [P49-TS02/T02] Match a new worker completion to the current assignment. Reject revoked, superseded and unrelated reports.
+- [ ] [P49-TS03/T03] Retain verified PR evidence on existing reconciliation. Require a matching repository, PR, reviewed commit and merge.
+- [ ] [P49-TS04/T04] Verify help, examples, agent guidance, hook boundaries, macOS and Linux behavior.
