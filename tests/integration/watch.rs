@@ -26,6 +26,49 @@ const ONCE: &[&str] = &["run", "watch_1", "--once"];
 const VIEW: &[&str] = &["view", "watch_1"];
 
 #[test]
+fn watch_help_and_skill_route_active_worktrees_to_guarded_cleanup() {
+    let s = Sandbox::new("watch-guide");
+    for (args, cues) in [
+        (
+            &["watch", "create", "--help"][..],
+            &[
+                "--path-unused",
+                "--session-ended",
+                "--action clean",
+                "--dry-run",
+            ][..],
+        ),
+        (
+            &["skill", "view", "-o", "table"],
+            &["brot watch", "brot skill view cleanup"],
+        ),
+        (&["skill", "list", "-o", "json"], &["brot watch"]),
+        (
+            &["skill", "view", "cleanup", "-o", "table"],
+            &[
+                "brot watch create --session-ended",
+                "--path-unused",
+                "--expect-plan",
+                "--detach",
+                "K305",
+                "brot watch history",
+            ],
+        ),
+        (
+            &["skill", "view", "end-report", "-o", "table"],
+            &["brot watch list", "brot watch history", "partial"],
+        ),
+    ] {
+        let output = s.cmd(args).assert().success();
+        let body = String::from_utf8_lossy(&output.get_output().stdout);
+        for cue in cues {
+            assert!(body.contains(cue), "{args:?} missing {cue}");
+        }
+    }
+    assert!(!s.db.exists());
+}
+
+#[test]
 fn watch_waits_for_another_shell_in_subdirectory_then_delivers_once() {
     let s = Sandbox::new("watch-shell");
     assert_eq!(watch(&s, &["list"])["watches"], serde_json::json!([]));
