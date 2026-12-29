@@ -886,3 +886,21 @@ impl crate::ports::CommandPort for FakeCommand {
         }
     }
 }
+
+impl crate::service::watch::WatchHost for FakeCommand {
+    fn callback(&self, argv: &[String], timeout: std::time::Duration) -> crate::ports::CommandRun {
+        crate::ports::CommandPort::run(self, argv, timeout)
+    }
+    fn user(&self, _: &Path) -> Result<Option<String>, crate::BrotError> {
+        Err(crate::BrotError::new(
+            crate::ErrorCode::Io,
+            "no directory probe",
+        ))
+    }
+    fn detach(&self, _: &str, _: &Path) -> Result<(), crate::BrotError> {
+        Err(crate::BrotError::new(
+            crate::ErrorCode::Io,
+            "no external worker",
+        ))
+    }
+}

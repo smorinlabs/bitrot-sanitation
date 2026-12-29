@@ -264,7 +264,7 @@ impl Harness {
             open_store: &open,
             init_logging: &|_| {},
             forge: &self.forge,
-            watch_host: None,
+            watch_host: Some(&self.command),
             command: Some(&self.command),
             warn: &|w| self.warnings.borrow_mut().push(w.to_owned()),
             notice: None,

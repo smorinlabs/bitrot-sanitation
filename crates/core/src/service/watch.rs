@@ -7,14 +7,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Actor, Services, liveness, not_found, usage};
-use crate::context::Caller;
+use crate::context::{Caller, ResolvedContext};
 use crate::model::{Action, Liveness, SessionId, Source, format_ts};
+use crate::ports::{CommandExit, CommandRun, FsAtPort, OpenDir};
 use crate::ports::{FileKind, FsPort, LivenessPort};
 use crate::store::{self, StoreRead, StoreTx};
 use crate::{BrotError, ErrorCode};
 
 /// OS operations available only at the explicit watch command boundary.
 pub trait WatchHost {
+    /// No inherited environment, shell expansion, input or event interpolation.
+    fn callback(&self, argv: &[String], timeout: std::time::Duration) -> CommandRun;
     /// A process using this directory tree, or a positive absence.
     fn user(&self, path: &Path) -> Result<Option<String>, BrotError>;
     /// Start a bounded runner independent of this terminal.
@@ -75,6 +78,11 @@ impl Directory {
 #[serde(rename_all = "kebab-case", tag = "kind")]
 enum Delivery {
     Record,
+    Callback {
+        argv: Vec<String>,
+        timeout: u32,
+        digest: [u8; 32],
+    },
 }
 
 /// Durable outcomes. Claimed is never retried, even after a crash.
@@ -84,6 +92,7 @@ pub enum State {
     Waiting,
     Claimed,
     Done,
+    Failed,
     Held,
     Cancelled,
     Expired,
@@ -107,6 +116,7 @@ pub struct Watch {
     pub state: State,
     pub reason: String,
     history: Vec<Value>,
+    result: Option<Value>,
 }
 
 /// User-supplied intent. State, process identities and owner are derived here.
@@ -116,6 +126,28 @@ pub struct Add<'a> {
     pub session_ended: Option<SessionId>,
     pub unused: Option<&'a Path>,
     pub expires_in: u32,
+    pub callback: Option<&'a str>,
+    pub timeout: u32,
+    pub yes: bool,
+}
+
+fn program_digest(at: &dyn FsAtPort, argv: &[String]) -> Result<[u8; 32], BrotError> {
+    if let Some(why) = crate::cloud::program_refusal(argv) {
+        return Err(usage(why));
+    }
+    let path = Path::new(&argv[0]);
+    let dir = OpenDir::open(
+        at,
+        path.parent()
+            .ok_or_else(|| usage("expected absolute program path"))?,
+    )
+    .map_err(changed)?;
+    at.file_digest(
+        dir.id(),
+        path.file_name()
+            .ok_or_else(|| usage("missing program name"))?,
+    )
+    .map_err(changed)
 }
 
 const COUNT: &str = "watch.v1.count";
@@ -159,10 +191,42 @@ impl Services<'_> {
 
     pub fn watch_add(
         &self,
-        caller: &Caller,
+        ctx: &ResolvedContext,
+        at: &dyn FsAtPort,
         spec: &Add<'_>,
         live: &dyn LivenessPort,
     ) -> Result<Watch, BrotError> {
+        let caller = &ctx.caller;
+        let action = if let Some(text) = spec.callback {
+            if caller.source != Source::Human
+                || !ctx.stdin_tty
+                || ctx.has_ambient_agent_env
+                || ctx.explicit_session_flag
+            {
+                return Err(BrotError::new(
+                    ErrorCode::TrustRefused,
+                    "only a human at a terminal outside an agent session can authorize a callback",
+                ));
+            }
+            if !spec.yes {
+                return Err(BrotError::new(
+                    ErrorCode::ConsentUnavailable,
+                    "review the callback and pass --yes",
+                ));
+            }
+            if !(1..=600).contains(&spec.timeout) {
+                return Err(usage("--timeout must be 1–600 seconds"));
+            }
+            let argv = crate::cloud::parse_argv("--callback", text)?;
+            let digest = program_digest(at, &argv)?;
+            Delivery::Callback {
+                argv,
+                digest,
+                timeout: spec.timeout,
+            }
+        } else {
+            Delivery::Record
+        };
         if !(1..=86400).contains(&spec.expires_in) || spec.pids.len() > 64 {
             return Err(usage("use 1–86400 seconds and at most 64 PIDs"));
         }
@@ -233,7 +297,8 @@ impl Services<'_> {
                 id,
                 trigger: trigger.clone(),
                 unused: unused.clone(),
-                action: Delivery::Record,
+                action: action.clone(),
+                result: None,
                 policy,
                 state: State::Waiting,
                 reason: String::new(),
@@ -256,8 +321,15 @@ impl Services<'_> {
         w.state = state;
         // Polling must not grow the ledger. Only durable transitions get receipts.
         if w.history.is_empty() || state != State::Waiting {
-            let receipt = json!({"watch":w.id, "state":state, "at":now, "reason":reason, "owner":w.policy.session});
+            let mut receipt = json!({"watch":w.id, "state":state, "at":now, "reason":reason, "owner":w.policy.session});
             w.history.push(receipt.clone());
+            let mut log_action = Action::Update;
+            if let Some(result) = &w.result {
+                if matches!(w.action, Delivery::Callback { .. }) {
+                    log_action = Action::CheckRun;
+                }
+                receipt["result"] = result.clone();
+            }
             let source = w.policy.source.parse().map_err(invalid)?;
             self.log(
                 tx,
@@ -265,7 +337,7 @@ impl Services<'_> {
                     session: None,
                     source,
                 },
-                Action::Update,
+                log_action,
                 None,
                 &receipt,
                 &now,
@@ -301,6 +373,7 @@ impl Services<'_> {
         id: &str,
         live: &dyn LivenessPort,
         host: Option<&dyn WatchHost>,
+        at: &dyn FsAtPort,
     ) -> Result<Watch, BrotError> {
         let w = store::read(self.store, |r| get(r, id))?;
         if w.state != State::Waiting {
@@ -344,7 +417,36 @@ impl Services<'_> {
             Ok((current, state == State::Claimed))
         })?;
         if won && let Decision::Ready(event) = decision {
-            store::write_record(self.store, |tx| self.save(tx, &mut w, State::Done, &event))?;
+            let (state, reason) = match &w.action {
+                Delivery::Record => (State::Done, event),
+                Delivery::Callback {
+                    argv,
+                    timeout,
+                    digest,
+                } => {
+                    let approved = w.policy.source == "human"
+                        && w.policy.session.is_none()
+                        && (1..=600).contains(timeout)
+                        && program_digest(at, argv).as_ref() == Ok(digest);
+                    if let Some(host) = host.filter(|_| approved) {
+                        let run =
+                            host.callback(argv, std::time::Duration::from_secs((*timeout).into()));
+                        let state = if run.exit == CommandExit::Code(0) {
+                            State::Done
+                        } else {
+                            State::Failed
+                        };
+                        w.result = Some(crate::cloud::command_detail(argv, &run, "watch-callback"));
+                        (state, format!("{event}, callback {:?}", run.exit))
+                    } else {
+                        (
+                            State::Held,
+                            "callback approval, executable or runner changed".to_owned(),
+                        )
+                    }
+                }
+            };
+            store::write_record(self.store, |tx| self.save(tx, &mut w, state, &reason))?;
         }
         Ok(w)
     }

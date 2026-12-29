@@ -15,6 +15,14 @@ fn probe_error(e: impl ToString) -> BrotError {
 }
 
 impl WatchHost for SystemProcess {
+    fn callback(
+        &self,
+        argv: &[String],
+        timeout: std::time::Duration,
+    ) -> bitrot_sanitation_core::ports::CommandRun {
+        self.execute(argv, timeout, true)
+    }
+
     fn user(&self, path: &Path) -> Result<Option<String>, BrotError> {
         if std::env::current_dir()
             .map_err(probe_error)?
@@ -58,7 +66,7 @@ impl WatchHost for SystemProcess {
 // control, warnings, timeout or incomplete output never prove absence.
 #[cfg(target_os = "macos")]
 fn users(process: &SystemProcess, path: &Path) -> Result<Option<String>, BrotError> {
-    use bitrot_sanitation_core::ports::{CommandExit, CommandPort};
+    use bitrot_sanitation_core::ports::CommandExit;
     let me = std::process::id();
     let argv = [
         "/usr/sbin/lsof",
@@ -70,7 +78,7 @@ fn users(process: &SystemProcess, path: &Path) -> Result<Option<String>, BrotErr
         path.to_str().ok_or_else(|| probe_error("non-UTF-8 path"))?,
     ]
     .map(str::to_owned);
-    let r = process.run(&argv, std::time::Duration::from_secs(15));
+    let r = process.execute(&argv, std::time::Duration::from_secs(15), true);
     if !matches!(r.exit, CommandExit::Code(0 | 1)) || !r.stderr.is_empty() {
         return Err(probe_error(format!("lsof {:?} {}", r.exit, r.stderr)));
     }

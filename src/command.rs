@@ -186,8 +186,8 @@ fn signal_of(_status: std::process::ExitStatus) -> Option<i32> {
     None
 }
 
-impl CommandPort for SystemProcess {
-    fn run(&self, argv: &[String], timeout: Duration) -> CommandRun {
+impl SystemProcess {
+    pub(crate) fn execute(&self, argv: &[String], timeout: Duration, isolated: bool) -> CommandRun {
         let start = Instant::now();
         let cwd = Some(CHECK_CWD.to_owned());
         let resolved = argv.first().map(|p| {
@@ -213,6 +213,11 @@ impl CommandPort for SystemProcess {
             };
         }
         let mut cmd = Command::new(program);
+        if isolated {
+            cmd.env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("LC_ALL", "C");
+        }
         cmd.args(args)
             .current_dir(CHECK_CWD)
             .stdin(Stdio::null())
@@ -282,6 +287,12 @@ impl CommandPort for SystemProcess {
             cwd,
             program: resolved,
         }
+    }
+}
+
+impl CommandPort for SystemProcess {
+    fn run(&self, argv: &[String], timeout: Duration) -> CommandRun {
+        self.execute(argv, timeout, false)
     }
 
     fn signal(&self) -> Option<ErrorCode> {

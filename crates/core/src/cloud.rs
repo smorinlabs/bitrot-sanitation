@@ -30,7 +30,9 @@ fn usage(message: String) -> BrotError {
 /// element (the program) is not blank, or for a NUL byte, which no
 /// argument can carry.
 pub fn parse_argv(flag: &str, text: &str) -> Result<Vec<String>, BrotError> {
-    let example = if flag == "--check-command" {
+    let example = if flag == "--callback" {
+        r#"'["/usr/bin/printf","done"]'"#
+    } else if flag == "--check-command" {
         // Never a raw provider call: most exit 1 for an expired login too,
         // and 1 means gone (design §11).
         r#"'["/Users/you/bin/check-api-gone"]' (a script that exits 1 only when the resource is confirmed absent)"#
@@ -242,6 +244,17 @@ pub fn existence(run: &CommandRun, timeout: Duration) -> Existence {
 /// resolved (`null` when the run never started).
 #[must_use]
 pub fn run_detail(argv: &[String], run: &CommandRun, found: &Existence, purpose: &str) -> Value {
+    let mut detail = command_detail(argv, run, purpose);
+    detail["result"] = json!(match found {
+        Existence::Exists => "exists",
+        Existence::Gone => "gone",
+        Existence::Unknown(_) => "unknown",
+    });
+    detail
+}
+
+/// Shared command receipt without interpreting a callback as a cloud check.
+pub(crate) fn command_detail(argv: &[String], run: &CommandRun, purpose: &str) -> Value {
     let (exit, error) = match &run.exit {
         CommandExit::Code(n) => (json!(n), None),
         CommandExit::Signal(n) => (json!("signal"), n.map(|n| format!("signal {n}"))),
@@ -256,11 +269,6 @@ pub fn run_detail(argv: &[String], run: &CommandRun, found: &Existence, purpose:
         "argv": argv,
         "exit": exit,
         "duration_ms": u64::try_from(run.duration.as_millis()).unwrap_or(u64::MAX),
-        "result": match found {
-            Existence::Exists => "exists",
-            Existence::Gone => "gone",
-            Existence::Unknown(_) => "unknown",
-        },
         "purpose": purpose,
         "stdout": run.stdout,
         "stderr": run.stderr,

@@ -53,6 +53,15 @@ pub struct AddArgs {
     /// Deadline in seconds from creation (1–86400)
     #[arg(long, default_value_t = 3600, value_name = "SECONDS")]
     expires_in: u32,
+    /// Human TTY only. Fixed JSON argv with an absolute executable, no shell, from /
+    #[arg(long, value_name = "JSON")]
+    callback: Option<String>,
+    /// Callback time limit in seconds (1–600)
+    #[arg(long, requires = "callback", value_name = "SECONDS")]
+    timeout: Option<u32>,
+    /// Authorize the exact action
+    #[arg(short = 'y', long)]
+    yes: bool,
     /// Start one bounded runner independent of this terminal
     #[arg(long)]
     detach: bool,
@@ -111,13 +120,17 @@ pub fn run(
                 })
                 .transpose()?;
             let w = svc.watch_add(
-                &ctx.caller,
+                ctx,
+                rt.clean.at,
                 &Add {
                     pids: &a.pid,
                     any: a.any,
                     session_ended: a.session_ended,
                     unused: path.as_deref(),
                     expires_in: a.expires_in,
+                    callback: a.callback.as_deref(),
+                    timeout: a.timeout.unwrap_or(30),
+                    yes: a.yes,
                 },
                 rt.liveness,
             )?;
@@ -135,7 +148,7 @@ pub fn run(
                 if let Some(code) = rt.clean.signals.pending() {
                     return Err(BrotError::new(code, "runner interrupted"));
                 }
-                let w = svc.watch_tick(id, rt.liveness, rt.watch_host)?;
+                let w = svc.watch_tick(id, rt.liveness, rt.watch_host, rt.clean.at)?;
                 if *once
                     || w.state != State::Waiting
                     || start.elapsed() >= Duration::from_secs(86400)
@@ -174,7 +187,7 @@ pub fn print(
                     v["policy"]["expires_at"].as_str().unwrap_or_default()
                 )?;
                 if !list {
-                    for field in ["trigger", "unused", "action", "policy", "history"] {
+                    for field in ["trigger", "unused", "action", "policy", "history", "result"] {
                         if !v[field].is_null() {
                             render::row!(out, "  {field}  {}", v[field])?;
                         }
