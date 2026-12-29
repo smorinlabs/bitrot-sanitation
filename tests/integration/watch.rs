@@ -1128,3 +1128,51 @@ fn watch_cancel_wakes_process_runner_while_child_lives() {
     child.wait().expect("reap");
     assert_eq!(watch(&s, VIEW)["state"], "cancelled");
 }
+
+/// Linux retains the PID until wait(2). In that interval the child no
+/// longer holds the directory, but reading /proc/<pid>/fd can return EACCES.
+#[cfg(target_os = "linux")]
+#[test]
+fn watch_exited_unreaped_process_releases_directory() {
+    let s = Sandbox::new("watch-unreaped");
+    let tree = s.dir.join("tree");
+    std::fs::create_dir(&tree).expect("directory");
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "read line; exit 7"])
+        .current_dir(&tree)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("child");
+    let pid = child.id().to_string();
+    let args = [
+        "create",
+        "--pid",
+        &pid,
+        "--path-unused",
+        tree.to_str().expect("path"),
+        "--no-start",
+    ];
+    watch(&s, &args);
+    drop(child.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .expect("child state")
+        .contains(") Z ")
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let report = watch(&s, &["inspect", "--path", tree.to_str().expect("path")]);
+    let outcome = watch(&s, ONCE);
+    s.cmd(&["watch"]).args(args).assert().failure();
+    assert_eq!(child.wait().expect("reap").code(), Some(7));
+    assert_eq!(report["usage"]["status"], "clear", "{report}");
+    assert_eq!(outcome["state"], "completed", "{outcome}");
+    assert!(
+        outcome["event"]
+            .as_str()
+            .expect("event")
+            .contains("exit status unknown")
+    );
+    assert!(tree.exists());
+}
