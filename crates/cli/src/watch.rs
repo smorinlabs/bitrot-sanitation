@@ -56,6 +56,16 @@ Changing --check-at never disables native cleanup safeguards. Watches expire in 
         #[arg(long)]
         object: Option<ObjectId>,
     },
+    /// Preview current native cleanup evidence for an unclaimed watch without writing
+    Review { id: String },
+    /// Re-arm a held, unclaimed cleanup using the original owner and deadline
+    Approve {
+        id: String,
+        #[arg(long)]
+        expect_plan: String,
+        #[arg(short = 'y', long, required = true)]
+        yes: bool,
+    },
     /// Cancel before delivery is claimed
     Cancel { id: String },
     /// Poll until delivery, hold, cancellation or expiry. Never replay a claim
@@ -263,7 +273,13 @@ pub fn run(
 ) -> Result<Vec<Watch>, BrotError> {
     let preview = matches!(cmd,WatchCmd::Create(a) if a.dry_run);
     if let Some(e) = rt.clean_error
-        && matches!(cmd, WatchCmd::Run { .. } | WatchCmd::Create(_))
+        && matches!(
+            cmd,
+            WatchCmd::Run { .. }
+                | WatchCmd::Create(_)
+                | WatchCmd::Approve { .. }
+                | WatchCmd::Review { .. }
+        )
     {
         return Err(e.clone());
     }
@@ -280,7 +296,10 @@ pub fn run(
             let open = if preview
                 || matches!(
                     cmd,
-                    WatchCmd::List { .. } | WatchCmd::History { .. } | WatchCmd::View { .. }
+                    WatchCmd::List { .. }
+                        | WatchCmd::History { .. }
+                        | WatchCmd::View { .. }
+                        | WatchCmd::Review { .. }
                 ) {
                 rt.open_read_only
             } else {
@@ -366,6 +385,14 @@ pub fn run(
             return Ok(rows);
         }
         WatchCmd::View { id } => return svc.watches(Some(id)),
+        WatchCmd::Review { id } => return svc.watch_review(id, &runner).map(|w| vec![w]),
+        WatchCmd::Approve {
+            id, expect_plan, ..
+        } => {
+            return svc
+                .watch_approve(id, ctx, &runner, expect_plan)
+                .map(|w| vec![w]);
+        }
         WatchCmd::Create(a) => {
             let w = a.add(rt, ctx, &svc, &runner, explicit)?;
             if a.no_start || preview {
@@ -484,6 +511,24 @@ pub fn exit(cmd: &WatchCmd, rows: &[Watch], format: OutputFormat) -> Result<(), 
             exit: Some(status),
             emit_stderr: format == OutputFormat::Name,
         });
+    }
+    Ok(())
+}
+
+pub(crate) fn summaries(
+    object: ObjectId,
+    items: &[bitrot_sanitation_core::service::watch::Summary],
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    for item in items {
+        render::row!(
+            out,
+            "  {} for {}  {}  {}",
+            item.id,
+            object,
+            json!(item.state).as_str().unwrap_or_default(),
+            item.reason
+        )?;
     }
     Ok(())
 }

@@ -176,6 +176,9 @@ pub struct DecidingCheck {
 /// Evaluated (and optionally swept) state of one tracked object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusSweepItem {
+    /// Saved local cleanup requests, independent of the readiness verdict.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub watches: Vec<super::watch::Summary>,
     /// Local completion and assignment history, independent of the cleanup verdict.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<super::handoff::Receipt>,
@@ -1255,7 +1258,14 @@ impl Services<'_> {
     pub fn status(&self, req: &StatusRequest<'_>) -> Result<StatusSweepReport, BrotError> {
         validate_scope_flags(req)?;
         let plan = self.build_scope_plan(req, false)?;
-        self.status_from_plan(req, &plan)
+        let mut report = self.status_from_plan(req, &plan)?;
+        if !report.items.is_empty() {
+            let mut watches = store::read(self.store, super::watch::by_object)?;
+            for item in &mut report.items {
+                item.watches = watches.remove(&item.id).unwrap_or_default();
+            }
+        }
+        Ok(report)
     }
 
     fn status_from_plan(
@@ -2961,6 +2971,7 @@ impl Services<'_> {
             let (bucket, deciding_check) =
                 classify_item(&checks, &display_type, row.status, view_only, false);
             return Ok(StatusSweepItem {
+                watches: Vec::new(),
                 handoffs,
                 id: row.id,
                 type_key: display_type,
@@ -3002,6 +3013,7 @@ impl Services<'_> {
             let (bucket, deciding_check) =
                 classify_item(&checks, &display_type, row.status, view_only, false);
             return Ok(StatusSweepItem {
+                watches: Vec::new(),
                 handoffs,
                 id: row.id,
                 type_key: display_type,
@@ -3040,6 +3052,7 @@ impl Services<'_> {
             let (bucket, deciding_check) =
                 classify_item(&checks, &display_type, row.status, view_only, false);
             return Ok(StatusSweepItem {
+                watches: Vec::new(),
                 handoffs,
                 id: row.id,
                 type_key: display_type,
@@ -3320,6 +3333,7 @@ impl Services<'_> {
         };
 
         Ok(StatusSweepItem {
+            watches: Vec::new(),
             handoffs,
             id: row.id,
             type_key: display_type,
@@ -7338,6 +7352,7 @@ mod tests {
         )
         .unwrap();
         let mut item = StatusSweepItem {
+            watches: Vec::new(),
             handoffs: Vec::new(),
             id,
             type_key: "remote-branch".to_owned(),

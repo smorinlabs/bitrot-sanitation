@@ -417,6 +417,9 @@ impl From<ActionRow> for ActionView {
 /// `object view`: one object with everything recorded about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ObjectDetail {
+    /// Local watches for this object, in creation order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub watches: Vec<watch::Summary>,
     /// The summary fields.
     #[serde(flatten)]
     pub summary: ObjectSummary,
@@ -2204,6 +2207,7 @@ impl Services<'_> {
             let o = require_object(r, id)?;
             let links = r.object_links(id)?;
             Ok(ObjectDetail {
+                watches: watch::by_object(r)?.remove(&id).unwrap_or_default(),
                 summary: summary(r, &o)?,
                 locator_fields: serde_json::from_str(&o.locator_json).unwrap_or(Value::Null),
                 registration_list: r

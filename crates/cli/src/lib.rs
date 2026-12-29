@@ -803,7 +803,11 @@ fn check_session_selector(
         Command::Handoff(handoff::HandoffCmd::List { .. }) => {
             inputs.flag.is_none() && inputs.brot_session.as_deref().is_none_or(str::is_empty)
         }
-        Command::Watch(watch::WatchCmd::Create(_) | watch::WatchCmd::Cancel { .. }) => true,
+        Command::Watch(
+            watch::WatchCmd::Create(_)
+            | watch::WatchCmd::Cancel { .. }
+            | watch::WatchCmd::Approve { .. },
+        ) => true,
         Command::Object(_)
         | Command::Blocker(_)
         | Command::Quarantine(_)

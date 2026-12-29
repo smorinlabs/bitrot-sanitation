@@ -548,6 +548,9 @@ impl Services<'_> {
             }
             if state == State::Armed {
                 receipt["policy"] = json!(w.policy);
+                if matches!(w.action, Delivery::Cleanup { .. }) {
+                    receipt["approval"] = json!(w.action);
+                }
             }
             w.history.push(receipt.clone());
             let action = if w.result.is_some() && matches!(w.action, Delivery::Callback { .. }) {
@@ -578,6 +581,97 @@ impl Services<'_> {
         tx.meta_set(&key(&w.id)?, &serde_json::to_string(w).map_err(invalid)?)
     }
 
+    /// Rebuild a held native plan without changing its owner, trigger or deadlines.
+    /// Even a known partial result is past the point where rearming is safe.
+    pub fn watch_review(&self, id: &str, runner: &Runner<'_>) -> Result<Watch, BrotError> {
+        let mut w = store::read(self.store, |r| get(r, id))?;
+        if !matches!(w.state, State::Armed | State::Waiting | State::Held)
+            || w.history.iter().any(|e| e["state"] == "running")
+            || self.clock.now() >= w.expires()?
+        {
+            return Err(changed(
+                "only unexpired watches with no delivery claim can be reviewed",
+            ));
+        }
+        let Delivery::Cleanup { pair } = &w.action else {
+            return Err(usage("review requires native cleanup"));
+        };
+        let fresh = pair.inspect(self, runner, &w.owner()?)?;
+        let busy = store::read(self.store, |r| fresh.busy(r))?;
+        let in_use = fresh.directory.check(
+            self.ports.fs,
+            runner
+                .host
+                .ok_or_else(|| changed("path probe unavailable"))?,
+        )?;
+        w.action = Delivery::Cleanup {
+            pair: Box::new(fresh),
+        };
+        w.state = State::Preview;
+        w.reason = busy
+            .or(in_use)
+            .unwrap_or_else(|| "reviewed without dispatch".into());
+        w.revision = w
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("watch revision exhausted"))?;
+        w.plan_fingerprint = Some(w.fingerprint(
+            runner,
+            json!([
+                id,
+                w.plan_fingerprint,
+                w.event,
+                w.policy.expires_at,
+                w.policy.trigger_deadline
+            ]),
+        ));
+        Ok(w)
+    }
+
+    /// Reapproval explicitly binds the reviewed revision. It never starts a runner.
+    pub fn watch_approve(
+        &self,
+        id: &str,
+        ctx: &ResolvedContext,
+        runner: &Runner<'_>,
+        expected: &str,
+    ) -> Result<Watch, BrotError> {
+        let proposed = self.watch_review(id, runner)?;
+        store::write(self.store, |tx| {
+            let current = get(tx, id)?;
+            if current.state != State::Held
+                || current.revision.checked_add(1) != Some(proposed.revision)
+                || current.history != proposed.history
+                || self.clock.now() >= current.expires()?
+            {
+                return Err(changed("only the reviewed held revision can be rearmed"));
+            }
+            if ctx.caller.source.as_str() != current.policy.source
+                || super::scope::caller_session(tx, &ctx.caller)?.map(|s| s.0)
+                    != current.policy.session
+                || (ctx.caller.source == Source::Human
+                    && (!ctx.stdin_tty || ctx.has_ambient_agent_env))
+            {
+                return Err(BrotError::new(
+                    ErrorCode::TrustRefused,
+                    "only the original caller can approve this watch",
+                ));
+            }
+            let fp = proposed
+                .plan_fingerprint
+                .as_deref()
+                .ok_or_else(|| invalid("missing plan fingerprint"))?;
+            crate::clean::policy::verify_expected_plan(expected, fp)?;
+            let mut w = proposed.clone();
+            self.save(
+                tx,
+                &mut w,
+                State::Armed,
+                "new revision approved. Use watch run",
+            )?;
+            Ok(w)
+        })
+    }
     pub fn watch_cancel(&self, id: &str, caller: &Caller) -> Result<Watch, BrotError> {
         store::write(self.store, |tx| {
             let mut w = get(tx, id)?;
@@ -889,4 +983,34 @@ enum Decision {
     Wait(String),
     Observed(String),
     Ready,
+}
+
+/// Stored cleanup association for read-only status and object inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Summary {
+    pub id: String,
+    pub state: State,
+    pub reason: String,
+    pub expires_at: String,
+}
+
+pub(super) fn by_object(
+    r: &dyn StoreRead,
+) -> Result<std::collections::BTreeMap<ObjectId, Vec<Summary>>, BrotError> {
+    let mut index = std::collections::BTreeMap::<ObjectId, Vec<Summary>>::new();
+    for n in 1..=count(r)? {
+        let w = get(r, &format!("watch_{n}"))?;
+        for target in w.objects() {
+            index
+                .entry(target.parse().map_err(invalid)?)
+                .or_default()
+                .push(Summary {
+                    id: w.id.clone(),
+                    state: w.state,
+                    reason: w.reason.clone(),
+                    expires_at: w.policy.expires_at.clone(),
+                });
+        }
+    }
+    Ok(index)
 }
