@@ -2161,6 +2161,12 @@ just seed-target ../bitrot-sanitation
 - In a new worktree, `just seed-target <checkout>` and then `cargo build` compile only brot's own packages
 
 ## [x] Project P47: One-shot watches (version not assigned)
+**The review recommends holding release.** The
+[adversarial review](docs/reviews/2026-12-28-p47-watch.md) reproduced
+cleanup while a session used a path alias and while a shell occupied the
+private Git directory. The original P47 tasks below are complete.
+The new cases require regression tests and fixes before release.
+
 **Goal/Requirement**: Wait for a process exit, an explicit Brot session end or an unused directory. Deliver one authorized action after fresh checks. A process exit alone proves neither success nor permission to clean.
 - Requirements: FR-STAT-5, FR-DEL-4, FR-CLOUD-7, OOS-6 and ADR-0001 §5.
 - Keep the trigger, path and session conditions, action and expiry separate. Only an explicit runner evaluates them. Persist each claim before delivery. Never retry an ambiguous effect.
@@ -2181,6 +2187,8 @@ just seed-target ../bitrot-sanitation
 - [x] [P47-T05] Inspect, review and approve without replaying attempted actions
 - [x] [P47-TS06] Partial cleanup, retained claims, saved argument drift and complete link evidence
 - [x] [P47-T06] Help, examples, safety boundaries and operational recovery
+- [x] [P47-TS07] Check active-worktree guidance in help, skill routing, cleanup and end reports without creating a database
+- [x] [P47-T07] Document session ownership, PID and directory checks, timing, recovery and the limits of the process scan. The companion stub loads this guide. Existing lifecycle hooks supply the inputs without a new payload or dispatch capability.
 - [x] Regression Test Status
 
 ### Deliverable
@@ -2193,6 +2201,7 @@ brot watch list
 - `make check` passed. All 22 focused watch tests passed with isolated state, repositories, fakes and disposable processes.
 - `NEXTEST_TEST_THREADS=4 just all` passed locally on macOS with 1,804 tests passed, 148 skipped, 21 script tests and 3 documentation tests.
 - The default parallel run exceeded an existing hook deadline. The isolated hook test and the four-worker run passed with the original deadline.
+- After the documentation review, 35 focused checks passed. `NEXTEST_TEST_THREADS=4 just all` passed on macOS with 1,805 tests passed, 148 skipped, 21 script tests and 3 documentation tests. The separate adversarial reproductions remain outside the automated gate.
 
 ### Manual Verification
 - A disposable pseudo-terminal approved a detached `/bin/cat` callback. The JSON event recorded an unknown exit status after the watched process exited with code 17. A second run left the receipt unchanged. The noninteractive and ambient-agent attempts were refused.
