@@ -56,4 +56,6 @@ mod sqlite_bundled;
 mod sqlite_interrupt;
 mod sqlite_store;
 mod traceability;
+#[cfg(unix)]
+mod watch;
 mod workspace_edges;
