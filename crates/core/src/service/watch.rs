@@ -20,7 +20,7 @@ use crate::model::ObjectId;
 use crate::model::{Action, Liveness, SessionId, Source, format_ts};
 use crate::ports::{CleanPorts, ForgePort};
 use crate::ports::{CommandExit, CommandRun, FsAtPort, OpenDir};
-use crate::ports::{FileKind, FsPort, LivenessPort};
+use crate::ports::{FileKind, FsPort, LivenessPort, LockMode, LockName};
 use crate::store::{self, StoreRead, StoreTx};
 use crate::{BrotError, ErrorCode};
 
@@ -280,13 +280,15 @@ fn count(r: &dyn StoreRead) -> Result<u64, BrotError> {
         .map_or(Ok(0), |s| s.parse().map_err(invalid))
 }
 
-fn key(id: &str) -> Result<String, BrotError> {
-    let n = id
-        .strip_prefix("watch_")
+fn number(id: &str) -> Result<u64, BrotError> {
+    id.strip_prefix("watch_")
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&n| n > 0 && id == format!("watch_{n}"))
-        .ok_or_else(|| usage("expected watch_<number>"))?;
-    Ok(format!("watch.v1.{n}"))
+        .ok_or_else(|| usage("expected watch_<number>"))
+}
+
+fn key(id: &str) -> Result<String, BrotError> {
+    Ok(format!("watch.v1.{}", number(id)?))
 }
 
 fn get(r: &dyn StoreRead, id: &str) -> Result<Watch, BrotError> {
@@ -1007,6 +1009,22 @@ impl Services<'_> {
         window: &mut SampleWindow,
     ) -> Result<Watch, BrotError> {
         let mut w = store::read(self.store, |r| get(r, id))?;
+        if !w.state.pending() && w.state != State::Running {
+            return Ok(w);
+        }
+        // Recursive inventories can see each other opening the directory.
+        // Serialize one evaluation per ID, never hold the lock while asleep.
+        // The persistent compare-and-claim remains the delivery authority.
+        let Some(_evaluation) = runner
+            .clean
+            .locks
+            .try_lock(LockName::Watch(number(id)?), LockMode::Exclusive)
+            .map_err(changed)?
+        else {
+            window.clear();
+            return store::read(self.store, |r| get(r, id));
+        };
+        w = store::read(self.store, |r| get(r, id))?;
         if w.state == State::Running {
             return self.recover_watch(w, runner);
         }

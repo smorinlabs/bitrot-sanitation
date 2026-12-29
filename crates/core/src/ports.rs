@@ -1024,6 +1024,8 @@ pub trait TrashPort: Send + Sync {
 pub enum LockName {
     /// `obj_<id>.lock`.
     Object(crate::model::ObjectId),
+    /// `watch_<id>.lock`, serializing inventories for a single watch.
+    Watch(u64),
     /// `areas.lock`, the area-marker lock.
     Areas,
 }
@@ -1034,6 +1036,7 @@ impl LockName {
     pub fn file_name(self) -> String {
         match self {
             LockName::Object(id) => format!("{id}.lock"),
+            LockName::Watch(id) => format!("watch_{id}.lock"),
             LockName::Areas => "areas.lock".to_owned(),
         }
     }
