@@ -6,6 +6,19 @@ brot never writes harness configuration (FR-HOOK-17). It installs no hook, no pl
 
 ## 1. One command per event
 
+**One-shot watches.** Forward the normal session lifecycle events. An
+explicit end updates the session record. A separately authorized
+[`brot watch` runner](watch.md) can observe that change. Never run
+`watch create`, `watch run` or a callback from a plugin hook. A turn
+finishing or an agent process disappearing cannot stand in for a session
+end. Preserve the harness session ID and absolute working directory when
+available. Never invent a PID for a shared server.
+
+The companion skill loads the embedded guide with `brot skill view -o table`.
+Follow its cleanup topic for deferred work. On a client without
+`brot watch create --help`, leave cleanup pending. These instructions
+require no new hook event, payload field or plugin capability.
+
 Each hook runs one process:
 
 ```

@@ -20,12 +20,16 @@ use crate::{OutputFormat, Runtime, UnmigratedStore, render};
 pub enum WatchCmd {
     /// Arm a one-shot watch and wait in the foreground. Default action records the event
     #[command(after_help = "Examples:
+  brot watch create --path-unused ./build-output --detach
   brot watch create --pid 123 --pid 456 --all --detach
   brot watch create --session-ended ses_2 --path-unused /tmp/build
-  brot watch create --action clean --object obj_1 --object obj_2 --dry-run
+  brot watch create --session-ended ses_2 --action clean --object obj_1 --dry-run
   brot watch create --pid 123 --exec /usr/bin/printf --yes -- '%s' done
 
-Exit status of a watched PID is unknown. Review --dry-run before approving cleanup.
+Choose a PID group or one session. Add --path-unused to wait for other users too.
+Process exit gives no exit status. A shell can leave the directory without exiting.
+Native cleanup always checks the worktree. Start outside it and review --dry-run.
+Use --detach when waiting for your own session. Inspect the returned ID with watch view.
 Changing --check-at never disables native cleanup safeguards. Watches expire in 1h by default.")]
     Create(Box<Create>),
     /// List pending watches without polling or dispatching
@@ -71,7 +75,7 @@ Changing --check-at never disables native cleanup safeguards. Watches expire in 
     /// Poll until delivery, hold, cancellation or expiry. Never replay a claim
     Run {
         id: String,
-        /// Evaluate once and return, even if still waiting
+        /// Evaluate once. This can execute the action. Use view to inspect saved state
         #[arg(long, conflicts_with = "detach")]
         once: bool,
         /// Start an independent bounded process
@@ -94,10 +98,10 @@ pub struct Create {
     /// Require all watched processes to exit (default)
     #[arg(long, requires = "pid", conflicts_with = "any")]
     all: bool,
-    /// Wait for a registered session to explicitly end
+    /// Observe an explicit end for a registered session. Does not select its PID
     #[arg(long, value_name = "ses_N")]
     session_ended: Option<SessionId>,
-    /// Require an unused directory tree, alone or after the trigger
+    /// Wait for a clear session and process check under DIR, even on the first poll
     #[arg(long, value_name = "DIR")]
     path_unused: Option<PathBuf>,
     /// Hard deadline from creation, at most 24h
@@ -106,7 +110,7 @@ pub struct Create {
     /// Earlier deadline for observing the trigger
     #[arg(long)]
     trigger_timeout: Option<String>,
-    /// Record timeout with no action, or evaluate approved cleanup subject to all guards
+    /// Record with no action, or evaluate approved cleanup even without the event. Guards still apply
     #[arg(long,requires="trigger_timeout",value_parser=["record","evaluate"])]
     on_timeout: Option<String>,
     /// Record an event or use native object cleanup

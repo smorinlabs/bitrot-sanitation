@@ -13,6 +13,7 @@ Milestone plan for `brot`, derived from `docs/design.md`. Requirement IDs refer 
 
 Rules for every project:
 - Tests come first: each `TS` task lands, failing, before the `T` tasks that make it pass.
+- Check the impact on CLI help, examples, machine output, embedded skill topics and routing, companion plugin instructions and hooks. Update affected surfaces with the behavior, limits and reason for the recommended workflow. Record why unchanged surfaces need no update. Apply the same check to CI changes when they affect a documented workflow.
 - Each project ships as a minor version, tagged on `main` after merge.
 
 ---

@@ -433,6 +433,14 @@ Git identities again on the receiving machine.
 
 Use `brot watch` for a single event. A process exit starts a fresh
 evaluation. A parent shell in a subdirectory can still block the archive.
+If the shell changes directory, it can keep running. Only request both
+PIDs with `--all` if you need both processes to exit.
+
+* [Observe a directory without deleting anything](docs/watch.md#example-1-tell-me-when-a-directory-is-no-longer-in-use) with `--path-unused`.
+* [Wait for the owning session and clean up afterwards](docs/watch.md#example-2-clean-up-after-an-agent-finishes-in-a-merged-worktree) with `--session-ended`.
+* [Check what counts as use](docs/watch.md#how-brot-detects-use) before
+  approving cleanup. Defer if a session may be using a path alias or the
+  worktree's private Git directory.
 
 From outside the tree, preview the exact registered worktree and its local
 branch. In this example `12345` is a live process ID, `obj_12` is the

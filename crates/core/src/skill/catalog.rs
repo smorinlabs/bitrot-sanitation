@@ -105,8 +105,8 @@ pub const TOPICS: &[TopicSpec] = &[
     TopicSpec {
         slug: "cleanup",
         title: "Cleanup, policy, auto-close, reconcile, refusals, and restore",
-        summary: "Front-door brot status/sweep/check, dry-run plans, [clean] policy, [close] auto-close, brot reconcile, delete modes, refusals (BROT502-BROT505), restore, adopt, and purge",
-        when_to_read: "Running brot status or brot sweep, inspecting brot check list, planning or running brot object clean, applying [clean] policy, reconciling auto-closes, handling refusals, restoring, adopting orphans, or purging",
+        summary: "Front-door brot status/sweep/check, brot watch for deferred cleanup, dry-run plans, [clean] policy, [close] auto-close, brot reconcile, delete modes, refusals (BROT502-BROT505), restore, adopt, and purge",
+        when_to_read: "Deferring cleanup of an active worktree, running brot status or brot sweep, inspecting brot check list, planning or running brot object clean, applying [clean] policy, reconciling auto-closes, handling refusals, restoring, adopting orphans, or purging",
         keywords: &[
             "status",
             "sweep",
@@ -122,6 +122,8 @@ pub const TOPICS: &[TopicSpec] = &[
             "purge",
             "quarantine",
             "worktree",
+            "watch",
+            "defer",
             "branch",
         ],
         body: include_str!("topics/cleanup.md"),

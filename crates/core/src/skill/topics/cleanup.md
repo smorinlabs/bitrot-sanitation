@@ -128,6 +128,48 @@ and select the worker's own verified identity before proceeding.
   hard deletion, sweeps or adoption through a claim. A completed handoff
   never means the artifact is gone. Verify the final Git and registry state.
 
+## Defer cleanup of a worktree still in use
+
+A completed task can still have an active worktree. The agent may exit
+while its parent shell still needs a subdirectory for the next command.
+Never kill a process, end a session or bypass a refusal to release a tree.
+Check `brot watch create --help` for support. If unavailable, leave the
+objects intact and report why cleanup is pending.
+
+* Use `--path-unused DIR` alone to **record** when a directory appears
+  free. The first scan can qualify. This does not authorize deletion.
+* Prefer `--session-ended ses_2` for a known owning session with reliable
+  end events. Check `brot session view ses_2 -o json` and object ownership.
+  A completed response does not end the session.
+* Use `--pid 12345` only for a verified process whose exit matters.
+  Check its start time in the preview. Never guess a shared server PID.
+  Do not require the parent shell to exit if it can just leave the tree.
+* Native cleanup always checks the worktree. If a session might use a
+  path alias or the private Git administrative directory, defer removal.
+  The current use checks can miss these cases.
+
+For an approved local cleanup, start outside the worktree (K305). Verify
+the merged commit, contents, owners and both object IDs. For example,
+preview a worktree and its local branch while the owning session finishes.
+Omit the second object to preserve the branch.
+
+```sh
+brot watch create --session-ended ses_2 --action clean \
+  --object obj_12 --object obj_13 --expires-in 2h --dry-run -o json
+```
+
+Review `watch.action.pair`, the trigger, policy and objections. Only with
+explicit user approval for those exact effects, repeat the same request
+replacing `--dry-run` with `--expect-plan "$fingerprint" --yes --detach`.
+Use the reviewed `watch.plan_fingerprint` as `fingerprint`. Detach so the
+session can finish. Leave timeout evaluation off if the event is required.
+Never schedule an external callback or a substitute background script.
+
+Report the ID, deadline, targets and wait reason. Use
+`brot watch view watch_1` and `brot watch history watch_1` to verify the archive before
+reporting branch cleanup. `watch run --once` can execute the action.
+Never replay a partial or uncertain result.
+
 ## Cleanup sequence
 
 1. **Plan:** Run `brot object clean <obj> --dry-run -o json` (never omit
