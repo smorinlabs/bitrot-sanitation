@@ -1679,6 +1679,9 @@ Per the `cli-standards` skill (plan mode), this section is the interface spec, a
 
 | Command | Purpose | Requirement |
 |---|---|---|
+| `brot watch create`, `run`, `cancel`, `approve` | Register, drive, withdraw or reauthorize a bounded one-shot watch (§12.4) | P47, FR-DEL-4, FR-CLOUD-7 |
+| `brot watch list`, `view`, `history`, `review` | Inspect saved requests, outcomes and current native cleanup evidence | P47, FR-STAT-5 |
+| `brot watch inspect`, `explain`, `wait` | Sample visible use, compare a watch or block for a saved outcome without dispatch | P48, FR-STAT-5 |
 | `brot object register <locator> --type T` | Register or merge an object (idempotent) | FR-OBJ-1, 2, 5, 8, 10 |
 | `brot object list` | Outstanding objects in scope, grouped by status (`--status`, `--type`, `--all`, `--session`) | FR-STAT-1, 2, FR-OBJ-13 |
 | `brot object view <id>` | One object: registrations, trust, blockers, links, notes, history | FR-OBJ-3, 11 |
@@ -1719,7 +1722,7 @@ The `table` format replaces every control character in a row by `?`, a newline i
 
 ### 12.1a Command-local flags
 
-Every flag is long-form kebab-case (R3.3). Short letters are only the reserved ones (R3.4). No boolean defaults to true, so no `--no-` negation is needed (R3.6). Repeatable flags take one value per use (R3.7).
+Every flag is long-form kebab-case (R3.3). Short letters are only the reserved ones (R3.4). Watches use explicit `--no-start` and preliminary check switches (§12.4). Repeatable flags take one value per use (R3.7).
 
 | Command | Flag | Type / default | Notes |
 |---|---|---|---|
@@ -1782,6 +1785,82 @@ R2.1 allows a domain verb when no core verb fits. Each verb below is either indu
 | `mark-cleaned`, `validate`, `adopt`, `resolve`, `evaluate`, `note`, `link` | Domain actions with no core equivalent. |
 | `status`, `sweep`, `check` | Front-door read-only evaluation (`status`), zero-override safe batch cleanup (`sweep`), and read-only safety-check registry (`check list\|view`) (P36). |
 | `restore`, `purge`, `prune`, `export`, `import` | Established verbs (R2.1 names `export`/`import`). |
+
+---
+
+### 12.4 One-shot event delivery (P47 and P48)
+
+[The watch command reference](watch.md) defines the flags and the state
+transitions. The core `service::watch` module separates a bound trigger,
+conditions, action and policy. Its `WatchHost` port supplies OS probes,
+bounded subprocess execution and detachment only at the explicit command
+boundary. Hooks, status and startup refresh cannot drive watches. A
+detached runner exits after this one request. This keeps the FR-STAT-5
+read boundary and OOS-6 exclusion of a daemon or scheduled job.
+
+The local store uses versioned `meta` keys `watch.v1.count` and
+`watch.v1.N`. A short writer transaction reserves each ID. Export excludes
+the executable state and import only accepts existing ID-floor metadata.
+Caller-scoped registration keys use `watch.v1.request.*` in the same
+transaction as creation. Session directory evidence uses `watch.v1.cwd.*`.
+Both are local. Action log receipts can be exported as ordinary history.
+State changes, new wait evidence, events and delivery steps are recorded. Repeated identical
+polls produce no rows. A watch receipt names its owner in the detail field
+without adding an object ownership edge. Native cleanup still logs its
+actual session, override and watch ID. The three object state planes remain
+authoritative. A watch is neither a blocker nor a new object status.
+
+[Recorded decisions](watch.md#watch-a-recorded-decision) use
+`service::watch::lifecycle`. The trigger stores the object identity,
+lifetime, latest import and last object action ID. It also binds a blocker
+definition, an assignment and worker, or the PR URL and reviewed commit.
+A fresh receipt must agree with the current record. Verified PR closure
+advances the lifetime once. Registration and import changes invalidate
+the binding. An idle runner reads local facts. A completing runner repeats
+the check in the transaction that saves the result. No external delivery
+claim is needed.
+
+The existing authorized reconciliation probe requests `state`, `url`,
+`headRefOid` and `mergedAt` together. Reconciliation retains open-head
+observations and URL mismatches without creating an ownership edge.
+Applied close and verification actions include the PR observation. A
+wrong-target response cannot close an object. Dry runs and superseded
+probes supply no receipts. The runner has no forge dependency.
+
+The OS boundary can subscribe to an exit via macOS kqueue or a Linux
+process descriptor. A wakeup prompts the same identity check as polling.
+The in-memory quiet interval requires a continuous sequence of clear
+observations from a single runner. No worker inherits time from an earlier
+process. A separate caller can block on the persisted result with its own
+timeout. It cannot claim delivery by waiting.
+
+One evaluation holds the advisory lock `<db-dir>/locks/watch_<id>.lock`.
+This keeps simultaneous recursive scans of the same watch from observing
+each other opening directories. Contenders can still read and cancel.
+The runner releases the lock before sleeping. An interrupted process
+releases its lock, but the durable claim still prevents redispatch.
+
+A worker probes outside SQLite's writer and checks pending state, revision,
+observed event, expiry and saved authorization before committing a delivery
+claim. The winner acts outside the transaction. Each successful cleanup step
+has a separate receipt. Recovery never replays a claim. Reapproval requires
+an unclaimed hold and a new review of the same targets under the original
+owner and deadline. This deliberately favors at-most-once delivery over
+automatic progress after a crash.
+
+`service::clean::deferred` prepares the native approval. The branch preview
+projects the removal of exactly one checkout solely for comparison with
+the later real plan. A fresh §9 cleanup executes each step. Checks repeat
+at the native claim and effect boundaries. The worktree archive must be
+held and the path absent before the branch can be removed. Preliminary
+checks and scoped exceptions cannot suppress this sequence.
+
+Path and worktree checks share the same session containment logic.
+Registered linked worktrees additionally bind private Git data and
+owner relationships. A writer compares the session snapshot after any
+filesystem work. A named session resuming invalidates continued inactivity.
+Before the branch transaction the checkout and private Git paths must
+still be absent. The deadline applies to both effects.
 
 ---
 

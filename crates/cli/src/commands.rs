@@ -172,6 +172,9 @@ pub enum Command {
     Status(StatusArgs),
     /// Clean every provably safe object in scope under the configured safety bar and policy
     Sweep(SweepArgs),
+    /// Watch process exits, session ends or unused paths and act once
+    #[command(subcommand)]
+    Watch(crate::watch::WatchCmd),
     /// Register, list, and inspect objects
     #[command(subcommand)]
     Object(ObjectCmd),
@@ -1691,7 +1694,7 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 "check is dispatched before the store is opened",
             ));
         }
-        Command::Status(_) => {
+        Command::Watch(_) | Command::Status(_) => {
             return Err(BrotError::new(
                 bitrot_sanitation_core::ErrorCode::Unexpected,
                 "status is dispatched before the store is opened",

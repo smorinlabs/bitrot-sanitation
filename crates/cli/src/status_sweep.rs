@@ -256,6 +256,7 @@ pub(crate) fn table(r: &StatusSweepReport, out: &mut dyn Write) -> io::Result<()
     row!(out, "Summary: {summary_line}")?;
 
     for item in &r.items {
+        crate::watch::summaries(item.id, &item.watches, out)?;
         if let Some(last) = item.handoffs.iter().rev().find(|a| a.current_lifetime) {
             row!(
                 out,

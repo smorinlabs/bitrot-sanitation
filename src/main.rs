@@ -558,6 +558,10 @@ impl Parts {
             open_store: self.open.as_ref(),
             init_logging: &logging::init,
             forge: &self.forge,
+            watch_host: self
+                .command
+                .as_ref()
+                .map(|c| c as &dyn bitrot_sanitation_core::service::watch::WatchHost),
             command: self
                 .command
                 .as_ref()

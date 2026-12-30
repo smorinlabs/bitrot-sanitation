@@ -239,6 +239,7 @@ fn stage1_with_listing(
 
 /// One object's run, with everything the stages share.
 pub(super) struct Run<'r, 'a> {
+    pub watch: Option<&'r super::deferred::Guard<'r>>,
     pub svc: &'r Services<'a>,
     pub caller: &'r Caller,
     pub req: &'r CleanRequest<'r>,
@@ -2339,6 +2340,9 @@ impl Run<'_, '_> {
                 detail.insert("on_behalf_of".to_owned(), json!(obo));
             }
             detail.insert("plan_fingerprint".to_owned(), json!(fp_for_log));
+            if let Some(guard) = self.watch {
+                detail.insert("watch_id".to_owned(), json!(guard.watch_id));
+            }
             detail.insert("cleared".to_owned(), json!(approved.cleared()));
             if let Some(proof) = &p.auto_validated_proof {
                 detail.insert("auto_validated_proof".to_owned(), json!(proof));
@@ -2490,6 +2494,10 @@ impl Run<'_, '_> {
                 });
         let has_roots = !(plan.roots.is_empty() && plan.captures.is_empty());
         let item = store::write(svc.store, |tx| {
+            if let Some(guard) = self.watch {
+                guard.stored(tx, id, false)?;
+                guard.deadline(self.svc)?;
+            }
             // Item 1: what stages 3 and 6e approved.
             let cur = require_object(tx, id)?;
             p.access.recheck(self, tx, false)?;
@@ -2576,6 +2584,9 @@ impl Run<'_, '_> {
                     actor.session_id().map(|s| s.to_string()),
                     self.caller.source.as_str(),
                 );
+                if let Some(guard) = self.watch {
+                    d["watch_id"] = json!(guard.watch_id);
+                }
                 // Which blockers `unevaluated-blocker` cleared (P09 review m5).
                 if let (false, Some(m)) = (p.cleared_unevaluated.is_empty(), d.as_object_mut()) {
                     let ids: Vec<String> = p
@@ -2798,6 +2809,9 @@ impl Run<'_, '_> {
             "plan_fingerprint".to_owned(),
             json!(self.req.sweep_plan_fingerprint.unwrap_or(plan_fp)),
         );
+        if let Some(guard) = self.watch {
+            detail.insert("watch_id".to_owned(), json!(guard.watch_id));
+        }
         detail.insert("cleared".to_owned(), json!(approved.cleared()));
         if let Some(binding) = &p.access.handoff {
             detail.insert("handoff".to_owned(), json!(binding));

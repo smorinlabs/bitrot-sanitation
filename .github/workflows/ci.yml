@@ -95,14 +95,18 @@ jobs:
           INCLUDE_IGNORED: ${{ inputs.include_ignored }}
           SHARD: ${{ matrix.shard }}
         run: |
+          prefix=()
+          if [ "$SHARD" != p05 ]; then
+            prefix=(bash scripts/linux_test_namespace.sh)
+          fi
           if [ -n "$FILTER" ]; then
             if [ "$INCLUDE_IGNORED" = "true" ]; then
-              cargo nextest run --workspace --locked --profile ci --run-ignored all -E "$FILTER"
+              "${prefix[@]}" cargo nextest run --workspace --locked --profile ci --run-ignored all -E "$FILTER"
             else
-              cargo nextest run --workspace --locked --profile ci -E "$FILTER"
+              "${prefix[@]}" cargo nextest run --workspace --locked --profile ci -E "$FILTER"
             fi
           else
-            just test-ci "$SHARD"
+            "${prefix[@]}" just test-ci "$SHARD"
           fi
       - name: binary links no system SQLite (V7)
         if: steps.changes.outputs.code == 'true' && matrix.shard == 'integration' && (github.event_name != 'workflow_dispatch' || inputs.filter == '')

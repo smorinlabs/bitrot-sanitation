@@ -13,6 +13,7 @@ Milestone plan for `brot`, derived from `docs/design.md`. Requirement IDs refer 
 
 Rules for every project:
 - Tests come first: each `TS` task lands, failing, before the `T` tasks that make it pass.
+- Check the impact on CLI help, examples, machine output, embedded skill topics and routing, companion plugin instructions and hooks. Update affected surfaces with the behavior, limits and reason for the recommended workflow. Record why unchanged surfaces need no update. Apply the same check to CI changes when they affect a documented workflow.
 - Each project ships as a minor version, tagged on `main` after merge.
 
 ---
@@ -2158,3 +2159,116 @@ just seed-target ../bitrot-sanitation
 
 ### Manual Verification
 - In a new worktree, `just seed-target <checkout>` and then `cargo build` compile only brot's own packages
+
+## [x] Project P47: One-shot watches (version not assigned)
+**Historical review findings.** The
+[adversarial review](docs/reviews/2026-12-28-p47-watch.md) reproduced
+cleanup while a session used a path alias and while a shell occupied the
+private Git directory. The original P47 tasks below are complete.
+P48 below covers these cases with regression tests and shared usage checks.
+
+**Goal/Requirement**: Wait for a process exit, an explicit Brot session end or an unused directory. Deliver one authorized action after fresh checks. A process exit alone proves neither success nor permission to clean.
+- Requirements: FR-STAT-5, FR-DEL-4, FR-CLOUD-7, OOS-6 and ADR-0001 §5.
+- Keep the trigger, path and session conditions, action and expiry separate. Only an explicit runner evaluates them. Persist each claim before delivery. Never retry an ambiguous effect.
+
+**Out of Scope**
+- A daemon, scheduler, hook delivery, project-defined commands, remote deletion and automatic replay. Future triggers could observe blocker clearance or Git state.
+
+### Tests & Tasks
+- [x] [P47-TS01] Fake PID identity, isolated CLI, lifecycle, cancellation, expiry, read-only inspection, concurrency, restart and a real disposable shell
+- [x] [P47-T01] Durable state, probes, read and write commands, bounded foreground and detached runners
+- [x] [P47-TS02] Human-only callback approval, literal arguments, environment, timeout and result history
+- [x] [P47-T02] Isolated callback adapter with fixed working directory and bounded output
+- [x] [P47-TS03] Disposable Git pair, active sessions and shells, drift, approval and undo evidence
+- [x] [P47-T03] Bind both targets, archive first and recheck before local branch backup and deletion
+- [x] [P47-TS04] Registration and trigger checks, scoped refusals, deadlines and receipts
+- [x] [P47-T04] Configurable preflight, reviewed exceptions and versioned delivery history
+- [x] [P47-TS05] Reapproval, recovery and object status integration
+- [x] [P47-T05] Inspect, review and approve without replaying attempted actions
+- [x] [P47-TS06] Partial cleanup, retained claims, saved argument drift and complete link evidence
+- [x] [P47-T06] Help, examples, safety boundaries and operational recovery
+- [x] [P47-TS07] Check active-worktree guidance in help, skill routing, cleanup and end reports without creating a database
+- [x] [P47-T07] Document session ownership, PID and directory checks, timing, recovery and the limits of the process scan. The companion stub loads this guide. Existing lifecycle hooks supply the inputs without a new payload or dispatch capability.
+- [x] Regression Test Status
+
+### Deliverable
+```sh
+brot watch create --pid 1234 --detach
+brot watch list
+```
+
+### Automated Verification
+- `make check` passed. All 22 focused watch tests passed with isolated state, repositories, fakes and disposable processes.
+- `NEXTEST_TEST_THREADS=4 just all` passed locally on macOS with 1,804 tests passed, 148 skipped, 21 script tests and 3 documentation tests.
+- The default parallel run exceeded an existing hook deadline. The isolated hook test and the four-worker run passed with the original deadline.
+- After the documentation review, 35 focused checks passed. `NEXTEST_TEST_THREADS=4 just all` passed on macOS with 1,805 tests passed, 148 skipped, 21 script tests and 3 documentation tests. The separate adversarial reproductions remain outside the automated gate.
+
+### Manual Verification
+- A disposable pseudo-terminal approved a detached `/bin/cat` callback. The JSON event recorded an unknown exit status after the watched process exited with code 17. A second run left the receipt unchanged. The noninteractive and ambient-agent attempts were refused.
+
+## [x] Project P48: Watch safety, observation and agent waiting
+**Goal**: Close the [P47 review findings](docs/reviews/2026-12-28-p47-watch.md).
+An agent can register one observation, wait for a bounded period and then
+request a fresh cleanup preview. A timer never grants disposal authority.
+Keep P47 approval, ownership, action and recovery boundaries.
+
+- [x] [P48-TS01/T01] Reproduce and fix alias, private Git use, resume, final guard, incomplete probe and history problems
+- [x] [P48-TS02/T02] Inspect path or object use and explain a saved watch without dispatch. Report session process evidence
+- [x] [P48-TS03/T03] Combine triggers, observe objects, sample inactivity, deduplicate requests and support bounded waiting
+- [x] [P48-TS04/T04] Native exit notification with safe fallback and cancellation, guidance and local verification
+- [x] [P48-TS05/T05] Serialize competing scans for one watch ID. Test a named session resuming during the branch claim.
+- [x] [P48-TS06/T06] Exercise Linux process exit and path probes in Lima. Handle a child whose parent has yet to collect its exit status. Preserve a hold for inaccessible live processes.
+
+### Automated verification
+
+- `make check` and focused tests passed. The first full run revealed concurrent probes observing a transient open resource. P48-TS05/T05 added the per-watch advisory lock while retaining the database claim.
+- `NEXTEST_TEST_THREADS=4 just all` passed on macOS with 1,822 tests passed, 148 skipped, 21 script tests and 3 documentation tests.
+- On Ubuntu 26.04.1 ARM64 in Lima, all 42 tests matching `watch` passed on four consecutive runs with four test threads. The last three runs used `cargo test --workspace --offline --locked watch -- --test-threads=4`. The three `hook_no_commands` tests also passed. These focused runs used Rust 1.100.1, a guest-only source snapshot verified against `9966be6`, isolated process and mount namespaces, and disposable repositories.
+
+### Manual verification
+
+- Linux reported a live open file as busy. A live process that denied inspection produced an unknown result and a held watch. After the process exited, a new inspection was clear. A separate test confirmed that an exited child could release the directory before its parent collected its exit code.
+- In disposable linked worktrees on macOS, a one-second observer wait returned 124. When a shell changed directory but stayed alive, a later wait completed with both Git targets intact. A fresh native approval then produced `quarantined` for the worktree and `cleaned` for the branch.
+- A second exercise used six simultaneous runners for each of ten isolated watches. Every busy sample waited. Each watch recorded exactly one delivery claim.
+- Reviewed embedded skill routing, cleanup and end reports. The companion plugin loads the embedded guide. Its [hook contract](docs/hook-contract.md) needs no new payload or event. No plugin installation or changes to the companion repository.
+- P49 covers [record-only lifecycle events](docs/watch.md#watch-a-recorded-decision) for a blocker clearing, a handoff completing and a verified merge.
+
+## [x] Project P49: Record lifecycle events with one-shot watches
+
+Observe new local evidence through `watch create` and the existing bounded
+runner. A completed watch releases `watch wait`. Observation gives no
+cleanup authority. Preserve FR-STAT-5 and OOS-6. Do not evaluate blockers,
+run scripts or contact a forge from an observation.
+
+- [x] [P49-TS01/T01] Bind one open blocker and distinguish automatic satisfaction from explicit resolution. Establish the object and action history checks shared by all three triggers.
+- [x] [P49-TS02/T02] Match a new worker completion to the current assignment. Reject revoked, superseded and unrelated reports.
+- [x] [P49-TS03/T03] Retain verified PR evidence on existing reconciliation. Require a matching repository, PR, reviewed commit and merge.
+- [x] [P49-TS04/T04] Verify help, examples, agent guidance, hook boundaries, macOS and Linux behavior.
+
+### Deliverable
+
+[Wait for a recorded decision](docs/watch.md#watch-a-recorded-decision)
+using `--blocker-cleared`, `--handoff-completed` or `--pr-merged`. These
+standalone triggers complete once with a source action ID. The worker
+can still be active and the worktree can still be busy.
+
+Updated create help, the watch guide, machine-output examples, embedded
+routing and the blocker, cleanup and end-report topics. The companion
+skill reads those topics from Brot. Its [hook contract](docs/hook-contract.md)
+explains why no new hook, payload or companion capability is needed.
+An existing authorized reconciliation supplies PR evidence. Tests use a
+fake forge, including the unverified hook close and verification path.
+
+### Automated verification
+
+- `make check`, 83 focused tests and `NEXTEST_TEST_THREADS=4 just all` passed on macOS. The full gate passed 1,833 tests, 3 doctests and 21 script tests. The default suite skipped 148 tests.
+- On Ubuntu 26.04.1 ARM64 in Lima, `cargo test --offline --locked --no-fail-fast --workspace -- --test-threads=1` passed 1,831 tests and 3 doctests. These include 53 watch tests and 3 hook-boundary tests. All 21 Python script tests passed with the pinned Rust toolchain and a disposable rustup home.
+- All 146 additional Linux tests passed separately. The 141 ordinary P05 slow tests and 4 slow integration tests ran as the guest user. The remaining P05 bind-mount test ran alone with a privileged launcher in private guest mount and PID namespaces because Ubuntu restricted unprivileged user namespaces. No system settings changed.
+- The Linux test launcher used a fresh process group inside the PID namespace. An earlier parallel run saw a transient `Text file busy` on an existing command-adapter fixture. The full serial run passed with the original timeout.
+
+### Manual verification
+
+Six Linux runners raced to observe one blocker resolution in an isolated
+registry. The saved history contained one `armed` entry and one `completed`
+entry with the same source receipt on a later run. The disposable file
+remained intact. No real PR, callback or cleanup target was involved.

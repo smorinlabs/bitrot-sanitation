@@ -264,6 +264,7 @@ impl Harness {
             open_store: &open,
             init_logging: &|_| {},
             forge: &self.forge,
+            watch_host: Some(&self.command),
             command: Some(&self.command),
             warn: &|w| self.warnings.borrow_mut().push(w.to_owned()),
             notice: None,
@@ -2486,4 +2487,280 @@ fn maintain_tty_prompt_only_purges_listed_items_when_another_arrives_during_prom
         .unwrap()
         .unwrap();
     assert_eq!(obj3.status, Status::Gone);
+}
+
+#[test]
+fn watch_pid_identity_all_any_unknown_and_read_only() {
+    let h = Harness::new();
+    h.live.process(11, "first").process(12, "second");
+    h.ok(&[
+        "brot",
+        "watch",
+        "create",
+        "--no-start",
+        "--pid",
+        "11",
+        "--pid",
+        "12",
+    ]);
+    h.ok(&[
+        "brot",
+        "watch",
+        "create",
+        "--no-start",
+        "--pid",
+        "11",
+        "--pid",
+        "12",
+        "--any",
+    ]);
+    h.live.process(11, "replacement");
+    let opens = h.opens.get();
+    assert!(
+        h.ok(&["brot", "watch", "view", "watch_1"])
+            .contains("armed")
+    );
+    assert!(h.ok(&["brot", "watch", "list"]).contains("watch_2"));
+    assert_eq!(opens, h.opens.get());
+    assert!(
+        h.ok(&["brot", "watch", "run", "watch_1", "--once"])
+            .contains("waiting")
+    );
+    let done = h.ok(&["brot", "watch", "run", "watch_2", "--once"]);
+    assert!(
+        done.contains("reused") && done.contains("unknown"),
+        "{done}"
+    );
+    h.live.fail();
+    assert!(
+        h.run_with(&["brot", "watch", "run", "watch_1", "--once"], &INFO)
+            .1
+            .contains("held")
+    );
+}
+
+#[test]
+fn watch_cancel_and_expiry_are_terminal() {
+    let h = Harness::new();
+    h.live.process(11, "original");
+    for _ in 0..2 {
+        h.ok(&[
+            "brot",
+            "watch",
+            "create",
+            "--no-start",
+            "--pid",
+            "11",
+            "--expires-in",
+            "1",
+        ]);
+    }
+    h.ok(&["brot", "watch", "cancel", "watch_1"]);
+    h.live.kill(11);
+    h.clock.advance("2s".parse().expect("duration"));
+    for (id, state) in [("watch_1", "cancelled"), ("watch_2", "expired")] {
+        assert!(
+            h.run_with(&["brot", "watch", "run", id, "--once"], &INFO)
+                .1
+                .contains(state)
+        );
+    }
+}
+
+#[test]
+fn watch_callback_needs_an_unambiguous_human_tty_and_explicit_consent() {
+    let mut h = Harness::new();
+    h.live.process(18, "started");
+
+    let args = [
+        "brot",
+        "watch",
+        "create",
+        "--no-start",
+        "--pid",
+        "18",
+        "--exec",
+        "/Users/s/tmp/out.csv",
+        "--yes",
+    ];
+    assert_eq!(h.err(&args[..8]), "BROT205");
+    h.env.stdin_tty = false;
+    assert_eq!(h.err(&args), "BROT402");
+    h.env.stdin_tty = true;
+    h.env.brot_session = Some("codex:owner".into());
+    assert_eq!(h.err(&args), "BROT402");
+    assert_eq!(h.err(&[&args[..], &["--as-human"]].concat()), "BROT402");
+    h.env.brot_session = None;
+    h.command.answer(
+        "/Users/s/tmp/out.csv",
+        bitrot_sanitation_core::ports::CommandExit::Code(0),
+    );
+    h.ok(&[&args[..], &["--", "$(touch no)", "$PID"]].concat());
+    h.live.kill(18);
+    assert!(h.command.calls().is_empty());
+    h.ok(&["brot", "watch", "view", "watch_1"]);
+    assert!(h.command.calls().is_empty());
+    for _ in 0..2 {
+        let result = &json(
+            &h.run_with(
+                &["brot", "watch", "run", "watch_1", "--once", "-o", "json"],
+                &INFO,
+            )
+            .1,
+        )["watch"];
+        assert_eq!(result["state"], "completed", "{result}");
+        assert_eq!(result["result"]["exit"], 0);
+    }
+    assert_eq!(
+        h.command.calls(),
+        [vec!["/Users/s/tmp/out.csv", "$(touch no)", "$PID"]]
+    );
+}
+
+#[test]
+fn watch_callback_timeout_is_logged_and_never_replayed() {
+    let h = Harness::new();
+    h.live.process(18, "started");
+    h.command.answer(
+        "/Users/s/tmp/out.csv",
+        bitrot_sanitation_core::ports::CommandExit::TimedOut,
+    );
+    h.ok(&[
+        "brot",
+        "watch",
+        "create",
+        "--no-start",
+        "--pid",
+        "18",
+        "--exec",
+        "/Users/s/tmp/out.csv",
+        "--timeout",
+        "1",
+        "--yes",
+    ]);
+    h.live.kill(18);
+    for _ in 0..2 {
+        let result = &json(
+            &h.run_with(
+                &["brot", "watch", "run", "watch_1", "--once", "-o", "json"],
+                &INFO,
+            )
+            .1,
+        )["watch"];
+        assert_eq!(result["state"], "failed");
+        assert_eq!(result["result"]["exit"], "timeout");
+    }
+    assert_eq!(h.command.timeouts(), [std::time::Duration::from_secs(1)]);
+}
+
+#[test]
+fn watch_timeout_and_expiry_are_distinct_and_auditable() {
+    let h = Harness::new();
+    h.live.process(11, "original");
+    let args = [
+        "brot",
+        "watch",
+        "create",
+        "--no-start",
+        "--pid",
+        "11",
+        "--trigger-timeout",
+        "2s",
+        "--expires-in",
+        "1h",
+        "--name",
+        "build",
+    ];
+    h.ok(&args);
+    assert_eq!(
+        h.err(&[&args[..], &["--on-timeout", "evaluate"]].concat()),
+        "BROT201"
+    );
+    h.clock.advance("3s".parse().expect("elapsed"));
+    let (r, out) = h.run_with(
+        &["brot", "watch", "run", "watch_1", "--once", "-o", "json"],
+        &INFO,
+    );
+    assert!(r.is_err());
+    assert_eq!(json(&out)["watch"]["state"], "timed-out");
+    h.live.kill(11);
+    assert!(
+        h.ok(&[
+            "brot",
+            "watch",
+            "history",
+            "watch_1",
+            "--outcome",
+            "timed-out"
+        ])
+        .contains("no action")
+    );
+    assert!(!h.ok(&["brot", "watch", "list"]).contains("build"));
+    assert!(
+        h.ok(&["brot", "watch", "list", "--all", "--pid", "11"])
+            .contains("build")
+    );
+}
+
+#[test]
+fn watch_changed_callback_and_incomplete_directory_probes_hold_without_delivery() {
+    let h = Harness::new();
+    h.live.process(11, "first");
+    h.ok(&[
+        "brot",
+        "watch",
+        "create",
+        "--no-start",
+        "--pid",
+        "11",
+        "--exec",
+        "tmp/out.csv",
+        "--yes",
+    ]);
+    h.ok(&[
+        "brot",
+        "watch",
+        "create",
+        "--no-start",
+        "--path-unused",
+        "tmp",
+    ]);
+    h.live.kill(11);
+    h.fs.write("/Users/s/tmp/out.csv", b"replacement");
+    for id in ["watch_1", "watch_2"] {
+        let (r, out) = h.run_with(&["brot", "watch", "run", id, "--once"], &INFO);
+        assert!(r.is_err() && out.contains("held"));
+    }
+    assert!(h.command.calls().is_empty());
+}
+
+#[test]
+fn watch_modified_saved_arguments_are_never_executed() {
+    use bitrot_sanitation_core::store;
+    let h = Harness::new();
+    h.live.process(91, "build");
+    h.ok(&[
+        "brot",
+        "watch",
+        "create",
+        "--no-start",
+        "--pid",
+        "91",
+        "--exec",
+        "tmp/out.csv",
+        "--yes",
+        "--",
+        "approved",
+    ]);
+    store::write(h.store.as_ref(), |tx| {
+        let key = "watch.v1.1";
+        let mut watch = json(&tx.meta_get(key)?.expect("saved"));
+        watch["action"]["argv"][1] = serde_json::json!("changed");
+        tx.meta_set(key, &watch.to_string())
+    })
+    .expect("corrupt fixed arguments");
+    h.live.kill(91);
+    let (r, out) = h.run_with(&["brot", "watch", "run", "watch_1", "--once"], &INFO);
+    assert!(r.is_err() && out.contains("held"));
+    assert!(h.command.calls().is_empty());
 }

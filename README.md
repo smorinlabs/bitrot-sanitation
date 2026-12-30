@@ -429,6 +429,53 @@ commands. On `BROT501`, preserve the handoff in text and continue without
 changing the database. Imported receipts are history only. Match portable
 Git identities again on the receiving machine.
 
+### Wait for a worktree to become safe to clean
+
+Use `brot watch` for a single event. A process exit starts a fresh
+evaluation. A parent shell in a subdirectory can still block the archive.
+If the shell changes directory, it can keep running. Only request both
+PIDs with `--all` if you need both processes to exit.
+
+* [Observe a directory without deleting anything](docs/watch.md#example-1-tell-me-when-a-directory-is-no-longer-in-use) with `--path-unused`.
+* [Wait for the owning session and clean up afterwards](docs/watch.md#example-2-clean-up-after-an-agent-finishes-in-a-merged-worktree) with `--session-ended`.
+* [Let an independent agent wait for a worktree](docs/watch.md#example-3-let-an-independent-agent-wait-for-a-worktree) with `--object-unused`, `--unused-for` and `watch wait`.
+* [Wait for a recorded decision](docs/watch.md#watch-a-recorded-decision) with `--blocker-cleared`, `--handoff-completed` or `--pr-merged`. These record-only watches can wake a waiting caller while the worktree remains busy.
+* [Check what counts as use](docs/watch.md#how-brot-detects-use) with
+  `brot watch inspect --object obj_12`. This includes the private Git
+  directory, registered owners and visible processes. A clear observation
+  alone never authorizes cleanup.
+
+From outside the tree, preview the exact registered worktree and its local
+branch. In this example `12345` is a live process ID, `obj_12` is the
+worktree and `obj_13` is the branch. Omit the second object to keep it.
+
+```sh
+brot watch create --pid 12345 --action clean \
+  --object obj_12 --object obj_13 --dry-run -o json
+```
+
+Review the targets, commit and effects. Use the accepted
+`watch.plan_fingerprint` as `$fingerprint`. The detached runner can wait
+for the creating session to end. It installs no service.
+
+```sh
+brot watch create --pid 12345 --action clean \
+  --object obj_12 --object obj_13 --expect-plan "$fingerprint" \
+  --yes --detach
+```
+
+Use the returned ID to inspect the result, including a timeout or partial
+cleanup. The default expiry is one hour. Use `brot watch cancel watch_1`
+before delivery to withdraw the request.
+
+```sh
+brot watch list --all
+brot watch history watch_1
+```
+
+See [One-shot watches](docs/watch.md) for multiple processes, unused paths,
+session ends, callbacks, scoped exceptions and crash recovery.
+
 ### Preview, Clean & Restore
 
 After QA signs off, run `brot blocker resolve` with the QA blocker ID from `brot blocker list --mine`. Once both blockers have cleared, preview the worktree clean (live worktrees default to `archive`; pass `--mode backup-ref` for ref-only removal without an archive bundle).
@@ -651,6 +698,7 @@ brot config validate
 ## Documentation
 
 - **[`docs/setup.md`](docs/setup.md)** — Complete setup recipes for Hooks + Skill, Hooks only, Skill only, and CLI only across all 7 harnesses
+- **[`docs/watch.md`](docs/watch.md)** covers one-shot events, deferred cleanup and action history.
 - **[`docs/hook-contract.md`](docs/hook-contract.md)** — Wire protocol, stdout envelopes, guarantees, and `brot doctor` hook detection rules
 - **[`docs/design.md`](docs/design.md)** — Architecture, SQLite schema, safe-delete pipeline, and configuration rules
 - **[`docs/requirements.md`](docs/requirements.md)** — Functional requirements and decision log

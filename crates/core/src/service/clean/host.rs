@@ -360,6 +360,15 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
             fresh_manifests.push((root.clone(), Some(now)));
         }
         self.same_plan(c, verify_git, repeat)?;
+        if let Some(guard) = self.run.watch {
+            guard.proof(&check)?;
+            for (root, manifest) in &fresh_manifests {
+                let hashed = crate::clean::policy::hash_walk_manifest(at, root, manifest.as_ref())?;
+                if !c.plan.canonical_target.manifests.contains(&hashed) {
+                    return Err(changed("content changed since watch approval".into()));
+                }
+            }
+        }
         // P25: revalidate nested-repository inventory, hazards, and live
         // sibling `objects/info/alternates` borrowers (never assuming batch
         // predecessors removed). Any drift releases the claim with `BROT509`.
@@ -463,10 +472,29 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
 }
 
 impl ExecHost for PipelineHost<'_, '_, '_> {
+    fn before_ref_update(&self) -> Result<(), BrotError> {
+        if let Some(guard) = self.run.watch {
+            guard.check(self.run.svc, self.require()?.view.id, true)?;
+        }
+        Ok(())
+    }
+
     fn mark(&self, marker: PhaseMarker) -> Result<(), BrotError> {
         let id = self.require()?.view.id;
+        if matches!(marker, PhaseMarker::EffectStarted)
+            && let Some(guard) = self.run.watch
+        {
+            // Archive creation may be slow. Recheck after backup and before
+            // the destructive marker, with no SQLite writer held.
+            self.verify_at(true)?;
+            guard.check(self.run.svc, id, true)?;
+        }
         match marker {
             PhaseMarker::EffectStarted => self.write(|tx, now| {
+                if let Some(guard) = self.run.watch {
+                    guard.stored(tx, id, true)?;
+                    guard.deadline(self.run.svc)?;
+                }
                 self.require()?.plan.access.recheck(self.run, tx, true)?;
                 tx.set_effect_started(id, now)
             }),

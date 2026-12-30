@@ -35,6 +35,15 @@ Resolve it once the condition holds:
 brot blocker resolve <blk> --note "user reviewed the output"
 ```
 
+## Wait for a decision
+
+If create help lists `--blocker-cleared`, register while the blocker is
+open. Use `brot watch create --blocker-cleared blk_1 --detach` with the
+actual blocker ID. The watch reads later decisions and never initiates
+a check or grants cleanup approval. For a reviewed merge, see the
+`--pr-merged` example in `brot skill view cleanup -o table`. The
+`pr-merged-or-closed` check also accepts closure without merging.
+
 ## Listing
 
 ```sh
