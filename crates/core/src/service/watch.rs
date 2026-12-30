@@ -39,6 +39,10 @@ pub trait ExitNotifications {
     fn wait(&mut self, timeout: std::time::Duration) -> std::io::Result<bool>;
 }
 
+/// A verified executable image and working directory, retained until delivery.
+pub type PreparedCallback<'a> =
+    Box<dyn FnOnce(std::time::Duration, Option<String>) -> CommandRun + 'a>;
+
 /// OS operations available only at the explicit watch command boundary.
 pub trait WatchHost {
     /// Positive OS evidence for a process still listed after exit.
@@ -50,14 +54,15 @@ pub trait WatchHost {
     fn subscribe(&self, _pids: &[i64]) -> Option<Box<dyn ExitNotifications>> {
         None
     }
-    /// No inherited environment, shell expansion, input or event interpolation.
-    fn callback(
-        &self,
-        argv: &[String],
-        timeout: std::time::Duration,
-        cwd: &Path,
-        event: Option<String>,
-    ) -> CommandRun;
+    /// Pin the approved image and directory before final condition checks.
+    /// The returned operation runs only the literal argv in an isolated environment.
+    fn prepare_callback<'a>(
+        &'a self,
+        argv: &'a [String],
+        digest: [u8; 32],
+        cwd: &'a Path,
+        identity: crate::ports::FileId,
+    ) -> Result<PreparedCallback<'a>, BrotError>;
     /// Identify a runner that may disappear before recording its result.
     fn runner_pid(&self) -> Option<i64> {
         None
@@ -1271,6 +1276,15 @@ impl Services<'_> {
                         "callback approval, executable or working directory changed",
                     ));
                 }
+                let callback = host.prepare_callback(
+                    &argv,
+                    digest,
+                    &cwd.path,
+                    crate::ports::FileId {
+                        dev: cwd.dev,
+                        ino: cwd.ino,
+                    },
+                )?;
                 if let Some(reason) = w.blocked(self, runner)? {
                     return Err(changed(reason));
                 }
@@ -1285,12 +1299,7 @@ impl Services<'_> {
                 if self.clock.now() >= expires {
                     return Ok((State::Expired, "expired before callback, no action".into()));
                 }
-                let run = host.callback(
-                    &argv,
-                    std::time::Duration::from_secs(timeout.into()),
-                    &cwd.path,
-                    data,
-                );
+                let run = callback(std::time::Duration::from_secs(timeout.into()), data);
                 let state = if run.exit == CommandExit::Code(0) {
                     State::Completed
                 } else {

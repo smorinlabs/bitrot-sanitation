@@ -257,8 +257,22 @@ fn prepare<'a>(
     argv: &'a [String],
     cwd: &'a std::path::Path,
 ) -> impl FnOnce(Duration, Option<String>) -> bitrot_sanitation_core::ports::CommandRun + 'a {
+    use bitrot_sanitation_core::ports::FileId;
     use bitrot_sanitation_core::service::watch::WatchHost;
-    move |timeout, event| host.callback(argv, timeout, cwd, event)
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    let meta = cwd.metadata().expect("approved directory");
+    let digest = Sha256::digest(std::fs::read(&argv[0]).expect("approved image")).into();
+    host.prepare_callback(
+        argv,
+        digest,
+        cwd,
+        FileId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+    )
+    .expect("prepare")
 }
 
 #[test]
@@ -297,12 +311,19 @@ fn watch_callback_uses_verified_image_and_directory_after_replacement() {
 fn watch_callback_adapter_isolates_environment_cwd_and_kills_timeout() {
     use bitrot_sanitation::command::SystemProcess;
     use bitrot_sanitation_core::ports::CommandExit;
-    use bitrot_sanitation_core::service::watch::WatchHost;
     let host = SystemProcess::default();
-    let result=host.callback(&["/bin/sh", "-c", r#"test -z "${HOME+x}" && test "$PWD" = / && test "$PATH" = /usr/bin:/bin && printf '%s' "$1""#,"helper","$PID"].map(str::to_owned),Duration::from_secs(5),std::path::Path::new("/"),None);
+    let callback = |args: &[String], timeout, cwd: &std::path::Path, event| {
+        let mut argv = args.to_owned();
+        argv[0] = std::fs::canonicalize(&argv[0])
+            .expect("program")
+            .display()
+            .to_string();
+        prepare(&host, &argv, cwd)(timeout, event)
+    };
+    let result=callback(&["/bin/sh", "-c", r#"test -z "${HOME+x}" && test "$PWD" = / && test "$PATH" = /usr/bin:/bin && printf '%s' "$1""#,"helper","$PID"].map(str::to_owned),Duration::from_secs(5),std::path::Path::new("/"),None);
     assert_eq!(result.exit, CommandExit::Code(0));
     assert_eq!(result.stdout, "$PID");
-    let result = host.callback(
+    let result = callback(
         &["/bin/sleep".into(), "10".into()],
         Duration::from_millis(60),
         std::path::Path::new("/"),
@@ -311,7 +332,7 @@ fn watch_callback_adapter_isolates_environment_cwd_and_kills_timeout() {
     assert_eq!(result.exit, CommandExit::TimedOut);
     let s = Sandbox::new("watch-callback-cwd");
     let event = r#"{"v":1,"event":"$(exit 1)"}"#;
-    let result = host.callback(
+    let result = callback(
         &["/bin/cat".into()],
         Duration::from_secs(5),
         &s.dir,
@@ -1066,15 +1087,18 @@ mod cleanup {
         let release = c.s.dir.join("release");
         let mut first = c.s.cmd(&["watch", "run", "watch_1"]);
         first
+            .timeout(Duration::from_secs(45))
             .env("BROT_TEST_CHECKPOINT", "after-finish:wait")
             .env("BROT_TEST_CHECKPOINT_RESUME", &release);
         let mut second = c.s.cmd(&["watch", "run", "watch_1"]);
+        second.timeout(Duration::from_secs(45));
         std::thread::scope(|scope| {
             let first = scope.spawn(move || first.output().expect("run").status.code());
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while c.wt.exists() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
+            let archived = !c.wt.exists();
             let second = scope.spawn(move || second.output().expect("second run").status.code());
             let policy = c.s.dir.join("config/brot/brot_config.toml");
             fs::create_dir_all(policy.parent().expect("config")).expect("mkdir");
@@ -1082,6 +1106,7 @@ mod cleanup {
             std::thread::sleep(Duration::from_millis(500));
             let early = second.is_finished();
             fs::write(&release, b"go").expect("resume");
+            assert!(archived, "worktree was not archived before deadline");
             assert!(!early, "concurrent foreground run returned during delivery");
             assert_eq!(first.join().expect("delivery"), Some(1));
             assert_eq!(second.join().expect("wait"), Some(1));

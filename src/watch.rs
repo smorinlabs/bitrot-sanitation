@@ -157,7 +157,7 @@ fn users(
             // During exit, Linux can close the fd table just before the
             // pidfd becomes readable. Allow a brief wait for positive proof.
             Err(_)
-                if exited(pid.into(), std::time::Duration::from_millis(25))
+                if exited(pid.into(), std::time::Duration::from_millis(250))
                     || matches!(dir.try_exists(), Ok(false)) => {}
             Err(e) => return Err(probe_error(format!("PID {pid}: {e}"))),
         }

@@ -16,6 +16,8 @@
 //! The adapter is constructed only by `main` for ordinary commands, never
 //! for `brot hook` or the session-start refresh child (FR-CLOUD-7d).
 
+mod callback;
+
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -205,10 +207,14 @@ impl SystemProcess {
         isolated: bool,
         directory: &std::path::Path,
         event: Option<String>,
+        pinned: Option<&callback::Pinned>,
     ) -> CommandRun {
         let start = Instant::now();
         let cwd = Some(directory.display().to_string());
         let resolved = argv.first().map(|p| {
+            if pinned.is_some() {
+                return p.clone();
+            }
             std::fs::canonicalize(p).map_or_else(|_| p.clone(), |r| r.display().to_string())
         });
         let not_started = |why: String| CommandRun {
@@ -230,14 +236,19 @@ impl SystemProcess {
                 ..not_started(String::new())
             };
         }
-        let mut cmd = Command::new(program);
+        let mut cmd =
+            Command::new(pinned.map_or_else(|| Path::new(program), |pins| pins.program.as_path()));
+        #[cfg(unix)]
+        if pinned.is_some() {
+            std::os::unix::process::CommandExt::arg0(&mut cmd, program);
+        }
         if isolated {
             cmd.env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("LC_ALL", "C");
         }
         cmd.args(args)
-            .current_dir(directory)
+            .current_dir(pinned.map_or(directory, |pins| &pins.cwd))
             .stdin(if event.is_some() {
                 Stdio::piped()
             } else {
@@ -333,14 +344,25 @@ impl WatchHost for SystemProcess {
     fn runner_pid(&self) -> Option<i64> {
         Some(std::process::id().into())
     }
-    fn callback(
-        &self,
-        argv: &[String],
-        timeout: std::time::Duration,
-        cwd: &Path,
-        event: Option<String>,
-    ) -> bitrot_sanitation_core::ports::CommandRun {
-        self.execute(argv, timeout, true, cwd, event)
+    fn prepare_callback<'a>(
+        &'a self,
+        argv: &'a [String],
+        digest: [u8; 32],
+        cwd: &'a Path,
+        identity: bitrot_sanitation_core::ports::FileId,
+    ) -> Result<bitrot_sanitation_core::service::watch::PreparedCallback<'a>, BrotError> {
+        let program = argv
+            .first()
+            .ok_or_else(|| BrotError::new(ErrorCode::Usage, "missing executable"))?;
+        let pins = callback::pin(Path::new(program), digest, cwd, identity).map_err(|e| {
+            BrotError::new(
+                ErrorCode::TargetChanged,
+                format!("cannot pin callback: {e}"),
+            )
+        })?;
+        Ok(Box::new(move |timeout, event| {
+            self.execute(argv, timeout, true, cwd, event, Some(&pins))
+        }))
     }
 
     fn users(
@@ -348,7 +370,14 @@ impl WatchHost for SystemProcess {
         path: &Path,
     ) -> Result<Vec<bitrot_sanitation_core::service::watch::ProcessUse>, BrotError> {
         crate::watch::user(path, |argv| {
-            self.execute(argv, Duration::from_secs(15), true, Path::new("/"), None)
+            self.execute(
+                argv,
+                Duration::from_secs(15),
+                true,
+                Path::new("/"),
+                None,
+                None,
+            )
         })
     }
 
@@ -358,7 +387,14 @@ impl WatchHost for SystemProcess {
 }
 impl CommandPort for SystemProcess {
     fn run(&self, argv: &[String], timeout: Duration) -> CommandRun {
-        self.execute(argv, timeout, false, std::path::Path::new(CHECK_CWD), None)
+        self.execute(
+            argv,
+            timeout,
+            false,
+            std::path::Path::new(CHECK_CWD),
+            None,
+            None,
+        )
     }
 
     fn signal(&self) -> Option<ErrorCode> {
