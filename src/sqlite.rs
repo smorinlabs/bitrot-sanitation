@@ -1437,7 +1437,7 @@ impl StoreRead for Db<'_> {
                    MIN(CASE WHEN moved_at IS NOT NULL AND moved_at < ?1 THEN moved_at END) \
                  FROM quarantine_items \
                  WHERE state = 'held' AND NOT EXISTS ( \
-                       SELECT 1 FROM backup_refs b JOIN meta m ON m.key = 'preserve.hold.' || b.ref_name \
+                       SELECT 1 FROM backup_refs b JOIN meta m ON m.key = 'preserve.hold.' || b.id || '.' || b.sha \
                        WHERE b.quarantine_item_id = quarantine_items.id AND b.state = 'held' AND m.value <> '')",
                 [cutoff],
                 |r| {
@@ -1459,7 +1459,7 @@ impl StoreRead for Db<'_> {
                 "SELECT COUNT(*), MIN(b.created_at) \
                  FROM backup_refs b \
                  WHERE b.state = 'held' \
-                   AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'preserve.hold.' || b.ref_name AND m.value <> '') \
+                   AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'preserve.hold.' || b.id || '.' || b.sha AND m.value <> '') \
                    AND b.created_at < ?1 \
                    AND (b.quarantine_item_id IS NULL \
                         OR NOT EXISTS ( \
@@ -1482,7 +1482,7 @@ impl StoreRead for Db<'_> {
                 .prepare(
                     "SELECT size_bytes FROM quarantine_items \
                      WHERE state = 'held' AND NOT EXISTS ( \
-                       SELECT 1 FROM backup_refs b JOIN meta m ON m.key = 'preserve.hold.' || b.ref_name \
+                       SELECT 1 FROM backup_refs b JOIN meta m ON m.key = 'preserve.hold.' || b.id || '.' || b.sha \
                        WHERE b.quarantine_item_id = quarantine_items.id AND b.state = 'held' AND m.value <> '') \
                        AND destroy_started_at IS NULL \
                        AND (moved_at IS NULL OR moved_at >= ?1) \

@@ -561,7 +561,7 @@ impl StoreRead for State {
     ) -> StoreResult<QuarantineSummary> {
         let protected = |b: &BackupRefRow| {
             self.meta
-                .get(&format!("preserve.hold.{}", b.ref_name))
+                .get(&format!("preserve.hold.{}.{}", b.id, b.sha))
                 .is_some_and(|v| !v.is_empty())
         };
         let mut summary = QuarantineSummary::default();

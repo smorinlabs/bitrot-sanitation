@@ -563,7 +563,7 @@ fn protected_bundle(
     r: &dyn crate::store::StoreRead,
     b: &BackupRefRow,
 ) -> Result<Option<String>, BrotError> {
-    Ok(r.meta_get(&format!("preserve.hold.{}", b.ref_name))?
+    Ok(r.meta_get(&format!("preserve.hold.{}.{}", b.id, b.sha))?
         .filter(|p| !p.is_empty()))
 }
 

@@ -21,6 +21,8 @@ pub(super) struct Evidence {
     pub protected: bool,
     pub cwd: PathBuf,
     common: Directory,
+    primary: Directory,
+    pub storage: Directory,
     linked: Option<(Directory, Directory)>,
     pub refs: Vec<(String, String)>,
 }
@@ -175,6 +177,12 @@ pub(super) fn observe(run: &Run<'_, '_>, p: &Planned) -> Result<Evidence, BrotEr
         return Err(refused("default, symbolic or moved branch"));
     }
     let common = Directory::bind(run.svc.ports.fs, &f.common_dir)?;
+    let worktrees = crate::clean::git::worktree_checks::list_worktrees(git, &f.common_dir)?;
+    let first = worktrees
+        .first()
+        .ok_or_else(|| refused("primary checkout unavailable"))?;
+    let primary = Directory::bind(run.svc.ports.fs, Path::new(&first.path))?;
+    let storage = Directory::bind(run.svc.ports.fs, &run.ports.env.db_dir)?;
     let mut linked = None;
     if p.row.type_key == "worktree" {
         let fs = run.svc.ports.fs;
@@ -239,6 +247,8 @@ pub(super) fn observe(run: &Run<'_, '_>, p: &Planned) -> Result<Evidence, BrotEr
         protected: true,
         cwd: cwd.clone(),
         common,
+        primary,
+        storage,
         linked,
         refs,
     };
@@ -285,5 +295,19 @@ pub(super) fn observe(run: &Run<'_, '_>, p: &Planned) -> Result<Evidence, BrotEr
     // A worktree can also own unpublished private refs unrelated to HEAD.
     evidence.protected =
         evidence.refs.len() > 1 || evidence.publication == "unpublished-or-unverified";
+    if evidence.protected {
+        let parent = &evidence.storage.path;
+        if parent.starts_with(&evidence.common.path)
+            || parent.starts_with(&evidence.primary.path)
+            || evidence
+                .linked
+                .as_ref()
+                .is_some_and(|(worktree, _)| parent.starts_with(&worktree.path))
+        {
+            return Err(refused(
+                "recovery storage must be outside the primary checkout, target checkout and Git directory",
+            ));
+        }
+    }
     Ok(evidence)
 }

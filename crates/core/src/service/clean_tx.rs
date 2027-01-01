@@ -56,6 +56,20 @@ pub struct ClaimSpec<'a> {
     pub override_detail: Option<&'a Value>,
 }
 
+/// Consume the hold in the same transaction that ends the claim, including
+/// when doctor releases or abandons a claim without allocating a backup.
+pub(super) fn take_pending_bundle(
+    tx: &mut dyn StoreTx,
+    leader: ObjectId,
+) -> Result<Option<String>, BrotError> {
+    let key = format!("preserve.pending.{leader}");
+    let bundle = tx.meta_get(&key)?.filter(|v| !v.is_empty());
+    if bundle.is_some() {
+        tx.meta_set(&key, "")?;
+    }
+    Ok(bundle)
+}
+
 fn claim_refused(message: String) -> BrotError {
     BrotError::new(ErrorCode::CleanClaimRefused, message)
 }
@@ -175,10 +189,16 @@ impl Services<'_> {
             };
             tx.set_quarantine_state(row.id, state, now)?;
         }
+        // Doctor and normal completion share this transaction. Bind protection
+        // to the allocated row, since restore can free the Git ref name.
+        let bundle = take_pending_bundle(tx, leader)?;
         for b in backup_refs {
             let mut row = b.clone();
             row.quarantine_item_id = held_item_id;
-            tx.insert_backup_ref(&row)?;
+            let backup = tx.insert_backup_ref(&row)?;
+            if let Some(path) = &bundle {
+                tx.meta_set(&format!("preserve.hold.{backup}.{}", row.sha), path)?;
+            }
         }
         // Delete `clean_claims` rows BEFORE recomputing and writing final planes/status
         // (ADR-0001 §2.4).
@@ -282,6 +302,7 @@ impl Services<'_> {
         {
             tx.set_quarantine_state(row.id, QuarantineState::Abandoned, now)?;
         }
+        take_pending_bundle(tx, leader)?;
         // Delete `clean_claims` rows BEFORE recomputing and writing released planes/status
         // (ADR-0001 §2.4).
         tx.delete_claims(leader)?;

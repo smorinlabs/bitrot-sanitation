@@ -170,12 +170,7 @@ impl Guard<'_> {
         Some(json!({"evidence":b.evidence,"bundle":b.bundle,"worker":self.worker,"verified":true}))
     }
 
-    pub(super) fn claim(
-        &self,
-        run: &Run<'_, '_>,
-        tx: &mut dyn StoreTx,
-        p: &Planned,
-    ) -> Result<(), BrotError> {
+    pub(super) fn claim(&self, run: &Run<'_, '_>, tx: &mut dyn StoreTx) -> Result<(), BrotError> {
         self.stored(run, tx, false)?;
         let bound = self.bound()?;
         if self.grant.is_some() {
@@ -184,14 +179,12 @@ impl Guard<'_> {
                 &format!("claimed:{}", bound.fingerprint),
             )?;
         }
-        for reference in &p.preview_plan.backup_refs {
+        if let Some(bundle) = &bound.bundle {
             tx.meta_set(
-                &format!("preserve.hold.{}", reference.name),
-                bound
-                    .bundle
-                    .as_deref()
-                    .and_then(|b| b.to_str())
-                    .unwrap_or(""),
+                &format!("preserve.pending.{}", self.id),
+                bundle
+                    .to_str()
+                    .ok_or_else(|| changed("invalid bundle path"))?,
             )?;
         }
         Ok(())
@@ -377,24 +370,10 @@ impl Services<'_> {
         if let Some((_, grant)) = &guard.grant {
             policy::verify_expected_plan(&grant.fingerprint, &fp)?;
         }
-        if evidence.protected {
-            let parent = self.ports.fs.realpath(&ports.env.db_dir).map_err(changed)?;
-            if parent.to_str().is_none()
-                || parent.starts_with(&evidence.cwd)
-                || p.preview_plan
-                    .git
-                    .as_ref()
-                    .is_some_and(|g| parent.starts_with(&g.common_dir))
-            {
-                return Err(refused(
-                    "recovery storage must be outside the target checkout and Git directory",
-                ));
-            }
-        }
         let bundle = evidence.protected.then(|| {
-            ports
-                .env
-                .db_dir
+            evidence
+                .storage
+                .path
                 .join("preserved")
                 .join(format!("{id}-{}.bundle", fp.trim_start_matches("sha256:")))
         });

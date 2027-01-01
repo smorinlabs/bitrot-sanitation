@@ -2645,7 +2645,7 @@ impl Run<'_, '_> {
             });
             let backup_ref = plan.backup_refs.first().map(|r| r.name.as_str());
             if let Some(guard) = self.preserve {
-                guard.claim(self, tx, p)?;
+                guard.claim(self, tx)?;
             }
             svc.claim_tx(
                 tx,

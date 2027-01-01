@@ -66,6 +66,11 @@ Protected entries are excluded from both and from age-based purge. Only a
 human at a terminal can purge the protected object's managed recovery refs by
 explicit ID. The separate bundle remains on disk even after restore or purge.
 
+Use a database directory outside the primary checkout, target checkout and
+Git directory. Database export and import preserve the recovery holds and
+original paths. They do not copy bundle files or transfer delegation rights.
+Copy the recovery files separately when moving between computers.
+
 The bundle is a full local Git history and may contain sensitive data.
 It costs extra disk space. Losing the computer can destroy every local copy.
 Keep a verified copy elsewhere if the work matters. If the original repository

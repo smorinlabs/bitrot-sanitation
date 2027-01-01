@@ -948,9 +948,12 @@ Squash, rebase and cherry-pick labels convey no equivalence on their own.
 Bind the machine, object lifetime and revision, target directories, refs,
 tip, comparison and worker to the plan fingerprint. Compare live use and
 session state before effects. The registry writer consumes any terminal grant
-and records protection for each planned backup ref at claim. For protected
-history publish a private no-clobber bundle in the database directory under
-`preserved/`. Verify by importing into an empty bare repository, checking all
+and records the pending bundle path at claim. On completion, bind each hold
+to its backup row ID and commit ID. Release or abandonment clears the pending
+path. For protected history, the database directory must be outside the primary
+checkout, target checkout and Git directory. Publish a private bundle without
+overwriting any existing file under `preserved/` in the database directory.
+Verify by importing into an empty bare repository, checking all
 advertised tips and running `git fsck --full`. Do this before the archive or
 branch transaction and verify again before removal. A crash can leave an
 extra bundle. Recovery must keep it. Normal restore and doctor recovery use
