@@ -296,7 +296,7 @@ pub fn receipt(p: &PlanView, quarantined: bool, failed: bool) -> Vec<String> {
     if quarantined {
         let label = match p.mode.as_str() {
             "archive" => "Archive",
-            "hard" => "Held in quarantine",
+            "hard" => "Quarantine path for any remaining data",
             _ => "Quarantine",
         };
         for c in &p.captures {
