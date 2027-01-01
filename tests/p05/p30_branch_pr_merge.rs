@@ -18,7 +18,7 @@ struct Logs {
     gh: PathBuf,
 }
 
-struct GhLog {
+pub(super) struct GhLog {
     _dir: support::TempDirGuard,
     path: PathBuf,
 }
@@ -37,7 +37,7 @@ impl AsRef<Path> for GhLog {
     }
 }
 
-fn run_with_gh_stub(
+pub(super) fn run_with_gh_stub(
     lab: &Lab,
     args: &[&str],
     extra_env: &[(&str, &str)],
@@ -283,6 +283,16 @@ fn p30_ts04_local_ancestor_of_merged_pr_head_passes() {
     }])
     .to_string();
 
+    let (status, _) = run_with_gh_stub(
+        &lab,
+        &["status", "--explain", &id, "--json"],
+        &[("STUB_GH_PR_LIST", &pr_json)],
+        Some(&repo.path),
+    );
+    assert_eq!(status.code, Some(0), "{}", status.text());
+    let item = &status.json()["items"][0];
+    assert_eq!(item["bucket"], "not-finished", "{item}");
+    assert_eq!(item["deciding_check"]["code"], "K202", "{item}");
     let (out, _) = run_with_gh_stub(
         &lab,
         &["object", "clean", &id, "--dry-run"],
@@ -296,6 +306,19 @@ fn p30_ts04_local_ancestor_of_merged_pr_head_passes() {
         "{}",
         out.text()
     );
+}
+
+#[test]
+fn targeted_clean_refuses_default_even_when_it_is_merged_and_free() {
+    let lab = Lab::new("default-guard");
+    let repo = Repo::init("default-guard");
+    repo.git(&["switch", "-q", "-c", "other"]);
+    let id = lab.register("main", "branch", &["--repo", repo.path.to_str().unwrap()]);
+    for action in ["--dry-run", "--yes"] {
+        let (out, _) = run_with_gh_stub(&lab, &["object", "clean", &id, action], &[], None);
+        out.assert_code(5, "BROT504:default-branch");
+    }
+    assert!(!repo.git(&["branch", "--list", "main"]).is_empty());
 }
 
 #[test]
