@@ -278,6 +278,8 @@ fn local_world() -> ContractWorld {
         GitOutput::ok("worktree /r\0HEAD x\0branch refs/heads/main\0\0"),
     );
     g.on(&["config", "--get", "branch.topic.remote"], exit(1));
+    g.on(&["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], exit(1));
+    g.on(&["config", "--get", "init.defaultBranch"], exit(1));
     g.on(
         &["symbolic-ref", "-q", "HEAD"],
         GitOutput::ok("refs/heads/main\n"),

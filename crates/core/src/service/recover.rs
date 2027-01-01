@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::json;
 
-use super::clean_tx::FinishCloseMode;
+use super::clean_tx::{FinishCloseMode, take_pending_bundle};
 use super::quarantine::{
     RefDeleteOutcome, areas_of, best_effort_delete_backup_refs, delete_backup_ref_in_git,
     verify_backup_ref_purgeable,
@@ -1239,6 +1239,7 @@ impl Services<'_> {
                 tx.set_quarantine_state(r.id, QuarantineState::Abandoned, &now)?;
             }
             if !claims.is_empty() {
+                take_pending_bundle(tx, id)?;
                 tx.delete_claims(id)?;
             }
             for m in members {
@@ -1474,6 +1475,7 @@ impl Services<'_> {
             } else {
                 Vec::new()
             };
+            take_pending_bundle(tx, id)?;
             tx.delete_claims(id)?;
             for (m, present) in &found {
                 let starts_live = tx.object(*m)?.is_some_and(|o| {

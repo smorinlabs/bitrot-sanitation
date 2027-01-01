@@ -42,6 +42,11 @@ pub(super) fn snapshot(s: &State) -> StoreResult<Snapshot> {
             json!({ "key": format!("{ID_FLOOR_PREFIX}{table}"), "value": floor.to_string() }),
         ));
     }
+    for (key, value) in &s.meta {
+        if key.starts_with("preserve.") {
+            meta.push(row(json!({"key":key,"value":value})));
+        }
+    }
     t.insert("meta".to_owned(), meta);
     t.insert(
         "sessions".to_owned(),

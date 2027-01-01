@@ -177,6 +177,7 @@ fn run<'r, 'a>(
         dry_run_assumed_removed: &[],
         batch_order_note: None,
         watch: None,
+        preserve: None,
     }
 }
 

@@ -57,33 +57,41 @@ pub(crate) fn run(
         host: rt.host,
     };
     let mode = a.mode.map(Into::into);
-    let report = svc.object_clean(
-        caller,
-        &CleanRequest {
-            ids: &a.ids,
-            mode,
-            dry_run: a.dry_run,
-            force: a.force,
-            force_agent: a.force_agent,
-            overrides: &a.overrides,
-            reason: a.reason.as_deref(),
-            yes: a.yes,
-            expect_plan: a.expect_plan.as_deref(),
-            fail_fast: a.fail_fast,
-            no_input,
-            stdin_tty: rt.env.stdin_tty,
-            config,
-            confirm: rt.prompt,
-            forge: rt.forge,
-            liveness: rt.liveness,
-            caller_cwd: rt.env.cwd.as_deref(),
-            from_sweep: false,
-            sweep_plan_fingerprint: None,
-            expected_sweep_target: None,
-            human_tty_session_target: false,
-        },
-        rt.clean,
-    )?;
+    let req = CleanRequest {
+        ids: &a.ids,
+        mode,
+        dry_run: a.dry_run,
+        force: a.force,
+        force_agent: a.force_agent,
+        overrides: &a.overrides,
+        reason: a.reason.as_deref(),
+        yes: a.yes,
+        expect_plan: a.expect_plan.as_deref(),
+        fail_fast: a.fail_fast,
+        no_input,
+        stdin_tty: rt.env.stdin_tty,
+        config,
+        confirm: rt.prompt,
+        forge: rt.forge,
+        liveness: rt.liveness,
+        caller_cwd: rt.env.cwd.as_deref(),
+        from_sweep: false,
+        sweep_plan_fingerprint: None,
+        expected_sweep_target: None,
+        human_tty_session_target: false,
+    };
+    let report = if a.preserve_local {
+        svc.preserve_local(
+            caller,
+            &req,
+            rt.clean,
+            rt.watch_host,
+            a.delegate_to.as_deref(),
+            a.revoke_delegation,
+        )?
+    } else {
+        svc.object_clean(caller, &req, rt.clean)?
+    };
     Ok((report, store))
 }
 
@@ -123,12 +131,14 @@ pub(crate) fn table(r: &CleanReport, dry_run: bool, out: &mut dyn Write) -> io::
             for line in lines {
                 row!(out, "  {line}")?;
             }
+            preservation(o.preservation.as_ref(), out)?;
             continue;
         }
         match (&o.code, &o.message) {
             (Some(code), Some(m)) => row!(out, "{} {} {code}: {m}", o.id, o.outcome)?,
             _ => row!(out, "{} {}", o.id, o.outcome)?,
         }
+        preservation(o.preservation.as_ref(), out)?;
         if let Some(p) = &o.plan {
             for line in plan_view::lines(p) {
                 row!(out, "{line}")?;
@@ -167,6 +177,28 @@ pub(crate) fn table(r: &CleanReport, dry_run: bool, out: &mut dyn Write) -> io::
     }
     if let Some(fp) = &r.plan_fingerprint {
         row!(out, "plan_fingerprint: {fp}")?;
+    }
+    Ok(())
+}
+
+fn preservation(value: Option<&serde_json::Value>, out: &mut dyn Write) -> io::Result<()> {
+    if let Some(r) = value {
+        row!(
+            out,
+            "  {}. {} retention. {}",
+            r["evidence"]["publication"].as_str().unwrap_or("unknown"),
+            r["retention"].as_str().unwrap_or("unknown"),
+            r["next"].as_str().unwrap_or("")
+        )?;
+        if let Some(reason) = r["evidence"]["reason"].as_str() {
+            row!(out, "  {reason}")?;
+        }
+        if let Some(bundle) = r["bundle"].as_str() {
+            row!(out, "  local recovery bundle: {bundle}")?;
+        }
+        if let Some(worker) = r["worker"].as_str() {
+            row!(out, "  scoped worker: {worker}")?;
+        }
     }
     Ok(())
 }

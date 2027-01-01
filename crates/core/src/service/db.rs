@@ -76,7 +76,11 @@ impl Services<'_> {
                 // Local delivery rights must never travel in a database dump.
                 r.get("key")
                     .and_then(serde_json::Value::as_str)
-                    .is_none_or(|key| key != PRUNE_IN_PROGRESS && !key.starts_with("watch.v1."))
+                    .is_none_or(|key| {
+                        key != PRUNE_IN_PROGRESS
+                            && !key.starts_with("watch.v1.")
+                            && !key.starts_with("preserve.grant.")
+                    })
             });
         }
         Dump {
@@ -103,7 +107,8 @@ impl Services<'_> {
     /// `db import`: load an export into an empty database. The target keeps
     /// its own `meta` (machine ID, creation facts): an import moves records
     /// between machines (OOS-7), not the database's identity. Only the
-    /// `id_floor.*` keys are imported; an export without them still loads.
+    /// ID floors and validated holds for imported recovery records travel.
+    /// Executable permissions and watches stay local.
     ///
     /// # Errors
     /// `BROT201` for a schema mismatch or a non-empty database; storage
@@ -130,7 +135,20 @@ impl Services<'_> {
             .with_hint("run the import from an agent session or a terminal"));
         }
         let mut tables = dump.tables.clone();
-        // Of `meta`, only the ID floors travel: the target keeps its identity.
+        // Recovery holds convey no rights. Never import grants or unrelated
+        // meta keys, including those in a hand-authored dump.
+        let hold_rows: BTreeMap<_, _> = tables
+            .get("meta")
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                let key = r.get("key")?.as_str()?;
+                let value = r.get("value")?.as_str()?;
+                ((key.starts_with("preserve.hold.") || key.starts_with("preserve.pending."))
+                    && !value.is_empty())
+                .then(|| (key.to_owned(), value.to_owned()))
+            })
+            .collect();
         if let Some(meta) = tables.get_mut("meta") {
             meta.retain(|r| crate::dbio::id_floor(r).is_some());
         }
@@ -219,6 +237,29 @@ impl Services<'_> {
                 .with_hint("point BROT_DB at a new file, import, then switch to it"));
             }
             tx.import_tables(&tables)?;
+            if !hold_rows.is_empty() {
+                let mut keys: Vec<_> = tx
+                    .backup_refs(&[crate::model::BackupRefState::Held])?
+                    .into_iter()
+                    .map(|b| format!("preserve.hold.{}.{}", b.id, b.sha))
+                    .collect();
+                keys.extend(
+                    tx.claims(None)?
+                        .into_iter()
+                        .filter(|c| c.object_id == c.leader_id)
+                        .map(|c| format!("preserve.pending.{}", c.object_id)),
+                );
+                for key in keys {
+                    if let Some(value) = hold_rows.get(&key) {
+                        if !std::path::Path::new(value).is_absolute()
+                            || value.chars().any(char::is_control)
+                        {
+                            return Err(usage("invalid protected recovery path"));
+                        }
+                        tx.meta_set(&key, value)?;
+                    }
+                }
+            }
             if !rekey.is_empty()
                 && let Ok(summary) = serde_json::to_string(&rekey)
             {

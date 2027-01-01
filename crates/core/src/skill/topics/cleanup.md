@@ -208,6 +208,19 @@ Report the ID, deadline, targets and wait reason. Use
 reporting branch cleanup. `watch run --once` can execute the action.
 Never replay a partial or uncertain result.
 
+## Explicit local preservation
+
+Only when the user wants reversible parking or local archival, preview one
+validated target with `brot object clean <obj> --preserve-local --dry-run -o json`.
+Check `clean.objects[].preservation` for publication evidence, protection,
+the local bundle and recovery. Report unique or uncertain work prominently.
+A local copy cannot protect against losing the machine. Use the exact approved
+`--yes --expect-plan <fp>` with `--preserve-local`. Verify worktree success
+before previewing the branch. Stop on any blocker. Never substitute force.
+A terminal owner can issue a single 15-minute grant for that plan with
+`--delegate-to <session>`. Use your own detected session. This grants no
+other cleanup, restore or purge rights. Unattended sweeps remain separate.
+
 ## Cleanup sequence
 
 1. **Plan:** Run `brot object clean <obj> --dry-run -o json` (never omit
