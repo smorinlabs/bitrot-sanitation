@@ -140,8 +140,8 @@ obj_1 restored to /work/app-fix
 | Object type | Auto-captured by hooks | Pre-clean checks | Delete modes (`--mode` / config) | Restore / behavior |
 |---|---|---|---|---|
 | `file`, `directory` | New files created outside any git repo (`C301`, Claude Code `Write`, Codex `apply_patch`, OpenCode pre-stat, Antigravity `write_file`/`write_to_file`, minus exclusions; opt-in shell redirects/`mktemp` `C302` and `git`/`gh repo` clone `C107`) | Sanity pass, symlink-escape check, deny list | `quarantine` *(default, 14d retention)*, `trash` *(macOS)*, `hard` | `brot object restore <id>` (quarantine) |
-| `worktree` | `git worktree add` (`C101`), Claude Code `EnterWorktree` (`C108`) | Uncommitted/untracked files, commits reachable from a remote | `archive` *(default, 14d retention; stale entry falls back to `backup-ref`)*, `backup-ref`, `hard` | `brot object restore <id>` (`archive` restores HEAD, patches, and non-ignored untracked files; `backup-ref` restores HEAD/private refs from `refs/brot/backup/<id>/<k>`) |
-| `branch` *(local)* | `git branch` (`C103`), `git checkout -b` (`C104`), `git switch -c` (`C105`), `git worktree add -b` (`C102`), `EnterWorktree` (`C108`) | Merged into base or reachable from a remote | `backup-ref` *(default, 14d retention)*, `hard` | `brot object restore <id>` (restores from `refs/brot/backup/<id>/<k>`; managed by `brot quarantine list`/`purge`) |
+| `worktree` | `git worktree add` (`C101`), Claude Code `EnterWorktree` (`C108`) | Uncommitted and untracked files, worktree use, history and completion | `archive` *(default, 14d retention; stale entry falls back to `backup-ref`)*, `backup-ref`, `hard` | `brot object restore <id>` (`archive` restores HEAD, patches, and non-ignored untracked files; `backup-ref` restores HEAD/private refs from `refs/brot/backup/<id>/<k>`) |
+| `branch` *(local)* | `git branch` (`C103`), `git checkout -b` (`C104`), `git switch -c` (`C105`), `git worktree add -b` (`C102`), `EnterWorktree` (`C108`) | Default branch and checkout guards, merge into base or verified merged pull request | `backup-ref` *(default, 14d retention)*, `hard` | `brot object restore <id>` (restores from `refs/brot/backup/<id>/<k>`; managed by `brot quarantine list`/`purge`) |
 | `branch` *(remote)* | Opt-in `git push` (`C106`) or explicit registration | Default-branch hard stop (`BROT504:default-branch`), remote URL check, repo completeness (`backup-ref`), GitHub PR state via `gh` (`BROT504:pr-open` / `BROT504:pr-closed-unmerged` / `BROT504:unmerged`; auto-passes when already absent or merged PR matches exact remote SHA) | `backup-ref` *(GitHub default, 14d retention)*, `print` *(non-GitHub default)*, `hard` | Fetches exact remote SHA into `refs/brot/backup/<id>/<k>`, deletes via `--force-with-lease=refs/heads/<name>:<sha>`, and restores via `brot object restore <id>` (`print` mode prints the leased command and runs nothing) |
 | `pr` | `gh pr create` (`C201`), REST `gh api .../pulls` (`C202`), Codex GitHub MCP (`C203`) *(Antigravity omits command stdout)* | Live PR state via `gh` (`BROT504:pr-open` if still open) | `close` *(default)* | Marks merged/closed PRs cleaned; open PRs require `--override BROT504:pr-open` and preserve the remote head branch (`preserved_branch`) |
 | `cloud` | Passive hint only (`C401`); explicit registration | Optional human-supplied `--check-command` | Print-only | Prints stored `--delete-command`; never executes it |
@@ -428,6 +428,19 @@ these ownership rules. Brot 0.12.0 uses schema 15 and cannot open schema
 commands. On `BROT501`, preserve the handoff in text and continue without
 changing the database. Imported receipts are history only. Match portable
 Git identities again on the receiving machine.
+
+### Park unfinished work or clean up recreated commits
+
+Use [local preservation](docs/local-preservation.md) for one explicit,
+reversible archive. Start with
+`brot object clean obj_12 --preserve-local --dry-run -o json`.
+Review the recovery plan before giving consent. Archive the worktree first,
+then preview its branch separately.
+
+Verified recreated commits follow normal retention. Unpublished or uncertain
+work gets a protected, independently verified local Git bundle. A second
+copy on this computer cannot protect against losing the device. The guide
+covers recovery, purge limits and one-time delegation from a human terminal.
 
 ### Wait for a worktree to become safe to clean
 

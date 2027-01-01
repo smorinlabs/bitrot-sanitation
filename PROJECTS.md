@@ -2272,3 +2272,16 @@ Six Linux runners raced to observe one blocker resolution in an isolated
 registry. The saved history contained one `armed` entry and one `completed`
 entry with the same source receipt on a later run. The disposable file
 remained intact. No real PR, callback or cleanup target was involved.
+
+---
+
+## [x] Project P50: Reversible local Git preservation
+
+Protect unique work and let verified deliveries follow normal retention.
+See [the workflow](docs/local-preservation.md), FR-DEL-4a and FR-STAT-11.
+
+- [x] P50-TS01/T01. Protect default branches and require an exact merged pull request head in sweeps.
+- [x] P50-TS02/T02. Compare ordered commit trees and protect unmatched histories, including a reverted local experiment.
+- [x] P50-TS03/T03. Verify independent recovery before removal. Exercise restore, crash recovery and protected retention.
+- [x] P50-TS04/T04. Restrict terminal delegation to one worker and one local plan. Check revocation, expiry and drift.
+- [x] P50-TS05/T05. Update CLI help, JSON receipts, README examples and the embedded cleanup topic. Existing skill routing already directs cleanup to this topic. The companion stub and automatic capture hooks require no change because this action is explicit.
