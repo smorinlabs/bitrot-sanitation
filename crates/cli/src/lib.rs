@@ -665,6 +665,19 @@ where
     if let Command::Object(commands::ObjectCmd::Clean(a)) = &command {
         // Before the store opens: `--dry-run` may not create or migrate
         // anything (design §9.3).
+        if a.preserve_local
+            && !matches!(
+                resolved_ctx.via,
+                bitrot_sanitation_core::context::DetectionSource::Tty
+            )
+            && !matches!(resolved_ctx.via,
+            bitrot_sanitation_core::context::DetectionSource::EnvVar(name) if name!="BROT_SESSION")
+        {
+            return Err(fail(BrotError::new(
+                ErrorCode::TrustRefused,
+                "preservation requires a human terminal or a detected harness session",
+            )));
+        }
         let (report, store) = clean::run(a, rt, &caller, &config, g.no_input).map_err(fail)?;
         let policy = if a.dry_run {
             MaintenancePolicy::READ_NOTIFY_ONLY

@@ -8,6 +8,7 @@ mod access;
 pub(super) mod deferred;
 mod host;
 mod pipeline;
+mod preserve;
 #[cfg(test)]
 mod tests;
 
@@ -122,6 +123,9 @@ pub struct CleanResult {
     /// The plan, once stage 5 made one and stage 7 decided it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<PlanView>,
+    /// Evidence, authorization and recovery for an explicit local archive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preservation: Option<serde_json::Value>,
     /// The failure itself, for the exit status (R6.3).
     #[serde(skip)]
     pub error: Option<BrotError>,
@@ -139,6 +143,7 @@ impl CleanResult {
         let ignored_loss = plan.as_ref().and_then(|p| p.ignored_loss.clone());
         Self {
             id,
+            preservation: None,
             outcome: outcome.to_owned(),
             effective_policy,
             risk_class,
@@ -382,6 +387,7 @@ impl Services<'_> {
             seen.push(id);
             let run = pipeline::Run {
                 watch: None,
+                preserve: None,
                 svc: self,
                 caller,
                 req,
@@ -449,6 +455,7 @@ impl Services<'_> {
             seen.push(id);
             let run = pipeline::Run {
                 watch: None,
+                preserve: None,
                 svc: self,
                 caller,
                 req,
@@ -549,6 +556,7 @@ impl Services<'_> {
             seen.push(id);
             let plan_run = pipeline::Run {
                 watch: None,
+                preserve: None,
                 svc: self,
                 caller,
                 req: &stage_req,
@@ -639,6 +647,7 @@ impl Services<'_> {
         };
         let exec_run = pipeline::Run {
             watch: None,
+            preserve: None,
             svc: self,
             caller,
             req,
@@ -811,6 +820,7 @@ impl Services<'_> {
             seen.push(id);
             let plan_run = pipeline::Run {
                 watch: None,
+                preserve: None,
                 svc: self,
                 caller,
                 req,
@@ -918,6 +928,7 @@ impl Services<'_> {
 
         let exec_run = pipeline::Run {
             watch: None,
+            preserve: None,
             svc: self,
             caller,
             req,

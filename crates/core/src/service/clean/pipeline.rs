@@ -239,6 +239,7 @@ fn stage1_with_listing(
 
 /// One object's run, with everything the stages share.
 pub(super) struct Run<'r, 'a> {
+    pub preserve: Option<&'r super::preserve::Guard<'r>>,
     pub watch: Option<&'r super::deferred::Guard<'r>>,
     pub svc: &'r Services<'a>,
     pub caller: &'r Caller,
@@ -1254,7 +1255,10 @@ impl Run<'_, '_> {
             )
         });
         if let Some(loss) = &ignored_loss
-            && (self.req.from_sweep || access.handoff.is_some() || fresh.needs_validation)
+            && (self.preserve.is_some()
+                || self.req.from_sweep
+                || access.handoff.is_some()
+                || fresh.needs_validation)
             && let Some(reason) = b1_refusal_reason(&stored, loss)
         {
             record_pre_gate(
@@ -1536,7 +1540,25 @@ impl Run<'_, '_> {
         Ok(view)
     }
 
-    /// Stages 1 to 7.
+    /// Automated disposal requires an exact PR head.
+    pub(super) fn require_sweep_tip(&self, check: &TypeCheck) -> Result<(), BrotError> {
+        if self.req.from_sweep
+            && matches!(
+                check.proof,
+                Some(crate::clean::EndOfLifeProof::MergedPr {
+                    exact_sha_match: false,
+                    ..
+                })
+            )
+        {
+            return Err(BrotError::new(
+                ErrorCode::TypeCheckRefused,
+                "BROT504:unmerged sweep requires the exact merged PR head",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn plan(&self, id: ObjectId) -> Result<Planned, BrotError> {
         let svc = self.svc;
         // Stage 1.
@@ -1652,7 +1674,10 @@ impl Run<'_, '_> {
             locks: self.ports.locks,
             worktree_listed,
         };
-        let fresh = svc.fresh_status(&row, &deps, self.req.dry_run)?;
+        let mut fresh = svc.fresh_status(&row, &deps, self.req.dry_run)?;
+        if let Some(guard) = self.preserve {
+            guard.adjust(&mut fresh.check)?;
+        }
         let validation_reason = store::read(svc.store, |r| {
             let import = r.newest_action(crate::model::Action::Import)?;
             crate::service::scope::effective_validation_reason(r, &row, import.as_ref())
@@ -1760,6 +1785,7 @@ impl Run<'_, '_> {
         }
 
         // Stage 4.
+        self.require_sweep_tip(&fresh.check)?;
         stage4(&fresh.check)?;
 
         // Stage 5.
@@ -1855,7 +1881,10 @@ impl Run<'_, '_> {
         // `needs_validation` worktree (closing TOCTOU windows and matching
         // `status`/`sweep` identically).
         if let Some(loss) = &ignored_loss
-            && (self.req.from_sweep || access.handoff.is_some() || fresh.needs_validation)
+            && (self.preserve.is_some()
+                || self.req.from_sweep
+                || access.handoff.is_some()
+                || fresh.needs_validation)
             && let Some(reason) = b1_refusal_reason(&stored, loss)
         {
             return Err(BrotError::new(ErrorCode::SanityRefused, reason));
@@ -2343,6 +2372,9 @@ impl Run<'_, '_> {
             if let Some(guard) = self.watch {
                 detail.insert("watch_id".to_owned(), json!(guard.watch_id));
             }
+            if let Some(receipt) = self.preserve.and_then(super::preserve::Guard::audit) {
+                detail.insert("preservation".to_owned(), receipt);
+            }
             detail.insert("cleared".to_owned(), json!(approved.cleared()));
             if let Some(proof) = &p.auto_validated_proof {
                 detail.insert("auto_validated_proof".to_owned(), json!(proof));
@@ -2612,6 +2644,9 @@ impl Run<'_, '_> {
                 d
             });
             let backup_ref = plan.backup_refs.first().map(|r| r.name.as_str());
+            if let Some(guard) = self.preserve {
+                guard.claim(self, tx, p)?;
+            }
             svc.claim_tx(
                 tx,
                 &actor,
@@ -2759,6 +2794,11 @@ impl Run<'_, '_> {
         if let Err(e) = p.access.verify_live(self) {
             return Err(self.release(id, e));
         }
+        if let Some(guard) = self.preserve
+            && let Err(e) = guard.bundle(self, true)
+        {
+            return Err(self.release(id, e));
+        }
         // Step 10c.
         let cx = ExecCx {
             ports,
@@ -2811,6 +2851,9 @@ impl Run<'_, '_> {
         );
         if let Some(guard) = self.watch {
             detail.insert("watch_id".to_owned(), json!(guard.watch_id));
+        }
+        if let Some(receipt) = self.preserve.and_then(super::preserve::Guard::audit) {
+            detail.insert("preservation".to_owned(), receipt);
         }
         detail.insert("cleared".to_owned(), json!(approved.cleared()));
         if let Some(binding) = &p.access.handoff {

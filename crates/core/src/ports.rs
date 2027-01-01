@@ -805,6 +805,21 @@ pub trait GitRunPort: Send + Sync {
     /// `--local-env-vars` list could not be read.
     fn run(&self, call: &GitCall<'_>) -> io::Result<GitOutput>;
 
+    /// Create or reverify a self-contained recovery bundle in private storage.
+    /// The names and original object IDs must match exactly.
+    ///
+    /// # Errors
+    /// Fails closed on unsupported hosts, occupied destinations or incomplete copies.
+    fn preserve_bundle(
+        &self,
+        _cwd: &Path,
+        _path: &Path,
+        _refs: &[(String, String)],
+        _create: bool,
+    ) -> io::Result<()> {
+        Err(io::Error::other("independent recovery is unavailable"))
+    }
+
     /// Whether `GIT_ALTERNATE_OBJECT_DIRECTORIES` is set for brot itself
     /// (design §6.2, the alternates test).
     fn alternates_env_set(&self) -> bool;

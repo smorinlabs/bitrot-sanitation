@@ -61,6 +61,9 @@ pub struct HeldItem {
 /// One `held` Git backup ref, as `quarantine list` shows it (P28).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeldBackupRef {
+    /// A protected independent bundle is never an age or size eviction candidate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protected_bundle: Option<String>,
     /// The `backup_refs` row ID.
     pub id: BackupRefId,
     /// The object whose clean created this backup ref.
@@ -214,6 +217,7 @@ fn compact_age(created_at: &str, now: jiff::Timestamp) -> String {
 
 fn held_backup_ref(row: &BackupRefRow, now: jiff::Timestamp) -> HeldBackupRef {
     HeldBackupRef {
+        protected_bundle: None,
         id: row.id,
         object: row.object_id,
         quarantine_item: row.quarantine_item_id,
@@ -555,6 +559,14 @@ pub(super) fn areas_of(row: &QuarantineRow, env: &crate::clean::CleanEnv) -> Vec
 
 /// Read held quarantine items and held Git backup refs inside an existing
 /// read-only transaction (shared by `quarantine_list` and `session_report`).
+fn protected_bundle(
+    r: &dyn crate::store::StoreRead,
+    b: &BackupRefRow,
+) -> Result<Option<String>, BrotError> {
+    Ok(r.meta_get(&format!("preserve.hold.{}", b.ref_name))?
+        .filter(|p| !p.is_empty()))
+}
+
 pub(super) fn quarantine_list_in_tx(
     r: &dyn crate::store::StoreRead,
     env: &crate::clean::CleanEnv,
@@ -564,7 +576,14 @@ pub(super) fn quarantine_list_in_tx(
     let brefs = r.backup_refs(&[BackupRefState::Held])?;
     Ok(QuarantineList {
         held: rows.iter().map(|row| held_item(row, env)).collect(),
-        backup_refs: brefs.iter().map(|b| held_backup_ref(b, now)).collect(),
+        backup_refs: brefs
+            .iter()
+            .map(|b| {
+                let mut held = held_backup_ref(b, now);
+                held.protected_bundle = protected_bundle(r, b)?;
+                Ok(held)
+            })
+            .collect::<Result<_, BrotError>>()?,
     })
 }
 
@@ -1946,11 +1965,17 @@ impl Services<'_> {
         let cutoff = now_ts
             .checked_sub(window)
             .map_err(|e| BrotError::new(ErrorCode::Usage, format!("--older-than: {e}")))?;
-        let (rows, pending, held_backup_refs) = store::read(self.store, |r| {
+        let (rows, pending, held_backup_refs, protected) = store::read(self.store, |r| {
             let held = r.quarantine_items(&[QuarantineState::Held])?;
             let pending = r.quarantine_items(&[QuarantineState::Pending])?;
             let backup_refs = r.backup_refs(&[BackupRefState::Held])?;
-            Ok((held, pending, backup_refs))
+            let mut protected = std::collections::BTreeSet::new();
+            for b in &backup_refs {
+                if protected_bundle(r, b)?.is_some() {
+                    protected.insert(b.object_id);
+                }
+            }
+            Ok((held, pending, backup_refs, protected))
         })?;
         let is_linked_to_held = |b: &BackupRefRow| {
             b.quarantine_item_id
@@ -1977,6 +2002,9 @@ impl Services<'_> {
             let mut items: Vec<QuarantineRow> = Vec::new();
             let mut remaining: Vec<QuarantineRow> = Vec::new();
             for r in &rows {
+                if protected.contains(&r.object_id) {
+                    continue;
+                }
                 let by_age = r.destroy_started_at.is_some()
                     || r.moved_at
                         .as_deref()
@@ -2025,7 +2053,8 @@ impl Services<'_> {
             let standalone = held_backup_refs
                 .iter()
                 .filter(|b| {
-                    !is_linked_to_held(b)
+                    !protected.contains(&b.object_id)
+                        && !is_linked_to_held(b)
                         && b.created_at
                             .parse::<jiff::Timestamp>()
                             .ok()
@@ -2084,6 +2113,16 @@ impl Services<'_> {
         // Preflight explicit targets together before any irreversible step.
         for &id in req.ids {
             self.require_recovery_authority(caller, id, probe)?;
+            if protected.contains(&id)
+                && (caller.source != crate::model::Source::Human || !req.stdin_tty)
+            {
+                return Err(BrotError::new(
+                    ErrorCode::TrustRefused,
+                    format!(
+                        "{id} has protected local work. Only the owner at a terminal can purge the named recovery refs. The independent bundle is retained"
+                    ),
+                ));
+            }
         }
         // An age selection can include other owners. Exclude their
         // recovery data from both the preview and the consent prompt.

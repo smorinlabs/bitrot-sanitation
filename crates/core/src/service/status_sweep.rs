@@ -4009,6 +4009,7 @@ impl Services<'_> {
         let mut has_unmerged = false;
         for r in &tc.refusals {
             match r.key {
+                RefusalKey::DefaultBranch => {} // K106 above
                 RefusalKey::CheckedOut => {
                     has_checked_out = true;
                     if let Some(p) = r.evidence.first() {
@@ -5284,14 +5285,15 @@ fn verify_git_eol_proof(
                     format!("merged via PR #{number}"),
                 ));
             } else {
-                checks.push(CheckOutcome::pass(
-                    "K202",
-                    format!("ancestor of merged PR #{number} ({url})"),
-                ));
-                checks.push(CheckOutcome::pass(
-                    "K104",
-                    format!("ancestor of merged PR #{number}"),
-                ));
+                for code in ["K202", "K104"] {
+                    checks.push(CheckOutcome::block(
+                        code,
+                        format!("local tip precedes the head of merged PR #{number} ({url}). Review with object clean --dry-run"),
+                        "BROT504:unmerged",
+                        vec![url.clone()],
+                    ));
+                }
+                return;
             }
             *proof_out = Some(p.clone());
         }
