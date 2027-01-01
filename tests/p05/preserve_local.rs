@@ -472,3 +472,116 @@ fn refuse_bundle_storage_inside_primary_checkout() {
         .assert_code(5, "outside");
     assert!(!repo.path.join(".brot/preserved").exists());
 }
+
+#[test]
+fn nested_selector_must_match_a_native_session() {
+    let lab = Lab::new("park-nested");
+    let repo = Repo::init("park-nested");
+    repo.git(&["branch", "topic"]);
+    let id = branch(&lab, &repo);
+    let args = [
+        "object",
+        "clean",
+        &id,
+        "--preserve-local",
+        "--dry-run",
+        "-o",
+        "json",
+    ];
+    let worker = format!("codex:{}", crate::p05_support::AGENT);
+    let outer = ("CLAUDE_CODE_SESSION_ID", "other");
+    let selected = ("BROT_SESSION", worker.as_str());
+    let expected = preview(&lab, &id)["plan_fingerprint"].clone();
+    for output in [
+        lab.run_env(&args, &[outer, selected]),
+        lab.run_env(
+            &[&["--session", worker.as_str()][..], &args].concat(),
+            &[outer],
+        ),
+    ] {
+        assert_eq!(output.code, Some(0), "{}", output.text());
+        assert_eq!(output.json()["clean"]["plan_fingerprint"], expected);
+    }
+    for env in [
+        vec![outer],
+        vec![outer, selected, ("CODEX_THREAD_ID", "")],
+        vec![selected, ("CODEX_THREAD_ID", "")],
+    ] {
+        assert_eq!(lab.run_env(&args, &env).code, Some(4));
+    }
+}
+
+#[test]
+fn open_pr_on_differently_named_upstream_stops_preservation() {
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::new("park-alias");
+    let repo = Repo::init("park-alias");
+    repo.git(&["remote", "add", "origin", "https://github.com/o/r.git"]);
+    repo.git(&["switch", "-qc", "topic"]);
+    let tip = repo.commit("file", "draft", "draft");
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&["config", "branch.topic.remote", "origin"]);
+    repo.git(&["config", "branch.topic.merge", "refs/heads/published-name"]);
+    let id = branch(&lab, &repo);
+    let prs = json!([{"number":7,"url":"https://github.com/o/r/pull/7","state":"OPEN","headRefOid":tip,"isCrossRepository":false}]);
+    let gh = lab.file(
+        "bin/gh",
+        &format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" --head published-name "*) echo '{prs}' ;;
+  *) echo '[]' ;;
+esac
+"#
+        ),
+    );
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = crate::p05_support::path_with(gh.parent().unwrap());
+    lab.run_env(
+        &["object", "clean", &id, "--preserve-local", "--dry-run"],
+        &[("PATH", path.to_str().unwrap())],
+    )
+    .assert_code(5, "pr-open");
+    assert_eq!(repo.git(&["rev-parse", "topic"]), tip);
+}
+
+#[test]
+fn signal_during_final_bundle_verification_leaves_branch_live() {
+    let lab = Lab::new("park-signal");
+    let repo = Repo::init("park-signal");
+    repo.git(&["switch", "-qc", "topic"]);
+    let tip = repo.commit("file", "draft", "draft");
+    repo.git(&["switch", "-q", "main"]);
+    let id = branch(&lab, &repo);
+    let p = preview(&lab, &id);
+    // Only signal this test's brot child, during its second verification.
+    // The first import uses a temporary file named history.bundle.
+    use std::os::unix::fs::PermissionsExt;
+    let git = lab.file(
+        "bin/git",
+        r#"#!/bin/sh
+case " $* " in
+  *" bundle unbundle "*/preserved/obj_*.bundle" ") kill -TERM "$PPID" ;;
+esac
+exec "$STUB_GIT_REAL" "$@"
+"#,
+    );
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = crate::p05_support::path_with(git.parent().unwrap());
+    let real = crate::p05_support::real_git();
+    let o = lab.run_env(
+        &[
+            "object",
+            "clean",
+            &id,
+            "--preserve-local",
+            "--yes",
+            "--expect-plan",
+            p["plan_fingerprint"].as_str().unwrap(),
+        ],
+        &[("PATH", path.to_str().unwrap()), ("STUB_GIT_REAL", &real)],
+    );
+    assert_eq!(o.code, Some(143), "{}", o.text());
+    assert_eq!(repo.git(&["rev-parse", "topic"]), tip);
+    assert_eq!(lab.count("SELECT count(*) FROM clean_claims"), 0);
+}
