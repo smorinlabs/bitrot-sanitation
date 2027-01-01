@@ -666,20 +666,25 @@ mod slow {
         );
         lab.snapshot().assert_same(&before, "the refused clean");
         assert!(f.wt.join(".brot/brot_config.toml").exists());
-        // From the primary checkout: an ordinary tracked directory.
-        let o = lab.run_in(&f.x, &["object", "clean", &id]);
-        assert_eq!(o.code, Some(0), "{}", o.text());
-        assert!(o.stdout.contains("quarantined"), "{}", o.text());
-        // Review m2: the worktree's own config is named in a plan note.
+        // From the primary checkout: the plan names the unloaded config
+        // before cleanup. The receipt reports the completed archive.
+        let plan = lab.run_in(&f.x, &["object", "clean", &id, "--dry-run"]);
+        assert_eq!(plan.code, Some(0), "{}", plan.text());
         assert!(
-            o.stdout.contains(&format!(
+            plan.stdout.contains(&format!(
                 "note: {} is a brot project config this run did not load; it will be \
                  cleaned with the object",
                 f.wt.join(".brot/brot_config.toml").display()
             )),
             "{}",
-            o.text()
+            plan.text()
         );
+        assert!(f.wt.join(".brot/brot_config.toml").exists());
+        let o = lab.run_in(&f.x, &["object", "clean", &id]);
+        assert_eq!(o.code, Some(0), "{}", o.text());
+        assert!(o.stdout.contains("quarantined"), "{}", o.text());
+        assert!(o.stdout.contains("Archive: "), "{}", o.text());
+        assert!(!o.stdout.contains("will be cleaned"), "{}", o.text());
         assert!(!f.wt.exists());
         assert_eq!(lab.status(&id), "quarantined");
     }
