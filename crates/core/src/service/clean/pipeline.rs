@@ -2405,14 +2405,19 @@ impl Run<'_, '_> {
             .signals
             .pending()
             .map(|code| signal(code, "the clean had finished"));
-        Ok(CleanResult::new(
+        let mut res = CleanResult::new(
             id,
             CleanOutcomeKind::AlreadyGone.as_str(),
             self.req.config.clean.policy,
             p.view.risk_class,
             Some(p.view),
             exit,
-        ))
+        );
+        res.receipt = res
+            .plan
+            .as_ref()
+            .map(|view| plan_view::receipt(view, false, res.error.is_some(), &Value::Null));
+        Ok(res)
     }
 
     /// Stage 10: lock, claim, verify, execute, finish or release, unlock.
@@ -2967,6 +2972,7 @@ impl Run<'_, '_> {
             End::Cleaned | End::Purged => "cleaned",
         };
         let risk = view.risk_class;
+        let receipt = plan_view::receipt(&view, end == End::Quarantined, exit.is_some(), &detail);
         let mut res = CleanResult::new(
             id,
             outcome,
@@ -2975,6 +2981,7 @@ impl Run<'_, '_> {
             Some(view),
             exit,
         );
+        res.receipt = Some(receipt);
         res.ignored_loss.clone_from(&p.ignored_loss);
         Ok(res)
     }

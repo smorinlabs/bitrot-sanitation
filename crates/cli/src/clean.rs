@@ -95,9 +95,8 @@ pub(crate) fn run(
     Ok((report, store))
 }
 
-/// Only inspection and print-only outcomes need the full plan. A live
-/// `--expect-plan` can also have a fingerprint and an already-gone outcome.
-pub(crate) fn table(r: &CleanReport, dry_run: bool, out: &mut dyn Write) -> io::Result<()> {
+/// Only executed objects have a receipt, even with `--expect-plan`.
+pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
     if let Some(order) = &r.reordered {
         let names: Vec<String> = order.iter().map(ToString::to_string).collect();
         row!(
@@ -107,15 +106,8 @@ pub(crate) fn table(r: &CleanReport, dry_run: bool, out: &mut dyn Write) -> io::
         )?;
     }
     for o in &r.objects {
-        if !dry_run
-            && matches!(
-                o.outcome.as_str(),
-                "cleaned" | "quarantined" | "already-gone"
-            )
-            && let Some(p) = &o.plan
-        {
-            let mut lines =
-                plan_view::receipt(p, o.outcome == "quarantined", o.error.is_some()).into_iter();
+        if let Some(receipt) = &o.receipt {
+            let mut lines = receipt.iter().map(String::as_str);
             match (&o.code, &o.message) {
                 (Some(code), Some(m)) => {
                     row!(out, "{} {} with error {code}: {m}", o.id, o.outcome)?

@@ -8,6 +8,16 @@ use std::process::Command;
 
 const KEY: &str = "BROT506:stateful-file";
 
+fn has_python() -> bool {
+    if let Err(e) = Command::new("python3").arg("--version").output()
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        eprintln!("skipped: python3 is not available for the pseudo-terminal");
+        return false;
+    }
+    true
+}
+
 /// Give only stdin a terminal. Leave the two output pipes separate, including
 /// when the old full preview is larger than a pipe buffer.
 fn interactive(lab: &Lab, args: &[&str], answer: &str, code: i32) -> (String, String) {
@@ -69,6 +79,9 @@ fn large_worktree(repo: &Repo) -> std::path::PathBuf {
 
 #[test]
 fn worktree_confirmation_and_receipt() {
+    if !has_python() {
+        return;
+    }
     let lab = Lab::new("clean-output");
     let repo = Repo::new("clean-output");
     let wt = large_worktree(&repo);
@@ -168,6 +181,9 @@ fn worktree_confirmation_and_receipt() {
 
 #[test]
 fn branch_confirmation_and_receipt() {
+    if !has_python() {
+        return;
+    }
     let lab = Lab::new("branch-output");
     let repo = Repo::new("branch-output");
     git(&repo.main, &["branch", "topic"]);
@@ -199,6 +215,9 @@ fn branch_confirmation_and_receipt() {
 
 #[test]
 fn hard_delete_never_offers_the_temporary_capture_for_restore() {
+    if !has_python() {
+        return;
+    }
     let lab = Lab::new("hard-output");
     let file = lab.file("remove", "payload");
     let id = lab.register_path(&file, "file");

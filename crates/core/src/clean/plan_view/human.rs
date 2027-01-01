@@ -263,7 +263,12 @@ fn details(id: ObjectId) -> String {
 /// (for example a worktree directory left behind). Never infer success from
 /// the mere presence of a plan, or from a temporary hard-delete capture.
 #[must_use]
-pub fn receipt(p: &PlanView, quarantined: bool, failed: bool) -> Vec<String> {
+pub(crate) fn receipt(
+    p: &PlanView,
+    quarantined: bool,
+    failed: bool,
+    detail: &Value,
+) -> Vec<String> {
     let mut out = Vec::new();
     if p.mode == "already-gone" {
         out.push("verified absent, nothing deleted".into());
@@ -299,8 +304,22 @@ pub fn receipt(p: &PlanView, quarantined: bool, failed: bool) -> Vec<String> {
             "hard" => "Quarantine path for any remaining data",
             _ => "Quarantine",
         };
-        for c in &p.captures {
-            out.push(format!("{label}: {}", c.item_path));
+        // A capture may retry beside the item after a cross-device rename.
+        // Only archives have a fixed destination, including when a late Git
+        // error replaces the archive effect's detail.
+        let path = detail["effects"].as_array().and_then(|effects| {
+            effects.iter().find_map(|e| {
+                e["detail"]["item_path"]
+                    .as_str()
+                    .or_else(|| e["detail"]["bundle"].as_str())
+            })
+        });
+        if let Some(path) = path {
+            out.push(format!("{label}: {path}"));
+        } else if p.mode == "archive" {
+            for c in &p.captures {
+                out.push(format!("{label}: {}", c.item_path));
+            }
         }
     }
     for backup in &p.backup_refs {

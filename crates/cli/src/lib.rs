@@ -697,10 +697,7 @@ where
             MaintenancePolicy::WRITE_FULL
         };
         return finish_with_maintenance(
-            render::Rendered::Clean {
-                report: Box::new(report),
-                dry_run: a.dry_run,
-            },
+            render::Rendered::Clean(Box::new(report)),
             Some(store.as_ref()),
             rt,
             &config,
@@ -1275,9 +1272,9 @@ fn finish(
                     | render::Rendered::SkillGenerate(_)
             ) || matches!(
                 result.inner(),
-                render::Rendered::Clean { report, .. }
-                    if !report.batch
-                        && report.objects.iter().any(|o| !o.pre_gate_refusals.is_empty())
+                render::Rendered::Clean(c)
+                    if !c.batch
+                        && c.objects.iter().any(|o| !o.pre_gate_refusals.is_empty())
             ) || matches!(
                 result.inner(),
                 render::Rendered::Maintain(m) if m.reconcile_error.is_some()

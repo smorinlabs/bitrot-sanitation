@@ -391,7 +391,7 @@ fn protected_bundle_metadata_survives_import_without_transferring_grants() {
     repo.git(&["branch", "topic"]);
     let id = branch(&lab, &repo);
     let p = preview(&lab, &id);
-    lab.ok(&[
+    let result = lab.ok(&[
         "object",
         "clean",
         &id,
@@ -401,6 +401,21 @@ fn protected_bundle_metadata_survives_import_without_transferring_grants() {
         p["plan_fingerprint"].as_str().unwrap(),
     ]);
     let bundle = p["objects"][0]["preservation"]["bundle"].as_str().unwrap();
+    assert!(
+        result.stdout.contains("protected retention"),
+        "{}",
+        result.text()
+    );
+    assert!(
+        result
+            .stdout
+            .contains(&format!("local recovery bundle: {bundle}"))
+    );
+    assert!(
+        result
+            .stdout
+            .contains(&format!("Restore: brot object restore {id}"))
+    );
     lab.db()
         .execute(
             "INSERT INTO meta(key,value) VALUES ('preserve.grant.obj_42','must-stay-local')",

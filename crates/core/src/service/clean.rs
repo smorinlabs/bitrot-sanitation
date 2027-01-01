@@ -126,6 +126,9 @@ pub struct CleanResult {
     /// Evidence, authorization and recovery for an explicit local archive.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preservation: Option<serde_json::Value>,
+    /// Human result built at completion, separate from the approved plan.
+    #[serde(skip)]
+    pub receipt: Option<Vec<String>>,
     /// The failure itself, for the exit status (R6.3).
     #[serde(skip)]
     pub error: Option<BrotError>,
@@ -144,6 +147,7 @@ impl CleanResult {
         Self {
             id,
             preservation: None,
+            receipt: None,
             outcome: outcome.to_owned(),
             effective_policy,
             risk_class,

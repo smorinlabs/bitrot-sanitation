@@ -75,10 +75,7 @@ pub enum Rendered {
     /// `maintain` (rendered by `crate::maintain`).
     Maintain(Box<crate::maintain::MaintainReport>),
     /// `object clean` (rendered by `crate::clean`).
-    Clean {
-        report: Box<bitrot_sanitation_core::service::CleanReport>,
-        dry_run: bool,
-    },
+    Clean(Box<bitrot_sanitation_core::service::CleanReport>),
     /// `object restore` (rendered by `crate::quarantine`).
     Restored(bitrot_sanitation_core::service::Restored),
     /// `quarantine list` (rendered by `crate::quarantine`).
@@ -159,7 +156,7 @@ impl Rendered {
     #[must_use]
     pub fn exit_error(&self) -> Option<ReportedExit> {
         match self.inner() {
-            Rendered::Clean { report, .. } => crate::clean::exit_error(report),
+            Rendered::Clean(c) => crate::clean::exit_error(c),
             Rendered::Purged(p) => crate::quarantine::exit_error(p),
             Rendered::Doctor(d) => crate::doctor::exit_error(d),
             Rendered::StatusSweep(s) => crate::status_sweep::exit_error(s),
@@ -531,7 +528,7 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Doctor(d) => crate::doctor::table(d, out),
         Rendered::Reconcile(r) => crate::reconcile::table(r, out),
         Rendered::Maintain(m) => crate::maintain::table(m, out),
-        Rendered::Clean { report, dry_run } => crate::clean::table(report, *dry_run, out),
+        Rendered::Clean(c) => crate::clean::table(c, out),
         Rendered::Restored(r) => crate::quarantine::restored_table(r, out),
         Rendered::Held(h) => crate::quarantine::held_table(h, out),
         Rendered::Purged(p) => crate::quarantine::purge_table(p, out),
@@ -603,7 +600,7 @@ fn names(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::Doctor(d) => crate::doctor::names(d),
         Rendered::Reconcile(r) => crate::reconcile::names(r),
         Rendered::Maintain(m) => crate::maintain::names(m),
-        Rendered::Clean { report, .. } => crate::clean::names(report),
+        Rendered::Clean(c) => crate::clean::names(c),
         Rendered::Restored(r) => vec![r.id.to_string()],
         Rendered::Held(h) => {
             let mut out = Vec::new();
@@ -696,7 +693,7 @@ pub fn json_document(r: &Rendered) -> serde_json::Value {
         Rendered::Doctor(d) => json!({ "doctor": d }),
         Rendered::Reconcile(r) => crate::reconcile::json_doc(r),
         Rendered::Maintain(m) => crate::maintain::json_doc(m),
-        Rendered::Clean { report, .. } => crate::clean::json(report),
+        Rendered::Clean(c) => crate::clean::json(c),
         Rendered::Restored(r) => json!({ "restored": r }),
         Rendered::Held(h) => json!(h),
         Rendered::Purged(p) => json!({ "purge": p }),
@@ -770,7 +767,7 @@ pub fn render(r: &Rendered, format: OutputFormat, out: &mut dyn Write) -> io::Re
             Rendered::Doctor(d) => crate::doctor::jsonl(d, out),
             Rendered::Reconcile(r) => crate::reconcile::jsonl(r, out),
             Rendered::Maintain(m) => crate::maintain::jsonl(m, out),
-            Rendered::Clean { report, .. } => crate::clean::jsonl(report, out),
+            Rendered::Clean(c) => crate::clean::jsonl(c, out),
             Rendered::RuleList(v) => crate::rule::list_jsonl(v, out),
             Rendered::CheckList(v) => crate::check::list_jsonl(v, out),
             Rendered::StatusSweep(v) => crate::status_sweep::jsonl(v, out),

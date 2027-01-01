@@ -6,7 +6,7 @@
 mod human;
 
 pub(crate) use human::preview;
-pub use human::receipt;
+pub(crate) use human::receipt;
 
 use std::path::{Path, PathBuf};
 
@@ -1085,7 +1085,7 @@ mod tests {
             item_path: "/saved/7/item/w".into(),
         });
         p.restore_command = Some("brot object restore obj_1".into());
-        let partial = receipt(&p, true, true).join("\n");
+        let partial = receipt(&p, true, true, &Value::Null).join("\n");
         assert!(partial.contains("Archive: /saved/7/item/w"));
         assert!(partial.contains("Restore: brot object restore obj_1"));
         assert!(!partial.contains("Removed"));
@@ -1096,7 +1096,7 @@ mod tests {
         p.restore_command = Some("git worktree add /w topic".into());
         p.backup_refs = vec!["refs/brot/backup/1/2 -> abc".into()];
         assert_eq!(
-            receipt(&p, false, false),
+            receipt(&p, false, false, &Value::Null),
             [
                 "Removed stale worktree entry /w",
                 "Backup ref: refs/brot/backup/1/2 -> abc",
@@ -1110,12 +1110,12 @@ mod tests {
         let mut p = view_of(vec![json!({"effect":"GitWorktreeRemove","path":"/w"})]);
         p.mode = "hard".into();
         assert_eq!(
-            receipt(&p, false, true),
+            receipt(&p, false, true, &Value::Null),
             ["Hard deletion: no backup or restore."]
         );
         p.mode = "backup-ref".into();
         p.dirty.push("data".into());
-        let result = receipt(&p, false, true).join("\n");
+        let result = receipt(&p, false, true, &Value::Null).join("\n");
         assert!(result.contains("Uncommitted changes were not saved."));
         assert!(!result.contains("Removed"));
     }
