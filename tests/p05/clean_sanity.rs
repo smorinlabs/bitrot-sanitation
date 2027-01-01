@@ -166,11 +166,11 @@ fn ts03_symlinked_entries_match_through_their_targets() {
 }
 
 /// P05-TS03 (coordinator's reading of 6d): a link inside a tree that
-/// points into a denied area is `BROT506:escaping-symlink`, not
-/// `BROT505`, and its target is untouched; a source whose resolved
+/// points into a denied area is noted, neither refused nor `BROT505`, and
+/// its target is untouched; a source whose resolved
 /// directory components land under a deny entry is `BROT505`.
 #[test]
-fn ts03_a_link_into_a_denied_area_is_an_escaping_symlink() {
+fn ts03_a_link_into_a_denied_area_is_noted() {
     let w = World::new("sanity-escape");
     let job = w.base.join("job");
     std::fs::create_dir_all(job.join("bin")).unwrap();
@@ -178,10 +178,9 @@ fn ts03_a_link_into_a_denied_area_is_an_escaping_symlink() {
     std::os::unix::fs::symlink("../README", job.join("bin/inside")).unwrap();
     std::fs::write(job.join("README"), b"r").unwrap();
     let r = w.run(&plan(&job), &Config::default()).unwrap();
-    assert_eq!(r.refusals.len(), 1);
-    assert_eq!(r.refusals[0].key, RefusalKey::EscapingSymlink);
-    assert!(r.refusals[0].evidence[0].contains("bin/python"), "{r:?}");
-    assert_eq!(r.refusals[0].evidence.len(), 1, "{r:?}");
+    assert!(r.refusals.is_empty(), "{r:?}");
+    assert_eq!(r.escaping_symlinks.len(), 1, "{r:?}");
+    assert!(r.escaping_symlinks[0].contains("bin/python"), "{r:?}");
     assert!(Path::new("/usr/bin/env").exists());
 
     // A root reached through a symlinked parent that resolves under a
@@ -259,7 +258,8 @@ fn ts03_real_git_worktrees_submodules_and_repositories() {
     std::fs::create_dir_all(&tree).unwrap();
     std::os::unix::fs::symlink(&app, tree.join("app")).unwrap();
     let r = w.run(&plan(&tree), &none).unwrap();
-    assert_eq!(r.refusals[0].key, RefusalKey::EscapingSymlink);
+    assert!(r.refusals.is_empty(), "{r:?}");
+    assert_eq!(r.escaping_symlinks.len(), 1, "{r:?}");
     assert!(w.run(&plan(&tree.join("app")), &none).is_ok());
     // ... until it is unprotected; the walk then includes its `.git`.
     // (Its linked worktrees live outside it, so none is nested.)
@@ -552,8 +552,8 @@ fn empty_dot_git_marker_does_not_trigger_brot505() {
 /// Real-git e2e (Option 2): escaping symlinks strictly inside a gitignored
 /// worktree directory (such as `.venv/bin/python -> /usr/bin/env`) are surfaced
 /// as a `plan.notes` entry at `risk: low` and clean cleanly without
-/// `--force-agent`, while a non-ignored escaping symlink in the same worktree
-/// still refuses with `BROT506:escaping-symlink`.
+/// `--force-agent`. An untracked, non-ignored link in the same worktree is
+/// noted too, and refuses only as `BROT504:dirty-tree`.
 #[test]
 fn ignored_venv_escaping_symlinks_in_worktree_clean_without_override() {
     use support::brot::Sandbox;
@@ -603,7 +603,7 @@ fn ignored_venv_escaping_symlinks_in_worktree_clean_without_override() {
     ]);
     assert_eq!(c, 0, "{err}");
 
-    // 1. Non-ignored escaping symlink in the same worktree still refuses (exit 5).
+    // 1. An untracked, non-ignored link only makes the tree dirty (exit 5).
     let non_ignored = wt.join("escape-link");
     std::os::unix::fs::symlink("/usr/bin/env", &non_ignored).unwrap();
     let (c, out, err) = brot(&["object", "clean", "obj_1", "--dry-run", "-o", "json"]);
@@ -612,12 +612,8 @@ fn ignored_venv_escaping_symlinks_in_worktree_clean_without_override() {
     let refusals = v_refused["clean"]["objects"][0]["plan"]["refusals"]
         .as_array()
         .expect("refusals");
-    assert!(
-        refusals
-            .iter()
-            .any(|r| r["key"] == "BROT506:escaping-symlink"),
-        "{v_refused}"
-    );
+    let keys: Vec<_> = refusals.iter().map(|r| &r["key"]).collect();
+    assert_eq!(keys, ["BROT504:dirty-tree"], "{v_refused}");
     std::fs::remove_file(&non_ignored).unwrap();
 
     // 2. With only `.venv/bin/*` symlinks, dry-run succeeds at `risk: low`

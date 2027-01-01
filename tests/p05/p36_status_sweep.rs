@@ -3941,6 +3941,65 @@ fn merge_flow_cache_in_a_merged_hook_worktree() {
     assert!(!wt.exists());
 }
 
+/// A merged worktree that tracks a link to a file outside it is ready, and
+/// `brot sweep` archives it with no override. The target is not changed.
+#[test]
+fn sweep_archives_a_merged_worktree_that_tracks_an_outside_link() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = support::temp_dir("sweep-outside-link");
+    let HookWorktree {
+        repo_dir,
+        db,
+        cfg,
+        wt,
+        wt_id,
+    } = hook_worktree(&dir);
+    let agent = [("CLAUDE_CODE_SESSION_ID", "agent-q2")];
+    let outside = dir.join("outside.toml");
+    std::fs::write(&outside, "keep = true\n").unwrap();
+    let seen = || {
+        let m = std::fs::symlink_metadata(&outside).unwrap();
+        (
+            (m.ino(), m.mode(), m.size()),
+            (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()),
+            std::fs::read(&outside).unwrap(),
+        )
+    };
+    let before = seen();
+    std::os::unix::fs::symlink(&outside, wt.join("config-link")).unwrap();
+    let linked = Repo::at(&dir, &wt);
+    linked.git(&["add", "config-link"]);
+    linked.git(&["commit", "-q", "-m", "track a link"]);
+    Repo::at(&dir, &repo_dir).git(&["merge", "-q", "--ff-only", "feat/hint"]);
+
+    let status = run_brot(
+        &db,
+        &cfg,
+        &repo_dir,
+        &["status", "--explain", &wt_id, "--json"],
+        &agent,
+    )
+    .json();
+    assert_eq!(status["items"][0]["bucket"], "ready", "{status}");
+    let k303 = status["items"][0]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == "K303")
+        .unwrap();
+    assert_eq!(k303["state"], "pass", "{k303}");
+    assert!(
+        k303["evidence"].to_string().contains("config-link -> "),
+        "{k303}"
+    );
+
+    let sweep = run_brot(&db, &cfg, &repo_dir, &["sweep", "--yes", "--json"], &agent);
+    assert_eq!(sweep.code, Some(0), "{}{}", sweep.stdout, sweep.stderr);
+    assert!(!wt.exists(), "{}", sweep.stdout);
+    assert_eq!(seen(), before);
+}
+
 #[test]
 fn p36_q2_clean_refusal_names_validate_for_unvalidated_hook_worktree() {
     // A hook-captured worktree whose branch never advanced past `creation_sha` is

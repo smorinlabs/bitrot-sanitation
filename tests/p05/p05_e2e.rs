@@ -723,16 +723,16 @@ mod slow {
             5,
             "BROT505",
         );
-        // directory: an escaping symlink (overridable); a primary
+        // directory: a nested repository (overridable); a primary
         // repository root (deny list) even with the override.
         let d = lab.dir("d");
-        std::os::unix::fs::symlink(&f.root, d.join("out")).unwrap();
+        git(&d, &["init", "-q", "nested"]);
         let did = lab.register_path(&d, "directory");
-        clean_code(&lab, &did, &[], 5, "BROT506:escaping-symlink");
+        clean_code(&lab, &did, &[], 5, "BROT506:nested-repository");
         clean_code(
             &lab,
             &did,
-            &agent_override("BROT506:escaping-symlink"),
+            &agent_override("BROT506:nested-repository"),
             0,
             "quarantined",
         );
@@ -740,7 +740,7 @@ mod slow {
         clean_code(
             &lab,
             &root,
-            &agent_override("BROT506:escaping-symlink"),
+            &agent_override("BROT506:nested-repository"),
             5,
             "BROT505",
         );
