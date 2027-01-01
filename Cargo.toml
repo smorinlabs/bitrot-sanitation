@@ -20,6 +20,7 @@ bitrot-sanitation-core = { path = "crates/core", version = "0.13.0" }
 bitrot-sanitation-setup = { path = "crates/setup", version = "0.13.0" }
 bitrot-sanitation-cli = { path = "crates/cli", version = "0.13.0" }
 etcetera.workspace = true
+tempfile.workspace = true
 gethostname.workspace = true
 jiff.workspace = true
 rusqlite.workspace = true
@@ -37,7 +38,6 @@ signal-hook.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nix.workspace = true
-tempfile.workspace = true
 trash.workspace = true
 
 [build-dependencies]

@@ -1,5 +1,10 @@
 //! Consolidated integration test binary for the facade crate.
 
+#[cfg(unix)]
+#[path = "../support/p05.rs"]
+mod p05_support;
+#[cfg(unix)]
+mod preserve_local;
 #[path = "../support/mod.rs"]
 mod support;
 

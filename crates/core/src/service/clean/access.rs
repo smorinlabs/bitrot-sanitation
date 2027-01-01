@@ -31,7 +31,11 @@ fn owners(
     let caller = scope::caller_session(r, run.caller)?;
     let current = scope::ownership(r, id)?;
     let owners = current.owners;
-    if owners.is_empty() && run.caller.source != Source::Human && current.terminal {
+    if owners.is_empty()
+        && run.caller.source != Source::Human
+        && current.terminal
+        && !run.preserve.is_some_and(|g| g.delegated(id))
+    {
         return Err(scope::outside(id));
     }
     // Snapshot verified continuations too. A newly resumed co-owner

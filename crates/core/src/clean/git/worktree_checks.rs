@@ -393,8 +393,9 @@ fn live_checks(
                             refusals.push(Refusal {
                                 key: RefusalKey::UnpushedCommits,
                                 message: format!(
-                                    "HEAD of {} has commits on no remote-tracking ref",
-                                    p.display()
+                                    "HEAD of {} has commits on no local remote-tracking ref. {}",
+                                    p.display(),
+                                    refusal.message
                                 ),
                                 evidence: commits,
                             });
