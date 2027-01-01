@@ -4617,7 +4617,7 @@ impl Services<'_> {
         match sanity::run_with_context(plan, check_ports, deny, &ctx) {
             Ok(report) => {
                 let mut has_nested = false;
-                let mut has_symlink = false;
+                let escaping = report.escaping_check();
                 for r in report.refusals {
                     match r.key {
                         RefusalKey::IgnoredRepository | RefusalKey::NestedRepository => {
@@ -4634,24 +4634,18 @@ impl Services<'_> {
                                 ));
                             }
                         }
-                        RefusalKey::EscapingSymlink => {
-                            has_symlink = true;
-                            checks.push(CheckOutcome::block(
-                                "K303",
-                                r.message,
-                                r.key.as_str(),
-                                r.evidence,
-                            ));
-                        }
                         _ => {}
                     }
                 }
                 if !has_nested && !checks.iter().any(|c| c.code == "K302") {
                     checks.push(CheckOutcome::pass("K302", "no nested git repositories"));
                 }
-                if !has_symlink {
-                    checks.push(CheckOutcome::pass("K303", "no escaping symlinks"));
-                }
+                checks.push(match escaping {
+                    Some((detail, evidence)) => {
+                        CheckOutcome::from_code("K303", CheckState::Pass, detail, None, evidence)
+                    }
+                    None => CheckOutcome::pass("K303", "no escaping symlinks"),
+                });
             }
             Err(e) => {
                 let is_cwd = e

@@ -194,7 +194,7 @@ pub struct Create {
     /// Owner agent authorization for a specific reviewed refusal
     #[arg(long)]
     force_agent: bool,
-    /// Only BROT506:escaping-symlink is eligible
+    /// Only BROT506:escaping-symlink is accepted. It is no longer needed
     #[arg(long = "override", value_name = "KEY")]
     overrides: Vec<RefusalKey>,
     /// Required explanation for a scoped override

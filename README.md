@@ -574,7 +574,7 @@ brot db prune --cleaned-before 2026-01-01 --dry-run
 
 ## Why You Can Trust It
 
-- **Protected paths.** Neither `--force` nor `--force-agent` can bypass the effective deny list. `brot` also refuses symlink escapes out of a target tree.
+- **Protected paths.** Neither `--force` nor `--force-agent` can bypass the effective deny list. `brot` never follows a symlink out of a target tree: it removes or moves only the link and lists it in the plan.
   - **Always protected.** `/`, `$HOME`, the database files, and protected directory trees including `/System`, `/usr`, `/bin`, `/sbin`, `/etc`, `/Library`, `~/.ssh`, `~/.gnupg`, and `brot`'s data directory.
   - **Protected by default.** A user or system configuration can name an exact primary Git repository root in `deny.unprotect` to lift protection for that root and its `.git` directory. This cannot lift a protected directory prefix.
 - **Untrusted-repo defense:** Project configs (`.brot/brot_config.toml`) can only *tighten* safety—they can raise `[clean] policy` toward confirmation or `[guard] mode` toward `block`, but trying to loosen policy, weaken guard, enable `hard` delete, or register executable check commands fails validation (`BROT203`).

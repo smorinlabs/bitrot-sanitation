@@ -416,28 +416,21 @@ registration check can defer an eligible objection. A skipped trigger
 check moves the decision into the mandatory native pipeline. In that
 case the watch may already have claimed delivery when a refusal occurs.
 
-The only eligible objection in this release is `BROT506:escaping-symlink`.
-It identifies a link pointing outside the tree. Review all link paths
-and exact target bytes in `watch.action.pair.links`, including links beyond
-the normal diagnostic example limit. `rel` encodes a path relative to the
-root. `u:` introduces UTF-8 and `b:` introduces hexadecimal bytes.
-`link_target_hex` contains the target bytes in hexadecimal. Use
-`--dry-run --no-check-on-create` to inspect the objection without clearing
-it. To propose an exception, preview again with the exception itself.
+No objection is eligible for an exception in this release. A link that
+points outside the tree is not an objection: brot removes the link itself
+and never follows it to the target. When the tree holds such a link,
+`watch.action.pair.links` lists every link path and its exact target bytes,
+including links beyond the plan note's example limit. `rel` encodes a path
+relative to the root. `u:` introduces UTF-8 and `b:` introduces hexadecimal
+bytes. `link_target_hex` contains the target bytes in hexadecimal. A
+different link requires fresh review.
 
-```sh
-brot watch create --action clean --object obj_12 --dry-run \
-  --force --override BROT506:escaping-symlink \
-  --reason 'Reviewed the tracked link to the shared tools directory'
-```
-
-For approval keep the same exception and reason, replacing `--dry-run`
-with `--yes --expect-plan "$fingerprint"` from that new preview. A person
-uses `--force` at a terminal. An authorized owner agent uses `--force-agent`
-with a reason under the same native policy. An unused exception is rejected.
-A changed target, new refusal or different link requires fresh review.
-The exception covers removal of the link itself. Brot never follows it to
-delete the external target.
+Earlier versions needed `--override BROT506:escaping-symlink` with a force
+flag and `--reason` for these links. `watch create` still accepts those
+flags, and they clear nothing. It rejects any other key. A watch that was
+armed with this override by an earlier version is held, because its approved
+plan recorded the objection. Use `brot watch review` and `brot watch approve`
+to rearm it.
 
 ### Mandatory checks
 
