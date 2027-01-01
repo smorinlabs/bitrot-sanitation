@@ -383,3 +383,92 @@ fn ignored_state_and_unknown_files_remain_outside_archive_authority() {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+#[test]
+fn protected_bundle_metadata_survives_import_without_transferring_grants() {
+    let lab = Lab::new("export-hold");
+    let repo = Repo::init("export-hold");
+    repo.git(&["branch", "topic"]);
+    let id = branch(&lab, &repo);
+    let p = preview(&lab, &id);
+    lab.ok(&[
+        "object",
+        "clean",
+        &id,
+        "--preserve-local",
+        "--yes",
+        "--expect-plan",
+        p["plan_fingerprint"].as_str().unwrap(),
+    ]);
+    let bundle = p["objects"][0]["preservation"]["bundle"].as_str().unwrap();
+    lab.db()
+        .execute(
+            "INSERT INTO meta(key,value) VALUES ('preserve.grant.obj_42','must-stay-local')",
+            [],
+        )
+        .unwrap();
+    let dump = lab.ok(&["db", "export"]).stdout;
+    assert!(!dump.contains("must-stay-local"));
+    let file = lab.file("dump.json", &dump);
+    let target = Lab::new("import-hold");
+    target.ok(&["db", "import", "--file", file.to_str().unwrap()]);
+    let list = target.ok(&["quarantine", "list", "-o", "json"]).json();
+    assert_eq!(list["backup_refs"][0]["protected_bundle"], bundle, "{list}");
+    let result = target
+        .ok(&[
+            "quarantine",
+            "purge",
+            "--dry-run",
+            "--older-than",
+            "0s",
+            "-o",
+            "json",
+        ])
+        .json();
+    assert_eq!(result["purge"]["purged_backup_refs"], json!([]));
+}
+
+#[test]
+fn ordinary_reclean_does_not_inherit_a_reused_backup_name() {
+    let lab = Lab::new("reuse");
+    let repo = Repo::init("reuse");
+    repo.git(&["branch", "topic"]);
+    let id = branch(&lab, &repo);
+    let p = preview(&lab, &id);
+    lab.ok(&[
+        "object",
+        "clean",
+        &id,
+        "--preserve-local",
+        "--yes",
+        "--expect-plan",
+        p["plan_fingerprint"].as_str().unwrap(),
+    ]);
+    let held = lab.ok(&["quarantine", "list", "-o", "json"]).json();
+    lab.ok(&["object", "restore", &id]);
+    let tip = repo.commit("new", "content", "new base");
+    repo.git(&["branch", "-f", "topic", &tip]);
+    lab.ok(&["object", "clean", &id, "--yes"]);
+    let new = lab.ok(&["quarantine", "list", "-o", "json"]).json();
+    assert_eq!(
+        held["backup_refs"][0]["ref_name"],
+        new["backup_refs"][0]["ref_name"]
+    );
+    assert_eq!(new["backup_refs"][0]["sha"], tip);
+    assert!(
+        new["backup_refs"][0].get("protected_bundle").is_none(),
+        "{new}"
+    );
+}
+
+#[test]
+fn refuse_bundle_storage_inside_primary_checkout() {
+    let mut lab = Lab::new("nested-db");
+    let repo = Repo::init("nested-db");
+    lab.sb.db = repo.path.join(".brot/brot.db");
+    repo.git(&["branch", "topic"]);
+    let id = branch(&lab, &repo);
+    lab.run(&["object", "clean", &id, "--preserve-local", "--dry-run"])
+        .assert_code(5, "outside");
+    assert!(!repo.path.join(".brot/preserved").exists());
+}
