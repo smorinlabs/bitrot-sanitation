@@ -201,11 +201,15 @@ pub(crate) fn preview(id: ObjectId, p: &PlanView, sanity: &SanityReport) -> Vec<
         super::effects(p, &mut out);
         list(&mut out, "Root", &p.roots);
         scope(p, sanity, &mut out);
-        for c in &p.captures {
-            out.push(format!("  Capture: {}", c.item_path));
-        }
-        if let Some(cmd) = &p.restore_command {
-            out.push(format!("  Restore before purge: {cmd}"));
+        if p.mode == "hard" {
+            out.push("  Hard deletion: no backup or restore.".into());
+        } else {
+            for c in &p.captures {
+                out.push(format!("  Capture: {}", c.item_path));
+            }
+            if let Some(cmd) = &p.restore_command {
+                out.push(format!("  Restore before purge: {cmd}"));
+            }
         }
         out
     } else {
@@ -226,8 +230,22 @@ pub(crate) fn preview(id: ObjectId, p: &PlanView, sanity: &SanityReport) -> Vec<
         {
             // Stage 6 already caps this sample. Keep its total and "(+ N more)".
             out.push(format!("  Remove {links}. Link targets stay intact."));
-            for entry in first.split(&format!(", {root}/")) {
+            // Only detach a suffix supplied by the three-link sample cap.
+            // A real target can itself end in "(+ N more)".
+            let more = links
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|&n| n > 3)
+                .map(|n| format!("(+ {} more)", n - 3));
+            let sample = more
+                .as_ref()
+                .and_then(|suffix| first.strip_suffix(&format!(", {suffix}")));
+            for entry in sample.unwrap_or(first).split(&format!(", {root}/")) {
                 out.push(format!("    {entry}"));
+            }
+            if let (Some(_), Some(more)) = (sample, more) {
+                out.push(format!("    {more}"));
             }
         } else {
             out.push(format!("  note: {note}"));
@@ -247,6 +265,9 @@ fn details(id: ObjectId) -> String {
 #[must_use]
 pub fn receipt(p: &PlanView, quarantined: bool, failed: bool) -> Vec<String> {
     let mut out = Vec::new();
+    if p.mode == "already-gone" {
+        out.push("verified absent, nothing deleted".into());
+    }
     if !failed {
         for e in &p.effects {
             let field = |key: &str| e[key].as_str().unwrap_or_default();
@@ -272,11 +293,11 @@ pub fn receipt(p: &PlanView, quarantined: bool, failed: bool) -> Vec<String> {
             out.push(action);
         }
     }
-    if quarantined && p.mode != "hard" {
-        let label = if p.mode == "archive" {
-            "Archive"
-        } else {
-            "Quarantine"
+    if quarantined {
+        let label = match p.mode.as_str() {
+            "archive" => "Archive",
+            "hard" => "Held in quarantine",
+            _ => "Quarantine",
         };
         for c in &p.captures {
             out.push(format!("{label}: {}", c.item_path));
@@ -290,7 +311,7 @@ pub fn receipt(p: &PlanView, quarantined: bool, failed: bool) -> Vec<String> {
         && (quarantined || !p.backup_refs.is_empty())
     {
         out.push(format!("Restore: {cmd}"));
-    } else if p.mode == "hard" && !failed && effect(p, "MarkOnly").is_none() {
+    } else if p.mode == "hard" && !quarantined && effect(p, "MarkOnly").is_none() {
         out.push("Hard deletion: no backup or restore.".into());
     }
     if !p.ignored.is_empty() {
@@ -299,10 +320,10 @@ pub fn receipt(p: &PlanView, quarantined: bool, failed: bool) -> Vec<String> {
             "Not recoverable from brot: {ignored} and their contents."
         ));
     }
-    if !failed && p.mode == "backup-ref" && (!p.dirty.is_empty() || !p.staged.is_empty()) {
+    if p.mode == "backup-ref" && (!p.dirty.is_empty() || !p.staged.is_empty()) {
         out.push("Git refs only. Uncommitted changes were not saved.".into());
     }
-    if !failed && !p.submodule_commits.is_empty() {
+    if !p.submodule_commits.is_empty() {
         out.push("Unpushed submodule commits were not saved.".into());
     }
     if let Some(branch) = &p.preserved_branch {

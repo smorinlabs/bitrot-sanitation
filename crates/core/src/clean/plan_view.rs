@@ -1106,6 +1106,35 @@ mod tests {
     }
 
     #[test]
+    fn late_errors_still_report_recovery_limits() {
+        let mut p = view_of(vec![json!({"effect":"GitWorktreeRemove","path":"/w"})]);
+        p.mode = "hard".into();
+        assert_eq!(
+            receipt(&p, false, true),
+            ["Hard deletion: no backup or restore."]
+        );
+        p.mode = "backup-ref".into();
+        p.dirty.push("data".into());
+        let result = receipt(&p, false, true).join("\n");
+        assert!(result.contains("Uncommitted changes were not saved."));
+        assert!(!result.contains("Removed"));
+    }
+
+    #[test]
+    fn escaping_link_overflow_is_separate_from_the_last_target() {
+        let mut p = view_of(vec![json!({"effect":"GitWorktreeRemove","path":"/w"})]);
+        p.roots.push("/w".into());
+        p.notes.push("5 escaping symlinks inside gitignored worktree directories will be unlinked (targets untouched): /w/a -> /x, /w/b -> /y, /w/c -> /z, (+ 2 more)".into());
+        let sanity = crate::clean::sanity::SanityReport {
+            notes: p.notes.clone(),
+            ..Default::default()
+        };
+        let lines = preview(ObjectId(1), &p, &sanity);
+        assert!(lines.contains(&"    c -> /z".to_owned()));
+        assert!(lines.contains(&"    (+ 2 more)".to_owned()));
+    }
+
+    #[test]
     fn capped_evidence_and_loss_report_do_not_repeat_stateful_paths() {
         let mut p = view_of(vec![json!({"effect":"GitWorktreeRemove","path":"/w"})]);
         p.roots.push("/w".into());

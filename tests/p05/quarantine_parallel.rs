@@ -19,6 +19,13 @@ fn ts14_sigterm_after_verified_keeps_a_hard_clean_restorable() {
         &[("BROT_TEST_CHECKPOINT", "after-verified:sigterm")],
     );
     assert_eq!(out.code, Some(143), "{}", out.text());
+    let held = lab.q(&id, "quarantine_path").expect("held item");
+    assert!(
+        out.stdout.contains(&format!("Held in quarantine: {held}")),
+        "{}",
+        out.text()
+    );
+    assert!(!out.stdout.contains("no backup or restore"));
     assert_eq!(lab.q(&id, "state").as_deref(), Some("held"));
     assert_eq!(lab.q(&id, "destroy_started_at"), None);
     assert_eq!(lab.status(&id), "quarantined");

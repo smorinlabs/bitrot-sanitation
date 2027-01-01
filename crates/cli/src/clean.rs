@@ -88,8 +88,8 @@ pub(crate) fn run(
 }
 
 /// Only inspection and print-only outcomes need the full plan. A live
-/// `--expect-plan` can also have a fingerprint, so dispatch by outcome.
-pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
+/// `--expect-plan` can also have a fingerprint and an already-gone outcome.
+pub(crate) fn table(r: &CleanReport, dry_run: bool, out: &mut dyn Write) -> io::Result<()> {
     if let Some(order) = &r.reordered {
         let names: Vec<String> = order.iter().map(ToString::to_string).collect();
         row!(
@@ -99,15 +99,11 @@ pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
         )?;
     }
     for o in &r.objects {
-        if o.outcome == "already-gone" && r.plan_fingerprint.is_none() && o.error.is_none() {
-            row!(
-                out,
-                "{} already-gone: verified absent, nothing deleted",
-                o.id
-            )?;
-            continue;
-        }
-        if matches!(o.outcome.as_str(), "cleaned" | "quarantined")
+        if !dry_run
+            && matches!(
+                o.outcome.as_str(),
+                "cleaned" | "quarantined" | "already-gone"
+            )
             && let Some(p) = &o.plan
         {
             let mut lines =

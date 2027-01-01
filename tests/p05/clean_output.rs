@@ -204,6 +204,8 @@ fn hard_delete_never_offers_the_temporary_capture_for_restore() {
     let id = lab.register_path(&file, "file");
     let (prompt, result) = interactive(&lab, &["object", "clean", &id, "--mode", "hard"], "y", 0);
     assert!(prompt.contains("delete permanently"));
+    assert!(prompt.contains("Hard deletion: no backup or restore."));
+    assert!(!prompt.contains("Capture:"));
     assert!(prompt.contains(file.to_str().unwrap()));
     assert!(result.contains("Permanently deleted"));
     assert!(!file.exists());
@@ -211,4 +213,24 @@ fn hard_delete_never_offers_the_temporary_capture_for_restore() {
     let failed = lab.run(&["object", "clean", "obj_999"]);
     failed.assert_code(3, "BROT301");
     assert!(failed.stdout.is_empty());
+}
+
+#[test]
+fn absent_target_with_expected_plan_gets_a_receipt_only_on_execution() {
+    let lab = Lab::new("gone-output");
+    let file = lab.file("gone", "payload");
+    let id = lab.register_path(&file, "file");
+    std::fs::remove_file(file).unwrap();
+    let dry = lab.ok(&["object", "clean", &id, "--dry-run"]);
+    assert!(dry.stdout.contains("will converge"));
+    let fp = dry
+        .stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("plan_fingerprint: "))
+        .unwrap();
+    let live = lab.ok(&["object", "clean", &id, "--yes", "--expect-plan", fp]);
+    assert_eq!(
+        live.stdout,
+        format!("{id} already-gone: verified absent, nothing deleted\nplan_fingerprint: {fp}\n")
+    );
 }
