@@ -126,7 +126,7 @@ fn t03_a_custom_object_is_cleaned_with_its_refusal_cleared_by_name() {
     cmd(&s, &args)
         .assert()
         .success()
-        .stdout(contains(format!("{id} cleaned")).and(contains("effect: record as cleaned")));
+        .stdout(contains(format!("{id} cleaned")).and(contains("recorded only")));
     assert_eq!(status(&s, &id), "cleaned");
     assert_eq!(count(&s, "SELECT count(*) FROM clean_claims"), 0);
     assert!(lock_file(&s, &id).is_file(), "the lock file stays");
@@ -263,7 +263,7 @@ fn ts08_a_dry_run_prints_the_plan_and_writes_nothing() {
     cmd(&s, &args).assert().success().stdout(
         contains(format!("{id} planned"))
             .and(contains("mode: not applicable"))
-            .and(contains("refusal: BROT504:no-check (cleared)")),
+            .and(contains("refusal: BROT504:no-check (overridden)")),
     );
     let out = s
         .cmd(&["object", "clean", &id, "--dry-run", "-o", "json"])

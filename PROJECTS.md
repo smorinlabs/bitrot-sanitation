@@ -2015,6 +2015,11 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
 - [~] Regression Test Status
       2026-12-20, macOS arm64, re-run after merging `v0.12.0` (`c184805`): `make check`, `just all` (1601 tests), `just check-no-sqlite`, and `just msrv` (Rust 1.96) pass; `just test-slow-p05` passes 142 of 144. The two failures, `clean_pipeline::slow::r2n4_sigint_at_the_prompt_exits_130_at_once` and `r3_an_answer_that_is_not_yes_is_declined_and_writes_nothing` (Python pseudo-terminal prompt tests), also fail with the P41 source changes stashed. Open until `P41-T03`–`T06` land.
 
+### Explicit cleanup output
+
+- [x] Show `BROT506:stateful-file` as blocked or overridden. Name affected paths before confirmation and report irreversible exclusions after cleanup. See `tests/p05/clean_output.rs` for the worktree and local branch examples.
+- The README and design describe the human output. CLI help already directs users to `--dry-run` for the plan. The embedded cleanup topic and companion hooks use the same commands, refusal keys and machine formats. Their instructions and routing remain valid.
+
 ### Deliverable
 ```sh
 brot object clean obj_1 --dry-run   # refusal: BROT506:stateful-file — .env, local/.env.production

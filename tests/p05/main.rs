@@ -19,6 +19,8 @@ mod clean_mounts;
 #[cfg(target_os = "linux")]
 mod clean_mounts_linux;
 #[cfg(unix)]
+mod clean_output;
+#[cfg(unix)]
 mod clean_paste;
 mod clean_pipeline;
 mod clean_policy;

@@ -665,7 +665,19 @@ where
     if let Command::Object(commands::ObjectCmd::Clean(a)) = &command {
         // Before the store opens: `--dry-run` may not create or migrate
         // anything (design §9.3).
-        let (report, store) = clean::run(a, rt, &caller, &config, g.no_input).map_err(fail)?;
+        let (report, store) =
+            clean::run(a, rt, &caller, &config, g.no_input).map_err(|mut e| {
+                // A single blocked clean exits before there is a report to render.
+                if format == OutputFormat::Table && !a.dry_run && e.code == ErrorCode::SanityRefused
+                {
+                    let inspect = "inspect the affected paths first by adding --dry-run";
+                    e.hint = Some(match e.hint {
+                        Some(hint) => format!("{inspect}. {hint}"),
+                        None => inspect.to_owned(),
+                    });
+                }
+                fail(e)
+            })?;
         let policy = if a.dry_run {
             MaintenancePolicy::READ_NOTIFY_ONLY
         } else {

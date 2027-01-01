@@ -87,7 +87,8 @@ pub(crate) fn run(
     Ok((report, store))
 }
 
-/// The table form: one line per object, then its plan.
+/// Only inspection and print-only outcomes need the full plan. A live
+/// `--expect-plan` can also have a fingerprint, so dispatch by outcome.
 pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
     if let Some(order) = &r.reordered {
         let names: Vec<String> = order.iter().map(ToString::to_string).collect();
@@ -98,6 +99,36 @@ pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
         )?;
     }
     for o in &r.objects {
+        if o.outcome == "already-gone" && r.plan_fingerprint.is_none() && o.error.is_none() {
+            row!(
+                out,
+                "{} already-gone: verified absent, nothing deleted",
+                o.id
+            )?;
+            continue;
+        }
+        if matches!(o.outcome.as_str(), "cleaned" | "quarantined")
+            && let Some(p) = &o.plan
+        {
+            let mut lines =
+                plan_view::receipt(p, o.outcome == "quarantined", o.error.is_some()).into_iter();
+            match (&o.code, &o.message) {
+                (Some(code), Some(m)) => {
+                    row!(out, "{} {} with error {code}: {m}", o.id, o.outcome)?
+                }
+                _ => row!(
+                    out,
+                    "{} {}: {}",
+                    o.id,
+                    o.outcome,
+                    lines.next().unwrap_or_default()
+                )?,
+            }
+            for line in lines {
+                row!(out, "  {line}")?;
+            }
+            continue;
+        }
         match (&o.code, &o.message) {
             (Some(code), Some(m)) => row!(out, "{} {} {code}: {m}", o.id, o.outcome)?,
             _ => row!(out, "{} {}", o.id, o.outcome)?,
