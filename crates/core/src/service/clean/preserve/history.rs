@@ -4,7 +4,7 @@ use crate::BrotError;
 use crate::clean::Effect;
 use crate::clean::git::{branch, call};
 use crate::config::CheckPrMerge;
-use crate::ports::{GitClass, GitRunPort, PrState};
+use crate::ports::{GitClass, GitEnd, GitRunPort, PrState};
 use crate::service::watch::{Directory, usage::Footprint};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Evidence {
     pub branch: String,
+    upstream_branch: Option<String>,
     pub tip: String,
     pub publication: &'static str,
     pub merged_pr: Option<String>,
@@ -53,6 +54,28 @@ impl Repo<'_> {
             self.git,
             &call::plain(self.dir, GitClass::Completeness, args),
         )
+    }
+
+    // Read the remote ref name directly. A deleted tracking ref must not
+    // hide an upstream pull request, and multiple merge refs are ambiguous.
+    fn upstream_branch(&self, name: &str) -> Result<Option<String>, BrotError> {
+        let key = format!("branch.{name}.merge");
+        let args = ["config", "--null", "--get-all", &key];
+        let cmd = call::plain(self.dir, GitClass::Read, &args);
+        let out = call::finished(self.git, &cmd)?;
+        match out.end {
+            GitEnd::Exit(1) if out.stdout.is_empty() => Ok(None),
+            GitEnd::Exit(0) => {
+                let upstream = std::str::from_utf8(&out.stdout)
+                    .ok()
+                    .and_then(|v| v.strip_suffix('\0'))
+                    .and_then(|v| v.strip_prefix("refs/heads/"))
+                    .filter(|v| !v.is_empty() && !v.chars().any(char::is_control))
+                    .ok_or_else(|| refused("ambiguous or invalid upstream branch"))?;
+                Ok(Some(upstream.to_owned()))
+            }
+            _ => Err(call::failure(&cmd, &out)),
+        }
     }
 
     // Compare raw commit data. Accept timestamp, parent OID and outer message
@@ -238,6 +261,7 @@ pub(super) fn observe(run: &Run<'_, '_>, p: &Planned) -> Result<Evidence, BrotEr
     }
     let mut evidence = Evidence {
         branch: full.clone(),
+        upstream_branch: repo.upstream_branch(name)?,
         tip: tip.clone(),
         publication: "unpublished-or-unverified",
         merged_pr: None,
@@ -256,15 +280,25 @@ pub(super) fn observe(run: &Run<'_, '_>, p: &Planned) -> Result<Evidence, BrotEr
         if run.req.config.clean.check_pr_merge == CheckPrMerge::Never {
             return Err(refused("cannot check for open PRs with PR checks disabled"));
         }
-        let prs =
-            run.ports.forge.prs_for_branch(&slug, name).map_err(|_| {
+        let checked_prs = |head: &str| {
+            let prs = run.ports.forge.prs_for_branch(&slug, head).map_err(|_| {
                 refused("cannot verify open PRs. Retry when the forge is available")
             })?;
-        if prs
-            .iter()
-            .any(|pr| pr.state == PrState::Open && pr.is_cross_repository != Some(true))
-        {
-            return Err(refused("BROT504:pr-open merge or close the open PR first"));
+            if prs
+                .iter()
+                .any(|pr| pr.state == PrState::Open && pr.is_cross_repository != Some(true))
+            {
+                return Err(refused(format!(
+                    "BROT504:pr-open merge or close the open PR for {head} first"
+                )));
+            }
+            Ok(prs)
+        };
+        let prs = checked_prs(name)?;
+        if let Some(upstream) = evidence.upstream_branch.as_deref().filter(|u| *u != name) {
+            // An upstream can veto cleanup. Only the local branch's own
+            // matching PR can establish publication for routine retention.
+            checked_prs(upstream)?;
         }
         let merged: Vec<_> = prs
             .iter()

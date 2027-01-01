@@ -665,13 +665,13 @@ where
     if let Command::Object(commands::ObjectCmd::Clean(a)) = &command {
         // Before the store opens: `--dry-run` may not create or migrate
         // anything (design §9.3).
+        // Explicit selectors have already been matched to a native harness
+        // identity by check_session_selector, including on a dry run.
         if a.preserve_local
-            && !matches!(
+            && matches!(
                 resolved_ctx.via,
-                bitrot_sanitation_core::context::DetectionSource::Tty
+                context::DetectionSource::AsHumanFlag | context::DetectionSource::Unattributed
             )
-            && !matches!(resolved_ctx.via,
-            bitrot_sanitation_core::context::DetectionSource::EnvVar(name) if name!="BROT_SESSION")
         {
             return Err(fail(BrotError::new(
                 ErrorCode::TrustRefused,
@@ -877,13 +877,15 @@ fn check_session_selector(
         )
         .with_hint("use your own identity. For a nested harness with no native session variable, set BROT_SESSION=<harness>:<id> for this command only")
     };
+    let preserve =
+        matches!(command, Command::Object(commands::ObjectCmd::Clean(a)) if a.preserve_local);
     if let Some(explicit) = &from_env {
         if !matches(explicit)? {
             return Err(mismatch());
         }
         // A nested harness without a native session variable can supply
         // its own harness:id. Never replace a different ID of the same harness.
-        if let SessionRef::Harness(h, id) = explicit {
+        if !preserve && let SessionRef::Harness(h, id) = explicit {
             return if inputs
                 .harness_env
                 .iter()
@@ -895,7 +897,8 @@ fn check_session_selector(
             };
         }
     }
-    if ambient.peek().is_none() {
+    // Permission to preserve may only be used by a detected session.
+    if !preserve && ambient.peek().is_none() {
         return Ok(());
     }
     if inputs.flag.is_none() && from_env.is_none() && ambient.clone().nth(1).is_some() {

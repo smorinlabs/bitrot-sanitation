@@ -23,6 +23,8 @@ request URL. Keep the published objects available locally for verification.
 A helper's assertion, a patch match or a remote-tracking ref alone cannot
 establish delivery. Brot independently checks Git and the forge. It never
 pushes, fetches missing history or changes the pull request in this workflow.
+If the configured upstream branch has a different name, brot checks both names
+for open pull requests. Only the local name is used to prove delivery.
 
 ## Archive in two independent steps
 
@@ -104,7 +106,9 @@ brot object clean obj_12 --preserve-local --delegate-to ses_2 \
 
 This issues permission without performing the archive. The named worker uses
 its own detected session and the ordinary preservation preview and execution
-shown above. The grant expires after 15 minutes and is spent at claim, even
+shown above. If multiple agent sessions are detected, use `--session` or
+`BROT_SESSION` to select the worker's detected identity. An arbitrary session ID
+cannot exercise the grant. It expires after 15 minutes and is spent at claim, even
 if the operation later fails. It grants no ownership, override, remote,
 restore or purge rights. The branch needs its own review. The human can
 withdraw an outstanding grant with

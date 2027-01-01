@@ -468,6 +468,19 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
         }
     }
 
+    // Stage 10 defers cancellation inside child processes. Verification can
+    // take time, so poll once more before committing a removal.
+    fn verify_preservation(&self, repeat: bool) -> Result<(), BrotError> {
+        if let Some(guard) = self.run.preserve {
+            guard.bundle(self.run, false)?;
+            self.verify_at(repeat)?;
+            if let Some(code) = self.interrupted() {
+                return Err(super::pipeline::signal(code, "original retained"));
+            }
+        }
+        Ok(())
+    }
+
     fn write(
         &self,
         f: impl Fn(&mut dyn store::StoreTx, &str) -> store::StoreResult<()>,
@@ -479,10 +492,7 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
 
 impl ExecHost for PipelineHost<'_, '_, '_> {
     fn before_ref_update(&self) -> Result<(), BrotError> {
-        if let Some(guard) = self.run.preserve {
-            guard.bundle(self.run, false)?;
-            self.verify_at(false)?;
-        }
+        self.verify_preservation(false)?;
         if let Some(guard) = self.run.watch {
             guard.check(self.run.svc, self.require()?.view.id, true)?;
         }
@@ -499,11 +509,8 @@ impl ExecHost for PipelineHost<'_, '_, '_> {
             self.verify_at(true)?;
             guard.check(self.run.svc, id, true)?;
         }
-        if matches!(marker, PhaseMarker::EffectStarted)
-            && let Some(guard) = self.run.preserve
-        {
-            guard.bundle(self.run, false)?;
-            self.verify_at(true)?;
+        if matches!(marker, PhaseMarker::EffectStarted) {
+            self.verify_preservation(true)?;
         }
         match marker {
             PhaseMarker::EffectStarted => self.write(|tx, now| {
