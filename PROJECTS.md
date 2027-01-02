@@ -2371,3 +2371,23 @@ $ CLAUDE_CODE_SESSION_ID=c1 BROT_SESSION=codex:x1 brot object list
 
 ### Manual Verification
 - In a worktree that `brot` tracks, set `filter.x.clean` to a command that writes a file, give a matching file a new timestamp, and run `brot status --all --details`: the worktree is listed with its `K101` result, and the file is not written. Plain `git status` does write it
+
+---
+
+## [~] Project P54: Show a session what it may have created (version not assigned)
+**Goal/Requirement**: `brot session report` and `brot status` list the unregistered worktrees and branches that were created while one of the calling session's commands ran, with the command that registers each. `brot` asks and never registers them itself. First gap of issue #95.
+- Design: `docs/plans/2027-01-02-possibly-yours-design.md`. Requirements: FR-STAT-1, FR-STAT-3.
+- Two pull requests: the hook change first, then the list.
+
+**Out of Scope**
+- Automatic registration. In one real database it would have credited about one unrelated item in five to an innocent session.
+- Files, cloud resources and pull requests, and the other two gaps in issue #95.
+
+### Tests & Tasks
+- [x] [P54-TS01] `hook_dispatch`: with the guard off, a `pre-tool` event names a known session or subagent, creates and changes no session, and prints nothing
+- [x] [P54-TS02] `hook_bench`: the same event stays under 100 ms at the 95th percentile
+- [x] [P54-T01] Store the known session of a `pre-tool` event while the guard is off
+- [ ] [P54-TS03] The list: script-created items, overlapping sessions, items made outside a command, registered items, missing times, and no change to the database or the repositories
+- [ ] [P54-T02] Add the list to `session report` and `status`, in table and JSON output
+- [ ] [P54-T03] Update the agent guide, requirements, design and README
+- [ ] Regression Test Status
