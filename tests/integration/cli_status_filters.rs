@@ -80,7 +80,10 @@ fn run(sb: &Sandbox, args: &[&str]) -> Value {
 
 /// The `K101` (working tree clean) outcome of `obj_1`.
 fn k101(sb: &Sandbox) -> Value {
-    let doc = run(sb, &["status", "--all", "--details"]);
+    k101_of(&run(sb, &["status", "--all", "--details"]))
+}
+
+fn k101_of(doc: &Value) -> Value {
     doc["items"][0]["checks"]
         .as_array()
         .unwrap_or_else(|| panic!("{doc}"))
@@ -284,11 +287,34 @@ fn a_users_filter_that_shares_a_name_is_unknown_in_a_submodule() {
     std::fs::write(&file, "aaa\n").unwrap();
     touch(&file);
 
-    let check = k101(&sb);
+    let global = sb.dir.join("user.gitconfig");
+    std::fs::write(&global, "[filter \"f\"]\n\tclean = tr a b\n").unwrap();
+    let plain = git_cmd(&wt)
+        .args(["status", "--porcelain"])
+        .env("GIT_CONFIG_GLOBAL", &global)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&plain.stdout),
+        "",
+        "git sees a change"
+    );
+
+    let k101 = || {
+        let out = sb
+            .cmd(&["status", "--all", "--details", "--offline", "-o", "json"])
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .assert()
+            .success();
+        k101_of(&serde_json::from_slice(&out.get_output().stdout).unwrap())
+    };
+    let check = k101();
     assert_eq!(check["state"], "unknown", "{check}");
 
     std::fs::write(wt.join("lib/new.md"), "x").unwrap();
-    assert_eq!(k101(&sb)["state"], "block");
+    assert_eq!(k101()["state"], "block");
 }
 
 #[test]
