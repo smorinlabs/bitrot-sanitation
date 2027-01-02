@@ -2353,7 +2353,7 @@ $ CLAUDE_CODE_SESSION_ID=c1 BROT_SESSION=codex:x1 brot object list
 - Requirement: FR-STAT-1. Design: §6.2, "`GitCli` rules".
 
 **Out of Scope**
-- `brot object clean`, and the clean that a sweep starts: they run Git as it is configured.
+- `brot object clean`, its `--dry-run`, and the clean that a sweep starts: they run Git as it is configured.
 
 ### Tests & Tasks
 - [x] [P53-TS01] `cli_status_filters` binary tests: local, worktree, included and submodule settings, the user's own settings, a file that needs the filter, and a filter name that cannot be turned off

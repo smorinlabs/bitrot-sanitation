@@ -97,6 +97,11 @@ fn reads_never_run_a_filter_from_the_repository() {
         let main = repo(&sb, "main");
         let wt = worktree(&sb, &main);
         let marker = sb.dir.join("ran");
+        // Work that is not on `main` takes the reports through every check.
+        std::fs::write(wt.join(".gitignore"), "*.log\n").unwrap();
+        git(&wt, &["add", ".gitignore"]);
+        git(&wt, &["commit", "-qm", "two"]);
+        std::fs::write(wt.join("out.log"), "x").unwrap();
         git(&main, &["config", key, &marking(&marker)]);
         git(&main, &["config", "filter.f.required", "true"]);
         touch(&wt.join("a.txt"));
@@ -115,6 +120,24 @@ fn reads_never_run_a_filter_from_the_repository() {
             assert!(!marker.exists(), "{key}: {args:?} ran the filter");
         }
         assert_eq!(k101(&sb)["state"], "pass");
+
+        std::fs::write(wt.join("new.txt"), "x").unwrap();
+        for args in [
+            &["status"][..],
+            &["session", "report"],
+            &["sweep", "--dry-run"],
+        ] {
+            sb.cmd(args)
+                .arg("--offline")
+                .env(AGENT.0, AGENT.1)
+                .assert()
+                .success();
+            assert!(
+                !marker.exists(),
+                "{key}: {args:?} ran the filter on a new file"
+            );
+        }
+        assert_eq!(k101(&sb)["state"], "block");
     }
 }
 
@@ -207,6 +230,8 @@ fn a_file_that_needs_the_filter_is_unknown_not_modified() {
     let wt = worktree(&sb, &main);
     touch(&wt.join("a.txt"));
 
+    let doc = run(&sb, &["status", "--all", "--details"]);
+    assert_ne!(doc["items"][0]["bucket"], "ready", "{doc}");
     let check = k101(&sb);
     assert_eq!(check["state"], "unknown", "{check}");
     assert!(check.to_string().contains("filter"), "{check}");
