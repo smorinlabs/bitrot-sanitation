@@ -619,6 +619,27 @@ fn batch_preview_excludes_refusals_and_fail_fast_identifies_all_skips() {
     assert!(result.contains("3 total, 1 blocked, 2 skipped"));
     assert!(result.find("obj_3 skipped").unwrap() < result.find("obj_1 refused").unwrap());
     assert!(file.exists() && dir.join("a").exists());
+
+    let mut dry = args.to_vec();
+    dry.push("--dry-run");
+    let preview = lab.run(&dry);
+    assert!(
+        preview
+            .stdout
+            .contains("Batch: 3 total, 1 blocked, 1 planned, 1 skipped"),
+        "{preview:?}"
+    );
+    dry.extend(["-o", "json"]);
+    let data = lab.run(&dry).json();
+    let fp = data["clean"]["plan_fingerprint"].as_str().unwrap();
+    let mut bound = args.to_vec();
+    bound.extend(["--expect-plan", fp]);
+    let (prompt, _) = interactive(&lab, &bound, "d\nn", 2);
+    assert_eq!(prompt.matches("Approve 1 object?").count(), 2, "{prompt}");
+    assert_eq!(prompt.matches("obj_2: not planned").count(), 2, "{prompt}");
+    assert!(!prompt.contains("Plan for obj_2"));
+    assert!(file.exists() && dir.join("a").exists());
+
     let (prompt, result) = interactive(
         &lab,
         &["object", "clean", &ready, &parent, "obj_999"],

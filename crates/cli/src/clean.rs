@@ -476,8 +476,11 @@ fn totals(r: &CleanReport, out: &mut dyn Write, columns: Option<usize>) -> io::R
     if omitted != 0 {
         counts.insert("skipped", omitted);
     }
-    let failures = r.objects.iter().filter(|o| o.error.is_some()).count();
-    let status = if failures > 0 && failures < r.objects.len() {
+    let completed = r
+        .objects
+        .iter()
+        .any(|o| o.error.is_none() && o.outcome != "planned");
+    let status = if completed && r.objects.iter().any(|o| o.error.is_some()) {
         "Partial failure"
     } else {
         "Batch"

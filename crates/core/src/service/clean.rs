@@ -1109,6 +1109,11 @@ fn prompt_batch_plans(
     let noun = if n == 1 { "object" } else { "objects" };
     display.confirm(req, |details| {
         let mut text = format!("clean {n} {noun} (policy: {})\n", report.effective_policy);
+        let show_target = |text: &mut String, index: usize| {
+            if let Some((_, Some(name))) = report.batch_targets.get(index) {
+                text.push_str(&format!("  Target: {}\n", name.replace(['\n', '\r'], "?")));
+            }
+        };
         for (index, item) in items.iter().enumerate() {
             match item {
                 Staged::Claim(id, p) => {
@@ -1132,11 +1137,14 @@ fn prompt_batch_plans(
                     }
                 }
             }
-            if !matches!(item, Staged::Claim(..))
-                && let Some((_, Some(name))) = report.batch_targets.get(index)
-            {
-                text.push_str(&format!("  Target: {}\n", name.replace(['\n', '\r'], "?")));
+            if !matches!(item, Staged::Claim(..)) {
+                show_target(&mut text, index);
             }
+        }
+        // A bound, fail-fast preview can stop staging after a refusal.
+        for (index, (id, _)) in report.batch_targets.iter().enumerate().skip(items.len()) {
+            text.push_str(&format!("{id}: not planned (outside approval)\n"));
+            show_target(&mut text, index);
         }
         text.push_str(&format!("Approve {n} {noun}?"));
         text
