@@ -171,6 +171,7 @@ fn worktree_confirmation_and_receipt() {
     assert!(stdout.is_empty() && blocked.contains(KEY));
     assert!(!blocked.contains("[y/N]"));
     assert!(blocked.contains("--dry-run"));
+    assert!(blocked.contains(&format!("--override {KEY}")), "{blocked}");
     let args = ["object", "clean", &id, "--force", "--override", KEY];
     let mut full = args.to_vec();
     full.push("--details");

@@ -699,11 +699,12 @@ where
                         && let Some(reason) = e.message.strip_prefix("refused: ")
                     {
                         e.message = format!("{id} blocked by {reason}");
-                        e.hint = Some("add --dry-run to inspect the risks before retrying".into());
-                    } else if e.hint.is_none() {
-                        e.hint =
-                            Some("inspect the affected paths first by adding --dry-run".into());
                     }
+                    let inspect = "add --dry-run to inspect the risks before retrying";
+                    e.hint = Some(match e.hint {
+                        Some(hint) => format!("{inspect}. {hint}"),
+                        None => inspect.to_owned(),
+                    });
                 }
                 fail(e)
             })?;

@@ -37,6 +37,13 @@ pub struct RefusalView {
     pub cleared: bool,
 }
 
+impl RefusalView {
+    // A named key can match even though a stale worktree makes it a hard stop.
+    fn overridden(&self) -> bool {
+        self.cleared && self.risk_class != RiskClass::HardStop
+    }
+}
+
 /// A planned capture as printed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CaptureView {
@@ -681,6 +688,7 @@ pub fn lines(p: &PlanView) -> Vec<String> {
         }
     }
     match p.mode.as_str() {
+        _ if p.effects.iter().any(|e| e["effect"] == "MarkOnly") => {}
         "hard" => out.push("  Hard deletion: no backup or restore.".into()),
         "trash" => out.push("  Recover from the Trash. Brot cannot restore this item.".into()),
         "backup-ref" if p.backup_refs.is_empty() => {
@@ -701,7 +709,11 @@ pub fn lines(p: &PlanView) -> Vec<String> {
         out.push(format!("  preserved branch: {b}"));
     }
     for r in &p.refusals {
-        let state = if r.cleared { "overridden" } else { "blocked" };
+        let state = if r.overridden() {
+            "overridden"
+        } else {
+            "blocked"
+        };
         out.push(format!("  refusal: {} ({state}) [{}]", r.key, r.risk_class));
         if r.key == RefusalKey::StatefulFile {
             out.push("    These ignored files will be lost. Save a copy before cleaning.".into());
@@ -709,7 +721,7 @@ pub fn lines(p: &PlanView) -> Vec<String> {
         } else {
             out.push(format!("    {}", r.message));
         }
-        if !r.cleared {
+        if !r.overridden() {
             match r.key {
                 RefusalKey::UnevaluatedBlocker => {
                     out.push("    Recheck with brot blocker evaluate --all".into())
@@ -727,7 +739,7 @@ pub fn lines(p: &PlanView) -> Vec<String> {
             out.push(format!("    {}", relative(&p.roots, e)));
         }
     }
-    if p.refusals.iter().any(|r| r.cleared) {
+    if p.refusals.iter().any(RefusalView::overridden) {
         out.push("  A brot override bypasses a check. The risk remains.".into());
     }
     context(p, &mut out, "  ");
@@ -1251,6 +1263,45 @@ mod tests {
         }
         p.roots.push("/home/user1/w2".into());
         assert!(lines(&p).contains(&"    /home/user1/w/a".into()));
+    }
+
+    #[test]
+    fn stale_submodules_stay_blocked_when_the_override_key_matches() {
+        let mut p = view_of(vec![
+            json!({"effect":"GitWorktreeRemove", "stale_entry":true}),
+        ]);
+        p.refusals.push(RefusalView {
+            key: RefusalKey::Submodules,
+            risk_class: RiskClass::HardStop,
+            message: "submodule repositories remain".into(),
+            evidence: vec!["modules/lib".into()],
+            cleared: true,
+        });
+        let text = lines(&p).join("\n");
+        assert!(
+            text.contains("BROT504:submodules (blocked) [hard-stop]"),
+            "{text}"
+        );
+        assert!(text.contains("modules/lib") && !text.contains("overridden"));
+    }
+
+    #[test]
+    fn marking_an_absent_remote_branch_never_claims_deletion() {
+        let mut p = view_of(vec![
+            json!({"effect":"MarkOnly"}),
+            json!({"effect":"GitTrackingRefPrune", "tracking_ref":"refs/remotes/origin/topic"}),
+        ]);
+        for mode in ["hard", "backup-ref"] {
+            p.mode = mode.into();
+            let text = lines(&p).join("\n");
+            assert!(
+                text.contains("record as cleaned") && text.contains("refs/remotes/origin/topic")
+            );
+            assert!(
+                !text.contains("Hard deletion") && !text.contains("No Git refs"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

@@ -172,7 +172,7 @@ fn branch(id: ObjectId, p: &PlanView, e: &Value, home: &Path) -> Vec<String> {
 
 fn exceptions(p: &PlanView, sanity: &SanityReport, out: &mut Vec<String>) {
     for r in &p.refusals {
-        let state = if r.cleared {
+        let state = if r.overridden() {
             "Overridden by brot (risk remains)"
         } else {
             "Blocked"

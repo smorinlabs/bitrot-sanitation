@@ -50,7 +50,7 @@ The companion Agent Skill ([`smorinlabs/bitrot-sanitation-skill`](https://github
 
 1. **Fills hook blind spots:** Explicitly registers cloud resources (with print-only delete commands), scratch directories, custom objects, scripted/dynamic creations, and anything a harness's hook payload omits (such as Antigravity command stdout for PRs or Muse file writes).
 2. **Validates & attaches blockers:** Reviews hook-captured `needs_validation` objects and records machine-checked (`pr-merged-or-closed`, `branch-merged`, `path-absent`, `object-cleaned`, `cloud-gone`) or agent-checked (`--text`) blockers before cleanup.
-3. **Enforces safe cleanup & policy discipline:** Follows the iron law (*never raw-delete tracked items—even when `[guard]` is off*), checks `[clean] policy` and `brot object clean --dry-run` first, respects hard stops / deny lists / `ignored, deleted` warnings / approval gates, reports honest `brot object restore` commands, adopts orphans only with user agreement, and writes the structured end-of-session report.
+3. **Enforces safe cleanup & policy discipline:** Follows the iron law (*never raw-delete tracked items—even when `[guard]` is off*), checks `[clean] policy` and `brot object clean --dry-run` first, respects hard stops / deny lists / `Permanent loss` warnings / approval gates, reports honest `brot object restore` commands, adopts orphans only with user agreement, and writes the structured end-of-session report.
 4. **Works even without hooks:** Detects when hooks are disabled or not firing (`brot doctor`) and continues registering and cleaning everything explicitly through the CLI.
 
 ---
@@ -537,7 +537,7 @@ After QA signs off, run `brot blocker resolve` with the QA blocker ID from `brot
 brot object clean "$worktree_id" --dry-run
 ```
 
-Check the path and copy any needed files listed as `ignored, deleted` outside the worktree. When the plan looks right, run the cleanup. The default policy can proceed without prompting outside a terminal.
+Check the root and copy any needed files under `Permanent loss` outside the worktree. When the plan looks right, run the cleanup. The default policy can proceed without prompting outside a terminal.
 
 ```sh
 brot object clean "$worktree_id"
