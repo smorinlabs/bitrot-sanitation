@@ -405,7 +405,8 @@ mod slow {
         assert_eq!(
             count(
                 &b.db,
-                "SELECT count(*) FROM hook_events WHERE outcome <> 'ok' AND event <> 'pre-tool'"
+                "SELECT count(*) FROM hook_events WHERE outcome <> 'ok' \
+                 AND NOT (event = 'pre-tool' AND outcome = 'ignored')"
             ),
             0
         );
