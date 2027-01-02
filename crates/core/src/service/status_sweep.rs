@@ -1383,8 +1383,9 @@ impl Services<'_> {
         report.possibly_yours = search.items;
         report.possibly_yours_incomplete = search.problems;
         if !report.possibly_yours.is_empty() && report.summary.evaluated == 0 {
-            report.next_action =
-                Some("register what you created under 'Possibly yours'".to_owned());
+            report.next_action = Some(
+                "check 'Possibly yours': register only what your own command created".to_owned(),
+            );
         }
         Ok(report)
     }

@@ -520,7 +520,7 @@ fn write_possibly_yours(r: &StatusSweepReport, out: &mut dyn Write) -> io::Resul
     if !r.possibly_yours.is_empty() {
         row!(
             out,
-            "Possibly yours ({}): not tracked, and created while a command of this session ran — register the ones you created, leave the others",
+            "Possibly yours ({}): not tracked, and created while a command of this session ran — register only what your own command created; other agents may own the rest",
             r.possibly_yours.len()
         )?;
         for i in &r.possibly_yours {

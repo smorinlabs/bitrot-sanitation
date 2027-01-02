@@ -2390,4 +2390,4 @@ $ CLAUDE_CODE_SESSION_ID=c1 BROT_SESSION=codex:x1 brot object list
 - [x] [P54-TS03] The list: script-created items, overlapping sessions, items made outside a command, registered items, missing times, and no change to the database or the repositories
 - [x] [P54-T02] Add the list to `session report` and `status`, in table and JSON output
 - [x] [P54-T03] Update the agent guide, requirements, design and README
-- [ ] Regression Test Status
+- [x] Regression Test Status

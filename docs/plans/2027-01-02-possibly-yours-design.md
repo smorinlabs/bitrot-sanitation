@@ -130,22 +130,34 @@ One project, two pull requests:
 |---|---|---|
 | 1 | Ask, never register automatically | Depends on the agent acting on the report |
 | 2 | Ask every session whose command was running, not only a single match | Some lines go to a session that did not create the item. Measured after approval, in §9: more than expected |
-| 3 | Search every repository where `brot` has an object | About 0.5 s more per report. The approved text said 0.3 s, which was an estimate (§9) |
+| 3 | Search every repository where `brot` has an object | 0.03 s more per report without a match, and about 0.5 s with 11 matches. The approved text said 0.3 s (§9) |
 | 4 | Store the session of `pre-tool` events while the guard is off | One more lookup in that hook |
 
 ## 9. Measured after building
 
 On the same real database, with 28 repositories, 65 worktrees and 131 branches, of which 108 items were unregistered and had a usable creation time.
 
-**Time**, median of 9 runs with `--offline`, on a busy computer, for a session with 11 matches:
+**Time**, median of 9 runs with `--offline`, on a busy computer:
 
 | Command | Before | After |
 |---|---|---|
-| `brot status` | 0.47 s | 0.99 s |
-| `brot session report` | 0.52 s | 1.05 s |
+| `brot status`, a session with no match | 0.12 s | 0.15 s |
+| `brot status`, a session with 11 matches | 0.47 s | 0.99 s |
+| `brot session report`, a session with 11 matches | 0.52 s | 1.05 s |
 
 **How many lines.** Of 776 sessions, 16 would be shown a list: half of them 8 lines or more, and at most 22. Of the 108 unregistered items with a usable time, 80 match no session, 5 match one, and 23 match two to six.
 
 **Why so many.** A long command, such as a test run of some minutes, overlaps whatever other agents create meanwhile. An agent that prepares five repositories at once adds ten lines to the list of every session with a command running. In the session that built this feature, all 11 lines belonged to other agents.
 
 So the list finds what it should, and most of its lines are not for the reader. The guide therefore tells an agent to register an item only if it knows that its own command created it.
+
+**Leaving out long commands** would remove much of this. Measured an hour later on the same database, with 21 worktrees whose owner is known:
+
+| Commands counted | Owner found | Sessions with a list | Lines in total | Median lines |
+|---|---|---|---|---|
+| All (as built) | 17 of 21 | 17 | 123 | 8 |
+| Up to 5 minutes | 17 of 21 | 14 | 89 | 2 |
+| Up to 1 minute | 17 of 21 | 10 | 64 | 2 |
+| Up to 10 seconds | 17 of 21 | 7 | 44 | 1 |
+
+The 17 creating commands took 0.2 s to 9.8 s. The sample is small and has no slow setup script, which is what a limit would miss. No limit is built.

@@ -19,13 +19,18 @@ fn git(cwd: &Path, args: &[&str]) {
     );
 }
 
-/// A committed repository that `brot` knows because someone else registered
-/// one of its branches.
-fn known_repo(sb: &Sandbox) -> PathBuf {
-    let dir = sb.dir.join("app");
+fn new_repo(sb: &Sandbox, name: &str) -> PathBuf {
+    let dir = sb.dir.join(name);
     std::fs::create_dir_all(&dir).unwrap();
     git(&dir, &["init", "-q", "-b", "main"]);
     git(&dir, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    dir
+}
+
+/// A committed repository that `brot` knows because someone else registered
+/// one of its branches.
+fn known_repo(sb: &Sandbox) -> PathBuf {
+    let dir = new_repo(sb, "app");
     git(&dir, &["branch", "known"]);
     sb.cmd(&["object", "register", "--type", "branch", "--repo"])
         .args([dir.to_str().unwrap(), "known"])
@@ -216,7 +221,10 @@ fn what_a_script_created_is_listed_and_its_commands_register_it() {
             .success();
         let text = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
         assert!(text.contains("Possibly yours (2):"), "{text}");
-        assert!(text.contains("register the ones you created"), "{text}");
+        assert!(
+            text.contains("register only what your own command created"),
+            "{text}"
+        );
         assert!(!text.contains("0 outstanding objects in scope"), "{text}");
     }
 
@@ -242,6 +250,35 @@ fn what_a_script_created_is_listed_and_its_commands_register_it() {
     let doc = run(&sb, "c1", &["status"]);
     assert_eq!(doc["items"].as_array().unwrap().len(), 2, "{doc}");
     assert!(wt.is_dir());
+}
+
+/// A repository without any object is searched when the session works in it,
+/// from the main checkout or from the new worktree.
+#[test]
+fn a_repository_that_brot_does_not_know_is_searched_from_inside() {
+    let sb = Sandbox::new("possibly-cwd");
+    // The first registration creates the database; a hook never does.
+    known_repo(&sb);
+    let repo = new_repo(&sb, "unknown");
+    start(&sb, "c1");
+    begin(&sb, "c1");
+    let wt = run_script(&sb, &repo, "fix");
+    end(&sb, "c1");
+    assert_eq!(asked(&sb, "c1"), [], "from outside");
+    for cwd in [&repo, &wt] {
+        let out = sb
+            .cmd_in(Some(cwd))
+            .args(["status", "--offline", "-o", "json"])
+            .env("CLAUDE_CODE_SESSION_ID", "c1")
+            .assert()
+            .success();
+        let doc: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        let items = doc["possibly_yours"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{cwd:?} {doc}"));
+        assert_eq!(items.len(), 2, "{doc}");
+        assert_eq!(doc.get("possibly_yours_incomplete"), None, "{doc}");
+    }
 }
 
 #[test]
@@ -355,9 +392,14 @@ fn an_unreadable_repository_is_reported() {
     let chmod = |mode| {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
     };
+    let mut cmd = sb.cmd(&["status", "--offline", "-o", "json"]);
+    cmd.env("CLAUDE_CODE_SESSION_ID", "c1");
     chmod(0o000);
-    let doc = run(&sb, "c1", &["status"]);
+    let out = cmd.output();
     chmod(0o755);
+    let out = out.unwrap();
+    assert!(out.status.success());
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
         doc["possibly_yours_incomplete"].as_array().map(Vec::len),
         Some(1),
