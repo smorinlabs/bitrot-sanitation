@@ -391,6 +391,15 @@ fn protected_bundle_metadata_survives_import_without_transferring_grants() {
     repo.git(&["branch", "topic"]);
     let id = branch(&lab, &repo);
     let p = preview(&lab, &id);
+    let planned = lab.ok(&["object", "clean", &id, "--preserve-local", "--dry-run"]);
+    let bundle = p["objects"][0]["preservation"]["bundle"].as_str().unwrap();
+    assert!(
+        planned
+            .stdout
+            .contains(&format!("Planned bundle destination: {bundle}"))
+    );
+    assert!(!planned.stdout.contains("local recovery bundle"));
+    assert!(!Path::new(bundle).exists());
     let result = lab.ok(&[
         "object",
         "clean",
@@ -400,7 +409,7 @@ fn protected_bundle_metadata_survives_import_without_transferring_grants() {
         "--expect-plan",
         p["plan_fingerprint"].as_str().unwrap(),
     ]);
-    let bundle = p["objects"][0]["preservation"]["bundle"].as_str().unwrap();
+    assert!(Path::new(bundle).is_file());
     assert!(
         result.stdout.contains("protected retention"),
         "{}",
@@ -409,7 +418,7 @@ fn protected_bundle_metadata_survives_import_without_transferring_grants() {
     assert!(
         result
             .stdout
-            .contains(&format!("local recovery bundle: {bundle}"))
+            .contains(&format!("Verified local recovery bundle: {bundle}"))
     );
     assert!(
         result

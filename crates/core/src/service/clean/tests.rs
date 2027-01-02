@@ -1088,8 +1088,7 @@ fn ts20_the_confirmation() {
     let prompts = w.prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 1);
     assert!(
-        prompts[0].contains("effect: record as cleaned")
-            && prompts[0].contains("mode: not applicable"),
+        prompts[0].contains("- record as cleaned") && prompts[0].contains("mode: not applicable"),
         "{}",
         prompts[0]
     );
@@ -1309,7 +1308,11 @@ fn ts07_the_plan_lists_appear_in_the_dry_run_and_the_real_run() {
         assert_eq!(p.dirty, ["src/new.rs"]);
         assert_eq!(p.ignored, ["target/"]);
         let lines = crate::clean::plan_view::lines(&p);
-        assert!(lines.contains(&"  modified or untracked, deleted: src/new.rs".to_owned()));
+        assert!(
+            lines
+                .join("\n")
+                .contains("  Modified or untracked (1)\n    src/new.rs")
+        );
         let json = serde_json::to_value(&p).unwrap();
         assert_eq!(json["dirty"], serde_json::json!(["src/new.rs"]));
     }

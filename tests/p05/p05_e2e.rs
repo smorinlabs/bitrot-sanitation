@@ -233,10 +233,10 @@ mod slow {
         let table = lab.ok(&["object", "clean", &id, "--dry-run"]);
         for needle in [
             format!("{id} planned"),
-            format!("backup ref: {backup} -> {}", f.head),
-            "ignored, deleted: debug.log".to_owned(),
-            "ignored, deleted: target/".to_owned(),
-            format!("undo: brot object restore {id}"),
+            format!("backup ref: {backup}\n    Commit: {}", f.head),
+            "Permanent loss: ignored paths and contents (2)\n    debug.log\n    target/\n"
+                .to_owned(),
+            format!("Restore before purge: brot object restore {id}"),
         ] {
             assert!(table.stdout.contains(&needle), "{needle}\n{}", table.text());
         }

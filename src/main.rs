@@ -230,6 +230,25 @@ fn var(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
+// Keep all machine formats and terminal prompts independent of stdout styling.
+fn clean_color() -> bool {
+    if !io::stdout().is_terminal() || std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    let Some(term) = var("TERM") else {
+        return false;
+    };
+    let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .find_map(var)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        term.split('-').next(),
+        Some("xterm" | "screen" | "tmux" | "rxvt" | "alacritty" | "wezterm" | "foot")
+    ) && (locale.ends_with("utf-8") || locale.ends_with("utf8"))
+}
+
 fn runtime_parts(
     signals: &Signals,
     committed: &Arc<AtomicBool>,
@@ -246,6 +265,7 @@ fn runtime_parts(
         harness_env: bitrot_sanitation_core::session_env::calling_sessions(var, stdin_tty),
         stdin_tty,
         stderr_tty: io::stderr().is_terminal(),
+        clean_color: clean_color(),
         cwd: std::env::current_dir().ok(),
         // `var_os`: a path need not be UTF-8; empty still means unset.
         brot_config: std::env::var_os("BROT_CONFIG")

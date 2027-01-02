@@ -90,13 +90,32 @@ pub(crate) fn run(
             a.revoke_delegation,
         )?
     } else {
-        svc.object_clean(caller, &req, rt.clean)?
+        svc.object_clean_with_details(caller, &req, rt.clean, a.details)?
     };
     Ok((report, store))
 }
 
 /// Only executed objects have a receipt, even with `--expect-plan`.
 pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
+    table_with_options(r, out, false, false)
+}
+
+/// Keep the status word readable without styling. Only these constant escape
+/// sequences may bypass the table row sanitizer, never a value from the plan.
+fn heading(out: &mut dyn Write, line: &str, color: bool, tone: &str) -> io::Result<()> {
+    if color {
+        writeln!(out, "\x1b[{tone}m{}\x1b[0m", crate::render::safe_text(line))
+    } else {
+        row!(out, "{line}")
+    }
+}
+
+pub(crate) fn table_with_options(
+    r: &CleanReport,
+    out: &mut dyn Write,
+    details: bool,
+    color: bool,
+) -> io::Result<()> {
     if let Some(order) = &r.reordered {
         let names: Vec<String> = order.iter().map(ToString::to_string).collect();
         row!(
@@ -106,31 +125,84 @@ pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
         )?;
     }
     for o in &r.objects {
-        if let Some(receipt) = &o.receipt {
-            let mut lines = receipt.iter().map(String::as_str);
-            match (&o.code, &o.message) {
-                (Some(code), Some(m)) => {
-                    row!(out, "{} {} with error {code}: {m}", o.id, o.outcome)?
-                }
-                _ => row!(
-                    out,
-                    "{} {}: {}",
-                    o.id,
-                    o.outcome,
-                    lines.next().unwrap_or_default()
-                )?,
-            }
-            for line in lines {
-                row!(out, "  {line}")?;
-            }
-            preservation(o.preservation.as_ref(), out)?;
-            continue;
+        let tone = if o.code.is_some() {
+            "31"
+        } else if o.receipt.is_some() {
+            "32"
+        } else {
+            "36"
+        };
+        let mut receipt = o.receipt.iter().flatten();
+        let header = match (o.code, &o.receipt) {
+            (Some(code), Some(_)) => format!("{} {} with error {code}", o.id, o.outcome),
+            (Some(code), None) if o.outcome == "planned" => format!("{} blocked {code}", o.id),
+            (Some(code), None) => format!("{} {} {code}", o.id, o.outcome),
+            (None, Some(_)) => format!(
+                "{} {}: {}",
+                o.id,
+                o.outcome,
+                receipt.next().map_or("", String::as_str)
+            ),
+            (None, None) => format!("{} {}", o.id, o.outcome),
+        };
+        heading(out, &header, color, tone)?;
+        // A dry run already has individual reasons and evidence. Avoid
+        // repeating the same checks in a joined error and in the plan.
+        let has_checks = !o.pre_gate_refusals.is_empty()
+            || o.plan
+                .as_ref()
+                .is_some_and(|p| p.refusals.iter().any(|r| !r.cleared));
+        if (o.receipt.is_some() || !has_checks)
+            && let Some(m) = &o.message
+        {
+            row!(out, "  {m}")?;
+        } else if !o.pre_gate_refusals.is_empty()
+            && let Some(hint) = o.error.as_ref().and_then(|e| e.hint.as_ref())
+            && !o
+                .pre_gate_refusals
+                .iter()
+                .any(|r| r.hint.as_ref() == Some(hint))
+        {
+            // An --expect-plan result can add guidance after inspection.
+            row!(out, "  Next: {hint}")?;
         }
-        match (&o.code, &o.message) {
-            (Some(code), Some(m)) => row!(out, "{} {} {code}: {m}", o.id, o.outcome)?,
-            _ => row!(out, "{} {}", o.id, o.outcome)?,
+        for line in receipt {
+            row!(out, "  {line}")?;
         }
         preservation(o.preservation.as_ref(), out)?;
+        if o.receipt.is_some() {
+            if !details {
+                continue;
+            }
+            row!(out, "Plan for {} (actual result above)", o.id)?;
+        }
+        for check in &o.pre_gate_refusals {
+            if o.plan.as_ref().is_some_and(|p| {
+                p.refusals.iter().any(|r| {
+                    Some(r.key) == check.key
+                        && r.message == check.message
+                        && r.evidence == check.evidence
+                })
+            }) {
+                continue;
+            }
+            let code = check
+                .key
+                .map_or_else(|| check.code.to_owned(), |k| k.to_string());
+            row!(
+                out,
+                "  Blocked: {code} [{}] ({})",
+                check.risk_class,
+                check.stage
+            )?;
+            row!(out, "    {}", check.message)?;
+            for entry in &check.evidence {
+                row!(out, "    {entry}")?;
+            }
+            if let Some(hint) = &check.hint {
+                row!(out, "    Next: {hint}")?;
+            }
+        }
         if let Some(p) = &o.plan {
             for line in plan_view::lines(p) {
                 row!(out, "{line}")?;
@@ -139,36 +211,15 @@ pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
             row!(out, "  policy: {}", o.effective_policy)?;
             row!(out, "  risk: {}", o.risk_class)?;
             if let Some(loss) = &o.ignored_loss {
-                for path in &loss.stateful_files {
-                    row!(out, "  ignored stateful (.env/db/pem): {path}")?;
+                for line in plan_view::ignored_lines(loss) {
+                    row!(out, "{line}")?;
                 }
-                for path in &loss.not_allowlisted {
-                    row!(out, "  ignored not allowlisted: {path}")?;
-                }
-                for path in &loss.nested_git_repos {
-                    row!(out, "  ignored nested git repo: {path}")?;
-                }
-                if let Some(reason) = &loss.unknown_reason {
-                    row!(out, "  ignored verification unknown: {reason}")?;
-                }
-            }
-        }
-        if o.pre_gate_refusals.len() > 1 {
-            for r in &o.pre_gate_refusals {
-                let key = r.key.map(|k| format!(" ({k})")).unwrap_or_default();
-                row!(
-                    out,
-                    "  pre-gate [{}] {}{key} [{}]: {}",
-                    r.stage,
-                    r.code,
-                    r.risk_class,
-                    r.message
-                )?;
             }
         }
     }
     if let Some(fp) = &r.plan_fingerprint {
-        row!(out, "plan_fingerprint: {fp}")?;
+        row!(out, "plan_fingerprint:")?;
+        row!(out, "  {fp}")?;
     }
     Ok(())
 }
@@ -177,16 +228,29 @@ fn preservation(value: Option<&serde_json::Value>, out: &mut dyn Write) -> io::R
     if let Some(r) = value {
         row!(
             out,
-            "  {}. {} retention. {}",
-            r["evidence"]["publication"].as_str().unwrap_or("unknown"),
-            r["retention"].as_str().unwrap_or("unknown"),
-            r["next"].as_str().unwrap_or("")
+            "  Publication: {}",
+            r["evidence"]["publication"].as_str().unwrap_or("unknown")
         )?;
         if let Some(reason) = r["evidence"]["reason"].as_str() {
-            row!(out, "  {reason}")?;
+            row!(out, "    {reason}")?;
         }
+        row!(
+            out,
+            "  {} retention",
+            r["retention"].as_str().unwrap_or("unknown")
+        )?;
         if let Some(bundle) = r["bundle"].as_str() {
-            row!(out, "  local recovery bundle: {bundle}")?;
+            if r["verified"] == true {
+                row!(out, "  Verified local recovery bundle: {bundle}")?;
+            } else {
+                row!(out, "  Planned bundle destination: {bundle}")?;
+            }
+            row!(
+                out,
+                "  Local recovery only. Keep an off-machine copy of unique work."
+            )?;
+        } else if let Some(next) = r["next"].as_str() {
+            row!(out, "  {next}")?;
         }
         if let Some(worker) = r["worker"].as_str() {
             row!(out, "  scoped worker: {worker}")?;

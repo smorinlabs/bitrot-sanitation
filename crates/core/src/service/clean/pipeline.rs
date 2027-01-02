@@ -317,9 +317,16 @@ pub(super) struct Planned {
 }
 
 impl Planned {
-    pub(super) fn prompt(&self, id: ObjectId) -> String {
+    pub(super) fn prompt(&self, id: ObjectId, details: bool, home: &Path) -> String {
         let mut text = String::new();
-        for line in plan_view::preview(id, &self.view, &self.sanity) {
+        let lines = if details {
+            let mut lines = vec![format!("Plan for {id}")];
+            lines.extend(plan_view::lines(&self.view));
+            lines
+        } else {
+            plan_view::preview(id, &self.view, &self.sanity, home)
+        };
+        for line in lines {
             text.push_str(&line.replace(['\n', '\r'], "?"));
             text.push('\n');
         }
@@ -553,6 +560,7 @@ impl Run<'_, '_> {
         &self,
         id: ObjectId,
         batch: bool,
+        details: bool,
     ) -> Result<(CleanResult, policy::CanonicalTarget), CleanOneErr> {
         let p = self.plan(id).map_err(CleanOneErr::from_error)?;
         let risk = p.view.risk_class;
@@ -590,7 +598,7 @@ impl Run<'_, '_> {
         // Stage 9: enforce policy (`plan_bound: false` on sequential path) and
         // seal `ApprovedPlan` ONLY after confirmation succeeds.
         let (decision, interactive_confirmed) = self
-            .confirm(id, &p, batch, false, Some(&plan_fp))
+            .confirm(id, &p, batch, false, Some(&plan_fp), details)
             .map_err(|error| CleanOneErr { risk, error })?;
         let approved = policy::approve_claimed(
             p.stage5.clone(),
@@ -668,9 +676,11 @@ impl Run<'_, '_> {
         p: Planned,
         batch: bool,
         plan_fp: &str,
+        details: bool,
     ) -> Result<CleanResult, BrotError> {
         let t = self.svc.types.get(&p.row.type_key)?;
-        let (decision, interactive_confirmed) = self.confirm(id, &p, batch, true, Some(plan_fp))?;
+        let (decision, interactive_confirmed) =
+            self.confirm(id, &p, batch, true, Some(plan_fp), details)?;
         let approved = policy::approve_claimed(
             p.stage5.clone(),
             &p.collected_view,
@@ -2057,6 +2067,7 @@ impl Run<'_, '_> {
         batch: bool,
         plan_bound: bool,
         plan_fp: Option<&str>,
+        details: bool,
     ) -> Result<(PolicyDecision, bool), BrotError> {
         // When called from `brot sweep`, sweep-level `Q3.B` consent already ran
         // at the sweep boundary; evaluate consent as `Direct` here while keeping
@@ -2084,7 +2095,7 @@ impl Run<'_, '_> {
             PolicyDecision::Proceed => Ok((decision, false)),
             PolicyDecision::Refuse(e) => Err(e.clone()),
             PolicyDecision::PromptObject | PolicyDecision::PromptBatch => {
-                let mut text = planned.prompt(id);
+                let mut text = planned.prompt(id, details, &self.ports.env.home);
                 text.push_str("proceed?");
                 if (self.req.confirm)(&text)? {
                     Ok((decision, true))

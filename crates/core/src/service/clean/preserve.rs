@@ -438,7 +438,7 @@ impl Services<'_> {
                     req: &execute,
                     ..run
                 };
-                exec.execute_plan_bound(id, p, false, &fp)?
+                exec.execute_plan_bound(id, p, false, &fp, false)?
             }
         };
         receipt["verified"] = json!(matches!(result.outcome.as_str(), "quarantined" | "cleaned"));

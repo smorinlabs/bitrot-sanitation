@@ -280,6 +280,21 @@ impl Services<'_> {
         req: &CleanRequest<'_>,
         ports: &CleanPorts<'_>,
     ) -> Result<CleanReport, BrotError> {
+        self.object_clean_with_details(caller, req, ports, false)
+    }
+
+    /// Like [`Self::object_clean`], with an optional full confirmation preview.
+    /// This display preference never enters the approved plan or its fingerprint.
+    ///
+    /// # Errors
+    /// The same failures as [`Self::object_clean`].
+    pub fn object_clean_with_details(
+        &self,
+        caller: &Caller,
+        req: &CleanRequest<'_>,
+        ports: &CleanPorts<'_>,
+        details: bool,
+    ) -> Result<CleanReport, BrotError> {
         policy::validate_expected_plan_flag(req.expect_plan)?;
         let flags = pipeline::flags(caller, req);
         crate::clean::overrides::validate(&flags)?;
@@ -344,6 +359,7 @@ impl Services<'_> {
         // object is claimed or mutated (`BROT509` on drift).
         if let Some(expected_fp) = req.expect_plan {
             return self.clean_expect_plan(
+                details,
                 caller,
                 req,
                 ports,
@@ -367,6 +383,7 @@ impl Services<'_> {
             && caller.source == Source::Human;
         if interactive_confirm_batch {
             return self.clean_confirm_batch(
+                details,
                 caller,
                 req,
                 ports,
@@ -400,7 +417,7 @@ impl Services<'_> {
                 dry_run_assumed_removed: &[],
                 batch_order_note: batch_order_note.as_deref(),
             };
-            let result = match run.clean_one(id, multi_object) {
+            let result = match run.clean_one(id, multi_object, details) {
                 Ok((r, _target)) => r,
                 Err(e) if !batch => return Err(e.error),
                 Err(e) => CleanResult::refused_with_risk(id, policy, e.risk, e.error),
@@ -527,6 +544,7 @@ impl Services<'_> {
     )]
     fn clean_expect_plan(
         &self,
+        details: bool,
         caller: &Caller,
         req: &CleanRequest<'_>,
         ports: &CleanPorts<'_>,
@@ -680,7 +698,8 @@ impl Services<'_> {
                 })
                 .collect();
             if !views.is_empty() {
-                match prompt_batch_plans(policy_cfg, &views, req.confirm) {
+                match prompt_batch_plans(policy_cfg, &views, req.confirm, details, &ports.env.home)
+                {
                     Ok(yes) => batch_approved = yes,
                     Err(e) => {
                         batch_approved = false;
@@ -760,7 +779,8 @@ impl Services<'_> {
                             }
                         }
                     } else {
-                        match exec_run.execute_plan_bound(id, *p, multi_object, &actual_fp) {
+                        match exec_run.execute_plan_bound(id, *p, multi_object, &actual_fp, details)
+                        {
                             Ok(r) => r,
                             Err(e) if !batch => return Err(e),
                             Err(e) => CleanResult::refused_with_risk(id, policy_cfg, risk, e),
@@ -799,6 +819,7 @@ impl Services<'_> {
     )]
     fn clean_confirm_batch(
         &self,
+        details: bool,
         caller: &Caller,
         req: &CleanRequest<'_>,
         ports: &CleanPorts<'_>,
@@ -921,7 +942,7 @@ impl Services<'_> {
         let mut batch_approved = true;
         let mut prompt_err: Option<BrotError> = None;
         if !views.is_empty() {
-            match prompt_batch_plans(policy, &views, req.confirm) {
+            match prompt_batch_plans(policy, &views, req.confirm, details, &ports.env.home) {
                 Ok(yes) => batch_approved = yes,
                 Err(e) => {
                     batch_approved = false;
@@ -1025,6 +1046,8 @@ fn prompt_batch_plans(
     policy: CleanPolicy,
     views: &[(ObjectId, &pipeline::Planned)],
     confirm: &dyn Fn(&str) -> Result<bool, BrotError>,
+    details: bool,
+    home: &std::path::Path,
 ) -> Result<bool, BrotError> {
     let claim_count = views.len();
     let noun = if claim_count == 1 {
@@ -1038,7 +1061,7 @@ fn prompt_batch_plans(
     );
     for (id, planned) in views {
         text.push_str(&format!("{id}:\n"));
-        text.push_str(&planned.prompt(*id));
+        text.push_str(&planned.prompt(*id, details, home));
     }
     if claim_count == 1 {
         text.push_str("proceed?");
