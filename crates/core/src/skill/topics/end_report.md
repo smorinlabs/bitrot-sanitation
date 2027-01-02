@@ -50,6 +50,17 @@ approves). Report recoverability as of the check.
    retention/size-cap maintenance (`brot maintain`) or an explicit human
    `brot quarantine purge`.
 
+4. **What this session may have created (`status.possibly_yours[]`).** Hooks do
+   not see what a script does. These worktrees and branches are not tracked, and
+   were created while a command of this session, or of a session it spawned or
+   continued as, was running. Another agent may have made them in the same
+   moment, and every session whose command was running is asked. Run an item's
+   `register` command only if you know that your command created it: the script
+   you ran says so, or the name is yours. Otherwise leave it, and do not clean
+   it. `possibly_yours_incomplete[]` says what could not be checked. Both are
+   absent when empty. `brot status` shows the same list. Not with `--repo`,
+   `--all` or `--session`.
+
 If `status.items[].handoffs` is present, identify each reporting session
 and what it finished. Check the object's actual status separately.
 Cleaned objects leave the outstanding list. Use `brot handoff list -o json`

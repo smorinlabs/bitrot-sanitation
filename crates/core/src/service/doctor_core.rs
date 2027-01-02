@@ -531,7 +531,7 @@ pub(super) fn observed_actor(r: &dyn StoreRead, caller: &Caller) -> Result<Actor
 /// The command that registers a discovered candidate, quoted as every other
 /// paste line is (`cloud::display_command`) and withheld by the same rule
 /// (P09 review m2).
-fn register_command(loc: &Locator) -> String {
+pub(super) fn register_command(loc: &Locator) -> String {
     let field = |k: &str| loc.fields.get(k).map_or("", String::as_str);
     let argv: Vec<&str> = match loc.type_key {
         "worktree" => vec![field("path"), "--type", "worktree"],

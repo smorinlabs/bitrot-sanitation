@@ -70,6 +70,32 @@ impl FsPort for SystemFs {
             .map(|e| e.map(|e| (e.file_name(), e.ino())))
             .collect()
     }
+
+    fn created(&self, path: &Path) -> io::Result<Option<jiff::Timestamp>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) => Ok(m
+                .created()
+                .ok()
+                .and_then(|t| jiff::Timestamp::try_from(t).ok())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn first_line(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+        use std::io::{BufRead, Read};
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut line = Vec::new();
+        io::BufReader::new(file.take(64 * 1024)).read_until(b'\n', &mut line)?;
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        Ok(Some(line))
+    }
 }
 
 /// The user's `git`, spawned with `-C <path>` and an argument vector, never

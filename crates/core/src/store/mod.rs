@@ -298,6 +298,14 @@ pub trait StoreRead {
     /// Storage failure.
     fn hook_events(&self) -> StoreResult<Vec<HookEventRow>>;
 
+    /// The `hook_events` rows of every session in
+    /// [`related_sessions`](Self::related_sessions)`(session)`, ordered by ID
+    /// (P54).
+    ///
+    /// # Errors
+    /// Storage failure.
+    fn related_hook_events(&self, session: SessionId) -> StoreResult<Vec<HookEventRow>>;
+
     /// A summary per harness that has any `hook_events` row, in harness
     /// text order, counting rows received at or after `since` (FR-HOOK-9).
     ///

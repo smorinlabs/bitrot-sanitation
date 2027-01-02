@@ -23,6 +23,8 @@ mod cli_hook;
 #[cfg(unix)]
 mod cli_hook_refresh;
 mod cli_p05;
+#[cfg(unix)]
+mod cli_possibly_yours;
 mod cli_skill;
 mod cli_status_filters;
 #[cfg(unix)]

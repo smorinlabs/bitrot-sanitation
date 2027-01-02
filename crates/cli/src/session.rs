@@ -727,6 +727,13 @@ pub(crate) fn report_jsonl(p: &SessionReportPayload, out: &mut dyn Write) -> io:
     for o in &p.report.workspace_orphans {
         json_line(out, &with_kind("workspace-orphan", o))?;
     }
+    for i in &p.report.status.possibly_yours {
+        json_line(out, &with_kind("possibly-yours", i))?;
+    }
+    for p in &p.report.status.possibly_yours_incomplete {
+        let reason = serde_json::json!({ "reason": p });
+        json_line(out, &with_kind("possibly-yours-incomplete", &reason))?;
+    }
     for h in &p.report.quarantine.held {
         json_line(out, &with_kind("held-item", h))?;
     }
