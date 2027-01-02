@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::call;
+use super::worktree_checks::status_args;
 use crate::ports::{FsPort, GitCall, GitClass, GitEnd, GitRunPort};
 
 /// The names of the filters with a command in the config of the repository
@@ -56,7 +57,6 @@ fn own_names(git: &dyn GitRunPort, dir: &Path, found: &mut BTreeSet<String>) -> 
         "config",
         "-z",
         "--show-scope",
-        "--name-only",
         "--get-regexp",
         r"^filter\..*\.(clean|process)$",
     ];
@@ -70,8 +70,10 @@ fn own_names(git: &dyn GitRunPort, dir: &Path, found: &mut BTreeSet<String>) -> 
     }
     let out = text(&out.stdout)?;
     let mut fields = out.split_terminator('\0');
-    while let (Some(scope), Some(key)) = (fields.next(), fields.next()) {
-        if matches!(scope, "system" | "global" | "command") {
+    while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+        // `<key> LF <value>`. Git runs nothing for an empty command.
+        let (key, command) = entry.split_once('\n').unwrap_or((entry, ""));
+        if matches!(scope, "system" | "global" | "command") || command.is_empty() {
             continue;
         }
         let Some(name) = key
@@ -108,8 +110,9 @@ pub(crate) fn off(names: &BTreeSet<String>) -> Vec<(String, &'static str)> {
 
 /// The filters in `names` that `git status` needed to tell whether anything
 /// changed: `Some` only when every path in `status` (the output of `git
-/// status --porcelain=v2 -z`) is a file with unstaged changes that uses one
-/// of them. Anything else is a change whatever the filter would print.
+/// status --porcelain=v2 -z`) is a regular file with unstaged changes that
+/// uses one of them, here or in a submodule. Anything else is a change
+/// whatever the filter would print.
 ///
 /// # Errors
 /// A git call failed.
@@ -119,24 +122,32 @@ pub(crate) fn needed(
     names: &BTreeSet<String>,
     status: &[u8],
 ) -> io::Result<Option<BTreeSet<String>>> {
+    let mut used = BTreeSet::new();
     let mut paths = Vec::new();
     for rec in status.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-        let Some(rest) = rec.strip_prefix(b"1 .M N... ") else {
-            return Ok(None);
-        };
-        // `<mH> <mI> <mW> <hH> <hI> <path>`: a changed mode is a change.
-        let fields: Vec<&[u8]> = rest.splitn(6, |&b| b == b' ').collect();
-        let [_, index, tree, _, _, path] = fields[..] else {
+        // `1 .M <sub> <mH> <mI> <mW> <hH> <hI> <path>`: a changed mode is a
+        // change, and `S.M.` is a submodule whose only change is content.
+        let fields: Vec<&[u8]> = rec.splitn(9, |&b| b == b' ').collect();
+        let [b"1", b".M", sub, _, index, tree, _, _, path] = fields[..] else {
             return Ok(None);
         };
         if index != tree {
             return Ok(None);
         }
-        paths.extend_from_slice(path);
-        paths.push(0);
+        match (sub, tree) {
+            (b"N...", b"100644" | b"100755") => {
+                paths.extend_from_slice(path);
+                paths.push(0);
+            }
+            (b"S.M.", _) => match needed_in(git, &worktree.join(text(path)?), names)? {
+                Some(more) => used.extend(more),
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        }
     }
-    if names.is_empty() || paths.is_empty() {
-        return Ok(None);
+    if paths.is_empty() {
+        return Ok((!used.is_empty()).then_some(used));
     }
     let out = call::finished(
         git,
@@ -153,7 +164,6 @@ pub(crate) fn needed(
     if !out.success() {
         return Err(io::Error::other("could not read the filter attributes"));
     }
-    let mut used = BTreeSet::new();
     // `<path> NUL filter NUL <value> NUL` for each path.
     for value in out.stdout.split(|&b| b == 0).skip(2).step_by(3) {
         match std::str::from_utf8(value) {
@@ -162,6 +172,29 @@ pub(crate) fn needed(
         };
     }
     Ok((!used.is_empty()).then_some(used))
+}
+
+/// [`needed`] for a submodule, with the same filters off as in its parent.
+fn needed_in(
+    git: &dyn GitRunPort,
+    submodule: &Path,
+    names: &BTreeSet<String>,
+) -> io::Result<Option<BTreeSet<String>>> {
+    let off = off(names);
+    let config: Vec<(&str, &str)> = off.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let args = status_args(false);
+    let out = call::finished(
+        git,
+        &GitCall {
+            config: &config,
+            ..call::plain(submodule, GitClass::Read, &args)
+        },
+    )
+    .map_err(io::Error::other)?;
+    if !out.success() {
+        return Err(io::Error::other("could not read a submodule's status"));
+    }
+    needed(git, submodule, names, &out.stdout)
 }
 
 fn text(bytes: &[u8]) -> io::Result<&str> {

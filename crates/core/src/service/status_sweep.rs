@@ -4336,9 +4336,9 @@ impl Services<'_> {
                         checks.push(CheckOutcome::unknown(
                             "K101",
                             format!(
-                                "cannot tell whether {} file(s) changed without running the \
-                                 filter '{}' from this repository's own Git settings; if you \
-                                 trust them, run `git status` in the worktree and check again",
+                                "cannot tell whether {} path(s) changed without running the \
+                                 filter '{}', which this repository's own Git settings name; \
+                                 if you trust them, run `git status` in the worktree and check again",
                                 r.evidence.len(),
                                 names.join("', '")
                             ),

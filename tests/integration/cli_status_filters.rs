@@ -261,3 +261,58 @@ fn a_filter_name_that_cannot_be_turned_off_stops_the_check() {
     assert!(!marker.exists(), "the filter ran");
     assert_ne!(doc["items"][0]["bucket"], "ready", "{doc}");
 }
+
+/// Git passes the `-c` options on to submodules, so a name from the parent's
+/// settings also turns off the user's own filter of that name there.
+#[test]
+fn a_users_filter_that_shares_a_name_is_unknown_in_a_submodule() {
+    let sb = Sandbox::new("status-filter-shared-name");
+    let lib = repo(&sb, "lib");
+    git(&lib, &["config", "filter.f.clean", "tr a b"]);
+    std::fs::write(lib.join("a.txt"), "aaa\n").unwrap();
+    git(&lib, &["commit", "-qam", "filtered"]);
+    let main = repo(&sb, "main");
+    git(
+        &main,
+        &["submodule", "--quiet", "add", lib.to_str().unwrap(), "lib"],
+    );
+    git(&main, &["commit", "-qm", "lib"]);
+    let wt = worktree(&sb, &main);
+    git(&wt, &["submodule", "--quiet", "update", "--init"]);
+    git(&main, &["config", "filter.f.clean", "cat"]);
+    let file = wt.join("lib/a.txt");
+    std::fs::write(&file, "aaa\n").unwrap();
+    touch(&file);
+
+    let check = k101(&sb);
+    assert_eq!(check["state"], "unknown", "{check}");
+
+    std::fs::write(wt.join("lib/new.md"), "x").unwrap();
+    assert_eq!(k101(&sb)["state"], "block");
+}
+
+#[test]
+fn an_empty_filter_command_does_not_hide_a_change() {
+    let sb = Sandbox::new("status-filter-empty");
+    let main = repo(&sb, "main");
+    let wt = worktree(&sb, &main);
+    git(&main, &["config", "filter.f.clean", ""]);
+    std::fs::write(wt.join("a.txt"), "changed\n").unwrap();
+    assert_eq!(k101(&sb)["state"], "block");
+}
+
+/// Git runs no filter on a link's target.
+#[test]
+#[cfg(unix)]
+fn a_changed_link_is_a_change_whatever_its_filter() {
+    let sb = Sandbox::new("status-filter-link");
+    let main = repo(&sb, "main");
+    std::os::unix::fs::symlink("one", main.join("link.txt")).unwrap();
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-qm", "link"]);
+    let wt = worktree(&sb, &main);
+    git(&main, &["config", "filter.f.clean", "cat"]);
+    std::fs::remove_file(wt.join("link.txt")).unwrap();
+    std::os::unix::fs::symlink("two", wt.join("link.txt")).unwrap();
+    assert_eq!(k101(&sb)["state"], "block");
+}
