@@ -203,7 +203,9 @@ refusal_keys! {
     PrOpen => (TypeCheckRefused, "BROT504:pr-open", false, false),
     /// A remote branch whose associated pull request was closed without merging (P31).
     PrClosedUnmerged => (TypeCheckRefused, "BROT504:pr-closed-unmerged", false, false),
-    /// A symlink in a recursive delete points outside the root (step 6b).
+    /// Retired: no step raises it. A symlink that points outside the root is
+    /// noted (step 6b). Kept so that `--override` still accepts the key and
+    /// stored plans still parse.
     EscapingSymlink => (SanityRefused, "BROT506:escaping-symlink", false, false),
     /// Eligible gitignored nested repositories inside a live worktree (step 6d, P25).
     IgnoredRepository => (SanityRefused, "BROT506:ignored-repository", false, false),

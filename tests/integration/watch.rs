@@ -866,7 +866,7 @@ mod cleanup {
     }
 
     #[test]
-    fn watch_scoped_overrides_are_explicit_and_do_not_widen() {
+    fn watch_lists_outside_links_and_still_accepts_the_retired_override() {
         let c = Case::new();
         let link = c.wt.join("link");
         std::os::unix::fs::symlink("../outside", &link).expect("link");
@@ -874,12 +874,21 @@ mod cleanup {
         linked.git(&["add", "link"]);
         linked.git(&["commit", "-m", "link"]);
         c.repo.git(&["merge", "--ff-only", "topic"]);
-        c.cmd()
+        let plain = c
+            .cmd()
             .args(PAIR)
-            .arg("--dry-run")
+            .args(["--dry-run", "-o", "json"])
             .assert()
-            .failure()
-            .stderr(predicates::str::contains("BROT506:escaping-symlink"));
+            .success();
+        let v: Value = serde_json::from_slice(&plain.get_output().stdout).expect("preview");
+        assert_eq!(
+            v["watch"]["action"]["pair"]["links"]
+                .as_array()
+                .expect("links")
+                .len(),
+            1,
+            "{v}"
+        );
         c.cmd()
             .args(PAIR)
             .args([
@@ -922,7 +931,7 @@ mod cleanup {
         assert_eq!(done["state"], "completed", "{done}");
         let db = rusqlite::Connection::open(&c.s.db).expect("db");
         let n:i64=db.query_row("SELECT count(*) FROM action_log WHERE action='override' AND object_id=1 AND session_id=1",[],|r|r.get(0)).expect("override action");
-        assert_eq!(n, 1);
+        assert_eq!(n, 0, "the retired key clears nothing");
     }
 
     #[test]
@@ -1178,7 +1187,7 @@ mod cleanup {
     }
 
     #[test]
-    fn watch_deferred_preflight_still_requires_an_exact_override() {
+    fn watch_lists_every_outside_link_and_cleans_without_an_override() {
         let c = Case::new();
         let linked = Repo::at(&c.repo.root, &c.wt);
         for n in 0..11 {
@@ -1215,16 +1224,9 @@ mod cleanup {
             .assert()
             .success();
         c.end();
-        let held = watch(&c.s, ONCE);
-        assert_eq!(held["state"], "held", "{held}");
-        assert!(
-            held["reason"]
-                .as_str()
-                .expect("reason")
-                .contains("BROT506:escaping-symlink")
-        );
-        assert!(!held["history"].to_string().contains("running"));
-        c.intact();
+        let done = watch(&c.s, ONCE);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert!(!c.wt.exists());
     }
 }
 

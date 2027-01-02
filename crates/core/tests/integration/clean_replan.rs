@@ -1011,11 +1011,11 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
     );
 
     // 1b. Review Thread 6: when a dry-run borrower has an uncleared refusal
-    //     (e.g. an escaping symlink without `--override BROT506:escaping-symlink`),
+    //     (e.g. a stateful file without `--override BROT506:stateful-file`),
     //     its roots must NOT be added to `dry_run_assumed_removed`, so the
     //     provider still reports its hard `BROT505` borrower denial.
     let (cw, store, provider, borrower) = batch_world(Status::Active, false);
-    cw.fs.symlink("/w/wt-borrower/escape", "/outside/target");
+    cw.fs.file("/w/wt-borrower/.build/secret.pem");
     let report = run_batch(
         &cw,
         &store,
@@ -1029,7 +1029,7 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
     assert_eq!(
         report.objects[0].code,
         Some("BROT506"),
-        "borrower must carry uncleared escaping-symlink refusal: {:?}",
+        "borrower must carry uncleared stateful-file refusal: {:?}",
         report.objects[0]
     );
     assert_eq!(report.objects[1].id, provider);

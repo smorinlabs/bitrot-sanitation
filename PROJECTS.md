@@ -2285,3 +2285,15 @@ See [the workflow](docs/local-preservation.md), FR-DEL-4a and FR-STAT-11.
 - [x] P50-TS03/T03. Verify independent recovery before removal. Exercise restore, crash recovery and protected retention.
 - [x] P50-TS04/T04. Restrict terminal delegation to one worker and one local plan. Check revocation, expiry and drift.
 - [x] P50-TS05/T05. Update CLI help, JSON receipts, README examples and the embedded cleanup topic. Existing skill routing already directs cleanup to this topic. The companion stub and automatic capture hooks require no change because this action is explicit.
+
+---
+
+## [x] Project P51: Clean folders that hold links pointing outside them (version not assigned)
+
+Remove a worktree or directory that holds outside links with no override.
+Delete or move only the links and never follow them. Amends FR-DEL-2.
+
+- [x] P51-TS01/T01. Compare link targets before and after quarantine, hard delete, archive, backup-ref, Trash, another volume, purge and restore. Cover file, directory, dangling, relative, chained and deny-listed targets. See `tests/p05/clean_links.rs`.
+- [x] P51-TS02/T02. List outside links in plan notes and passing `K303` evidence. Keep every other refusal.
+- [x] P51-TS03/T03. Keep accepting `--override BROT506:escaping-symlink` in `object clean` and `watch create`, where it clears nothing.
+- [x] P51-T04. Update the requirements, design, watch guide, README, check text, embedded cleanup topic and eval scenario.

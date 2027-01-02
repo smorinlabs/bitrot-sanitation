@@ -68,8 +68,8 @@ pub(in crate::service) struct Pair {
     branch: Option<Target>,
     exception: Option<Exception>,
     objections: Value,
-    // The native diagnostic caps its examples. A future exception requires
-    // review of every path and exact target in the content-hashed plan.
+    // The plan note caps its examples. When any link points outside the
+    // tree, review needs every path and exact target of the hashed plan.
     links: Vec<Value>,
     pub(in crate::service) directory: Directory,
     common: Directory,
@@ -199,7 +199,13 @@ fn acceptable(p: &Planned, check: bool) -> Result<(), BrotError> {
             .refusals
             .iter()
             .all(|r| r.key == RefusalKey::EscapingSymlink);
-    if !p.gate.unused.is_empty() {
+    // The retired link override matches nothing, and command lines that still
+    // pass it must keep working.
+    if p.gate
+        .unused
+        .iter()
+        .any(|k| *k != RefusalKey::EscapingSymlink)
+    {
         return Err(changed(
             "the override has no matching evidence in this worktree",
         ));
@@ -345,12 +351,9 @@ impl Pair {
         } else {
             None
         };
-        let links = if p
-            .canonical_target
-            .refusals
-            .iter()
-            .any(|r| r.key == RefusalKey::EscapingSymlink)
-        {
+        let links = if p.sanity.escaping_symlinks.is_empty() {
+            Vec::new()
+        } else {
             let entries: Vec<_> = p
                 .canonical_target
                 .manifests
@@ -363,8 +366,6 @@ impl Pair {
                 return Err(changed("incomplete symlink evidence"));
             }
             entries
-        } else {
-            Vec::new()
         };
         let archive_plan = fingerprint(&p.canonical_target, runner, wt_req.overrides);
         Ok(Self {
