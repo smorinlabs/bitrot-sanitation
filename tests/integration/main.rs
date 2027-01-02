@@ -24,6 +24,7 @@ mod cli_hook;
 mod cli_hook_refresh;
 mod cli_p05;
 mod cli_skill;
+mod cli_status_filters;
 #[cfg(unix)]
 mod command_adapter;
 mod config;

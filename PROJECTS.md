@@ -2347,3 +2347,27 @@ $ CLAUDE_CODE_SESSION_ID=c1 BROT_SESSION=codex:x1 brot object list
 
 ### Manual Verification
 - Start one agent from another and run `brot session current` in the inner one: it names the inner session, or lists both variables
+
+---
+
+## [x] Project P53: Do not run a repository's filter commands in read-only reports (version not assigned)
+**Goal/Requirement**: `brot status`, `brot session report` and the evaluation in `brot sweep` never run a `filter.<name>.clean` or `.process` command that a repository's own Git settings name.
+- Filters from the user's global or system settings, such as Git LFS, keep working.
+- When Git cannot compare any of the listed files without such a filter, `K101` is `unknown`, not `block`. Any other change still blocks.
+- Requirement: FR-STAT-1. Design: §6.2, "`GitCli` rules".
+
+**Out of Scope**
+- `brot object clean`, its `--dry-run`, and the clean that a sweep starts: they run Git as it is configured.
+
+### Tests & Tasks
+- [x] [P53-TS01] `cli_status_filters` binary tests: local, worktree, included and submodule settings, the user's own settings, a file that needs the filter, and a filter name that cannot be turned off
+- [x] [P53-T01] Add `crates/core/src/clean/git/repo_filters.rs` and use it in the read-only probe cache
+- [x] [P53-T02] Update the requirements, design and README
+- [x] Regression Test Status
+      2027-01-01, macOS arm64: `make check`, every `just all` recipe (1916 tests), `just msrv`, and `just test-slow-p05` (146 tests, with the real `python3` first on `PATH`) pass.
+
+### Automated Verification
+- `make check` and `just all` pass
+
+### Manual Verification
+- In a worktree that `brot` tracks, set `filter.x.clean` to a command that writes a file, give a matching file a new timestamp, and run `brot status --all --details`: the worktree is listed with its `K101` result, and the file is not written. Plain `git status` does write it
