@@ -514,7 +514,7 @@ pub(crate) fn current_table(p: &SessionCurrentPayload, out: &mut dyn Write) -> i
         let choices: Vec<String> = p
             .ambient_sessions
             .iter()
-            .map(|s| format!("BROT_SESSION={s}"))
+            .map(|s| bitrot_sanitation_core::context::session_assignment(s))
             .collect();
         row!(
             out,

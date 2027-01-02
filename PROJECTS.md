@@ -2323,7 +2323,7 @@ Delete or move only the links and never follow them. Amends FR-DEL-2.
 - [x] [P52-T03] Share one environment cleanup between the background children, including the watch runner
 - [x] [P52-T04] Extend the test isolation lists, and update the design, requirements, README, setup guide, and skill topics
 - [x] Regression Test Status
-      2026-12-28, macOS arm64, Rust 1.100.1: `make check`, `just all` (1799 tests), `just msrv`, and `just test-slow-p05` (144 tests) pass. `just test` also passes in a shell that sets the variables of Goose, Cursor, and a declared Codex session. (The two `clean_pipeline::slow` terminal tests needed the real `python3` first on `PATH`. They fail the same way without this change where `python3` is a `mise` shim that refuses its configuration under a different `HOME`.)
+      2027-01-01, macOS arm64, with `main` at `e01a975` merged: `make check`, every `just all` recipe (1881 tests), `just msrv`, and `just test-slow-p05` (146 tests) pass. `just test` also passes in a shell that sets the variables of Goose, Cursor, and a declared Codex session. (The two `clean_pipeline::slow` terminal tests needed the real `python3` first on `PATH`. They fail the same way without this change where `python3` is a `mise` shim that refuses its configuration under a different `HOME`.)
 
 ### Deliverable
 ```sh

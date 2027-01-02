@@ -167,6 +167,13 @@ fn set(v: Option<&String>) -> Option<&str> {
     v.map(String::as_str).filter(|s| !s.is_empty())
 }
 
+/// The shell assignment that names `session` (`<harness>:<id>`) as the
+/// caller's own. Quoted when needed, because an ID can hold a space.
+#[must_use]
+pub fn session_assignment(session: &str) -> String {
+    format!("BROT_SESSION={}", shell_words::quote(session))
+}
+
 /// The error for a caller that must name its own session, because the
 /// environment names all of `found`.
 ///
@@ -176,7 +183,7 @@ fn set(v: Option<&String>) -> Option<&str> {
 pub fn several_sessions(found: &[HarnessEnvEntry]) -> BrotError {
     let choices: Vec<String> = found
         .iter()
-        .map(|e| format!("BROT_SESSION={}:{}", e.harness, e.session_id))
+        .map(|e| session_assignment(&format!("{}:{}", e.harness, e.session_id)))
         .collect();
     BrotError::new(
         ErrorCode::TrustRefused,

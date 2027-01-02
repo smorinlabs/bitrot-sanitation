@@ -216,6 +216,32 @@ fn a_report_on_my_session_first_asks_which_session_that_is() {
     }
 }
 
+/// An ID can hold a space, and the message must still paste as one value.
+#[test]
+fn a_suggested_session_pastes_into_a_shell_as_one_value() {
+    let sb = Sandbox::new("calling-quoted");
+    let env = [CLAUDE, ("CODEX_THREAD_ID", "odd 'value")];
+    let pasted = r"BROT_SESSION='codex:odd '\''value'";
+    brot(&sb, &env, &["object", "list"])
+        .assert()
+        .code(4)
+        .stderr(contains("BROT_SESSION=claude-code:c1 or "))
+        .stderr(contains(pasted));
+    brot(&sb, &env, &["session", "current"])
+        .assert()
+        .success()
+        .stdout(contains(pasted));
+    assert_eq!(
+        json(&sb, &env, &["session", "current"])["ambient_sessions"],
+        serde_json::json!(["claude-code:c1", "codex:odd 'value"])
+    );
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("{pasted}; printf %s \"$BROT_SESSION\"")])
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"codex:odd 'value");
+}
+
 /// A watch acts later for the session that created it.
 #[test]
 fn a_watch_is_never_created_for_a_guessed_session() {
