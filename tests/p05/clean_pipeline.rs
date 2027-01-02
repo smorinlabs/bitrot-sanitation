@@ -244,7 +244,7 @@ fn ts20_batches_continue_past_a_failure_and_exit_1() {
     cmd(&s, &args)
         .assert()
         .code(3)
-        .stdout(contains("obj_998 refused BROT301").and(contains(b.as_str()).not()));
+        .stdout(contains("obj_998 refused BROT301").and(contains(format!("{b} skipped"))));
     assert_eq!(status(&s, &b), "active");
 }
 

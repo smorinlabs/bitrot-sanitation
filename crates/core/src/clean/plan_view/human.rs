@@ -96,6 +96,7 @@ fn worktree(
     remove: &Value,
     sanity: &SanityReport,
     home: &Path,
+    fits: Option<&dyn Fn(&str) -> bool>,
 ) -> Vec<String> {
     let archive = effect(p, "GitWorktreeArchive");
     let stale = remove["stale_entry"] == true;
@@ -106,16 +107,19 @@ fn worktree(
     } else {
         "Remove worktree"
     };
-    let mut out = vec![
-        format!(
-            "{action} {id} (risk: {}, policy: {})",
-            p.risk_class, p.effective_policy
-        ),
-        format!(
-            "  Root: {}",
-            display_path(remove["path"].as_str().unwrap_or_default(), home)
-        ),
-    ];
+    let header = format!(
+        "{action} {id} (risk: {}, policy: {})",
+        p.risk_class, p.effective_policy
+    );
+    let mut out = if fits.is_some_and(|fits| !fits(&header)) {
+        stacked_header(id, p, action)
+    } else {
+        vec![header]
+    };
+    out.push(format!(
+        "  Root: {}",
+        display_path(remove["path"].as_str().unwrap_or_default(), home)
+    ));
     if let Some(a) = archive {
         if let Some(branch) = a["branch"].as_str() {
             out.push(format!("  Branch: {branch}"));
@@ -149,16 +153,35 @@ fn worktree(
     out
 }
 
-fn branch(id: ObjectId, p: &PlanView, e: &Value, home: &Path) -> Vec<String> {
+fn stacked_header(id: ObjectId, p: &PlanView, action: &str) -> Vec<String> {
+    vec![
+        format!("{id}: {action}"),
+        format!("  Risk: {}", p.risk_class),
+        format!("  Policy: {}", p.effective_policy),
+    ]
+}
+
+fn branch(
+    id: ObjectId,
+    p: &PlanView,
+    e: &Value,
+    home: &Path,
+    fits: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<String> {
     let name = e["ref"].as_str().unwrap_or_default();
     let repo = display_path(e["common_dir"].as_str().unwrap_or_default(), home);
-    let mut out = vec![
-        format!(
-            "Delete local branch {name} ({id}, risk: {}, policy: {})",
-            p.risk_class, p.effective_policy
-        ),
-        format!("  Repository: {repo}"),
-    ];
+    let header = format!(
+        "Delete local branch {name} ({id}, risk: {}, policy: {})",
+        p.risk_class, p.effective_policy
+    );
+    let mut out = if fits.is_some_and(|fits| !fits(&header)) {
+        let mut lines = stacked_header(id, p, "Delete local branch");
+        lines.push(format!("  Branch: {name}"));
+        lines
+    } else {
+        vec![header]
+    };
+    out.push(format!("  Repository: {repo}"));
     let tip = short_commit(p, e["sha"].as_str().unwrap_or_default());
     if let Some(backup) = e["backup_ref"].as_str() {
         out.push(format!("  Save tip {tip} until purge"));
@@ -254,16 +277,22 @@ pub(crate) fn preview(
     p: &PlanView,
     sanity: &SanityReport,
     home: &Path,
+    fits: Option<&dyn Fn(&str) -> bool>,
 ) -> Vec<String> {
     let mut out = if let Some(remove) = effect(p, "GitWorktreeRemove") {
-        worktree(id, p, remove, sanity, home)
+        worktree(id, p, remove, sanity, home, fits)
     } else if let Some(local) = effect(p, "GitBranchDeleteLocal") {
-        branch(id, p, local, home)
+        branch(id, p, local, home, fits)
     } else if p.effects.iter().any(|e| e["root"].is_string()) {
-        let mut out = vec![format!(
+        let header = format!(
             "Clean {id} (mode: {}, risk: {}, policy: {})",
             p.mode, p.risk_class, p.effective_policy
-        )];
+        );
+        let mut out = if fits.is_some_and(|fits| !fits(&header)) {
+            stacked_header(id, p, &format!("Clean (mode: {})", p.mode))
+        } else {
+            vec![header]
+        };
         for e in &p.effects {
             let name = e["effect"].as_str().unwrap_or_default();
             let action = super::effect_phrase(name).unwrap_or(name);
@@ -293,7 +322,6 @@ pub(crate) fn preview(
     } else {
         let mut full = vec![format!("clean {id}:")];
         full.extend(lines(p));
-        full.push(details(id));
         return full;
     };
     exceptions(p, sanity, &mut out);
@@ -329,12 +357,7 @@ pub(crate) fn preview(
             out.push(format!("  note: {note}"));
         }
     }
-    out.push(details(id));
     out
-}
-
-fn details(id: ObjectId) -> String {
-    format!("  Full plan for {id}: add --dry-run to inspect without cleaning")
 }
 
 /// Completed effects only. A late error can coexist with a recorded status

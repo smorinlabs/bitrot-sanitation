@@ -68,6 +68,14 @@ is refused `BROT205` under non-TTY confirmation policies). `--on-behalf-of user`
 is an audit hint only and never weakens policy. Never pass `--expect-plan <fp>
 --yes` or `--on-behalf-of user` without explicit user approval in this session.
 
+An interactive human using `object clean` with table output can enter `d`
+to see the same plan again in full. The next prompt still defaults to No.
+With `confirm-each` the decision covers the current object. With
+`confirm-batch` it covers only the eligible objects shown together.
+Report the actual outcome and available restore command for each ID.
+A batch can partially succeed. Skipped IDs have no new cleanup result.
+For scripts use the structured output and the existing approval rules above.
+
 ### Non-blocking auto-close capture (`[close]`) and `brot reconcile`
 
 - **`[close]` (`auto-close-capture` capability):** Enabled by default

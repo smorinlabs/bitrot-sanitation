@@ -280,6 +280,7 @@ impl Harness {
             asset_output: &self.asset_output,
             clean: &clean,
             prompt,
+            clean_prompt: None,
             open_read_only: &open_read_only,
             clean_error: self.clean_error.as_ref(),
         };

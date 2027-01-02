@@ -47,7 +47,9 @@ mod scope;
 pub mod status_sweep;
 pub mod watch;
 
-pub use clean::{CleanReport, CleanRequest, Restored};
+pub use clean::{
+    CleanAnswer, CleanDisplay, CleanReader, CleanReport, CleanRequest, CleanResult, Restored,
+};
 pub use clean_fresh::{Fresh, FreshDeps};
 pub use clean_tx::{ClaimOp, ClaimSpec};
 pub use cloud::{

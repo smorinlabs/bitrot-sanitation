@@ -937,7 +937,7 @@ pub enum ObjectCmd {
     },
     /// Clean objects safely: check, plan, confirm, then delete or quarantine
     #[command(
-        after_help = "Examples:\n  brot object clean obj_12 --dry-run\n  brot object clean obj_12 --details\n  brot object clean obj_12 --dry-run -o json"
+        after_help = "Examples:\n  brot object clean obj_12 --dry-run\n  brot object clean obj_12 --details\n  brot object clean obj_12 --dry-run -o json\n  brot object clean obj_12 obj_13 --dry-run\n\nAt a human table prompt, enter d to inspect the same plan. Enter y or yes to approve. The default is No."
     )]
     Clean(CleanArgs),
     /// Move a quarantined object back to where it was

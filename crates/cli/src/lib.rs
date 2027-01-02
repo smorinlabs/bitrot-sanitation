@@ -132,6 +132,10 @@ pub struct CallEnv {
     pub stderr_tty: bool,
     /// Whether stdout supports color for human clean results.
     pub clean_color: bool,
+    /// Terminal columns available to clean results, absent for a pipe.
+    pub clean_columns: Option<usize>,
+    /// Terminal columns available to the clean prompt on stderr.
+    pub prompt_columns: Option<usize>,
     /// The working directory; `None` when it cannot be read (for
     /// example, it was deleted). Only resolving a relative path then fails,
     /// with `BROT101`.
@@ -272,6 +276,8 @@ pub struct Runtime<'a> {
     /// (stage 9, `quarantine purge`); `Ok(false)` for a declined or empty
     /// answer.
     pub prompt: &'a dyn Fn(&str) -> Result<bool, BrotError>,
+    /// Optional details-aware reader for human object clean only.
+    pub clean_prompt: Option<&'a bitrot_sanitation_core::service::CleanReader<'a>>,
     /// Opens the store strictly read-only for all read commands (including
     /// report-only `doctor`, lists, views, `status`, and `--dry-run` previews):
     /// no create, no conversion, no migration, zero writes (ADR-0001 §3.2 / Q5.A).
@@ -686,7 +692,7 @@ where
             )));
         }
         let (report, store) =
-            clean::run(a, rt, &caller, &config, g.no_input).map_err(|mut e| {
+            clean::run(a, rt, &caller, &config, g.no_input, format).map_err(|mut e| {
                 // A single blocked clean exits before there is a report to render.
                 if format == OutputFormat::Table
                     && !a.dry_run
@@ -714,8 +720,14 @@ where
             MaintenancePolicy::WRITE_FULL
         };
         if format == OutputFormat::Table {
-            clean::table_with_options(&report, out, a.details, rt.env.clean_color && !a.plain)
-                .map_err(CliError::Stdout)?;
+            clean::table_with_options(
+                &report,
+                out,
+                a.details,
+                rt.env.clean_color && !a.plain,
+                rt.env.clean_columns,
+            )
+            .map_err(CliError::Stdout)?;
             check_exit(&render::Rendered::Clean(Box::new(report)), format)?;
             after_success(store.as_ref(), rt, &config, explicit, g.quiet, policy);
             return Ok(());

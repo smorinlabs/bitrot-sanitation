@@ -18,6 +18,18 @@ use serde_json::Value;
 
 use crate::support::brot::Sandbox;
 
+pub fn has_python() -> bool {
+    if let Err(e) = std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        eprintln!("skipped: python3 is not available for the pseudo-terminal");
+        return false;
+    }
+    true
+}
+
 /// The agent session every P05 test acts as (`--force-agent` and
 /// `object validate` need an `agent` or `human` caller).
 pub const AGENT: &str = "p05-integration";
