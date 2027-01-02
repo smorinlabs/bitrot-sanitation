@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Proposed. Nothing is built. Needs the owner's approval before any code. |
+| **Status** | Approved 2027-01-02, with the four choices in §8. Built as P54 in two pull requests (§6). |
 | **Date** | 2027-01-02 |
 | **Written against** | `main` at `92b20f5` (schema 16) |
 | **Issue** | #95, the first gap: worktrees that a script creates |
@@ -62,7 +62,7 @@ The last row decides it. A worktree that a person creates in a terminal would be
 
 **What it costs:** an agent has to read the report and act on it. An agent that never runs `session report` or `status` registers nothing.
 
-The sample of 15 is small, and the worktrees in it were created by commands that hooks could read. The repeated case below and the first test in §5 cover script-created ones.
+The sample of 15 is small, and the worktrees in it were created by commands that hooks could read. The repeated case above and the first test in §5 cover script-created ones.
 
 ## 3. Behavior
 
@@ -122,7 +122,7 @@ One project, two pull requests:
 - Commands that keep running in the background after their `post-tool-use` event.
 - The other two gaps in #95: branches registered only by half, and leaked test folders.
 
-## 8. Choices to approve
+## 8. Approved choices
 
 | # | Choice | Main cost |
 |---|---|---|

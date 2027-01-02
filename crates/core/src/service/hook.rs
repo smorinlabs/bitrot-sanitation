@@ -1797,7 +1797,11 @@ impl HookDispatcher for HookHandler<'_> {
             }
             EventKind::PreToolUse { .. } | EventKind::PreToolTargets { .. } => match facts {
                 HookFacts::PreToolOff => {
+                    // Name a known session, so the start of its command is on
+                    // record. Nothing is created or touched.
+                    let actor = event.subagent.as_deref().unwrap_or(&event.session);
                     return Ok(Applied {
+                        session: tx.session_by_harness(&h.slug(), actor)?.map(|s| s.id),
                         ignored: Some(IgnoreReason::GuardDisabled),
                         ..Applied::default()
                     });

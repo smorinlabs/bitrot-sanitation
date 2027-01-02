@@ -270,6 +270,22 @@ mod slow {
             "session-end",
         );
 
+        // P54: the default, with the guard off.
+        let pre_off = run(
+            "pre-tool Bash ls (guard=off)",
+            &|_| {
+                serde_json::json!({
+                    "session_id": "s-0",
+                    "cwd": repo,
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "ls -la"},
+                })
+                .to_string()
+            },
+            "pre-tool",
+        );
+
         // P24-TS04: pre-tool raw-delete guard latency (benign fast path and
         // guarded destructive commands in `block` mode, p95 < 100 ms).
         let guard_cfg = work.join("guard-block.toml");
@@ -389,9 +405,18 @@ mod slow {
         assert_eq!(
             count(
                 &b.db,
-                "SELECT count(*) FROM hook_events WHERE outcome <> 'ok'"
+                "SELECT count(*) FROM hook_events WHERE outcome <> 'ok' AND event <> 'pre-tool'"
             ),
             0
+        );
+        assert_eq!(
+            count(
+                &b.db,
+                "SELECT count(*) FROM hook_events WHERE outcome = 'ignored' \
+                 AND event = 'pre-tool' AND session_id IS NOT NULL"
+            ),
+            i64::try_from(RUNS).unwrap(),
+            "every guard-off event names its session"
         );
         let _ = std::fs::remove_dir_all(&work);
 
@@ -400,6 +425,7 @@ mod slow {
             ("write", &write),
             ("worktree", &worktree),
             ("plain", &plain),
+            ("pre-tool off", &pre_off),
             ("pre-tool benign", &pre_benign),
             ("pre-tool rm", &pre_rm),
             ("pre-tool branch", &pre_branch),

@@ -2747,6 +2747,68 @@ fn p20_ts02_session_end_still_ends_already_registered_sessions() {
     );
 }
 
+/// P54: while the guard is off, a `pre-tool` event names its session when
+/// `brot` already knows it, and changes nothing else.
+#[test]
+fn p54_pre_tool_with_the_guard_off_names_a_known_session() {
+    let w = World::new();
+    let payload = |agent: Option<&str>| {
+        let mut p = serde_json::json!({
+            "session_id": CC_ID,
+            "cwd": DEMO,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "ls" },
+        });
+        if let Some(a) = agent {
+            p["agent_id"] = a.into();
+        }
+        p.to_string().into_bytes()
+    };
+    let pre = |agent| {
+        let r = w.hook(
+            Harness::ClaudeCode,
+            "pre-tool",
+            &payload(agent),
+            &HookEnv::default(),
+        );
+        assert_eq!(r.outcome, HookOutcome::Ignored);
+        assert_eq!(r.ignored, Some(IgnoreReason::GuardDisabled));
+        assert_eq!(r.output, HookOutput::Nothing);
+        assert!(!r.needs_log());
+        read(&w.store, |r| r.hook_events())
+            .unwrap()
+            .last()
+            .unwrap()
+            .session_id
+    };
+
+    assert_eq!(pre(None), None);
+    assert!(w.sessions().is_empty(), "an unknown session is not created");
+
+    w.hook(
+        Harness::ClaudeCode,
+        "session-start",
+        format!(r#"{{"session_id":"{CC_ID}","source":"startup"}}"#).as_bytes(),
+        &HookEnv::default(),
+    );
+    let before = w.sessions();
+    assert_eq!(pre(None), Some(before[0].id));
+    // A subagent that is not known yet is not counted as its parent.
+    assert_eq!(pre(Some("sub-1")), None);
+    assert_eq!(w.sessions(), before, "no session row changes");
+
+    w.hook(
+        Harness::ClaudeCode,
+        "subagent-start",
+        format!(r#"{{"session_id":"{CC_ID}","agent_id":"sub-1","agent_type":"Explore"}}"#)
+            .as_bytes(),
+        &HookEnv::default(),
+    );
+    let child = w.session(Harness::ClaudeCode, "sub-1").id;
+    assert_eq!(pre(Some("sub-1")), Some(child));
+}
+
 #[test]
 fn p24_ts03_pre_tool_dispatcher_matches_tracked_objects_deny_list_and_ignores_safe() {
     let mut w = World::new();
