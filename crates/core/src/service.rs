@@ -39,6 +39,7 @@ pub mod guard;
 pub mod handoff;
 pub mod hook;
 mod liveness;
+mod possibly_yours;
 pub(crate) mod pr_alias;
 mod quarantine;
 pub mod reconcile;
@@ -69,6 +70,7 @@ pub use evaluate::{BlockerEvaluation, blocker_hints, legacy_branch_blockers};
 pub use liveness::{
     Adopted, DEFAULT_STALE_AFTER, LinkKind, LivenessReport, RecoveryProbe, SessionLiveness,
 };
+pub use possibly_yours::PossiblyYours;
 pub use quarantine::{
     AutoPurgeAction, AutoPurgeEvalOptions, HeldBackupRef, HeldItem, PurgeReport, PurgeRequest,
     PurgedBackupRef, QuarantineList, evaluate_auto_purge, format_notify_line,

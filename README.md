@@ -342,6 +342,8 @@ brot check list                      # inspect the 25 fixed, non-configurable sa
 brot check view K301                 # full 4-state semantics & RefusalKey mapping for one check
 ```
 
+A hook sees the command an agent runs, not what a script does inside it. So `brot status` and `brot session report` also list worktrees and branches that are not tracked and were created while a command of the calling session ran, under `Possibly yours`, each with the command that registers it. `brot` only asks: several agents can have a command running at once, so the agent registers what it created and leaves the rest.
+
 ### Register Objects & Blockers
 
 Use your own worktree path and pull request URL. `-o name` returns the registered object's ID so later commands in the same shell target that worktree.

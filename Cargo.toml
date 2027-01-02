@@ -44,6 +44,7 @@ trash.workspace = true
 jiff.workspace = true
 
 [dev-dependencies]
+shell-words.workspace = true
 bitrot-sanitation-core = { path = "crates/core", version = "0.13.0", features = ["test-util"] }
 # `trace`: the statement-text test in src/sqlite.rs (no extra crates).
 rusqlite = { workspace = true, features = ["trace"] }

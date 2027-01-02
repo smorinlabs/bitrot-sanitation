@@ -749,6 +749,22 @@ const SCOPE_CTE: &str = "WITH RECURSIVE scope(sid, inferred) AS (\
      FROM session_links AS l JOIN scope AS s ON l.src = s.sid \
      WHERE l.kind IN ('continues', 'spawned'))";
 
+const HOOK_EVENT_COLS: &str =
+    "id, session_id, harness, event, outcome, plugin_version, received_at, delivery_key";
+
+fn hook_event_row(r: &Row<'_>) -> rusqlite::Result<HookEventRow> {
+    Ok(HookEventRow {
+        id: Some(r.get(0)?),
+        session_id: r.get::<_, Option<i64>>(1)?.map(SessionId),
+        harness: parsed(r, 2)?,
+        event: r.get(3)?,
+        outcome: parsed(r, 4)?,
+        plugin_version: r.get(5)?,
+        received_at: r.get(6)?,
+        delivery_key: r.get(7)?,
+    })
+}
+
 const BLOCKER_COLS: &str = "id, object_id, kind, condition, reference, text, state, last_result, \
      last_evaluated_at, created_by_session, resolved_by_session, resolved_note, created_at, \
      resolved_at";
@@ -1181,21 +1197,20 @@ impl StoreRead for Db<'_> {
 
     fn hook_events(&self) -> StoreResult<Vec<HookEventRow>> {
         self.all(
-            "SELECT id, session_id, harness, event, outcome, plugin_version, received_at, \
-             delivery_key FROM hook_events ORDER BY id",
+            &format!("SELECT {HOOK_EVENT_COLS} FROM hook_events ORDER BY id"),
             [],
-            |r| {
-                Ok(HookEventRow {
-                    id: Some(r.get(0)?),
-                    session_id: r.get::<_, Option<i64>>(1)?.map(SessionId),
-                    harness: parsed(r, 2)?,
-                    event: r.get(3)?,
-                    outcome: parsed(r, 4)?,
-                    plugin_version: r.get(5)?,
-                    received_at: r.get(6)?,
-                    delivery_key: r.get(7)?,
-                })
-            },
+            hook_event_row,
+        )
+    }
+
+    fn related_hook_events(&self, session: SessionId) -> StoreResult<Vec<HookEventRow>> {
+        self.all(
+            &format!(
+                "{SCOPE_CTE} SELECT {HOOK_EVENT_COLS} FROM hook_events \
+                 WHERE session_id IN (SELECT DISTINCT sid FROM scope) ORDER BY id"
+            ),
+            [session.0],
+            hook_event_row,
         )
     }
 

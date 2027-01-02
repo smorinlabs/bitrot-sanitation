@@ -415,6 +415,16 @@ impl StoreRead for State {
         Ok(self.hook_events.clone())
     }
 
+    fn related_hook_events(&self, session: SessionId) -> StoreResult<Vec<HookEventRow>> {
+        let scope = self.related_sessions(session)?;
+        Ok(self
+            .hook_events
+            .iter()
+            .filter(|e| e.session_id.is_some_and(|s| scope.contains(&s)))
+            .cloned()
+            .collect())
+    }
+
     fn hook_event_stats(&self, since: &str) -> StoreResult<Vec<HookEventStats>> {
         let mut out: Vec<HookEventStats> = Vec::new();
         for e in &self.hook_events {

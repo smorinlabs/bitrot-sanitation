@@ -58,6 +58,25 @@ pub trait FsPort: Send + Sync {
     /// # Errors
     /// `dir` is missing, is not a directory, or cannot be read.
     fn dir_entries(&self, dir: &Path) -> io::Result<Vec<(OsString, u64)>>;
+
+    /// When what is at `path` was created (a final symlink is not followed);
+    /// `Ok(None)` when it is absent or the filesystem does not record it,
+    /// which is also the default.
+    ///
+    /// # Errors
+    /// Any I/O error other than not-found.
+    fn created(&self, _path: &Path) -> io::Result<Option<jiff::Timestamp>> {
+        Ok(None)
+    }
+
+    /// The first line of the file at `path`, without its line end and cut to
+    /// 64 KiB; `Ok(None)` when it is absent, which is also the default.
+    ///
+    /// # Errors
+    /// Any I/O error other than not-found.
+    fn first_line(&self, _path: &Path) -> io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
 }
 
 /// Local, non-network git queries (`git -C <path> rev-parse …`).

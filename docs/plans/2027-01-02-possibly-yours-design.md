@@ -45,7 +45,7 @@ The last row decides it. A worktree that a person creates in a terminal would be
 | | Register automatically | Ask (recommended) |
 |---|---|---|
 | Finds, in the 15 known cases | 6 | 11 |
-| Cost of a wrong match | A wrong owner | One extra line, which the agent ignores |
+| Cost of a wrong match | A wrong owner | Extra lines, which the agent has to ignore (measured in §9) |
 | Two sessions match | Neither gets it | Both are asked, and only the creator knows it is theirs |
 | FR-STAT-3, "never auto-registered" | Has to change | Stays |
 | Database migration, background process | Probably both | Neither |
@@ -75,13 +75,15 @@ The sample of 15 is small, and the worktrees in it were created by commands that
 
 Git writes reflog entries in whole seconds, and a command can be shorter than that. So a time in whole seconds matches when any part of that second is inside the command's period.
 
-**Command times.** A command runs from its `pre-tool` event to its `post-tool-use` or `post-tool-use-failure` event in `hook_events`. Events of one session that overlap are joined into one period. An end without a start is not used. A start without an end counts up to the session's next other event.
+**Command times.** A command runs from its `pre-tool` event to its `post-tool-use` or `post-tool-use-failure` event in `hook_events`. Calls that start before any of them ends are one period. An end without a start is not used. A start without an end counts up to the session's next other event, and for at most one hour: a command that was denied or killed has no end either.
 
-**Which repositories.** Every repository that holds a registered object, plus the one in the current directory. Looking only at the session's own repositories would have missed the case in #95, because that session had no object there. `doctor --discover --all` took about 0.3 s for 74 candidates when the issue was studied.
+The commands of sessions that the calling session spawned or continued as count too, as in the rest of the report. A subagent is usually gone when its parent writes the report.
 
-**Where it shows.** In `session report` and `status` when they run for one session. Not for a person without a session, and not with `--repo` or `--all`. JSON output gets a `possibly_yours` list.
+**Which repositories.** Every repository that holds a registered object, plus the one in the current directory. Looking only at the session's own repositories would have missed the case in #95, because that session had no object there. The cost is in §9.
 
-**Limits on the work.** The search counts against the 25 s reporting budget of `status`. If it cannot finish, the report says so instead of showing nothing. It is local only, and reads `git worktree list` and the branch list, so it compares no file content and runs no repository filter.
+**Where it shows.** In `session report` and `status` when they run for one session. Not for a person without a session, and not with `--repo` or `--all`. Also not with `--session`, because the printed command would register for the caller. JSON output gets a `possibly_yours` list, which is absent when empty. `status -o jsonl` stays one line per object.
+
+**Limits on the work.** The search runs after the safety checks and counts against the same 25 s reporting budget of `status`. If it cannot finish, the report says so instead of showing nothing. It is local only. It reads creation times from Git's own files first, and runs `git` only in repositories with a match, so it compares no file content and runs no repository filter.
 
 Both commands stay strictly read-only.
 
@@ -127,6 +129,23 @@ One project, two pull requests:
 | # | Choice | Main cost |
 |---|---|---|
 | 1 | Ask, never register automatically | Depends on the agent acting on the report |
-| 2 | Ask every session whose command was running, not only a single match | Some lines go to a session that did not create the item |
-| 3 | Search every repository where `brot` has an object | About 0.3 s more per report in the case measured |
+| 2 | Ask every session whose command was running, not only a single match | Some lines go to a session that did not create the item. Measured after approval, in §9: more than expected |
+| 3 | Search every repository where `brot` has an object | About 0.5 s more per report. The approved text said 0.3 s, which was an estimate (§9) |
 | 4 | Store the session of `pre-tool` events while the guard is off | One more lookup in that hook |
+
+## 9. Measured after building
+
+On the same real database, with 28 repositories, 65 worktrees and 131 branches, of which 109 items were unregistered and had a creation time or reflog entry to read.
+
+**Time**, median of 9 runs with `--offline`, on a busy computer, for a session with 11 matches:
+
+| Command | Before | After |
+|---|---|---|
+| `brot status` | 0.47 s | 0.99 s |
+| `brot session report` | 0.52 s | 1.05 s |
+
+**How many lines.** Of 776 sessions, 16 would be shown a list: half of them 8 lines or more, and at most 22. Of the 108 unregistered items with a usable time, 80 match no session, 5 match one, and 23 match two to six.
+
+**Why so many.** A long command, such as a test run of some minutes, overlaps whatever other agents create meanwhile. An agent that prepares five repositories at once adds ten lines to the list of every session with a command running. In the session that built this feature, all 11 lines belonged to other agents.
+
+So the list finds what it should, and most of its lines are not for the reader. The guide therefore tells an agent to register an item only if it knows that its own command created it.

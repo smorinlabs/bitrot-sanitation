@@ -322,6 +322,14 @@ pub struct StatusSweepReport {
     pub summary: StatusSweepSummary,
     /// Evaluated items in canonical order.
     pub items: Vec<StatusSweepItem>,
+    /// Unregistered worktrees and branches that were created while one of the
+    /// calling session's commands ran (P54). Only in `status` and `session
+    /// report` for the caller's own session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub possibly_yours: Vec<super::PossiblyYours>,
+    /// What that search could not check.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub possibly_yours_incomplete: Vec<String>,
     /// Actionable one-line next step for humans and agents.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
@@ -478,6 +486,8 @@ pub fn preflight_missing_db(
         suggest_fetch: false,
         summary: StatusSweepSummary::default(),
         items: Vec::new(),
+        possibly_yours: Vec::new(),
+        possibly_yours_incomplete: Vec::new(),
         next_action,
         details: req.details,
         explain: req.explain,
@@ -1333,6 +1343,8 @@ impl Services<'_> {
                 suggest_fetch: false,
                 summary: StatusSweepSummary::default(),
                 items: Vec::new(),
+                possibly_yours: Vec::new(),
+                possibly_yours_incomplete: Vec::new(),
                 next_action: Some(
                     "session not yet registered; objects appear here after registration or hook capture"
                         .to_owned(),
@@ -1354,7 +1366,7 @@ impl Services<'_> {
         );
         let deny = DenyList::build(req.clean.env, req.config)?;
         let items = self.evaluate_candidates(req, plan, &cache, &deny)?;
-        Ok(build_report(
+        let mut report = build_report(
             "status",
             req,
             false,
@@ -1365,7 +1377,41 @@ impl Services<'_> {
             cache.is_budget_exceeded(),
             None,
             None,
-        ))
+        );
+        // Last, so that it never takes time from the safety checks.
+        let search = self.search_for(req, plan, deadline)?;
+        report.possibly_yours = search.items;
+        report.possibly_yours_incomplete = search.problems;
+        if !report.possibly_yours.is_empty() && report.summary.evaluated == 0 {
+            report.next_action =
+                Some("register what you created under 'Possibly yours'".to_owned());
+        }
+        Ok(report)
+    }
+
+    /// [`Self::possibly_yours`] when this report is about the calling
+    /// session itself: its commands are the ones compared, and the command
+    /// each item comes with registers it for that session.
+    fn search_for(
+        &self,
+        req: &StatusRequest<'_>,
+        plan: &ScopePlan,
+        deadline: Option<Instant>,
+    ) -> Result<super::possibly_yours::Search, BrotError> {
+        let session = match &req.context.caller.session {
+            Some(sref)
+                if matches!(plan.resolved, ResolvedScope::Session { .. })
+                    && !req.context.explicit_session_flag
+                    && req.explain.is_none() =>
+            {
+                store::read(self.store, |r| Self::find_session_id(r, sref))?
+            }
+            _ => None,
+        };
+        match session {
+            Some(id) => self.possibly_yours(id, req.cwd, deadline),
+            None => Ok(super::possibly_yours::Search::default()),
+        }
     }
 
     /// Single-call read-only `brot session report` built directly on
@@ -5993,6 +6039,8 @@ fn build_report(
         suggest_fetch: command == "status" && suggest_fetch,
         summary,
         items,
+        possibly_yours: Vec::new(),
+        possibly_yours_incomplete: Vec::new(),
         next_action,
         details: req.details,
         explain: req.explain,
@@ -6076,6 +6124,8 @@ fn unregistered_sweep_report(req: &SweepRequest<'_>, scope: ScopeDiagnostic) -> 
         suggest_fetch: false,
         summary: StatusSweepSummary::default(),
         items: Vec::new(),
+        possibly_yours: Vec::new(),
+        possibly_yours_incomplete: Vec::new(),
         next_action: Some("session not registered (0 evaluated)".to_owned()),
         details: req.status.details,
         explain: req.status.explain,

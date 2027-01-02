@@ -2387,7 +2387,7 @@ $ CLAUDE_CODE_SESSION_ID=c1 BROT_SESSION=codex:x1 brot object list
 - [x] [P54-TS01] `hook_dispatch`: with the guard off, a `pre-tool` event names a known session or subagent, creates and changes no session, and prints nothing
 - [x] [P54-TS02] `hook_bench`: the same event stays under 100 ms at the 95th percentile
 - [x] [P54-T01] Store the known session of a `pre-tool` event while the guard is off
-- [ ] [P54-TS03] The list: script-created items, overlapping sessions, items made outside a command, registered items, missing times, and no change to the database or the repositories
-- [ ] [P54-T02] Add the list to `session report` and `status`, in table and JSON output
-- [ ] [P54-T03] Update the agent guide, requirements, design and README
+- [x] [P54-TS03] The list: script-created items, overlapping sessions, items made outside a command, registered items, missing times, and no change to the database or the repositories
+- [x] [P54-T02] Add the list to `session report` and `status`, in table and JSON output
+- [x] [P54-T03] Update the agent guide, requirements, design and README
 - [ ] Regression Test Status

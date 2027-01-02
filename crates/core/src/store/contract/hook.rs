@@ -5,13 +5,15 @@
 //! `set_last_fyi`, which the session-start context writes (P04-T04).
 
 use crate::model::{
-    Harness, HookEventRow, HookOutcome, Liveness, SessionEnd, SessionId, StartSource,
+    Harness, HookEventRow, HookOutcome, Liveness, SessionEnd, SessionId, SessionLinkRow,
+    StartSource,
 };
 use crate::store::{Store, read, write};
 
 pub(super) fn run<S: Store>(make: &impl Fn() -> S) {
     hook_events_round_trip(&make());
     hook_events_refuse_an_unknown_session(&make());
+    related_hook_events_follow_the_scope(&make());
     hook_events_export_and_import(&make(), &make());
     session_hook_primitives_round_trip(&make());
     session_hook_columns_export_and_import(&make(), &make());
@@ -70,6 +72,47 @@ fn hook_events_round_trip(store: &dyn Store) {
     assert_eq!(rows[2].outcome, HookOutcome::Error);
     assert_eq!(rows[2].plugin_version.as_deref(), Some("0.4.0"));
     assert_eq!(rows[2].received_at, "2026-11-14T09:00:00.000Z");
+}
+
+/// P54: the session's own events and those of the sessions it spawned, not
+/// its parent's, and none without a session.
+fn related_hook_events_follow_the_scope(store: &dyn Store) {
+    let parent = seed(store);
+    let child = write(store, |tx| {
+        let at = "2026-11-14T09:00:00.000Z";
+        let c = tx.insert_session(
+            &Harness::ClaudeCode.slug(),
+            "c-2",
+            StartSource::Subagent,
+            at,
+        )?;
+        tx.insert_session_link(
+            &SessionLinkRow {
+                src: parent,
+                dst: c,
+                kind: "spawned".to_owned(),
+                link_source: "hook".to_owned(),
+                rule: "test".to_owned(),
+            },
+            at,
+        )?;
+        tx.insert_hook_event(&row(Some(c), "pre-tool", HookOutcome::Ignored))?;
+        Ok(c)
+    })
+    .expect("seed a child");
+    let of = |s| -> Vec<(Option<SessionId>, String)> {
+        read(store, |r| r.related_hook_events(s))
+            .expect("related events")
+            .into_iter()
+            .map(|e| (e.session_id, e.event))
+            .collect()
+    };
+    let own = (Some(child), "pre-tool".to_owned());
+    assert_eq!(
+        of(parent),
+        [(Some(parent), "session-start".to_owned()), own.clone()]
+    );
+    assert_eq!(of(child), [own]);
 }
 
 fn hook_events_refuse_an_unknown_session(store: &dyn Store) {

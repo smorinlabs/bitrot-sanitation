@@ -514,7 +514,37 @@ fn write_detailed_item(item: &StatusSweepItem, out: &mut dyn Write) -> io::Resul
     Ok(())
 }
 
+/// What the session may have created (P54): a question, so each item comes
+/// with the command that answers yes.
+fn write_possibly_yours(r: &StatusSweepReport, out: &mut dyn Write) -> io::Result<()> {
+    if !r.possibly_yours.is_empty() {
+        row!(
+            out,
+            "Possibly yours ({}): not tracked, and created while a command of this session ran — register the ones you created, leave the others",
+            r.possibly_yours.len()
+        )?;
+        for i in &r.possibly_yours {
+            row!(
+                out,
+                "  {:<8} {}  created {}  register: {}",
+                i.type_key,
+                i.locator,
+                i.created_at,
+                i.register
+            )?;
+        }
+    }
+    for p in &r.possibly_yours_incomplete {
+        row!(
+            out,
+            "Notice: untracked worktrees and branches were not all checked: {p}"
+        )?;
+    }
+    Ok(())
+}
+
 fn write_footers(r: &StatusSweepReport, out: &mut dyn Write) -> io::Result<()> {
+    write_possibly_yours(r, out)?;
     if r.summary.quarantined > 0 && !r.details && r.explain.is_none() {
         row!(
             out,
