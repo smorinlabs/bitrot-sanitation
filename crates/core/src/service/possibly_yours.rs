@@ -71,10 +71,10 @@ impl Span {
 }
 
 /// When the commands of one session ran, from its events in order of time.
-/// Calls that start before any of them ends are one period. Each end closes
-/// one start, so an end without a start is not used. A start after an end
-/// begins a new period: nothing says which call the end belongs to, and a
-/// denied command, which has no end, must not hold a period open.
+/// Calls that overlap are one period. Each end closes one start, so an end
+/// without a start is not used. While a start has no end, its command may
+/// still be running: the period stays open until the next event that ends
+/// the agent's turn or session, for at most [`UNFINISHED`].
 fn command_periods<'a>(
     events: impl Iterator<Item = (&'a str, Timestamp)>,
     now: Timestamp,
@@ -91,10 +91,10 @@ fn command_periods<'a>(
         from: o.from,
         to: match o.ended {
             // Stored times are cut to a millisecond.
-            Some(end) => end
+            Some(end) if o.running == 0 => end
                 .checked_add(SignedDuration::from_millis(1))
                 .unwrap_or(end),
-            None => next.min(o.started.checked_add(UNFINISHED).unwrap_or(next)),
+            _ => next.min(o.started.checked_add(UNFINISHED).unwrap_or(next)),
         },
     };
     let mut out = Vec::new();
@@ -102,7 +102,7 @@ fn command_periods<'a>(
     for (event, at) in events {
         match event {
             "pre-tool" => match &mut open {
-                Some(o) if o.ended.is_none() && at.duration_since(o.started) <= UNFINISHED => {
+                Some(o) if o.running > 0 && at.duration_since(o.started) <= UNFINISHED => {
                     o.started = at;
                     o.running += 1;
                 }
@@ -122,6 +122,9 @@ fn command_periods<'a>(
                     o.running -= 1;
                 }
             }
+            // These can arrive while a command runs; a subagent's end is
+            // stored for its parent.
+            "subagent-start" | "subagent-stop" | "post-compact" => {}
             _ => out.extend(open.take().map(|o| close(&o, at))),
         }
     }
@@ -169,11 +172,37 @@ fn worktree_created(fs: &dyn FsPort, admin: &Path) -> io::Result<Option<Span>> {
         .and_then(|l| reflog_creation(&l)))
 }
 
-/// The linked worktrees of `repo` created in one of `periods`.
+/// The linked worktree behind the folder `admin`, when it was created in one
+/// of `periods` and still exists.
+fn worktree_in(
+    fs: &dyn FsPort,
+    admin: &Path,
+    periods: &[Span],
+) -> io::Result<Option<(PathBuf, Timestamp)>> {
+    if fs.lstat(admin)? != Some(FileKind::Dir) {
+        return Ok(None);
+    }
+    let Some(made) = worktree_created(fs, admin)?.filter(|s| s.meets(periods)) else {
+        return Ok(None);
+    };
+    // `<worktree>/.git`, which Git can also store relative to `admin`.
+    let Some(link) = fs.first_line(&admin.join("gitdir"))? else {
+        return Ok(None);
+    };
+    let link = admin.join(String::from_utf8(link).map_err(io::Error::other)?);
+    if fs.lstat(&link)?.is_none() {
+        return Ok(None);
+    }
+    Ok(link.parent().map(|root| (root.to_path_buf(), made.from)))
+}
+
+/// The linked worktrees of `repo` created in one of `periods`. One that
+/// cannot be read goes to `problems`.
 fn worktrees(
     fs: &dyn FsPort,
     repo: &Path,
     periods: &[Span],
+    problems: &mut Vec<String>,
 ) -> io::Result<Vec<(PathBuf, Timestamp)>> {
     let dir = repo.join("worktrees");
     let mut out = Vec::new();
@@ -182,54 +211,72 @@ fn worktrees(
     }
     for (name, _) in fs.dir_entries(&dir)? {
         let admin = dir.join(name);
-        let Some(made) = worktree_created(fs, &admin)?.filter(|s| s.meets(periods)) else {
-            continue;
-        };
-        // `<worktree>/.git`, which Git can also store relative to `admin`.
-        let Some(link) = fs.first_line(&admin.join("gitdir"))? else {
-            continue;
-        };
-        let link = String::from_utf8(link).map_err(io::Error::other)?;
-        let link = admin.join(link);
-        if let Some(root) = link.parent()
-            && fs.lstat(&link)?.is_some()
-        {
-            out.push((root.to_path_buf(), made.from));
+        match worktree_in(fs, &admin, periods) {
+            Ok(found) => out.extend(found),
+            Err(e) => problems.push(format!("{}: {e}", admin.display())),
         }
     }
     Ok(out)
 }
 
 /// The local branches of `repo` created in one of `periods`, by full ref.
+/// What cannot be read goes to `problems`.
 fn branches(
     fs: &dyn FsPort,
     repo: &Path,
     periods: &[Span],
+    problems: &mut Vec<String>,
 ) -> io::Result<BTreeMap<String, Timestamp>> {
+    if fs.lstat(&repo.join("reftable"))?.is_some() {
+        return Err(io::Error::other(
+            "creation times cannot be read from the reftable format",
+        ));
+    }
     let logs = repo.join("logs");
     let mut out = BTreeMap::new();
     let mut dirs = vec!["refs/heads".to_owned()];
     while let Some(dir) = dirs.pop() {
-        if fs.lstat(&logs.join(&dir))? != Some(FileKind::Dir) {
-            continue;
-        }
-        for (name, _) in fs.dir_entries(&logs.join(&dir))? {
-            let name = name
-                .into_string()
-                .map_err(|_| io::Error::other("a branch name is not UTF-8"))?;
+        let path = logs.join(&dir);
+        let entries = match fs.lstat(&path) {
+            Ok(Some(FileKind::Dir)) => fs.dir_entries(&path),
+            Ok(_) => continue,
+            Err(e) => Err(e),
+        };
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(e) => {
+                problems.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        for (name, _) in entries {
+            let file = path.join(&name);
+            let Some(name) = name.to_str() else {
+                problems.push(format!("{}: the name is not UTF-8", file.display()));
+                continue;
+            };
             let reference = format!("{dir}/{name}");
-            let file = logs.join(&reference);
-            match fs.lstat(&file)? {
-                Some(FileKind::Dir) => dirs.push(reference),
-                Some(FileKind::File) => {
-                    let line = fs.first_line(&file)?.unwrap_or_default();
-                    if let Some(made) =
-                        branch_created(fs.created(&file)?, &line).filter(|s| s.meets(periods))
-                    {
+            let made = match fs.lstat(&file) {
+                Ok(Some(FileKind::Dir)) => {
+                    dirs.push(reference);
+                    continue;
+                }
+                Ok(Some(FileKind::File)) => fs.first_line(&file).and_then(|line| {
+                    Ok(branch_created(
+                        fs.created(&file)?,
+                        &line.unwrap_or_default(),
+                    ))
+                }),
+                Ok(_) => continue,
+                Err(e) => Err(e),
+            };
+            match made {
+                Ok(made) => {
+                    if let Some(made) = made.filter(|s| s.meets(periods)) {
                         out.insert(reference, made.from);
                     }
                 }
-                _ => {}
+                Err(e) => problems.push(format!("{}: {e}", file.display())),
             }
         }
     }
@@ -323,7 +370,7 @@ impl Services<'_> {
         let fs = self.ports.fs;
         let failed =
             |what: &str, e: &dyn std::fmt::Display| format!("{what} of {}: {e}", repo.display());
-        match worktrees(fs, repo, periods) {
+        match worktrees(fs, repo, periods, problems) {
             Ok(made) => {
                 for (root, at) in made {
                     let raw = RawLocator::new(root.display().to_string(), root.clone());
@@ -344,7 +391,7 @@ impl Services<'_> {
             }
             Err(e) => problems.push(failed("the worktrees", &e)),
         }
-        match branches(fs, repo, periods) {
+        match branches(fs, repo, periods, problems) {
             Ok(made) if made.is_empty() => {}
             Ok(made) => match self.local_branches(repo) {
                 Ok(listed) => {
@@ -460,6 +507,42 @@ mod tests {
             ),
             [(10, 10 + hour), (3 * hour, 3 * hour + 6)]
         );
+    }
+
+    #[test]
+    fn a_subagent_or_a_compaction_does_not_end_a_command() {
+        assert_eq!(
+            periods(
+                &[
+                    (PRE, 10),
+                    ("subagent-start", 12),
+                    ("subagent-stop", 15),
+                    ("post-compact", 17),
+                    (POST, 20)
+                ],
+                99
+            ),
+            [(10, 21)]
+        );
+    }
+
+    #[test]
+    fn a_long_call_keeps_its_period_open_past_shorter_ones() {
+        // A starts, B starts and ends, C starts and ends, A ends.
+        let mut ev = vec![
+            (PRE, 10),
+            (PRE, 11),
+            (POST, 12),
+            (PRE, 20),
+            (POST, 21),
+            (POST, 50),
+        ];
+        assert_eq!(periods(&ev, 99), [(10, 51)]);
+        // Without A's end it may still be running.
+        ev.pop();
+        assert_eq!(periods(&ev, 99), [(10, 99)]);
+        ev.push(("stop", 60));
+        assert_eq!(periods(&ev, 99), [(10, 60)]);
     }
 
     const OID: &str = "1111111111111111111111111111111111111111";

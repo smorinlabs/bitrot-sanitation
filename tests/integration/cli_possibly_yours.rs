@@ -377,6 +377,54 @@ fn a_branch_without_a_creation_entry_and_a_removed_worktree_are_left_out() {
     assert_eq!(names, ["fix", "new-name", "wt-fix"]);
 }
 
+/// One odd entry hides neither the other items nor itself.
+#[test]
+fn one_unreadable_entry_does_not_hide_the_others() {
+    let sb = Sandbox::new("possibly-entry");
+    let repo = known_repo(&sb);
+    start(&sb, "c1");
+    begin(&sb, "c1");
+    run_script(&sb, &repo, "fix");
+    // macOS Finder writes such files.
+    std::fs::write(repo.join(".git/worktrees/.DS_Store"), "x").unwrap();
+    end(&sb, "c1");
+    assert_eq!(asked(&sb, "c1"), pair("fix"));
+
+    let bad = repo.join(".git/worktrees/wt-fix/gitdir");
+    std::fs::remove_file(&bad).unwrap();
+    std::fs::create_dir(&bad).unwrap();
+    begin(&sb, "c1");
+    run_script(&sb, &repo, "two");
+    end(&sb, "c1");
+    let doc = run(&sb, "c1", &["status"]);
+    let listed = doc["possibly_yours"].to_string();
+    assert!(listed.contains("wt-two?repo="), "{doc}");
+    assert!(
+        doc["possibly_yours_incomplete"][0]
+            .as_str()
+            .is_some_and(|p| p.contains("wt-fix")),
+        "{doc}"
+    );
+}
+
+/// The reftable format keeps reflogs in files only Git reads.
+#[test]
+fn a_reftable_repository_is_reported() {
+    let sb = Sandbox::new("possibly-reftable");
+    let repo = known_repo(&sb);
+    start(&sb, "c1");
+    begin(&sb, "c1");
+    end(&sb, "c1");
+    std::fs::create_dir(repo.join(".git/reftable")).unwrap();
+    let doc = run(&sb, "c1", &["status"]);
+    assert!(
+        doc["possibly_yours_incomplete"][0]
+            .as_str()
+            .is_some_and(|p| p.contains("reftable")),
+        "{doc}"
+    );
+}
+
 /// What could not be read is said, not shown as nothing found.
 #[test]
 #[cfg(unix)]

@@ -75,7 +75,7 @@ The sample of 15 is small, and the worktrees in it were created by commands that
 
 Git writes reflog entries in whole seconds, and a command can be shorter than that. So a time in whole seconds matches when any part of that second is inside the command's period.
 
-**Command times.** A command runs from its `pre-tool` event to its `post-tool-use` or `post-tool-use-failure` event in `hook_events`. Calls that start before any of them ends are one period. An end without a start is not used. A start without an end counts up to the session's next other event, and for at most one hour: a command that was denied or killed has no end either.
+**Command times.** A command runs from its `pre-tool` event to its `post-tool-use` or `post-tool-use-failure` event in `hook_events`. Calls that overlap are one period. An end without a start is not used. A start without an end counts up to the end of the agent's turn or session, and for at most one hour: a command that was denied or killed has no end either. Events of subagents and compactions do not end a command.
 
 The commands of sessions that the calling session spawned or continued as count too, as in the rest of the report. A subagent is usually gone when its parent writes the report.
 
@@ -121,6 +121,8 @@ One project, two pull requests:
 
 - Files, cloud resources and pull requests. They have no list that `brot` could compare.
 - Repositories where `brot` has no object and the session is not working.
+- The branch that the main checkout has out, for example after `git switch -c`, and the local default branch. `doctor --discover` leaves them out too.
+- Branches in repositories that use Git's reftable format. Their creation times cannot be read from files, and the report says so.
 - Commands that keep running in the background after their `post-tool-use` event.
 - The other two gaps in #95: branches registered only by half, and leaked test folders.
 
@@ -145,19 +147,18 @@ On the same real database, with 28 repositories, 65 worktrees and 131 branches, 
 | `brot status`, a session with 11 matches | 0.47 s | 0.99 s |
 | `brot session report`, a session with 11 matches | 0.52 s | 1.05 s |
 
-**How many lines.** Of 776 sessions, 16 would be shown a list: half of them 8 lines or more, and at most 22. Of the 108 unregistered items with a usable time, 80 match no session, 5 match one, and 23 match two to six.
+**How many lines.** Of about 780 sessions, 21 would be shown a list: 132 lines in total, half of them 2 lines or fewer, and at most 27.
 
 **Why so many.** A long command, such as a test run of some minutes, overlaps whatever other agents create meanwhile. An agent that prepares five repositories at once adds ten lines to the list of every session with a command running. In the session that built this feature, all 11 lines belonged to other agents.
 
 So the list finds what it should, and most of its lines are not for the reader. The guide therefore tells an agent to register an item only if it knows that its own command created it.
 
-**Leaving out long commands** would remove much of this. Measured an hour later on the same database, with 21 worktrees whose owner is known:
+**Leaving out long commands** would remove much of this. On the same database, with 21 worktrees whose owner is known:
 
 | Commands counted | Owner found | Sessions with a list | Lines in total | Median lines |
 |---|---|---|---|---|
-| All (as built) | 17 of 21 | 17 | 123 | 8 |
-| Up to 5 minutes | 17 of 21 | 14 | 89 | 2 |
-| Up to 1 minute | 17 of 21 | 10 | 64 | 2 |
-| Up to 10 seconds | 17 of 21 | 7 | 44 | 1 |
+| All (as built) | 17 of 21 | 21 | 132 | 2 |
+| Up to 10 minutes | 17 of 21 | 14 | 100 | 2 |
+| Up to 1 minute | 17 of 21 | 8 | 62 | 2 |
 
 The 17 creating commands took 0.2 s to 9.8 s. The sample is small and has no slow setup script, which is what a limit would miss. No limit is built.
