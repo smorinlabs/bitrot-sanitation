@@ -1145,10 +1145,10 @@ fn p25_ts06_batch_borrower_first_ordering_and_failure_blocking() {
     assert_eq!(report.reordered, Some(vec![borrower, provider]));
     let prompt = seen_prompt.lock().unwrap().clone();
     let b_pos = prompt
-        .find(&format!("{borrower}:\n"))
+        .find(&format!("Remove worktree {borrower} (risk:"))
         .expect("borrower section in prompt");
     let p_pos = prompt
-        .find(&format!("{provider}:\n"))
+        .find(&format!("Remove worktree {provider} (risk:"))
         .expect("provider section in prompt");
     assert!(
         b_pos < p_pos,

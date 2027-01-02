@@ -124,8 +124,34 @@ are permanently excluded from the archive. Removing a link leaves its
 external target intact. An overridden check still indicates risk.
 Brot's `--force` permits named overrides and still requires the usual
 consent. The separate Git `--force` line tells you whether Git will be
-asked to force worktree removal. Enter `y` or `yes` to proceed at a prompt.
-Pressing Enter alone declines.
+asked to force worktree removal.
+
+**Inspect before you decide.** At an interactive table prompt, type `d` and
+press Enter to see the full plan for that decision. You can repeat this.
+Brot asks again with No as the default. Type `y` or `yes` and press Enter to
+approve. Pressing Enter alone declines.
+
+**Cleaning several objects.** For example, `brot object clean obj_1 obj_2`
+handles two IDs in one invocation. Under `confirm-each`, you decide separately
+and the first object may be cleaned before the second prompt. Under
+`confirm-batch`, one decision covers the eligible objects shown together.
+Blocked objects and commands that brot only prints are outside that decision.
+
+For example, if you decline the second object under `confirm-each`, the
+result includes the first object's recovery command and a count of each outcome.
+
+```text
+  Restore: brot object restore obj_1
+obj_2 refused BROT205  low        Target: /work/b
+  …
+Partial failure: 2 total, 1 quarantined, 1 without consent
+```
+
+One approval does not guarantee every action will succeed. Check each result
+before restoring anything. An interruption or `--fail-fast` can leave objects
+marked `skipped`. Repeated IDs count once. Separate commands have separate
+results. Narrow terminals stack labels and keep long values intact, so a
+terminal may wrap a path or command on screen.
 
 Use `--verbose` for diagnostics on stderr. Prompts also go to stderr.
 `--plain` or `NO_COLOR` disables status colors. Pipes keep the requested

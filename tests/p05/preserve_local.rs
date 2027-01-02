@@ -189,7 +189,7 @@ fn open_pr_dirty_detached_in_use_and_hard_modes_refuse() {
 fn terminal(lab: &Lab, args: &[&str]) -> Value {
     // A real terminal on stdin, stdout kept separate for JSON.
     let template = lab.std_cmd(args);
-    let mut cmd = std::process::Command::new("/usr/bin/python3");
+    let mut cmd = std::process::Command::new("python3");
     cmd.arg("-c").arg("import os,pty,sys; m,s=pty.openpty(); os.set_inheritable(m,True); os.dup2(s,0); os.execv(sys.argv[1],sys.argv[1:])")
         .arg(template.get_program()).args(template.get_args()).current_dir(template.get_current_dir().unwrap());
     for (key, value) in template.get_envs() {
@@ -206,6 +206,9 @@ fn terminal(lab: &Lab, args: &[&str]) -> Value {
 
 #[test]
 fn terminal_delegation_is_revocable_scoped_and_spent_on_claim() {
+    if !crate::p05_support::has_python() {
+        return;
+    }
     let lab = Lab::new("worker");
     let repo = Repo::init("delegation");
     repo.git(&["branch", "topic"]);

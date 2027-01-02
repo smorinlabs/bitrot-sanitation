@@ -38,6 +38,7 @@ use bitrot_sanitation_cli::{
 };
 use bitrot_sanitation_core::clean::CleanEnv;
 use bitrot_sanitation_core::ports::{CleanPorts, SignalDeferral, SignalPort};
+use bitrot_sanitation_core::service::CleanAnswer;
 use bitrot_sanitation_core::service::HostFacts;
 use bitrot_sanitation_core::store::{Store, StoreRead, StoreResult, StoreTx};
 use bitrot_sanitation_core::types::{TypeRegistry, register_builtin_types};
@@ -185,7 +186,7 @@ fn fail(error: &BrotError, format: OutputFormat) -> ExitCode {
 }
 
 /// Stage 9's prompt as the runtime takes it.
-type Prompt = dyn Fn(&str) -> Result<bool, BrotError>;
+type Prompt<T> = dyn Fn(&str) -> Result<T, BrotError>;
 
 /// The production adapters (design §1.1: constructed only here).
 struct Parts {
@@ -219,7 +220,8 @@ struct Parts {
     /// because the commands that read it refuse first.
     no_clean_env: CleanEnv,
     /// Stage 9's prompt, ended by a signal.
-    prompt: Box<Prompt>,
+    prompt: Box<Prompt<bool>>,
+    clean_prompt: Box<Prompt<CleanAnswer>>,
     /// Opportunistic detached auto-purge spawner (P29).
     spawn_auto_purge: Box<AutoPurgeSpawner>,
     /// Opportunistic detached background reconcile spawner.
@@ -249,6 +251,15 @@ fn clean_color() -> bool {
     ) && (locale.ends_with("utf-8") || locale.ends_with("utf8"))
 }
 
+// Query each output descriptor independently. A pipe has no column budget,
+// even when stdin or the other output descriptor is a terminal.
+fn columns(fd: impl std::os::fd::AsFd) -> Option<usize> {
+    rustix::termios::tcgetwinsize(fd)
+        .ok()
+        .map(|s| usize::from(s.ws_col))
+        .filter(|&n| n > 0)
+}
+
 fn runtime_parts(
     signals: &Signals,
     committed: &Arc<AtomicBool>,
@@ -266,6 +277,8 @@ fn runtime_parts(
         stdin_tty,
         stderr_tty: io::stderr().is_terminal(),
         clean_color: clean_color(),
+        clean_columns: columns(io::stdout()),
+        prompt_columns: columns(io::stderr()),
         cwd: std::env::current_dir().ok(),
         // `var_os`: a path need not be UTF-8; empty still means unset.
         brot_config: std::env::var_os("BROT_CONFIG")
@@ -425,7 +438,11 @@ fn runtime_parts(
         no_clean_env: CleanEnv::default(),
         prompt: {
             let signals = signals.clone();
-            Box::new(move |q: &str| prompt(q, &signals))
+            Box::new(move |q: &str| prompt(q, &signals).map(|line| consents(&line)))
+        },
+        clean_prompt: {
+            let signals = signals.clone();
+            Box::new(move |q: &str| prompt(q, &signals).map(|line| clean_answer(&line)))
         },
         spawn_auto_purge: if refresh_child || auto_purge_child || reconcile_child {
             Box::new(|_| {})
@@ -455,8 +472,8 @@ fn runtime_parts(
 /// once (review 2, R2-N4): `read_line` restarts after a signal, so the line
 /// is read on a helper thread and the wait for it checks the signal flag in
 /// short slices. The thread stays blocked on stdin; the process exits soon.
-fn prompt(question: &str, signals: &Signals) -> Result<bool, BrotError> {
-    ask(
+fn prompt(question: &str, signals: &Signals) -> Result<String, BrotError> {
+    read_answer(
         question,
         &mut io::stderr().lock(),
         || {
@@ -478,13 +495,23 @@ fn consents(line: &str) -> bool {
     line.ends_with('\n') && matches!(line.trim(), "y" | "Y" | "yes" | "YES" | "Yes")
 }
 
+fn clean_answer(line: &str) -> CleanAnswer {
+    if consents(line) {
+        CleanAnswer::Yes
+    } else if line.ends_with('\n') && line.trim() == "d" {
+        CleanAnswer::Details
+    } else {
+        CleanAnswer::No
+    }
+}
+
 /// [`prompt`] with its stream, its reader and its signal check given.
-fn ask(
+fn read_answer(
     question: &str,
     err: &mut dyn Write,
     read: impl FnOnce() -> io::Result<String> + Send + 'static,
     pending: &dyn Fn() -> Option<ErrorCode>,
-) -> Result<bool, BrotError> {
+) -> Result<String, BrotError> {
     let interrupted =
         |code: ErrorCode| BrotError::new(code, "interrupted at the prompt; nothing was cleaned");
     if let Some(code) = pending() {
@@ -511,7 +538,12 @@ fn ask(
             return Err(interrupted(code));
         }
         match rx.recv_timeout(PROMPT_SLICE) {
-            Ok(Ok(answer)) => return Ok(consents(&answer)),
+            Ok(Ok(answer)) => {
+                if let Some(code) = pending() {
+                    return Err(interrupted(code));
+                }
+                return Ok(answer);
+            }
             // Fail closed: no answer is never consent (BROT205, design §14:
             // "a required answer not given").
             Ok(Err(e)) => {
@@ -632,6 +664,7 @@ impl Parts {
             asset_output: &self.asset_output,
             clean,
             prompt: self.prompt.as_ref(),
+            clean_prompt: Some(self.clean_prompt.as_ref()),
             open_read_only: self.open_read_only.as_ref(),
             clean_error: self.clean_env.as_ref().err(),
         }
@@ -821,6 +854,29 @@ mod tests {
             terminate: Arc::new(AtomicBool::new(false)),
             hangup: Arc::new(AtomicBool::new(false)),
             deferred: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn ask(
+        question: &str,
+        err: &mut dyn Write,
+        read: impl FnOnce() -> io::Result<String> + Send + 'static,
+        pending: &dyn Fn() -> Option<ErrorCode>,
+    ) -> Result<bool, BrotError> {
+        read_answer(question, err, read, pending).map(|line| consents(&line))
+    }
+
+    #[test]
+    fn details_are_never_consent() {
+        for line in ["d\n", " d \r\n"] {
+            assert_eq!(clean_answer(line), CleanAnswer::Details);
+            assert!(!consents(line));
+        }
+        for line in ["d", "dy\n", "y", "yes", "", "YEs\n", "\n"] {
+            assert_eq!(clean_answer(line), CleanAnswer::No);
+        }
+        for line in ["y\n", "YES\n", " Yes \r\n"] {
+            assert_eq!(clean_answer(line), CleanAnswer::Yes);
         }
     }
 

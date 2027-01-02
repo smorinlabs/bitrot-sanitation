@@ -38,8 +38,9 @@ pub struct RefusalView {
 }
 
 impl RefusalView {
-    // A named key can match even though a stale worktree makes it a hard stop.
-    fn overridden(&self) -> bool {
+    /// A named key can match even though a stale worktree makes it a hard stop.
+    #[must_use]
+    pub fn overridden(&self) -> bool {
         self.cleared && self.risk_class != RiskClass::HardStop
     }
 }
@@ -1248,6 +1249,7 @@ mod tests {
             &p,
             &Default::default(),
             Path::new("/home/user"),
+            None,
         )
         .join("\n");
         assert!(compact.contains("Root: /home/user1/w"));
@@ -1361,7 +1363,7 @@ mod tests {
             notes: p.notes.clone(),
             ..Default::default()
         };
-        let lines = preview(ObjectId(1), &p, &sanity, Path::new(""));
+        let lines = preview(ObjectId(1), &p, &sanity, Path::new(""), None);
         assert!(lines.contains(&"    c -> /z".to_owned()));
         assert!(lines.contains(&"    (+ 2 more)".to_owned()));
     }
@@ -1385,7 +1387,7 @@ mod tests {
             stateful_files: files,
             ..Default::default()
         };
-        let prompt = preview(ObjectId(1), &p, &sanity, Path::new("")).join("\n");
+        let prompt = preview(ObjectId(1), &p, &sanity, Path::new(""), None).join("\n");
         assert_eq!(prompt.matches(".pem").count(), 20);
         assert!(prompt.contains("22 stateful paths"));
         assert!(prompt.contains("(+ 2 more)"));
