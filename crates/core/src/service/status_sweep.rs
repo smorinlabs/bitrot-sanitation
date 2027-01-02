@@ -32,6 +32,7 @@ use crate::clean::eligibility::{self, EligibilityDecision, EligibilityInput};
 use crate::clean::git::branch::{self, parse_github_slug};
 use crate::clean::git::nested::batch_worktree_order;
 use crate::clean::git::remote;
+use crate::clean::git::repo_filters;
 use crate::clean::git::worktree_checks;
 use crate::clean::ignored::{self, IgnoredBlockReason, IgnoredVerdict};
 use crate::clean::mode;
@@ -46,8 +47,8 @@ use crate::model::{
 };
 use crate::ports::{
     BranchPrInfo, BranchProtection, CleanPorts, EvalPorts, ForgeEffects, ForgeFailure, ForgePort,
-    GitCall, GitClass, GitEnd, GitOutput, GitRunPort, LivenessPort, LockMode, LockName, PrInfo,
-    PrState, RepoPrBatch,
+    FsPort, GitCall, GitClass, GitEnd, GitOutput, GitRunPort, LivenessPort, LockMode, LockName,
+    PrInfo, PrState, RepoPrBatch,
 };
 use crate::store::{self, StoreRead};
 use crate::types::{
@@ -838,6 +839,7 @@ struct ProbeCache<'a> {
     forge_effects: &'a dyn ForgeEffects,
     forge_port: &'a dyn ForgePort,
     git: &'a dyn GitRunPort,
+    fs: &'a dyn FsPort,
     offline: bool,
     deadline: Option<Instant>,
     rate_limited: AtomicBool,
@@ -858,6 +860,7 @@ impl<'a> ProbeCache<'a> {
         forge_effects: &'a dyn ForgeEffects,
         forge_port: &'a dyn ForgePort,
         git: &'a dyn GitRunPort,
+        fs: &'a dyn FsPort,
         offline: bool,
         deadline: Option<Instant>,
         candidates: &[ObjectRow],
@@ -925,6 +928,7 @@ impl<'a> ProbeCache<'a> {
             forge_effects,
             forge_port,
             git,
+            fs,
             offline,
             deadline,
             rate_limited: AtomicBool::new(false),
@@ -1197,8 +1201,52 @@ impl ForgePort for ProbeCache<'_> {
     }
 }
 
+impl ProbeCache<'_> {
+    /// Run `git status` with the repository's own filter commands off, so
+    /// that a read-only report never runs them (FR-STAT-1).
+    fn run_status(&self, call: &GitCall<'_>) -> io::Result<GitOutput> {
+        let off = repo_filters::off(&repo_filters::names(self, self.fs, call.cwd)?);
+        let mut config = call.config.to_vec();
+        config.extend(off.iter().map(|(key, value)| (key.as_str(), *value)));
+        self.run_cached(&GitCall {
+            config: &config,
+            ..*call
+        })
+    }
+
+    /// The repository filters without which git cannot tell whether the
+    /// files it lists as modified in `worktree` changed; `None` when it
+    /// lists a change that needs no filter.
+    fn filters_needed(&self, worktree: &Path) -> io::Result<Option<BTreeSet<String>>> {
+        let names = repo_filters::names(self, self.fs, worktree)?;
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let args = worktree_checks::status_args(false);
+        let out = self.run(&crate::clean::git::call::plain(
+            worktree,
+            GitClass::Read,
+            &args,
+        ))?;
+        repo_filters::needed(self, worktree, &names, &out.stdout)
+    }
+}
+
 impl GitRunPort for ProbeCache<'_> {
     fn run(&self, call: &GitCall<'_>) -> io::Result<GitOutput> {
+        if call.args.first() == Some(&"status") {
+            return self.run_status(call);
+        }
+        self.run_cached(call)
+    }
+
+    fn alternates_env_set(&self) -> bool {
+        self.git.alternates_env_set()
+    }
+}
+
+impl ProbeCache<'_> {
+    fn run_cached(&self, call: &GitCall<'_>) -> io::Result<GitOutput> {
         let is_ls_remote = call.args.first() == Some(&"ls-remote");
         if is_ls_remote && self.offline {
             return Err(io::Error::other("offline (--offline)"));
@@ -1241,10 +1289,6 @@ impl GitRunPort for ProbeCache<'_> {
             );
         }
         self.git.run(call)
-    }
-
-    fn alternates_env_set(&self) -> bool {
-        self.git.alternates_env_set()
     }
 }
 
@@ -1303,6 +1347,7 @@ impl Services<'_> {
             req.clean.forge,
             req.forge,
             req.clean.git,
+            self.ports.fs,
             req.offline,
             deadline,
             &plan.candidates,
@@ -1798,6 +1843,7 @@ impl Services<'_> {
                 req.status.clean.forge,
                 req.status.forge,
                 req.status.clean.git,
+                self.ports.fs,
                 req.status.offline,
                 deadline,
                 &plan.candidates,
@@ -1853,6 +1899,7 @@ impl Services<'_> {
             req.status.clean.forge,
             req.status.forge,
             req.status.clean.git,
+            self.ports.fs,
             req.status.offline,
             deadline,
             &plan.candidates,
@@ -2174,6 +2221,7 @@ impl Services<'_> {
                             req.status.clean.forge,
                             req.status.forge,
                             req.status.clean.git,
+                            self.ports.fs,
                             req.status.offline,
                             None,
                             std::slice::from_ref(&row),
@@ -4281,6 +4329,23 @@ impl Services<'_> {
             match r.key {
                 RefusalKey::DirtyTree | RefusalKey::HiddenChanges => {
                     has_dirty = true;
+                    if r.key == RefusalKey::DirtyTree
+                        && let Ok(Some(names)) = cache.filters_needed(&wt_path)
+                    {
+                        let names: Vec<String> = names.into_iter().collect();
+                        checks.push(CheckOutcome::unknown(
+                            "K101",
+                            format!(
+                                "cannot tell whether {} file(s) changed without running the \
+                                 filter '{}' from this repository's own Git settings; if you \
+                                 trust them, run `git status` in the worktree and check again",
+                                r.evidence.len(),
+                                names.join("', '")
+                            ),
+                            r.evidence.clone(),
+                        ));
+                        continue;
+                    }
                     checks.push(CheckOutcome::block(
                         "K101",
                         r.message.clone(),
@@ -6294,7 +6359,8 @@ mod tests {
         );
         let forge_port = FakeForge::new();
         let git = FakeGitRun::new();
-        let cache = ProbeCache::new(&forge_effects, &forge_port, &git, false, None, &[]);
+        let fs = crate::fakes::FakeFs::new();
+        let cache = ProbeCache::new(&forge_effects, &forge_port, &git, &fs, false, None, &[]);
         cache.enable_batch_slug("o/r");
 
         // Concurrent queries for multiple branches, stacked base PRs, and PR URLs
@@ -6317,7 +6383,7 @@ mod tests {
         // Expired deadline fails closed immediately without spawning any forge call.
         let forge2 = FakeForgeEffects::new();
         let expired = Instant::now().checked_sub(Duration::from_secs(1));
-        let cache2 = ProbeCache::new(&forge2, &forge_port, &git, false, expired, &[]);
+        let cache2 = ProbeCache::new(&forge2, &forge_port, &git, &fs, false, expired, &[]);
         let err = cache2.prs_for_branch("o/r", "feat/one").unwrap_err();
         assert!(err.message().contains("reporting time budget exceeded"));
         assert!(cache2.is_budget_exceeded());

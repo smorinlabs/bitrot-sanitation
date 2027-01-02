@@ -11,6 +11,7 @@ pub mod parse;
 pub mod refs;
 pub mod remote;
 pub mod removal;
+pub(crate) mod repo_filters;
 pub mod stale_entry;
 pub mod worktree_checks;
 
