@@ -316,6 +316,17 @@ pub(super) struct Planned {
     pub canonical_target: policy::CanonicalTarget,
 }
 
+impl Planned {
+    pub(super) fn prompt(&self, id: ObjectId) -> String {
+        let mut text = String::new();
+        for line in plan_view::preview(id, &self.view, &self.sanity) {
+            text.push_str(&line.replace(['\n', '\r'], "?"));
+            text.push('\n');
+        }
+        text
+    }
+}
+
 /// Shares one `pr_info` read between stage 2 (`check`) and stage 5
 /// (`plan_clean`) within a single `Run::plan` call so cleaning a PR does not
 /// run `gh pr view` twice back-to-back and stage 2 / stage 5 cannot disagree
@@ -579,7 +590,7 @@ impl Run<'_, '_> {
         // Stage 9: enforce policy (`plan_bound: false` on sequential path) and
         // seal `ApprovedPlan` ONLY after confirmation succeeds.
         let (decision, interactive_confirmed) = self
-            .confirm(id, &p.view, batch, false, Some(&plan_fp))
+            .confirm(id, &p, batch, false, Some(&plan_fp))
             .map_err(|error| CleanOneErr { risk, error })?;
         let approved = policy::approve_claimed(
             p.stage5.clone(),
@@ -659,8 +670,7 @@ impl Run<'_, '_> {
         plan_fp: &str,
     ) -> Result<CleanResult, BrotError> {
         let t = self.svc.types.get(&p.row.type_key)?;
-        let (decision, interactive_confirmed) =
-            self.confirm(id, &p.view, batch, true, Some(plan_fp))?;
+        let (decision, interactive_confirmed) = self.confirm(id, &p, batch, true, Some(plan_fp))?;
         let approved = policy::approve_claimed(
             p.stage5.clone(),
             &p.collected_view,
@@ -2043,7 +2053,7 @@ impl Run<'_, '_> {
     fn confirm(
         &self,
         id: ObjectId,
-        view: &PlanView,
+        planned: &Planned,
         batch: bool,
         plan_bound: bool,
         plan_fp: Option<&str>,
@@ -2061,7 +2071,7 @@ impl Run<'_, '_> {
             PolicyContext {
                 policy: consent_policy,
                 source: self.caller.source,
-                risk: view.risk_class,
+                risk: planned.view.risk_class,
                 batch,
                 yes: self.req.yes,
                 no_input: self.req.no_input,
@@ -2074,11 +2084,7 @@ impl Run<'_, '_> {
             PolicyDecision::Proceed => Ok((decision, false)),
             PolicyDecision::Refuse(e) => Err(e.clone()),
             PolicyDecision::PromptObject | PolicyDecision::PromptBatch => {
-                let mut text = format!("clean {id}:\n");
-                for l in plan_view::lines(view) {
-                    text.push_str(&l);
-                    text.push('\n');
-                }
+                let mut text = planned.prompt(id);
                 text.push_str("proceed?");
                 if (self.req.confirm)(&text)? {
                     Ok((decision, true))
@@ -2399,14 +2405,19 @@ impl Run<'_, '_> {
             .signals
             .pending()
             .map(|code| signal(code, "the clean had finished"));
-        Ok(CleanResult::new(
+        let mut res = CleanResult::new(
             id,
             CleanOutcomeKind::AlreadyGone.as_str(),
             self.req.config.clean.policy,
             p.view.risk_class,
             Some(p.view),
             exit,
-        ))
+        );
+        res.receipt = res
+            .plan
+            .as_ref()
+            .map(|view| plan_view::receipt(view, false, res.error.is_some(), &Value::Null));
+        Ok(res)
     }
 
     /// Stage 10: lock, claim, verify, execute, finish or release, unlock.
@@ -2961,6 +2972,7 @@ impl Run<'_, '_> {
             End::Cleaned | End::Purged => "cleaned",
         };
         let risk = view.risk_class;
+        let receipt = plan_view::receipt(&view, end == End::Quarantined, exit.is_some(), &detail);
         let mut res = CleanResult::new(
             id,
             outcome,
@@ -2969,6 +2981,7 @@ impl Run<'_, '_> {
             Some(view),
             exit,
         );
+        res.receipt = Some(receipt);
         res.ignored_loss.clone_from(&p.ignored_loss);
         Ok(res)
     }

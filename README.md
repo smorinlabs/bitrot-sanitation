@@ -79,27 +79,33 @@ Cleared since this session last saw them (1):
 
 `brot object clean` rechecks existence, blockers, Git state, and risk before cleanup. Live linked worktrees default to `archive` mode—saving a Git backup ref plus staged/unstaged patches and non-ignored untracked files—so `brot object restore` works uniformly until the archive is purged. Pass `--mode backup-ref` if you prefer lightweight ref-only removal with no archive bundle.
 
-In this example, `obj_1` is a validated worktree with no open blockers.
+The confirmation prompt summarizes the target, operation, risk and recovery limits.
+For the full path list, add `--dry-run` to the same command. This also shows the
+effective policy, each refusal and the plan fingerprint. A listed directory
+counts once. Its nested entries are additional files, directories or links.
+
+Here is an excerpt for a validated worktree with an ignored private key.
 
 ```text
 $ brot object clean obj_1 --dry-run
-obj_1 planned BROT504: refused: BROT504:dirty-tree: the worktree /work/app-fix has modified or untracked files …
+obj_1 planned BROT506: refused: BROT506:stateful-file: …
   mode: archive
   policy: auto
   risk: soft-risk
-  effect: pin backup refs under refs/brot/backup/ (…)
-  effect: archive the worktree (HEAD backup ref, patches, untracked files except ignored ones) (…)
-  effect: remove the worktree (…)
   …
-  backup ref: refs/brot/backup/1/1 -> 162b95ce…
-  ignored, deleted: .env
-  modified or untracked, deleted: uncommitted.txt
-  undo: brot object restore obj_1
-  refusal: BROT504:dirty-tree (not cleared) [soft-risk]: the worktree /work/app-fix has modified or untracked files
-    uncommitted.txt
+  ignored, deleted: local/
+  ignored stateful (.env/db/pem): local/client.pem
+  …
+  refusal: BROT506:stateful-file (blocked) [soft-risk]: …
+    local/client.pem
+plan_fingerprint: …
 ```
 
-**Check every `ignored, deleted` entry before proceeding.** Cleanup deletes Git-ignored files such as `.env` even in an otherwise clean worktree. The archive excludes them. Save anything you need outside the worktree, resolve the refusal, and repeat the dry run before cleaning.
+**Save anything you need outside the worktree first.** Git-ignored files
+are permanently excluded from the archive. Removing a link leaves its
+external target intact. A blocked refusal prevents cleanup. An overridden
+refusal means that specific guard was cleared. `--force` still requires the
+usual consent. Enter `y` or `yes` to proceed. Pressing Enter alone declines.
 
 The ignored-file check `K301` recognizes one file that `pr-merge-flow` can regenerate.
 When the worktree contains a regular `PROJECTS.md` file, the default allow-list
@@ -119,15 +125,17 @@ worktree before cleaning it. An explicit clean of a validated worktree can
 still delete ignored files. To protect even the generated file, leave both
 its path and `.claude/` out of `sweep.ignored-allowlist`.
 
+After moving the private key out and checking the plan again, the worktree
+in this example has two disposable ignored files left. The result names the
+actual archive and Git backup ref. Restore is available until purge.
+
 ```text
 $ brot object clean obj_1 --yes
-obj_1 quarantined
-  mode: archive
-  policy: auto
-  risk: low
-  …
-  backup ref: refs/brot/backup/1/1 -> 162b95ce…
-  undo: brot object restore obj_1
+obj_1 quarantined: Removed worktree /work/app-fix
+  Archive: /data/quarantine/…/1/1/item/app-fix
+  Backup ref: refs/brot/backup/1/1 -> 162b95ce…
+  Restore: brot object restore obj_1
+  Not recoverable from brot: 2 ignored paths and their contents.
 
 $ brot object restore obj_1
 obj_1 restored to /work/app-fix

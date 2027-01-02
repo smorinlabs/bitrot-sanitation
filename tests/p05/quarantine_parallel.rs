@@ -19,12 +19,42 @@ fn ts14_sigterm_after_verified_keeps_a_hard_clean_restorable() {
         &[("BROT_TEST_CHECKPOINT", "after-verified:sigterm")],
     );
     assert_eq!(out.code, Some(143), "{}", out.text());
+    let held = lab.q(&id, "quarantine_path").expect("held item");
+    assert!(
+        out.stdout
+            .contains(&format!("Quarantine path for any remaining data: {held}")),
+        "{}",
+        out.text()
+    );
+    assert!(!out.stdout.contains("no backup or restore"));
     assert_eq!(lab.q(&id, "state").as_deref(), Some("held"));
     assert_eq!(lab.q(&id, "destroy_started_at"), None);
     assert_eq!(lab.status(&id), "quarantined");
     assert!(!dir.exists());
     lab.ok(&["object", "restore", &id]);
     assert_eq!(std::fs::read(dir.join("a")).expect("restored"), b"a");
+}
+
+#[test]
+fn interrupted_hard_deletion_never_promises_an_intact_capture() {
+    let lab = Lab::new("q-partial-hard");
+    let dir = lab.dir("job");
+    lab.file("job/b", "b");
+    let id = lab.register_path(&dir, "directory");
+    let out = lab.run_env(
+        &["object", "clean", &id, "--yes", "--mode", "hard"],
+        &[("BROT_TEST_CHECKPOINT", "mid-destroy:sigterm")],
+    );
+    assert_eq!(out.code, Some(143), "{}", out.text());
+    let held = lab.q(&id, "quarantine_path").expect("held row");
+    assert_eq!(std::fs::read_dir(&held).expect("remainder").count(), 1);
+    assert!(
+        out.stdout
+            .contains(&format!("Quarantine path for any remaining data: {held}")),
+        "{}",
+        out.text()
+    );
+    assert!(!out.stdout.contains("brot object restore"));
 }
 
 mod slow {

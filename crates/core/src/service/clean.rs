@@ -21,7 +21,7 @@ use serde::Serialize;
 use super::Services;
 use crate::clean::git::nested::batch_worktree_order;
 use crate::clean::ignored::IgnoredLossReport;
-use crate::clean::plan_view::{self, PlanView};
+use crate::clean::plan_view::PlanView;
 use crate::clean::policy::{self, CanonicalTarget, PlanFingerprintInput};
 use crate::clean::{AreaKind, PreGateRefusal, RefusalKey, RiskClass};
 use crate::config::{CleanPolicy, Config, DeleteMode};
@@ -126,6 +126,9 @@ pub struct CleanResult {
     /// Evidence, authorization and recovery for an explicit local archive.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preservation: Option<serde_json::Value>,
+    /// Human result built at completion, separate from the approved plan.
+    #[serde(skip)]
+    pub receipt: Option<Vec<String>>,
     /// The failure itself, for the exit status (R6.3).
     #[serde(skip)]
     pub error: Option<BrotError>,
@@ -144,6 +147,7 @@ impl CleanResult {
         Self {
             id,
             preservation: None,
+            receipt: None,
             outcome: outcome.to_owned(),
             effective_policy,
             risk_class,
@@ -668,10 +672,10 @@ impl Services<'_> {
         let mut batch_approved = true;
         let mut prompt_err: Option<BrotError> = None;
         if use_batch_prompt {
-            let views: Vec<(ObjectId, &PlanView)> = staged
+            let views: Vec<(ObjectId, &pipeline::Planned)> = staged
                 .iter()
                 .filter_map(|item| match item {
-                    Staged::Execute(id, p) => Some((*id, &p.view)),
+                    Staged::Execute(id, p) => Some((*id, p.as_ref())),
                     _ => None,
                 })
                 .collect();
@@ -907,10 +911,10 @@ impl Services<'_> {
             return Ok(report);
         }
 
-        let views: Vec<(ObjectId, &PlanView)> = staged
+        let views: Vec<(ObjectId, &pipeline::Planned)> = staged
             .iter()
             .filter_map(|item| match item {
-                Staged::Claim(id, p) => Some((*id, &p.view)),
+                Staged::Claim(id, p) => Some((*id, p.as_ref())),
                 _ => None,
             })
             .collect();
@@ -1019,7 +1023,7 @@ impl Services<'_> {
 /// `confirm-batch` (shared by `clean_confirm_batch` and `clean_expect_plan`).
 fn prompt_batch_plans(
     policy: CleanPolicy,
-    views: &[(ObjectId, &PlanView)],
+    views: &[(ObjectId, &pipeline::Planned)],
     confirm: &dyn Fn(&str) -> Result<bool, BrotError>,
 ) -> Result<bool, BrotError> {
     let claim_count = views.len();
@@ -1032,12 +1036,9 @@ fn prompt_batch_plans(
         "clean {claim_count} {noun} (policy: {}):\n",
         policy.as_str()
     );
-    for (id, view) in views {
+    for (id, planned) in views {
         text.push_str(&format!("{id}:\n"));
-        for l in plan_view::lines(view) {
-            text.push_str(&l);
-            text.push('\n');
-        }
+        text.push_str(&planned.prompt(*id));
     }
     if claim_count == 1 {
         text.push_str("proceed?");

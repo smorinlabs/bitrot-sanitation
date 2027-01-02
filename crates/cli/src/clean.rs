@@ -95,7 +95,7 @@ pub(crate) fn run(
     Ok((report, store))
 }
 
-/// The table form: one line per object, then its plan.
+/// Only executed objects have a receipt, even with `--expect-plan`.
 pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
     if let Some(order) = &r.reordered {
         let names: Vec<String> = order.iter().map(ToString::to_string).collect();
@@ -106,28 +106,31 @@ pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
         )?;
     }
     for o in &r.objects {
+        if let Some(receipt) = &o.receipt {
+            let mut lines = receipt.iter().map(String::as_str);
+            match (&o.code, &o.message) {
+                (Some(code), Some(m)) => {
+                    row!(out, "{} {} with error {code}: {m}", o.id, o.outcome)?
+                }
+                _ => row!(
+                    out,
+                    "{} {}: {}",
+                    o.id,
+                    o.outcome,
+                    lines.next().unwrap_or_default()
+                )?,
+            }
+            for line in lines {
+                row!(out, "  {line}")?;
+            }
+            preservation(o.preservation.as_ref(), out)?;
+            continue;
+        }
         match (&o.code, &o.message) {
             (Some(code), Some(m)) => row!(out, "{} {} {code}: {m}", o.id, o.outcome)?,
             _ => row!(out, "{} {}", o.id, o.outcome)?,
         }
-        if let Some(r) = &o.preservation {
-            row!(
-                out,
-                "  {}. {} retention. {}",
-                r["evidence"]["publication"].as_str().unwrap_or("unknown"),
-                r["retention"].as_str().unwrap_or("unknown"),
-                r["next"].as_str().unwrap_or("")
-            )?;
-            if let Some(reason) = r["evidence"]["reason"].as_str() {
-                row!(out, "  {reason}")?;
-            }
-            if let Some(bundle) = r["bundle"].as_str() {
-                row!(out, "  local recovery bundle: {bundle}")?;
-            }
-            if let Some(worker) = r["worker"].as_str() {
-                row!(out, "  scoped worker: {worker}")?;
-            }
-        }
+        preservation(o.preservation.as_ref(), out)?;
         if let Some(p) = &o.plan {
             for line in plan_view::lines(p) {
                 row!(out, "{line}")?;
@@ -166,6 +169,28 @@ pub(crate) fn table(r: &CleanReport, out: &mut dyn Write) -> io::Result<()> {
     }
     if let Some(fp) = &r.plan_fingerprint {
         row!(out, "plan_fingerprint: {fp}")?;
+    }
+    Ok(())
+}
+
+fn preservation(value: Option<&serde_json::Value>, out: &mut dyn Write) -> io::Result<()> {
+    if let Some(r) = value {
+        row!(
+            out,
+            "  {}. {} retention. {}",
+            r["evidence"]["publication"].as_str().unwrap_or("unknown"),
+            r["retention"].as_str().unwrap_or("unknown"),
+            r["next"].as_str().unwrap_or("")
+        )?;
+        if let Some(reason) = r["evidence"]["reason"].as_str() {
+            row!(out, "  {reason}")?;
+        }
+        if let Some(bundle) = r["bundle"].as_str() {
+            row!(out, "  local recovery bundle: {bundle}")?;
+        }
+        if let Some(worker) = r["worker"].as_str() {
+            row!(out, "  scoped worker: {worker}")?;
+        }
     }
     Ok(())
 }

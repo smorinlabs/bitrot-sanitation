@@ -3,6 +3,11 @@
 //! A dry run's view equals the executed one except for the quarantine
 //! `<n>`, which it prints as `<n>`.
 
+mod human;
+
+pub(crate) use human::preview;
+pub(crate) use human::receipt;
+
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -474,14 +479,7 @@ fn effect_phrase(name: &str) -> Option<&'static str> {
     })
 }
 
-/// The plan as lines of text, for the table output and the prompt.
-#[must_use]
-pub fn lines(p: &PlanView) -> Vec<String> {
-    let mut out = vec![
-        format!("  mode: {}", p.mode),
-        format!("  policy: {}", p.effective_policy),
-        format!("  risk: {}", p.risk_class),
-    ];
+fn effects(p: &PlanView, out: &mut Vec<String>) {
     for e in &p.effects {
         let name = e["effect"].as_str().unwrap_or_default();
         if name == "PrintCommand" {
@@ -534,11 +532,17 @@ pub fn lines(p: &PlanView) -> Vec<String> {
                 .to_owned(),
         });
     }
-    let list = |out: &mut Vec<String>, label: &str, items: &[String]| {
-        for i in items {
-            out.push(format!("  {label}: {i}"));
-        }
-    };
+}
+
+/// Full inspection for `--dry-run` and print-only commands.
+#[must_use]
+pub fn lines(p: &PlanView) -> Vec<String> {
+    let mut out = vec![
+        format!("  mode: {}", p.mode),
+        format!("  policy: {}", p.effective_policy),
+        format!("  risk: {}", p.risk_class),
+    ];
+    effects(p, &mut out);
     list(&mut out, "path", &p.paths);
     for c in &p.captures {
         out.push(format!(
@@ -584,7 +588,7 @@ pub fn lines(p: &PlanView) -> Vec<String> {
         out.push(format!("  preserved branch: {b}"));
     }
     for r in &p.refusals {
-        let state = if r.cleared { "cleared" } else { "not cleared" };
+        let state = if r.cleared { "overridden" } else { "blocked" };
         out.push(format!(
             "  refusal: {} ({state}) [{}]: {}",
             r.key, r.risk_class, r.message
@@ -593,22 +597,32 @@ pub fn lines(p: &PlanView) -> Vec<String> {
             out.push(format!("    {e}"));
         }
     }
-    for k in &p.unused_overrides {
-        out.push(format!("  unused override: {k}"));
-    }
-    for b in &p.not_evaluated {
-        out.push(format!(
-            "  blocker {} ({}, {}): not evaluated: {}",
-            b.blocker, b.condition, b.state, b.reason
-        ));
-    }
-    if p.orphaned {
-        out.push("  sessions: orphaned".to_owned());
-    }
+    context(p, &mut out, "  ");
     for n in &p.notes {
         out.push(format!("  note: {n}"));
     }
     out
+}
+
+fn list(out: &mut Vec<String>, label: &str, items: &[String]) {
+    for i in items {
+        out.push(format!("  {label}: {i}"));
+    }
+}
+
+fn context(p: &PlanView, out: &mut Vec<String>, indent: &str) {
+    for k in &p.unused_overrides {
+        out.push(format!("{indent}unused override: {k}"));
+    }
+    for b in &p.not_evaluated {
+        out.push(format!(
+            "{indent}blocker {} ({}, {}): not evaluated: {}",
+            b.blocker, b.condition, b.state, b.reason
+        ));
+    }
+    if p.orphaned {
+        out.push(format!("{indent}sessions: orphaned"));
+    }
 }
 
 /// `s` with every occurrence of `old` that is not followed by a digit
@@ -1019,7 +1033,7 @@ mod tests {
         assert!(text.contains(&"  risk: soft-risk".to_owned()), "{text:?}");
         assert!(
             text.iter()
-                .any(|l| l.contains("BROT504:dirty-tree (not cleared) [soft-risk]")),
+                .any(|l| l.contains("BROT504:dirty-tree (blocked) [soft-risk]")),
             "{text:?}"
         );
 
@@ -1056,6 +1070,94 @@ mod tests {
         });
         v.effects = effects;
         v
+    }
+
+    #[test]
+    fn partial_and_stale_worktree_results_do_not_claim_file_deletion() {
+        let mut p = view_of(vec![json!({
+            "effect": "GitWorktreeRemove", "path": "/w", "stale_entry": false
+        })]);
+        p.mode = "archive".into();
+        p.ignored.push("local/".into());
+        p.captures.push(CaptureView {
+            root: "/w".into(),
+            area: AreaKind::Central,
+            item_path: "/saved/7/item/w".into(),
+        });
+        p.restore_command = Some("brot object restore obj_1".into());
+        let partial = receipt(&p, true, true, &Value::Null).join("\n");
+        assert!(partial.contains("Archive: /saved/7/item/w"));
+        assert!(partial.contains("Restore: brot object restore obj_1"));
+        assert!(!partial.contains("Removed"));
+        p.mode = "backup-ref".into();
+        p.captures.clear();
+        p.ignored.clear();
+        p.effects[0]["stale_entry"] = json!(true);
+        p.restore_command = Some("git worktree add /w topic".into());
+        p.backup_refs = vec!["refs/brot/backup/1/2 -> abc".into()];
+        assert_eq!(
+            receipt(&p, false, false, &Value::Null),
+            [
+                "Removed stale worktree entry /w",
+                "Backup ref: refs/brot/backup/1/2 -> abc",
+                "Restore: git worktree add /w topic",
+            ]
+        );
+    }
+
+    #[test]
+    fn late_errors_still_report_recovery_limits() {
+        let mut p = view_of(vec![json!({"effect":"GitWorktreeRemove","path":"/w"})]);
+        p.mode = "hard".into();
+        assert_eq!(
+            receipt(&p, false, true, &Value::Null),
+            ["Hard deletion: no backup or restore."]
+        );
+        p.mode = "backup-ref".into();
+        p.dirty.push("data".into());
+        let result = receipt(&p, false, true, &Value::Null).join("\n");
+        assert!(result.contains("Uncommitted changes were not saved."));
+        assert!(!result.contains("Removed"));
+    }
+
+    #[test]
+    fn escaping_link_overflow_is_separate_from_the_last_target() {
+        let mut p = view_of(vec![json!({"effect":"GitWorktreeRemove","path":"/w"})]);
+        p.roots.push("/w".into());
+        p.notes.push("5 escaping symlinks inside gitignored worktree directories will be unlinked (targets untouched): /w/a -> /x, /w/b -> /y, /w/c -> /z, (+ 2 more)".into());
+        let sanity = crate::clean::sanity::SanityReport {
+            notes: p.notes.clone(),
+            ..Default::default()
+        };
+        let lines = preview(ObjectId(1), &p, &sanity);
+        assert!(lines.contains(&"    c -> /z".to_owned()));
+        assert!(lines.contains(&"    (+ 2 more)".to_owned()));
+    }
+
+    #[test]
+    fn capped_evidence_and_loss_report_do_not_repeat_stateful_paths() {
+        let mut p = view_of(vec![json!({"effect":"GitWorktreeRemove","path":"/w"})]);
+        p.roots.push("/w".into());
+        let files: Vec<_> = (0..22).map(|i| format!("cache/{i:02}.pem")).collect();
+        let mut evidence = files[..20].to_vec();
+        evidence.push("(+ 2 more)".into());
+        p.ignored_loss = Some(IgnoredLossReport::unknown("unreadable", &files));
+        p.refusals.push(RefusalView {
+            key: RefusalKey::StatefulFile,
+            risk_class: RiskClass::SoftRisk,
+            message: "stateful".into(),
+            evidence,
+            cleared: true,
+        });
+        let sanity = crate::clean::sanity::SanityReport {
+            stateful_files: files,
+            ..Default::default()
+        };
+        let prompt = preview(ObjectId(1), &p, &sanity).join("\n");
+        assert_eq!(prompt.matches(".pem").count(), 20);
+        assert!(prompt.contains("22 stateful paths"));
+        assert!(prompt.contains("(+ 2 more)"));
+        assert!(prompt.contains("unreadable"));
     }
 
     #[test]

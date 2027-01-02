@@ -1177,6 +1177,33 @@ fn ts30_a_print_only_plan_takes_no_claim_and_writes_nothing() {
     assert_eq!(d.plan, r.plan);
 }
 
+#[test]
+fn receipt_tracks_the_retained_capture_after_a_cross_device_retry() {
+    let w = World::new();
+    w.cw.fs
+        .write("/w/f.txt", b"keep")
+        .exdev_between("/w", "/db");
+    let id = w.insert("file", "/w/f.txt", &[("path", "/w/f.txt")], Status::Active);
+    let result = w.clean_one(id, &Flags::default()).unwrap();
+    let held = store::read(&*w.store, |r| r.live_quarantine_item(id))
+        .unwrap()
+        .unwrap();
+    assert!(held.quarantine_path.starts_with("/w/.brot-quarantine-"));
+    let wire = serde_json::to_value(&result).unwrap();
+    assert!(wire.get("receipt").is_none());
+    assert!(
+        wire["plan"]["captures"][0]["item_path"]
+            .as_str()
+            .unwrap()
+            .starts_with("/db/quarantine/")
+    );
+    let receipt = result.receipt.unwrap();
+    assert!(
+        receipt.contains(&format!("Quarantine: {}", held.quarantine_path)),
+        "{receipt:?}"
+    );
+}
+
 /// P05-TS08: the dry run's plan equals the executed one except for `<n>`,
 /// lists the full path set, and takes no lock.
 #[test]
