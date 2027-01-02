@@ -1114,10 +1114,7 @@ pub(crate) struct Status {
 
 /// `git status --porcelain=v2 -z --untracked-files=all
 /// --ignore-submodules=none`, plus `--ignored=matching` when `ignored`.
-///
-/// # Errors
-/// `BROT103`.
-pub(crate) fn status(git: &dyn GitRunPort, p: &Path, ignored: bool) -> Result<Status, BrotError> {
+pub(crate) fn status_args(ignored: bool) -> Vec<&'static str> {
     let mut args = vec![
         "status",
         "--porcelain=v2",
@@ -1128,6 +1125,15 @@ pub(crate) fn status(git: &dyn GitRunPort, p: &Path, ignored: bool) -> Result<St
     if ignored {
         args.push("--ignored=matching");
     }
+    args
+}
+
+/// What `git status` with [`status_args`] lists.
+///
+/// # Errors
+/// `BROT103`.
+pub(crate) fn status(git: &dyn GitRunPort, p: &Path, ignored: bool) -> Result<Status, BrotError> {
+    let args = status_args(ignored);
     let out = run_ok(git, p, None, &args)?;
     parse_status(&out.stdout)
 }
