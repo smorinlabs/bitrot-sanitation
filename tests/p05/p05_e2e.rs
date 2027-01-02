@@ -234,9 +234,8 @@ mod slow {
         for needle in [
             format!("{id} planned"),
             format!("backup ref: {backup}\n    Commit: {}", f.head),
-            "Permanent loss: ignored paths and contents".to_owned(),
-            "    debug.log\n".to_owned(),
-            "    target/\n".to_owned(),
+            "Permanent loss: ignored paths and contents (2)\n    debug.log\n    target/\n"
+                .to_owned(),
             format!("Restore before purge: brot object restore {id}"),
         ] {
             assert!(table.stdout.contains(&needle), "{needle}\n{}", table.text());

@@ -8,6 +8,31 @@ use std::process::Command;
 
 const KEY: &str = "BROT506:stateful-file";
 
+#[test]
+fn batch_keeps_the_refresh_hint_added_after_inspection() {
+    let lab = Lab::new("clean-batch-refresh");
+    let paths = ["one", "two"].map(|name| lab.w.join(name));
+    let [a, b] = paths.each_ref().map(|path| {
+        std::fs::write(path, "old").unwrap();
+        let id = lab.register_path(path, "file");
+        std::fs::remove_file(path).unwrap();
+        id
+    });
+    lab.ok(&["reconcile"]);
+    for path in &paths {
+        std::fs::write(path, "new").unwrap();
+    }
+    let dry = lab.run(&["object", "clean", &a, &b, "--dry-run", "-o", "json"]);
+    let plan = dry.json();
+    let fp = plan["clean"]["plan_fingerprint"].as_str().unwrap();
+    let result = lab.run(&["object", "clean", &a, &b, "--expect-plan", fp, "--yes"]);
+    result.assert_code(1, "BROT502");
+    for id in [a, b] {
+        let hint = format!("'brot object clean {id}' without --expect-plan");
+        assert_eq!(result.stdout.matches(&hint).count(), 1, "{}", result.text());
+    }
+}
+
 fn has_python() -> bool {
     if let Err(e) = Command::new("python3").arg("--version").output()
         && e.kind() == std::io::ErrorKind::NotFound

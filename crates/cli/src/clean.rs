@@ -156,6 +156,15 @@ pub(crate) fn table_with_options(
             && let Some(m) = &o.message
         {
             row!(out, "  {m}")?;
+        } else if !o.pre_gate_refusals.is_empty()
+            && let Some(hint) = o.error.as_ref().and_then(|e| e.hint.as_ref())
+            && !o
+                .pre_gate_refusals
+                .iter()
+                .any(|r| r.hint.as_ref() == Some(hint))
+        {
+            // An --expect-plan result can add guidance after inspection.
+            row!(out, "  Next: {hint}")?;
         }
         for line in receipt {
             row!(out, "  {line}")?;
