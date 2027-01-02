@@ -129,6 +129,99 @@ If it lists several sessions, put the worker's own, as
   hard deletion, sweeps or adoption through a claim. A completed handoff
   never means the artifact is gone. Verify the final Git and registry state.
 
+## Defer cleanup of a worktree still in use
+
+A completed task can still have an active worktree. The agent may exit
+while its parent shell still needs a subdirectory for the next command.
+Never kill a process, end a session or bypass a refusal to release a tree.
+Check `brot watch create --help` for support. If unavailable, leave the
+objects intact and report why cleanup is pending.
+
+* Use `--path-unused DIR` alone to **record** when a directory appears
+  free. The first scan can qualify. This does not authorize deletion.
+* Prefer `--session-ended ses_2` for a known owning session with reliable
+  end events. Check `brot session view ses_2 -o json` and object ownership.
+  A completed response does not end the session.
+* Use `--pid 12345` only for a verified process whose exit matters.
+  Check its start time in the preview. Never guess a shared server PID.
+  Do not require the parent shell to exit if it can just leave the tree.
+* Require both a session end and a specific process exit by combining
+  the two options. `--any` applies only to the PID group. Never substitute
+  a timeout for a required exit.
+* Use `brot watch inspect --object obj_12` to check the linked worktree,
+  its private Git directory, owners and verified continuations. Plain
+  `brot watch inspect --path ./build-output` lacks the ownership graph.
+  A visible shell anywhere inside can block. Unknown evidence means stop.
+
+For a recorded decision, check create help for the specific option.
+Choose one standalone trigger with the default record action. Register
+before the event. These examples refer to separate watches.
+
+* `brot watch create --blocker-cleared blk_1 --detach` waits for one
+  open blocker to be resolved or pass a check. It runs no check itself.
+* `brot watch create --handoff-completed obj_12 --worker ses_2 --detach`
+  waits for that assigned worker to report completion. Its session and
+  shell can still be using the worktree.
+* `--pr-merged obj_3 --head <full-commit-id>` needs a registered PR
+  and the exact source commit reviewed. Only an authorized network
+  reconciliation can verify it. Never enable network access just to
+  satisfy a watch. A closed PR or cleared blocker is insufficient.
+
+Use `brot watch wait watch_1 --timeout 5m -o json` outside the releasing
+session. Read the receipt and recheck use, policy and approval before
+cleanup. Never run a watch from a hook or register an external callback.
+
+For observation alone, first check `brot watch wait --help` and the new
+options in create help. An independent agent outside the tree can run
+these commands with the registered object and returned watch ID.
+
+```sh
+brot watch create --object-unused obj_12 --unused-for 10s --detach
+brot watch wait watch_1 --timeout 5m -o json
+```
+
+The second command blocks the caller until a result or a local timeout.
+Exit 124 leaves the watch unchanged. Inspect `brot watch explain watch_1`
+before waiting again. Do not block on your own session ending or a tree
+you still occupy. Detach and report the ID instead. A completed observation
+permits a fresh preview only. It never grants approval. Reuse the same
+`--idempotency-key` on retries of a keyed registration.
+
+For an approved local cleanup, start outside the worktree (K305). Verify
+the merged commit, contents, owners and both object IDs. For example,
+preview a worktree and its local branch while the owning session finishes.
+Omit the second object to preserve the branch.
+
+```sh
+brot watch create --session-ended ses_2 --action clean \
+  --object obj_12 --object obj_13 --expires-in 2h --dry-run -o json
+```
+
+Review `watch.action.pair`, the trigger, policy and objections. Only with
+explicit user approval for those exact effects, repeat the same request
+replacing `--dry-run` with `--expect-plan "$fingerprint" --yes --detach`.
+Use the reviewed `watch.plan_fingerprint` as `fingerprint`. Detach so the
+session can finish. Leave timeout evaluation off if the event is required.
+Never schedule an external callback or a substitute background script.
+
+Report the ID, deadline, targets and wait reason. Use
+`brot watch view watch_1` and `brot watch history watch_1` to verify the archive before
+reporting branch cleanup. `watch run --once` can execute the action.
+Never replay a partial or uncertain result.
+
+## Explicit local preservation
+
+Only when the user wants reversible parking or local archival, preview one
+validated target with `brot object clean <obj> --preserve-local --dry-run -o json`.
+Check `clean.objects[].preservation` for publication evidence, protection,
+the local bundle and recovery. Report unique or uncertain work prominently.
+A local copy cannot protect against losing the machine. Use the exact approved
+`--yes --expect-plan <fp>` with `--preserve-local`. Verify worktree success
+before previewing the branch. Stop on any blocker. Never substitute force.
+A terminal owner can issue a single 15-minute grant for that plan with
+`--delegate-to <session>`. Use your own detected session. This grants no
+other cleanup, restore or purge rights. Unattended sweeps remain separate.
+
 ## Cleanup sequence
 
 1. **Plan:** Run `brot object clean <obj> --dry-run -o json` (never omit
@@ -180,7 +273,7 @@ key in `refusals[]`), not message prose (except distinguishing `BROT502` below):
 
 | Code / class | Meaning | Required action |
 |---|---|---|
-| Overridable checks (`soft-risk` in `refusals[]`) | Type/sanity refusals such as `BROT504:dirty-tree`, `BROT504:unpushed-commits`, `BROT504:unmerged`, `BROT504:pr-open`, `BROT504:pr-closed-unmerged`, `BROT506:escaping-symlink`, `BROT506:stateful-file`, or `BROT503:unevaluated-blocker` | Re-evaluate stale blockers first; otherwise show the exact refusal key(s) from `refusals[]` and terminal command `brot object clean <obj> --force --override <key>` |
+| Overridable checks (`soft-risk` in `refusals[]`) | Type/sanity refusals such as `BROT504:dirty-tree`, `BROT504:unpushed-commits`, `BROT504:unmerged`, `BROT504:pr-open`, `BROT504:pr-closed-unmerged`, `BROT506:stateful-file`, or `BROT503:unevaluated-blocker` | Re-evaluate stale blockers first; otherwise show the exact refusal key(s) from `refusals[]` and terminal command `brot object clean <obj> --force --override <key>` |
 | `hard-stop` (`BROT504:locked`, `BROT504:default-branch`, operation in progress, checked-out branch, partial clone) | Never bypassed under any policy, including `direct` | Report reason verbatim, state what clears it, and stop |
 | `BROT505` (`hard-stop`) | Deny-listed protected path | Final. Report it and show no force command |
 | `BROT503` | Open blockers, `needs_validation`, pinned `keep`, already cleaned/gone, or stale worktree with `--mode archive` | Resolve every named cause (validate, resolve blockers, change mode, or re-register) |

@@ -14,6 +14,8 @@ mod clean_dry_run;
 mod clean_env;
 #[cfg(unix)]
 mod clean_guards;
+#[cfg(unix)]
+mod clean_links;
 mod clean_locks;
 mod clean_mounts;
 #[cfg(target_os = "linux")]
@@ -56,3 +58,6 @@ mod quarantine;
 mod quarantine_parallel;
 mod quarantine_volumes;
 mod reconcile;
+
+#[cfg(unix)]
+mod preserve_local;

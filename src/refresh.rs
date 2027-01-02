@@ -40,7 +40,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bitrot_sanitation_core::model::SessionId;
-use bitrot_sanitation_core::ports::{ForgePort, PrState, RefreshPort};
+use bitrot_sanitation_core::ports::{ForgePort, PrObservation, PrState, RefreshPort};
 use sha2::{Digest, Sha256};
 
 use crate::adapters::GhCli;
@@ -132,6 +132,10 @@ pub struct DeadlineForge {
 impl ForgePort for DeadlineForge {
     fn pr_state(&self, url: &str) -> std::io::Result<PrState> {
         self.inner.pr_state(url)
+    }
+
+    fn pr_observation(&self, url: &str) -> std::io::Result<PrObservation> {
+        self.inner.pr_observation(url)
     }
 
     fn cancelled(&self) -> bool {

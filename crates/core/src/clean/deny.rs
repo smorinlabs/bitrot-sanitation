@@ -514,6 +514,7 @@ impl DenyList {
             env.backups_dir(),
             env.locks_dir(),
             env.central_area(),
+            env.db_dir.join("preserved"),
         ]);
         prefixes.extend(env.config_paths.iter().cloned());
         prefixes.extend(loaded);

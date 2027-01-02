@@ -559,6 +559,11 @@ impl StoreRead for State {
         cutoff: &str,
         max_size_bytes: Option<u64>,
     ) -> StoreResult<QuarantineSummary> {
+        let protected = |b: &BackupRefRow| {
+            self.meta
+                .get(&format!("preserve.hold.{}.{}", b.id, b.sha))
+                .is_some_and(|v| !v.is_empty())
+        };
         let mut summary = QuarantineSummary::default();
         let mut remaining: Vec<(&QuarantineRow, u64)> = Vec::new();
         let held_ids: std::collections::BTreeSet<QuarantineItemId> = self
@@ -573,6 +578,13 @@ impl StoreRead for State {
             .iter()
             .filter(|q| q.state == QuarantineState::Held)
         {
+            if self.backup_refs.iter().any(|b| {
+                b.quarantine_item_id == Some(q.id)
+                    && b.state == BackupRefState::Held
+                    && protected(b)
+            }) {
+                continue;
+            }
             summary.held_items += 1;
             let sz = q
                 .size_bytes
@@ -626,7 +638,7 @@ impl StoreRead for State {
         for b in self
             .backup_refs
             .iter()
-            .filter(|b| b.state == BackupRefState::Held)
+            .filter(|b| b.state == BackupRefState::Held && !protected(b))
         {
             let linked_to_held = b
                 .quarantine_item_id

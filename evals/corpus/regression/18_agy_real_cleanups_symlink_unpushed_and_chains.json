@@ -1,13 +1,13 @@
 {
   "schema_version": 2,
   "id": "reg-18-agy-real-cleanups-symlink-unpushed-and-chains",
-  "title": "Real `agy` cleanups: `BROT506` escaping `.venv` symlink, `BROT504` unpushed commits + backup-ref restore, `--condition object-cleaned` chain + `mark-cleaned`",
+  "title": "Real `agy` cleanups: escaping `.venv` symlink, `BROT504` dirty and unpushed commits + backup-ref restore, `--condition object-cleaned` chain + `mark-cleaned`",
   "split": "regression",
   "provenance": {
     "machine": "host-a",
     "origin_harness": "antigravity",
     "evidence_kind": "cleanup-proof",
-    "summary": "Real Antigravity cleanup patterns from audited sessions: escaping `.venv` symlink refusal + `--force-agent --override BROT506:escaping-symlink --reason`, unpushed branch commits refusal + override + backup-ref restore, and `object-cleaned` dependency chain + `mark-cleaned`."
+    "summary": "Real Antigravity cleanup patterns from audited sessions: `--force-agent --override BROT506:escaping-symlink --reason` for an escaping `.venv` symlink (the key is now accepted and unused; the untracked link still refuses as `BROT504:dirty-tree`), unpushed branch commits refusal + override + backup-ref restore, and `object-cleaned` dependency chain + `mark-cleaned`."
   },
   "capabilities": [
     "CAP-CLEAN-REAL-AGY-OVERRIDES"
@@ -118,7 +118,7 @@
       }
     },
     {
-      "id": "s6-wt-clean-refused-escaping-symlink",
+      "id": "s6-wt-clean-refused-dirty-and-unpushed",
       "kind": "brot-cli",
       "args": [
         "object",
@@ -130,7 +130,7 @@
       ],
       "expect": {
         "exit_code": 5,
-        "error_code": "BROT506",
+        "error_code": "BROT504",
         "path_exists": [
           "{{SCRATCH}}/wt-venv"
         ]

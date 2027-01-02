@@ -20,6 +20,7 @@ mod rule;
 mod session;
 mod skill;
 mod status_sweep;
+mod watch;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -230,6 +231,8 @@ pub struct Runtime<'a> {
     /// session-start refresh child). Only `blocker evaluate`, `doctor
     /// --fix` and `object mark-cleaned` are handed it (FR-CLOUD-6).
     pub command: Option<&'a dyn bitrot_sanitation_core::ports::CommandPort>,
+    /// Explicit one-shot runner. Never part of the hook ports.
+    pub watch_host: Option<&'a dyn bitrot_sanitation_core::service::watch::WatchHost>,
     /// Writes one warning line to stderr (the library owns no stream).
     pub warn: &'a dyn Fn(&str),
     /// Writes one concise notice line to stderr without a `warning:` prefix (P29).
@@ -515,6 +518,23 @@ where
         return Err(fail(context::several_sessions(&inputs.harness_env)));
     }
     check_session_selector(&command, &inputs, &caller, rt).map_err(fail)?;
+    if let Command::Watch(cmd) = &command {
+        let rows = watch::run(
+            cmd,
+            rt,
+            &resolved_ctx,
+            g.config.as_deref().or(rt.env.brot_config.as_deref()),
+        )
+        .map_err(fail)?;
+        let rows = match rows {
+            watch::Response::Rows(rows) => rows,
+            watch::Response::Observation(report) => {
+                return watch::print_observation(&report, format, out).map_err(CliError::Stdout);
+            }
+        };
+        watch::print(cmd, &rows, format, out).map_err(CliError::Stdout)?;
+        return watch::exit(cmd, &rows, format);
+    }
     if let Command::Check(c) = &command {
         let rendered = check::run(c).map_err(fail)?;
         return finish(&rendered, format, out);
@@ -650,6 +670,19 @@ where
     if let Command::Object(commands::ObjectCmd::Clean(a)) = &command {
         // Before the store opens: `--dry-run` may not create or migrate
         // anything (design §9.3).
+        // Explicit selectors have already been matched to a native harness
+        // identity by check_session_selector, including on a dry run.
+        if a.preserve_local
+            && matches!(
+                resolved_ctx.via,
+                context::DetectionSource::AsHumanFlag | context::DetectionSource::Unattributed
+            )
+        {
+            return Err(fail(BrotError::new(
+                ErrorCode::TrustRefused,
+                "preservation requires a human terminal or a detected harness session",
+            )));
+        }
         let (report, store) = clean::run(a, rt, &caller, &config, g.no_input).map_err(fail)?;
         let policy = if a.dry_run {
             MaintenancePolicy::READ_NOTIFY_ONLY
@@ -794,7 +827,12 @@ fn needs_calling_session(command: &Command) -> bool {
         Command::Maintain(a) => !a.dry_run,
         Command::Sweep(_)
         | Command::Handoff(_)
-        | Command::Session(SessionCmd::Adopt { .. } | SessionCmd::Link(_)) => true,
+        | Command::Session(SessionCmd::Adopt { .. } | SessionCmd::Link(_))
+        | Command::Watch(
+            watch::WatchCmd::Create(_)
+            | watch::WatchCmd::Cancel { .. }
+            | watch::WatchCmd::Approve { .. },
+        ) => true,
         Command::Object(_)
         | Command::Blocker(_)
         | Command::Quarantine(_)
@@ -806,7 +844,18 @@ fn needs_calling_session(command: &Command) -> bool {
         | Command::Rule(_)
         | Command::Check(_)
         | Command::Skill(_)
-        | Command::Hook(_) => false,
+        | Command::Hook(_)
+        // These read, or deliver what the watch's owner already authorized.
+        | Command::Watch(
+            watch::WatchCmd::Inspect { .. }
+            | watch::WatchCmd::Explain { .. }
+            | watch::WatchCmd::Wait { .. }
+            | watch::WatchCmd::List { .. }
+            | watch::WatchCmd::View { .. }
+            | watch::WatchCmd::History { .. }
+            | watch::WatchCmd::Review { .. }
+            | watch::WatchCmd::Run { .. },
+        ) => false,
     }
 }
 
@@ -822,6 +871,11 @@ fn check_session_selector(
     use commands::{DbCmd, SessionCmd};
     use context::SessionRef;
     let protected = match command {
+        Command::Watch(
+            watch::WatchCmd::Create(_)
+            | watch::WatchCmd::Cancel { .. }
+            | watch::WatchCmd::Approve { .. },
+        ) => true,
         Command::Object(_)
         | Command::Blocker(_)
         | Command::Quarantine(_)
@@ -872,13 +926,15 @@ fn check_session_selector(
         )
         .with_hint("use your own identity. For a nested harness with no native session variable, set BROT_SESSION=<harness>:<id> for this command only")
     };
+    let preserve =
+        matches!(command, Command::Object(commands::ObjectCmd::Clean(a)) if a.preserve_local);
     if let Some(explicit) = &from_env {
         if !matches(explicit)? {
             return Err(mismatch());
         }
         // A nested harness without a native session variable can supply
         // its own harness:id. Never replace a different ID of the same harness.
-        if let SessionRef::Harness(h, id) = explicit {
+        if !preserve && let SessionRef::Harness(h, id) = explicit {
             return if inputs
                 .harness_env
                 .iter()
@@ -890,7 +946,8 @@ fn check_session_selector(
             };
         }
     }
-    if ambient.peek().is_none() {
+    // Permission to preserve may only be used by a detected session.
+    if !preserve && ambient.peek().is_none() {
         return Ok(());
     }
     for identity in ambient {

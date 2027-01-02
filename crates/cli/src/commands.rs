@@ -172,6 +172,9 @@ pub enum Command {
     Status(StatusArgs),
     /// Clean every provably safe object in scope under the configured safety bar and policy
     Sweep(SweepArgs),
+    /// Watch process exits, session ends or unused paths and act once
+    #[command(subcommand)]
+    Watch(crate::watch::WatchCmd),
     /// Register, list, and inspect objects
     #[command(subcommand)]
     Object(ObjectCmd),
@@ -982,6 +985,20 @@ fn refusal_key(s: &str) -> Result<RefusalKey, String> {
 /// `brot object clean` arguments (design §9, §12.1a).
 #[derive(Debug, Args)]
 pub struct CleanArgs {
+    /// Archive one live local Git object with verified recovery. Preview first and execute with --yes --expect-plan
+    #[arg(long)]
+    pub preserve_local: bool,
+    /// Authorize one agent session for this exact local archive for 15 minutes
+    #[arg(
+        long,
+        requires = "preserve_local",
+        value_name = "SESSION",
+        conflicts_with = "revoke_delegation"
+    )]
+    pub delegate_to: Option<String>,
+    /// Revoke the local archive authorization for this object
+    #[arg(long, requires = "preserve_local")]
+    pub revoke_delegation: bool,
     /// Object IDs (obj_<n>), cleaned one after another
     #[arg(required = true, value_parser = object_id)]
     pub ids: Vec<ObjectId>,
@@ -1691,7 +1708,7 @@ pub fn execute(cmd: Command, svc: &Services<'_>, call: &Call<'_>) -> Result<Rend
                 "check is dispatched before the store is opened",
             ));
         }
-        Command::Status(_) => {
+        Command::Watch(_) | Command::Status(_) => {
             return Err(BrotError::new(
                 bitrot_sanitation_core::ErrorCode::Unexpected,
                 "status is dispatched before the store is opened",

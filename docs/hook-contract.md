@@ -6,6 +6,37 @@ brot never writes harness configuration (FR-HOOK-17). It installs no hook, no pl
 
 ## 1. One command per event
 
+**One-shot watches.** Forward the normal session lifecycle events. An
+explicit end updates the session record. A separately authorized
+[`brot watch` runner](watch.md) can observe that change. Never run
+`watch create`, `watch run` or a callback from a plugin hook. A turn
+finishing or an agent process disappearing cannot stand in for a session
+end. Preserve the harness session ID and absolute working directory when
+available. Never invent a PID for a shared server.
+
+On session start or resume Brot can preserve the first and most recent
+resolved working directories alongside the reported path. This helps a
+runner recognize a path alias even if it is retargeted later. For watches
+the hook records facts only. It never inventories users or waits for them.
+Do not launch `watch wait` inside a hook or block on the ending session
+from that same session.
+
+The companion skill loads the embedded guide with `brot skill view -o table`.
+Follow its cleanup topic for deferred work. On a client without
+`brot watch create --help`, leave cleanup pending. Check support for
+`--object-unused`, `--unused-for` and `brot watch wait --help` before
+suggesting a separate observer. The observer only gets a signal to review
+the object. It acquires no ownership or approval. These instructions
+require no new hook event, payload field or plugin capability.
+
+For [recorded decisions](watch.md#watch-a-recorded-decision), check create
+help for the requested option. The companion guide routes blocker clearance
+to the blockers topic and worker completion or verified PR merges to the
+cleanup topic. An unverified hook close cannot prove a merge. Never use a
+hook to reconcile on behalf of a watch, authorize a callback, infer a
+worker report or start cleanup. A separate authorized reconciliation can
+supply the merge evidence.
+
 Each hook runs one process:
 
 ```

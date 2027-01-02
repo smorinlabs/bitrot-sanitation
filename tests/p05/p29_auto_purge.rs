@@ -261,17 +261,17 @@ fn p29_ts03_manual_purge_evicts_oldest_first_and_respects_older_than() {
     // Order moved_at deterministically: wt < f1 < f2 (all within 14d retention).
     let conn = Connection::open(&lab.sb.db).unwrap();
     conn.execute(
-        "UPDATE quarantine_items SET moved_at = '2026-12-16T01:00:00.000Z' WHERE object_id = ?1",
+        "UPDATE quarantine_items SET moved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-3 hours') WHERE object_id = ?1",
         [p05::num(&wt_id)],
     )
     .unwrap();
     conn.execute(
-        "UPDATE quarantine_items SET moved_at = '2026-12-16T02:00:00.000Z' WHERE object_id = ?1",
+        "UPDATE quarantine_items SET moved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours') WHERE object_id = ?1",
         [p05::num(&id1)],
     )
     .unwrap();
     conn.execute(
-        "UPDATE quarantine_items SET moved_at = '2026-12-16T03:00:00.000Z' WHERE object_id = ?1",
+        "UPDATE quarantine_items SET moved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour') WHERE object_id = ?1",
         [p05::num(&id2)],
     )
     .unwrap();
@@ -353,12 +353,12 @@ fn p29_ts04_background_auto_purge_clears_over_cap_and_expired_without_blocking()
     )
     .unwrap();
     conn.execute(
-        "UPDATE quarantine_items SET moved_at = '2026-12-16T01:00:00.000Z' WHERE object_id = ?1",
+        "UPDATE quarantine_items SET moved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours') WHERE object_id = ?1",
         [p05::num(&id_old)],
     )
     .unwrap();
     conn.execute(
-        "UPDATE quarantine_items SET moved_at = '2026-12-16T02:00:00.000Z' WHERE object_id = ?1",
+        "UPDATE quarantine_items SET moved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 hour') WHERE object_id = ?1",
         [p05::num(&id_new)],
     )
     .unwrap();

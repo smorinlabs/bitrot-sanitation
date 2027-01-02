@@ -129,15 +129,15 @@ fn ts22_refusals_of_stages_1_and_3_to_9_write_nothing() {
     // Stage 4.
     let job = lab.register("job", "custom", &["--subtype", "job"]);
     writes_nothing(&lab, &["object", "clean", &job], 5, "BROT504");
-    // Stage 6: a primary repository root (deny list), an escaping link,
-    // a registered child.
+    // Stage 6: a primary repository root (deny list), a nested
+    // repository, a registered child.
     let repo = support::repo::Repo::init("wr-repo");
     let root = lab.register_path(&repo.path, "directory");
     writes_nothing(&lab, &["object", "clean", &root], 5, "BROT505");
-    let ln = lab.dir("ln");
-    std::os::unix::fs::symlink(&repo.path, ln.join("out")).unwrap();
-    let ln = lab.register_path(&ln, "directory");
-    writes_nothing(&lab, &["object", "clean", &ln], 5, "BROT506");
+    let holder = lab.dir("holder");
+    support::repo::git(&holder, &["init", "-q", "nested"]);
+    let holder = lab.register_path(&holder, "directory");
+    writes_nothing(&lab, &["object", "clean", &holder], 5, "BROT506");
     let parent = lab.dir("parent");
     let child = lab.file("parent/child", "c");
     let parent = lab.register_path(&parent, "directory");
@@ -241,7 +241,6 @@ fn ts22_stage_2_writes_only_the_correction() {
 }
 
 mod slow {
-    use std::path::PathBuf;
     use std::time::Duration;
 
     use super::{Lab, diff, export, p05};
@@ -312,9 +311,13 @@ mod slow {
     #[ignore = "slow: two processes"]
     fn ts22_a_step_10b_refusal_keeps_the_override_the_row_and_the_release() {
         let lab = Lab::new("wr-10b");
-        let target = support_target(&lab);
         let d = lab.dir("d");
-        std::os::unix::fs::symlink(&target, d.join("out")).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "nested"])
+            .current_dir(&d)
+            .status()
+            .unwrap();
+        assert!(init.success());
         let id = lab.register_path(&d, "directory");
         let before = export(&lab);
         let resume = lab.sb.dir.join("resume");
@@ -325,9 +328,9 @@ mod slow {
                 &id,
                 "--force-agent",
                 "--override",
-                "BROT506:escaping-symlink",
+                "BROT506:nested-repository",
                 "--reason",
-                "the link is harmless",
+                "the repository is empty",
             ],
             &[
                 ("BROT_TEST_CHECKPOINT", "after-claim:wait"),
@@ -342,12 +345,6 @@ mod slow {
         let dd = diff(&before, &export(&lab));
         assert_only_the_release(&dd, &id, true, true);
         assert!(d.join("late").is_file() && d.join("a").is_file());
-    }
-
-    fn support_target(lab: &Lab) -> PathBuf {
-        let t = lab.sb.dir.join("elsewhere");
-        std::fs::create_dir_all(&t).unwrap();
-        t
     }
 
     /// An effect failure before its point of no return: `git worktree

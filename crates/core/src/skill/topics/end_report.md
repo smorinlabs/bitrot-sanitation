@@ -57,6 +57,23 @@ to find your retained receipts after cleanup or `brot handoff list <obj>
 -o json` for the full history of an exact object. A completion receipt
 grants no disposal rights.
 
+## Deferred worktree cleanup
+
+If a tracked worktree is still in use, read
+`brot skill view cleanup -o table` before proposing a watch. Check
+`brot watch list --all --object obj_12` with the relevant ID and
+`brot watch history watch_1` with the returned watch ID. Include the
+deadline, last reason, and separate worktree and branch outcomes. A
+detached launch is pending. An expired watch may have done nothing.
+A `partial` result requires checking both objects and the archive.
+For a pending watch, `brot watch explain watch_1` compares the saved state
+with a live sample if supported. A local wait timeout (exit 124) leaves the
+watch unchanged. Report a completed observation separately from any actual
+cleanup. For a lifecycle event, include `watch.result.receipt` from JSON,
+the action ID of the matching blocker decision, worker report or verified
+merge. A worker report alone does not release a directory. Never start
+a runner to generate a report.
+
 ## Scope boundary
 
 The `brot` end report covers registry-tracked objects only. General session

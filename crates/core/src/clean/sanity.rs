@@ -8,7 +8,8 @@
 //!   linked-worktree root in the tree (the root itself only in a worktree
 //!   plan for it);
 //! - 6b: every symlink of a recursive root whose target lies outside the
-//!   root is collected as one `BROT506:escaping-symlink` refusal.
+//!   root is listed in a note. It never refuses: only the link is removed
+//!   or moved, and no step follows it.
 //!
 //! Only the roots are deletion sources. The quarantine destinations and
 //! the git footprint are not checked here (design §9.1 stage 6).
@@ -55,8 +56,8 @@ pub struct SanityContext {
     pub caller_cwd: Option<PathBuf>,
 }
 
-/// Maximum number of escaping-symlink paths kept in `BROT506:escaping-symlink`
-/// refusal evidence before appending `(+ N more)`.
+/// Maximum number of escaping symlinks named in the stage-6 note and in the
+/// `K303` evidence before appending `(+ N more)`.
 const MAX_ESCAPING_EVIDENCE: usize = 10;
 
 /// Maximum number of paths kept in `BROT506:stateful-file` refusal evidence
@@ -80,9 +81,12 @@ pub struct SanityReport {
     /// Earlier batch worktrees whose `objects/info/alternates` borrow from
     /// nested repos here, assumed removed during a `--dry-run` batch preview.
     pub assumed_batch_borrowers: Vec<PathBuf>,
-    /// Informational notes from stage 6 (for example, escaping symlinks inside
-    /// gitignored worktree directories whose targets are untouched).
+    /// Informational notes from stage 6 (for example, escaping symlinks,
+    /// whose targets are untouched).
     pub notes: Vec<String>,
+    /// Every symlink whose target lies outside its root, as
+    /// `<link> -> <target>`, untruncated.
+    pub escaping_symlinks: Vec<String>,
     /// Full sorted untruncated list of gitignored stateful paths found in
     /// Stage 6 (P41 / L2 `IgnoredLossReport`).
     pub stateful_files: Vec<String>,
@@ -657,16 +661,14 @@ fn evaluate_manifests(
         ));
     }
     if !escaping.is_empty() {
-        let total = escaping.len();
-        let mut r = Refusal::new(
-            RefusalKey::EscapingSymlink,
-            format!(
-                "{total} symlink(s) point outside the root; the links are removed, never their targets"
-            ),
-        );
-        r.evidence = cap_evidence(escaping, MAX_ESCAPING_EVIDENCE);
-        report.refusals.push(r);
+        report.notes.push(format!(
+            "{}: {}",
+            escaping_summary(escaping.len()),
+            cap_evidence(escaping.clone(), MAX_ESCAPING_EVIDENCE).join(", ")
+        ));
     }
+    report.escaping_symlinks = ignored_escaping;
+    report.escaping_symlinks.extend(escaping);
     ignored_repos.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.path.cmp(&b.path)));
     dir_nested_repos.sort_by(|a, b| a.rel_path.cmp(&b.rel_path).then(a.path.cmp(&b.path)));
     if !ignored_repos.is_empty() {
@@ -1422,14 +1424,31 @@ fn cap_evidence(mut items: Vec<String>, limit: usize) -> Vec<String> {
     items
 }
 
+/// `3 escaping symlinks; …`, for the stage-6 note and `K303`.
+fn escaping_summary(n: usize) -> String {
+    let noun = if n == 1 { "symlink" } else { "symlinks" };
+    format!("{n} escaping {noun}; only the links are removed or moved, never their targets")
+}
+
+impl SanityReport {
+    /// The detail and capped evidence of a passing `K303` when links point
+    /// outside the root; `None` when no link does.
+    pub(crate) fn escaping_check(&self) -> Option<(String, Vec<String>)> {
+        (!self.escaping_symlinks.is_empty()).then(|| {
+            (
+                escaping_summary(self.escaping_symlinks.len()),
+                cap_evidence(self.escaping_symlinks.clone(), MAX_ESCAPING_EVIDENCE),
+            )
+        })
+    }
+}
+
 /// Step 6b: the symlinks of a recursive root whose targets lie outside it.
 ///
 /// For live worktrees (`ignored_exact.is_some()`), escaping symlinks whose
 /// parent directory lies inside a gitignored directory (for example
-/// `.venv/bin/python -> /usr/bin/python3`) are returned in the second vector
-/// so stage 6 surfaces them in `SanityReport.notes` instead of blocking on
-/// `BROT506:escaping-symlink`. All non-ignored worktree symlinks and every
-/// directory-plan symlink stay in the first vector (`BROT506:escaping-symlink`).
+/// `.venv/bin/python -> /usr/bin/python3`) are returned in the second vector,
+/// which has its own note. All other links are in the first vector.
 fn escaping_links(
     root: &Root,
     manifest: &WalkManifest,
@@ -1701,8 +1720,8 @@ mod tests {
         assert!(w.run(&absent_plan("/Users/s/tmp/dangling/wt")).is_err());
     }
 
-    /// P05-TS03: an escaping symlink is collected as `BROT506`; a link to
-    /// a denied area is the same overridable refusal, not `BROT505`.
+    /// P05-TS03: an escaping symlink is listed and refuses nothing; a link
+    /// to a denied area is listed the same way, not `BROT505`.
     #[test]
     fn ts03_escaping_symlinks_are_collected() {
         let w = World::new();
@@ -1717,10 +1736,11 @@ mod tests {
             .symlink("/Users/s/tmp/job/dangling-in", "in/missing")
             .symlink("/Users/s/tmp/job/dangling-out", "/nowhere");
         let r = w.run(&plan(&["/Users/s/tmp/job"])).unwrap();
-        assert_eq!(r.refusals.len(), 1);
-        let refusal = &r.refusals[0];
-        assert_eq!(refusal.key, RefusalKey::EscapingSymlink);
-        let ev = refusal.evidence.join("\n");
+        assert!(r.refusals.is_empty(), "{:?}", r.refusals);
+        assert_eq!(r.notes.len(), 1);
+        assert!(r.notes[0].starts_with("3 escaping symlinks"), "{r:?}");
+        let ev = r.notes[0].clone();
+        assert_eq!(r.escaping_symlinks.len(), 3);
         for name in ["out", "py", "dangling-out"] {
             assert!(ev.contains(&format!("/job/{name} ->")), "{name}: {ev}");
         }
@@ -1729,12 +1749,8 @@ mod tests {
         }
         // A symlink root is not recursive: nothing is collected.
         w.fs.symlink("/Users/s/tmp/link", "/usr/bin/python3");
-        assert!(
-            w.run(&plan(&["/Users/s/tmp/link"]))
-                .unwrap()
-                .refusals
-                .is_empty()
-        );
+        let r = w.run(&plan(&["/Users/s/tmp/link"])).unwrap();
+        assert!(r.escaping_symlinks.is_empty() && r.notes.is_empty());
     }
 
     /// Review N4: "inside the tree" is exact. On a case-sensitive volume a
@@ -1748,7 +1764,7 @@ mod tests {
             .symlink("/Users/s/tmp/job/l", "../JOB/secret")
             .symlink("/Users/s/tmp/job/gone", "../JOB/missing");
         let r = w.run(&plan(&["/Users/s/tmp/job"])).unwrap();
-        let ev = r.refusals[0].evidence.join("\n");
+        let ev = r.escaping_symlinks.join("\n");
         assert!(ev.contains("/job/l ->"), "{ev}");
         assert!(ev.contains("/job/gone ->"), "{ev}");
 
@@ -1774,8 +1790,8 @@ mod tests {
         let got = w.fs_realpath_kind("/Users/s/tmp/job/a");
         assert_ne!(got, Some(e), "the loop must not read as missing");
         let r = w.run(&plan(&["/Users/s/tmp/job"])).unwrap();
-        assert_eq!(r.refusals.len(), 1, "{r:?}");
-        assert_eq!(r.refusals[0].evidence.len(), 2, "{r:?}");
+        assert!(r.refusals.is_empty(), "{r:?}");
+        assert_eq!(r.escaping_symlinks.len(), 2, "{r:?}");
     }
 
     /// Coordinator's decision: the work tree of a `--separate-git-dir`
@@ -2688,12 +2704,11 @@ mod tests {
     }
 
     /// Option 2: escaping symlinks strictly inside gitignored directories of a
-    /// live worktree (e.g. `.venv/bin/python -> /usr/bin/python3`) are surfaced
-    /// in `SanityReport.notes` instead of `BROT506:escaping-symlink`, while
-    /// non-ignored worktree symlinks, symlinks at the ignored name itself, and
-    /// directory plans keep `BROT506:escaping-symlink` (evidence capped at 10).
+    /// live worktree (e.g. `.venv/bin/python -> /usr/bin/python3`) have their
+    /// own note. Non-ignored worktree symlinks, symlinks at the ignored name
+    /// itself and links of directory plans share the other (capped at 10).
     #[test]
-    fn ignored_worktree_escaping_symlinks_are_noted_not_refused() {
+    fn escaping_symlinks_are_noted_not_refused() {
         let w = World::new();
         w.fs.file("/usr/bin/python3")
             .dir("/Users/s/c/app/.git/worktrees/wt")
@@ -2722,32 +2737,37 @@ mod tests {
         assert!(r.notes[0].contains("4 escaping symlinks"), "{}", r.notes[0]);
         assert!(r.notes[0].contains("(+ 1 more)"), "{}", r.notes[0]);
 
-        // 2. Directory plan on the same tree still refuses with BROT506:escaping-symlink.
+        // 2. A directory plan notes its links too.
         w.fs.dir("/Users/s/tmp/plain/.venv/bin")
             .symlink("/Users/s/tmp/plain/.venv/bin/python", "/usr/bin/python3");
         let dir_r = w.run(&plan(&["/Users/s/tmp/plain"])).unwrap();
-        assert_eq!(dir_r.refusals.len(), 1);
-        assert_eq!(dir_r.refusals[0].key, RefusalKey::EscapingSymlink);
-        assert!(dir_r.notes.is_empty());
+        assert!(dir_r.refusals.is_empty(), "{:?}", dir_r.refusals);
+        assert_eq!(dir_r.notes.len(), 1);
+        assert!(dir_r.notes[0].starts_with("1 escaping symlink;"));
 
-        // 3. A non-ignored escaping symlink in the same worktree still refuses,
-        //    and a symlink at an ignored name itself (not inside it) still refuses.
+        // 3. A non-ignored link and a link at an ignored name itself (not
+        //    inside it) get the second note.
         w.fs.symlink("/Users/s/tmp/wt/tracked-link", "/usr/bin/python3")
             .symlink("/Users/s/tmp/wt/top-ignored", "/usr/bin/python3");
         let p2 = ignored_worktree_plan("/Users/s/tmp/wt", &[b".venv/", b"top-ignored/"]);
         let r2 = w.run(&p2).unwrap();
-        assert_eq!(r2.refusals.len(), 1);
-        assert_eq!(r2.refusals[0].key, RefusalKey::EscapingSymlink);
-        assert_eq!(r2.refusals[0].evidence.len(), 2, "{:?}", r2.refusals[0]);
-        assert_eq!(r2.notes.len(), 1);
+        assert!(r2.refusals.is_empty(), "{:?}", r2.refusals);
+        assert_eq!(r2.notes.len(), 2);
+        assert_eq!(r2.notes[0], r.notes[0]);
+        assert!(r2.notes[1].starts_with("2 escaping symlinks;"));
+        assert_eq!(r2.escaping_symlinks.len(), 6);
 
-        // 4. Evidence caps at MAX_ESCAPING_EVIDENCE + `(+ N more)`.
+        // 4. The note and the K303 evidence cap; the full list does not.
         for i in 0..12 {
             w.fs.symlink(format!("/Users/s/tmp/wt/link-{i:02}"), "/usr/bin/python3");
         }
         let r3 = w.run(&p2).unwrap();
-        assert_eq!(r3.refusals[0].evidence.len(), MAX_ESCAPING_EVIDENCE + 1);
-        assert_eq!(r3.refusals[0].evidence.last().unwrap(), "(+ 4 more)");
+        assert!(r3.notes[1].ends_with(", (+ 4 more)"), "{}", r3.notes[1]);
+        assert_eq!(r3.notes[1].matches(" -> ").count(), MAX_ESCAPING_EVIDENCE);
+        assert_eq!(r3.escaping_symlinks.len(), 18);
+        let (detail, evidence) = r3.escaping_check().unwrap();
+        assert!(detail.starts_with("18 escaping symlinks"), "{detail}");
+        assert_eq!(evidence.len(), MAX_ESCAPING_EVIDENCE + 1);
     }
 
     /// Helper: build a live worktree `/Users/s/tmp/wt1` with a self-contained

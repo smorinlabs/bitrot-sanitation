@@ -8,3 +8,13 @@ post-merge:
   jobs:
     - name: clean-old-version
       run: python3 scripts/clean_target.py version ORIG_HEAD HEAD
+
+# Run workspace tests + doctests before push (docs-only and delete-only pushes fast-skip).
+# Modes: BROT_PREPUSH_TESTS=1 (default, full active workspace + doctests),
+#        BROT_PREPUSH_TESTS=changed (diff-scoped TIA + doctests),
+#        BROT_PREPUSH_TESTS=0 or LEFTHOOK_EXCLUDE=test-changed (skip).
+pre-push:
+  jobs:
+    - name: test-changed
+      use_stdin: true
+      run: python3 -B scripts/test_changed.py --prepush

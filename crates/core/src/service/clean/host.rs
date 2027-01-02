@@ -108,7 +108,12 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
         let cports =
             self.run
                 .check_ports_with(verify_git, self.run.ports.forge, Some(c.plan.plan_mode));
-        let check = c.t.check(&c.view, &cports)?;
+        let mut check = c.t.check(&c.view, &cports)?;
+        if let Some(guard) = self.run.preserve {
+            guard.adjust(&mut check)?;
+            guard.recheck(self.run, c.plan)?;
+        }
+        self.run.require_sweep_tip(&check)?;
         let cleared = c.approved.cleared();
         let new: Vec<RefusalKey> = check
             .keys()
@@ -294,7 +299,8 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
         // and removal (applies to `brot sweep` and auto-qualified worktrees).
         if c.t.key() == "worktree"
             && !c.plan.stale_entry
-            && (self.run.req.from_sweep
+            && (self.run.preserve.is_some()
+                || self.run.req.from_sweep
                 || c.plan.access.handoff.is_some()
                 || c.plan.auto_validated_proof.is_some())
             && let Err(reason) = super::pipeline::verify_worktree_b1_ignored(
@@ -360,6 +366,15 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
             fresh_manifests.push((root.clone(), Some(now)));
         }
         self.same_plan(c, verify_git, repeat)?;
+        if let Some(guard) = self.run.watch {
+            guard.proof(&check)?;
+            for (root, manifest) in &fresh_manifests {
+                let hashed = crate::clean::policy::hash_walk_manifest(at, root, manifest.as_ref())?;
+                if !c.plan.canonical_target.manifests.contains(&hashed) {
+                    return Err(changed("content changed since watch approval".into()));
+                }
+            }
+        }
         // P25: revalidate nested-repository inventory, hazards, and live
         // sibling `objects/info/alternates` borrowers (never assuming batch
         // predecessors removed). Any drift releases the claim with `BROT509`.
@@ -453,6 +468,19 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
         }
     }
 
+    // Stage 10 defers cancellation inside child processes. Verification can
+    // take time, so poll once more before committing a removal.
+    fn verify_preservation(&self, repeat: bool) -> Result<(), BrotError> {
+        if let Some(guard) = self.run.preserve {
+            guard.bundle(self.run, false)?;
+            self.verify_at(repeat)?;
+            if let Some(code) = self.interrupted() {
+                return Err(super::pipeline::signal(code, "original retained"));
+            }
+        }
+        Ok(())
+    }
+
     fn write(
         &self,
         f: impl Fn(&mut dyn store::StoreTx, &str) -> store::StoreResult<()>,
@@ -463,10 +491,36 @@ impl<'h, 'r, 'a> PipelineHost<'h, 'r, 'a> {
 }
 
 impl ExecHost for PipelineHost<'_, '_, '_> {
+    fn before_ref_update(&self) -> Result<(), BrotError> {
+        self.verify_preservation(false)?;
+        if let Some(guard) = self.run.watch {
+            guard.check(self.run.svc, self.require()?.view.id, true)?;
+        }
+        Ok(())
+    }
+
     fn mark(&self, marker: PhaseMarker) -> Result<(), BrotError> {
         let id = self.require()?.view.id;
+        if matches!(marker, PhaseMarker::EffectStarted)
+            && let Some(guard) = self.run.watch
+        {
+            // Archive creation may be slow. Recheck after backup and before
+            // the destructive marker, with no SQLite writer held.
+            self.verify_at(true)?;
+            guard.check(self.run.svc, id, true)?;
+        }
+        if matches!(marker, PhaseMarker::EffectStarted) {
+            self.verify_preservation(true)?;
+        }
         match marker {
             PhaseMarker::EffectStarted => self.write(|tx, now| {
+                if let Some(guard) = self.run.watch {
+                    guard.stored(tx, id, true)?;
+                    guard.deadline(self.run.svc)?;
+                }
+                if let Some(guard) = self.run.preserve {
+                    guard.stored(self.run, tx, true)?;
+                }
                 self.require()?.plan.access.recheck(self.run, tx, true)?;
                 tx.set_effect_started(id, now)
             }),

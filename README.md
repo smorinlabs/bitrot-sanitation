@@ -140,8 +140,8 @@ obj_1 restored to /work/app-fix
 | Object type | Auto-captured by hooks | Pre-clean checks | Delete modes (`--mode` / config) | Restore / behavior |
 |---|---|---|---|---|
 | `file`, `directory` | New files created outside any git repo (`C301`, Claude Code `Write`, Codex `apply_patch`, OpenCode pre-stat, Antigravity `write_file`/`write_to_file`, minus exclusions; opt-in shell redirects/`mktemp` `C302` and `git`/`gh repo` clone `C107`) | Sanity pass, symlink-escape check, deny list | `quarantine` *(default, 14d retention)*, `trash` *(macOS)*, `hard` | `brot object restore <id>` (quarantine) |
-| `worktree` | `git worktree add` (`C101`), Claude Code `EnterWorktree` (`C108`) | Uncommitted/untracked files, commits reachable from a remote | `archive` *(default, 14d retention; stale entry falls back to `backup-ref`)*, `backup-ref`, `hard` | `brot object restore <id>` (`archive` restores HEAD, patches, and non-ignored untracked files; `backup-ref` restores HEAD/private refs from `refs/brot/backup/<id>/<k>`) |
-| `branch` *(local)* | `git branch` (`C103`), `git checkout -b` (`C104`), `git switch -c` (`C105`), `git worktree add -b` (`C102`), `EnterWorktree` (`C108`) | Merged into base or reachable from a remote | `backup-ref` *(default, 14d retention)*, `hard` | `brot object restore <id>` (restores from `refs/brot/backup/<id>/<k>`; managed by `brot quarantine list`/`purge`) |
+| `worktree` | `git worktree add` (`C101`), Claude Code `EnterWorktree` (`C108`) | Uncommitted and untracked files, worktree use, history and completion | `archive` *(default, 14d retention; stale entry falls back to `backup-ref`)*, `backup-ref`, `hard` | `brot object restore <id>` (`archive` restores HEAD, patches, and non-ignored untracked files; `backup-ref` restores HEAD/private refs from `refs/brot/backup/<id>/<k>`) |
+| `branch` *(local)* | `git branch` (`C103`), `git checkout -b` (`C104`), `git switch -c` (`C105`), `git worktree add -b` (`C102`), `EnterWorktree` (`C108`) | Default branch and checkout guards, merge into base or verified merged pull request | `backup-ref` *(default, 14d retention)*, `hard` | `brot object restore <id>` (restores from `refs/brot/backup/<id>/<k>`; managed by `brot quarantine list`/`purge`) |
 | `branch` *(remote)* | Opt-in `git push` (`C106`) or explicit registration | Default-branch hard stop (`BROT504:default-branch`), remote URL check, repo completeness (`backup-ref`), GitHub PR state via `gh` (`BROT504:pr-open` / `BROT504:pr-closed-unmerged` / `BROT504:unmerged`; auto-passes when already absent or merged PR matches exact remote SHA) | `backup-ref` *(GitHub default, 14d retention)*, `print` *(non-GitHub default)*, `hard` | Fetches exact remote SHA into `refs/brot/backup/<id>/<k>`, deletes via `--force-with-lease=refs/heads/<name>:<sha>`, and restores via `brot object restore <id>` (`print` mode prints the leased command and runs nothing) |
 | `pr` | `gh pr create` (`C201`), REST `gh api .../pulls` (`C202`), Codex GitHub MCP (`C203`) *(Antigravity omits command stdout)* | Live PR state via `gh` (`BROT504:pr-open` if still open) | `close` *(default)* | Marks merged/closed PRs cleaned; open PRs require `--override BROT504:pr-open` and preserve the remote head branch (`preserved_branch`) |
 | `cloud` | Passive hint only (`C401`); explicit registration | Optional human-supplied `--check-command` | Print-only | Prints stored `--delete-command`; never executes it |
@@ -437,6 +437,66 @@ commands. On `BROT501`, preserve the handoff in text and continue without
 changing the database. Imported receipts are history only. Match portable
 Git identities again on the receiving machine.
 
+### Park unfinished work or clean up recreated commits
+
+Use [local preservation](docs/local-preservation.md) for one explicit,
+reversible archive. Start with
+`brot object clean obj_12 --preserve-local --dry-run -o json`.
+Review the recovery plan before giving consent. Archive the worktree first,
+then preview its branch separately.
+
+Verified recreated commits follow normal retention. Unpublished or uncertain
+work gets a protected, independently verified local Git bundle. A second
+copy on this computer cannot protect against losing the device. The guide
+covers recovery, purge limits and one-time delegation from a human terminal.
+
+### Wait for a worktree to become safe to clean
+
+Use `brot watch` for a single event. A process exit starts a fresh
+evaluation. A parent shell in a subdirectory can still block the archive.
+If the shell changes directory, it can keep running. Only request both
+PIDs with `--all` if you need both processes to exit.
+
+* [Observe a directory without deleting anything](docs/watch.md#example-1-tell-me-when-a-directory-is-no-longer-in-use) with `--path-unused`.
+* [Wait for the owning session and clean up afterwards](docs/watch.md#example-2-clean-up-after-an-agent-finishes-in-a-merged-worktree) with `--session-ended`.
+* [Let an independent agent wait for a worktree](docs/watch.md#example-3-let-an-independent-agent-wait-for-a-worktree) with `--object-unused`, `--unused-for` and `watch wait`.
+* [Wait for a recorded decision](docs/watch.md#watch-a-recorded-decision) with `--blocker-cleared`, `--handoff-completed` or `--pr-merged`. These record-only watches can wake a waiting caller while the worktree remains busy.
+* [Check what counts as use](docs/watch.md#how-brot-detects-use) with
+  `brot watch inspect --object obj_12`. This includes the private Git
+  directory, registered owners and visible processes. A clear observation
+  alone never authorizes cleanup.
+
+From outside the tree, preview the exact registered worktree and its local
+branch. In this example `12345` is a live process ID, `obj_12` is the
+worktree and `obj_13` is the branch. Omit the second object to keep it.
+
+```sh
+brot watch create --pid 12345 --action clean \
+  --object obj_12 --object obj_13 --dry-run -o json
+```
+
+Review the targets, commit and effects. Use the accepted
+`watch.plan_fingerprint` as `$fingerprint`. The detached runner can wait
+for the creating session to end. It installs no service.
+
+```sh
+brot watch create --pid 12345 --action clean \
+  --object obj_12 --object obj_13 --expect-plan "$fingerprint" \
+  --yes --detach
+```
+
+Use the returned ID to inspect the result, including a timeout or partial
+cleanup. The default expiry is one hour. Use `brot watch cancel watch_1`
+before delivery to withdraw the request.
+
+```sh
+brot watch list --all
+brot watch history watch_1
+```
+
+See [One-shot watches](docs/watch.md) for multiple processes, unused paths,
+session ends, callbacks, scoped exceptions and crash recovery.
+
 ### Preview, Clean & Restore
 
 After QA signs off, run `brot blocker resolve` with the QA blocker ID from `brot blocker list --mine`. Once both blockers have cleared, preview the worktree clean (live worktrees default to `archive`; pass `--mode backup-ref` for ref-only removal without an archive bundle).
@@ -522,7 +582,7 @@ brot db prune --cleaned-before 2026-01-01 --dry-run
 
 ## Why You Can Trust It
 
-- **Protected paths.** Neither `--force` nor `--force-agent` can bypass the effective deny list. `brot` also refuses symlink escapes out of a target tree.
+- **Protected paths.** Neither `--force` nor `--force-agent` can bypass the effective deny list. `brot` never follows a symlink out of a target tree: it removes or moves only the link and lists it in the plan.
   - **Always protected.** `/`, `$HOME`, the database files, and protected directory trees including `/System`, `/usr`, `/bin`, `/sbin`, `/etc`, `/Library`, `~/.ssh`, `~/.gnupg`, and `brot`'s data directory.
   - **Protected by default.** A user or system configuration can name an exact primary Git repository root in `deny.unprotect` to lift protection for that root and its `.git` directory. This cannot lift a protected directory prefix.
 - **Untrusted-repo defense:** Project configs (`.brot/brot_config.toml`) can only *tighten* safety—they can raise `[clean] policy` toward confirmation or `[guard] mode` toward `block`, but trying to loosen policy, weaken guard, enable `hard` delete, or register executable check commands fails validation (`BROT203`).
@@ -659,6 +719,7 @@ brot config validate
 ## Documentation
 
 - **[`docs/setup.md`](docs/setup.md)** — Complete setup recipes for Hooks + Skill, Hooks only, Skill only, and CLI only across all 7 harnesses
+- **[`docs/watch.md`](docs/watch.md)** covers one-shot events, deferred cleanup and action history.
 - **[`docs/hook-contract.md`](docs/hook-contract.md)** — Wire protocol, stdout envelopes, guarantees, and `brot doctor` hook detection rules
 - **[`docs/design.md`](docs/design.md)** — Architecture, SQLite schema, safe-delete pipeline, and configuration rules
 - **[`docs/requirements.md`](docs/requirements.md)** — Functional requirements and decision log
@@ -668,22 +729,25 @@ brot config validate
 ## Development
 
 ```sh
-make check       # verify Rust >= 1.96, just, git, cargo-nextest, cargo-deny
-just all         # fmt-check, tool versions and script tests (need python3), clippy -D warnings, check, nextest + doctests, cargo-deny, no-tokio
-just test-slow   # slow integration, PTY, mount, and hook latency benchmark tests
-just release     # build optimized binary at target/release/brot
-just doctor      # report on the Rust version, the size of target/debug, and leftover worktrees
+make check          # verify Rust >= 1.96, just, git, cargo-nextest, cargo-deny
+just test-changed   # fast inner-loop TIA: run only tests impacted by current changes (optional [base] or --dry-run/--json)
+just all            # fmt-check, tool versions and script tests (need python3), clippy -D warnings, check, nextest + doctests, cargo-deny, no-tokio
+just test-slow      # slow integration, PTY, mount, and hook latency benchmark tests
+just release        # build optimized binary at target/release/brot
+just doctor         # report on the Rust version, the hooks, the size of target/debug, and leftover worktrees
 ```
 
 If you use [mise](https://mise.jdx.dev) or [Flox](https://flox.dev), `mise install` or `flox activate` gives you `just`, `lefthook`, `cargo-nextest`, and `cargo-deny` at pinned versions. Both are optional, and Rust still comes from `rustup`. The Flox environment does not support Intel Macs. If mise already manages your shell, it reads `mise.toml` as soon as you enter the folder, and it can download a listed tool the first time you run it. To change a version, edit `mise.toml` and `.flox/env/manifest.toml`, plus the workflow files if CI pins that tool, and run `flox activate` once to update the lock file. `just check-tool-drift` names any file that still differs.
 
-Everyday builds carry no debug info, to keep `target/` small. For a debugger or complete backtraces, run `just build debugging` (binary at `target/debugging/brot`), or `cargo nextest run --cargo-profile debugging` for tests. For a profiler, `just build profiling` keeps release speed and adds file and line numbers.
+Everyday builds carry no debug info, to keep `target/` small, and embed stable dev build facts (`commit = "dev"`, `built = "1970-01-01T00:00:00Z"`) so commits and checkouts do not force a root recompile; release/profiling builds (or `BROT_EMBED_BUILD_INFO=1` / `SOURCE_DATE_EPOCH`) embed the real 12-char Git commit SHA and UTC timestamp. For a debugger or complete backtraces, run `just build debugging` (binary at `target/debugging/brot`), or `cargo nextest run --cargo-profile debugging` for tests. For a profiler, `just build profiling` keeps release speed and adds file and line numbers.
 
 `rust-toolchain.toml` pins the Rust version for development. `rustup` installs it on the first build, and brot still builds with Rust 1.96.
 
 Cargo never removes old build output, so it piles up with every version:
 
 - `just clean` removes brot's own output and keeps compiled third-party packages. `just clean-all` removes everything. Both wait for a running build.
-- `just hooks-install` turns on an optional Git hook, which needs [lefthook](https://lefthook.dev/install) and `python3`. After a pull that changes brot's version, it does what `just clean` does. It skips the cleanup if a build is running.
+- `just hooks-install` turns on the optional Git hooks in `lefthook.yml` (needs [lefthook](https://lefthook.dev/install) and `python3`):
+  - `post-merge`: after a pull that changes brot's version, cleans this workspace's old build output (skips if a build is running).
+  - `pre-push`: runs the full active workspace test suite + doctests on non-doc pushes while fast-skipping pure docs-only and delete-only pushes (`BROT_PREPUSH_TESTS=changed` runs diff-scoped TIA + doctests; `BROT_PREPUSH_TESTS=0` or `LEFTHOOK_EXCLUDE=test-changed` skips tests with a 1-line rationale).
 - `just seed-target <checkout>`, in a new worktree, copies the third-party packages compiled in another checkout of this repository. The first build then compiles only brot's own packages and any that differ.
 - A finished worktree keeps its own `target/`. Remove the worktree through `brot` once its PR merges.

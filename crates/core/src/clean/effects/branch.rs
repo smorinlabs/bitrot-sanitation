@@ -49,6 +49,7 @@ pub(super) fn run(effect: &Effect, cx: &ExecCx<'_>) -> Result<Step, ExecFailure>
         name: branch_ref.clone(),
         old: sha.clone(),
     });
+    cx.host.before_ref_update().map_err(ExecFailure::release)?;
     let outcome = refs::transaction_outcome(common_dir, &updates, git);
     // The point of no return is the commit of the transaction. When git's
     // answer does not prove either way, the repository decides: with a backup

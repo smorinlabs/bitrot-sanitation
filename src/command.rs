@@ -16,14 +16,18 @@
 //! The adapter is constructed only by `main` for ordinary commands, never
 //! for `brot hook` or the session-start refresh child (FR-CLOUD-7d).
 
+mod callback;
+
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use bitrot_sanitation_core::ErrorCode;
 use bitrot_sanitation_core::ports::{CHECK_OUTPUT_LIMIT, CommandExit, CommandPort, CommandRun};
+use bitrot_sanitation_core::service::watch::WatchHost;
+use bitrot_sanitation_core::{BrotError, ErrorCode};
+use std::path::Path;
 
 use crate::adapters::Cancel;
 
@@ -110,6 +114,7 @@ impl SystemProcess {
 struct Bounded {
     bytes: Vec<u8>,
     more: bool,
+    complete: bool,
 }
 
 type Sink = Arc<Mutex<Bounded>>;
@@ -122,6 +127,9 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> (Sink, JoinHandle<()>) {
         let mut chunk = [0_u8; 8192];
         while let Ok(n) = p.read(&mut chunk) {
             if n == 0 {
+                if let Ok(mut b) = into.lock() {
+                    b.complete = true;
+                }
                 break;
             }
             if let Ok(mut b) = into.lock() {
@@ -136,8 +144,13 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> (Sink, JoinHandle<()>) {
 
 fn take(sink: &Sink) -> (String, bool) {
     sink.lock().map_or_else(
-        |_| (String::new(), false),
-        |b| (String::from_utf8_lossy(&b.bytes).into_owned(), b.more),
+        |_| (String::new(), true),
+        |b| {
+            (
+                String::from_utf8_lossy(&b.bytes).into_owned(),
+                b.more || !b.complete,
+            )
+        },
     )
 }
 
@@ -186,11 +199,22 @@ fn signal_of(_status: std::process::ExitStatus) -> Option<i32> {
     None
 }
 
-impl CommandPort for SystemProcess {
-    fn run(&self, argv: &[String], timeout: Duration) -> CommandRun {
+impl SystemProcess {
+    fn execute(
+        &self,
+        argv: &[String],
+        timeout: Duration,
+        isolated: bool,
+        directory: &std::path::Path,
+        event: Option<String>,
+        pinned: Option<&callback::Pinned>,
+    ) -> CommandRun {
         let start = Instant::now();
-        let cwd = Some(CHECK_CWD.to_owned());
+        let cwd = Some(directory.display().to_string());
         let resolved = argv.first().map(|p| {
+            if pinned.is_some() {
+                return p.clone();
+            }
             std::fs::canonicalize(p).map_or_else(|_| p.clone(), |r| r.display().to_string())
         });
         let not_started = |why: String| CommandRun {
@@ -212,10 +236,24 @@ impl CommandPort for SystemProcess {
                 ..not_started(String::new())
             };
         }
-        let mut cmd = Command::new(program);
+        let mut cmd =
+            Command::new(pinned.map_or_else(|| Path::new(program), |pins| pins.program.as_path()));
+        #[cfg(unix)]
+        if pinned.is_some() {
+            std::os::unix::process::CommandExt::arg0(&mut cmd, program);
+        }
+        if isolated {
+            cmd.env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("LC_ALL", "C");
+        }
         cmd.args(args)
-            .current_dir(CHECK_CWD)
-            .stdin(Stdio::null())
+            .current_dir(pinned.map_or(directory, |pins| &pins.cwd))
+            .stdin(if event.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         #[cfg(unix)]
@@ -227,6 +265,12 @@ impl CommandPort for SystemProcess {
             Ok(c) => c,
             Err(e) => return not_started(e.to_string()),
         };
+        if let (Some(mut input), Some(event)) = (child.stdin.take(), event) {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = input.write_all(event.as_bytes());
+            });
+        }
         let (stdout, out_thread) = drain(child.stdout.take());
         let (stderr, err_thread) = drain(child.stderr.take());
         let deadline = start + timeout;
@@ -283,8 +327,93 @@ impl CommandPort for SystemProcess {
             program: resolved,
         }
     }
+}
+
+impl WatchHost for SystemProcess {
+    #[cfg(target_os = "linux")]
+    fn exited(&self, pid: i64) -> bool {
+        crate::watch::exited(pid, Duration::ZERO)
+    }
+
+    fn subscribe(
+        &self,
+        pids: &[i64],
+    ) -> Option<Box<dyn bitrot_sanitation_core::service::watch::ExitNotifications>> {
+        crate::watch::subscribe(pids)
+    }
+    fn runner_pid(&self) -> Option<i64> {
+        Some(std::process::id().into())
+    }
+    fn prepare_callback<'a>(
+        &'a self,
+        argv: &'a [String],
+        digest: [u8; 32],
+        cwd: &'a Path,
+        identity: bitrot_sanitation_core::ports::FileId,
+    ) -> Result<bitrot_sanitation_core::service::watch::PreparedCallback<'a>, BrotError> {
+        let program = argv
+            .first()
+            .ok_or_else(|| BrotError::new(ErrorCode::Usage, "missing executable"))?;
+        let pins = callback::pin(Path::new(program), digest, cwd, identity).map_err(|e| {
+            BrotError::new(
+                ErrorCode::TargetChanged,
+                format!("cannot pin callback: {e}"),
+            )
+        })?;
+        Ok(Box::new(move |timeout, event| {
+            self.execute(argv, timeout, true, cwd, event, Some(&pins))
+        }))
+    }
+
+    fn users(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<bitrot_sanitation_core::service::watch::ProcessUse>, BrotError> {
+        crate::watch::user(path, |argv| {
+            self.execute(
+                argv,
+                Duration::from_secs(15),
+                true,
+                Path::new("/"),
+                None,
+                None,
+            )
+        })
+    }
+
+    fn detach(&self, id: &str, db: &Path) -> Result<(), BrotError> {
+        crate::watch::detach(id, db)
+    }
+}
+impl CommandPort for SystemProcess {
+    fn run(&self, argv: &[String], timeout: Duration) -> CommandRun {
+        self.execute(
+            argv,
+            timeout,
+            false,
+            std::path::Path::new(CHECK_CWD),
+            None,
+            None,
+        )
+    }
 
     fn signal(&self) -> Option<ErrorCode> {
         self.signal.as_ref().and_then(|s| s())
+    }
+}
+
+#[cfg(test)]
+mod watch_probe_tests {
+    #[test]
+    fn watch_safety_interrupted_inventory_is_incomplete() {
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("read failed"))
+            }
+        }
+        let (sink, reader) = super::drain(Some(Broken));
+        reader.join().expect("reader");
+        assert!(super::take(&sink).1);
     }
 }

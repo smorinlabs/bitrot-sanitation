@@ -244,7 +244,7 @@ expression: list_doc
       "code": "K303",
       "id": "fs.no-escaping-symlinks",
       "never_overridable": false,
-      "summary": "Directory or worktree contains no symlinks pointing outside its root"
+      "summary": "Symlinks pointing outside a directory or worktree are listed; cleanup never follows them"
     },
     {
       "applies_to": [

@@ -192,14 +192,39 @@ pub enum PrState {
     Closed,
 }
 
-/// The code forge (design §1.2): network calls, reachable only from
-/// `evaluate` (contract C2).
+/// A single forge response. State-only ports cannot certify a reviewed merge.
+#[derive(Debug, Clone)]
+pub struct PrObservation {
+    /// Reported open, merged or closed state.
+    pub state: PrState,
+    /// URL returned by the forge, independent of the requested URL.
+    pub url: Option<String>,
+    /// Full source commit at observation.
+    pub head: Option<String>,
+    /// Forge timestamp of the merge.
+    pub merged_at: Option<String>,
+}
+
+/// The code forge (design §1.2). Only authorized probes may use the network.
 pub trait ForgePort: Send + Sync {
     /// The state of the PR at the canonical `url`.
     ///
     /// # Errors
     /// The forge tool is missing, not authenticated, or failed.
     fn pr_state(&self, url: &str) -> io::Result<PrState>;
+
+    /// Fetch state and optional identity evidence in one reconciliation probe.
+    ///
+    /// # Errors
+    /// The same errors as [`Self::pr_state`].
+    fn pr_observation(&self, url: &str) -> io::Result<PrObservation> {
+        self.pr_state(url).map(|state| PrObservation {
+            state,
+            url: None,
+            head: None,
+            merged_at: None,
+        })
+    }
 
     /// Whether the user asked to stop (SIGINT, SIGTERM or SIGHUP): evaluation
     /// checks it between blockers and then writes nothing.
@@ -780,6 +805,21 @@ pub trait GitRunPort: Send + Sync {
     /// `--local-env-vars` list could not be read.
     fn run(&self, call: &GitCall<'_>) -> io::Result<GitOutput>;
 
+    /// Create or reverify a self-contained recovery bundle in private storage.
+    /// The names and original object IDs must match exactly.
+    ///
+    /// # Errors
+    /// Fails closed on unsupported hosts, occupied destinations or incomplete copies.
+    fn preserve_bundle(
+        &self,
+        _cwd: &Path,
+        _path: &Path,
+        _refs: &[(String, String)],
+        _create: bool,
+    ) -> io::Result<()> {
+        Err(io::Error::other("independent recovery is unavailable"))
+    }
+
     /// Whether `GIT_ALTERNATE_OBJECT_DIRECTORIES` is set for brot itself
     /// (design §6.2, the alternates test).
     fn alternates_env_set(&self) -> bool;
@@ -1024,6 +1064,8 @@ pub trait TrashPort: Send + Sync {
 pub enum LockName {
     /// `obj_<id>.lock`.
     Object(crate::model::ObjectId),
+    /// `watch_<id>.lock`, serializing inventories for a single watch.
+    Watch(u64),
     /// `areas.lock`, the area-marker lock.
     Areas,
 }
@@ -1034,6 +1076,7 @@ impl LockName {
     pub fn file_name(self) -> String {
         match self {
             LockName::Object(id) => format!("{id}.lock"),
+            LockName::Watch(id) => format!("watch_{id}.lock"),
             LockName::Areas => "areas.lock".to_owned(),
         }
     }

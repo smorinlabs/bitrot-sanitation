@@ -722,6 +722,13 @@ impl Services<'_> {
                 }
                 .filter(|a| {
                     a.actor == sid
+                        // A new assignment needs a fresh completion even
+                        // when the worker repeats the same reason.
+                        && (event.op != Operation::Complete
+                            || !state.receipts.iter().any(|decision| {
+                                decision.current_registration && decision.id > a.id &&
+                                matches!(decision.event.op, Operation::Assign | Operation::Revoke)
+                            }))
                         && a.event == event
                         && a.user_directed == directed
                         && (event.op != Operation::Claim || state.candidate == Some(a.id))

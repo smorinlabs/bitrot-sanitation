@@ -25,6 +25,9 @@
 //! run through [`BoundedGit::run_legacy`], which applies the same rules but
 //! no version floor.
 
+#[cfg(unix)]
+mod recovery;
+
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
@@ -817,6 +820,17 @@ pub fn system() -> &'static BoundedGit {
 pub struct GitRunner;
 
 impl GitRunPort for GitRunner {
+    #[cfg(unix)]
+    fn preserve_bundle(
+        &self,
+        cwd: &Path,
+        path: &Path,
+        refs: &[(String, String)],
+        create: bool,
+    ) -> io::Result<()> {
+        recovery::bundle(self, cwd, path, refs, create)
+    }
+
     fn run(&self, call: &GitCall<'_>) -> io::Result<GitOutput> {
         SYSTEM.run(call)
     }

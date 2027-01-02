@@ -394,6 +394,7 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
                 row!(out, "  subtype: {sub}")?;
             }
             crate::cloud::detail_lines(d, out)?;
+            crate::watch::summaries(d.summary.id, &d.watches, out)?;
             row!(out, "  registrations:")?;
             for g in &d.registration_list {
                 let ses = g.session.map(|s| format!(" {s}")).unwrap_or_default();
@@ -488,6 +489,19 @@ fn table(r: &Rendered, out: &mut dyn Write) -> io::Result<()> {
         Rendered::SessionDetail(d) => {
             row!(out, "{}", session_line(&d.summary))?;
             row!(out, "  started: {}", d.summary.started_at)?;
+            if let Some(p) = &d.harness_process {
+                row!(
+                    out,
+                    "  recorded agent PID {}  started {}  {}",
+                    p.pid,
+                    p.started,
+                    if p.shared {
+                        "shared"
+                    } else {
+                        "exclusive use unproven"
+                    }
+                )?;
+            }
             for l in &d.links {
                 row!(
                     out,
@@ -794,6 +808,7 @@ mod tests {
 
     fn sample_detail(seen_count: i64, last_seen_at: Option<&str>) -> ObjectDetail {
         ObjectDetail {
+            watches: Vec::new(),
             summary: ObjectSummary {
                 id: ObjectId(1),
                 type_key: "pr".to_owned(),

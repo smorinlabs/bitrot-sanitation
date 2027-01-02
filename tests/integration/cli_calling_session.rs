@@ -216,6 +216,26 @@ fn a_report_on_my_session_first_asks_which_session_that_is() {
     }
 }
 
+/// A watch acts later for the session that created it.
+#[test]
+fn a_watch_is_never_created_for_a_guessed_session() {
+    let sb = Sandbox::new("calling-watch");
+    register(&sb, "a.txt", &[CLAUDE], &[]).assert().success();
+    let pid = std::process::id().to_string();
+    let create = ["watch", "create", "--pid", &pid, "--dry-run"];
+    for args in [&create[..], &["watch", "cancel", "watch_1"]] {
+        brot(&sb, &[CLAUDE, CODEX], args)
+            .assert()
+            .code(4)
+            .stderr(contains("multiple harness sessions are present"));
+    }
+    let named = [CLAUDE, CODEX, ("BROT_SESSION", "codex:x1")];
+    brot(&sb, &named, &create).assert().success();
+    brot(&sb, &[CLAUDE, CODEX], &["watch", "list"])
+        .assert()
+        .success();
+}
+
 #[test]
 fn commands_that_need_no_caller_run_with_several_sessions() {
     let sb = Sandbox::new("calling-neutral");

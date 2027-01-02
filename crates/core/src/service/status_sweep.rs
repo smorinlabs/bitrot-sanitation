@@ -176,6 +176,9 @@ pub struct DecidingCheck {
 /// Evaluated (and optionally swept) state of one tracked object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusSweepItem {
+    /// Saved local cleanup requests, independent of the readiness verdict.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub watches: Vec<super::watch::Summary>,
     /// Local completion and assignment history, independent of the cleanup verdict.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<super::handoff::Receipt>,
@@ -1255,7 +1258,14 @@ impl Services<'_> {
     pub fn status(&self, req: &StatusRequest<'_>) -> Result<StatusSweepReport, BrotError> {
         validate_scope_flags(req)?;
         let plan = self.build_scope_plan(req, false)?;
-        self.status_from_plan(req, &plan)
+        let mut report = self.status_from_plan(req, &plan)?;
+        if !report.items.is_empty() {
+            let mut watches = store::read(self.store, super::watch::by_object)?;
+            for item in &mut report.items {
+                item.watches = watches.remove(&item.id).unwrap_or_default();
+            }
+        }
+        Ok(report)
     }
 
     fn status_from_plan(
@@ -2961,6 +2971,7 @@ impl Services<'_> {
             let (bucket, deciding_check) =
                 classify_item(&checks, &display_type, row.status, view_only, false);
             return Ok(StatusSweepItem {
+                watches: Vec::new(),
                 handoffs,
                 id: row.id,
                 type_key: display_type,
@@ -3002,6 +3013,7 @@ impl Services<'_> {
             let (bucket, deciding_check) =
                 classify_item(&checks, &display_type, row.status, view_only, false);
             return Ok(StatusSweepItem {
+                watches: Vec::new(),
                 handoffs,
                 id: row.id,
                 type_key: display_type,
@@ -3040,6 +3052,7 @@ impl Services<'_> {
             let (bucket, deciding_check) =
                 classify_item(&checks, &display_type, row.status, view_only, false);
             return Ok(StatusSweepItem {
+                watches: Vec::new(),
                 handoffs,
                 id: row.id,
                 type_key: display_type,
@@ -3320,6 +3333,7 @@ impl Services<'_> {
         };
 
         Ok(StatusSweepItem {
+            watches: Vec::new(),
             handoffs,
             id: row.id,
             type_key: display_type,
@@ -3995,6 +4009,7 @@ impl Services<'_> {
         let mut has_unmerged = false;
         for r in &tc.refusals {
             match r.key {
+                RefusalKey::DefaultBranch => {} // K106 above
                 RefusalKey::CheckedOut => {
                     has_checked_out = true;
                     if let Some(p) = r.evidence.first() {
@@ -4602,7 +4617,7 @@ impl Services<'_> {
         match sanity::run_with_context(plan, check_ports, deny, &ctx) {
             Ok(report) => {
                 let mut has_nested = false;
-                let mut has_symlink = false;
+                let escaping = report.escaping_check();
                 for r in report.refusals {
                     match r.key {
                         RefusalKey::IgnoredRepository | RefusalKey::NestedRepository => {
@@ -4619,24 +4634,18 @@ impl Services<'_> {
                                 ));
                             }
                         }
-                        RefusalKey::EscapingSymlink => {
-                            has_symlink = true;
-                            checks.push(CheckOutcome::block(
-                                "K303",
-                                r.message,
-                                r.key.as_str(),
-                                r.evidence,
-                            ));
-                        }
                         _ => {}
                     }
                 }
                 if !has_nested && !checks.iter().any(|c| c.code == "K302") {
                     checks.push(CheckOutcome::pass("K302", "no nested git repositories"));
                 }
-                if !has_symlink {
-                    checks.push(CheckOutcome::pass("K303", "no escaping symlinks"));
-                }
+                checks.push(match escaping {
+                    Some((detail, evidence)) => {
+                        CheckOutcome::from_code("K303", CheckState::Pass, detail, None, evidence)
+                    }
+                    None => CheckOutcome::pass("K303", "no escaping symlinks"),
+                });
             }
             Err(e) => {
                 let is_cwd = e
@@ -5270,14 +5279,15 @@ fn verify_git_eol_proof(
                     format!("merged via PR #{number}"),
                 ));
             } else {
-                checks.push(CheckOutcome::pass(
-                    "K202",
-                    format!("ancestor of merged PR #{number} ({url})"),
-                ));
-                checks.push(CheckOutcome::pass(
-                    "K104",
-                    format!("ancestor of merged PR #{number}"),
-                ));
+                for code in ["K202", "K104"] {
+                    checks.push(CheckOutcome::block(
+                        code,
+                        format!("local tip precedes the head of merged PR #{number} ({url}). Review with object clean --dry-run"),
+                        "BROT504:unmerged",
+                        vec![url.clone()],
+                    ));
+                }
+                return;
             }
             *proof_out = Some(p.clone());
         }
@@ -7338,6 +7348,7 @@ mod tests {
         )
         .unwrap();
         let mut item = StatusSweepItem {
+            watches: Vec::new(),
             handoffs: Vec::new(),
             id,
             type_key: "remote-branch".to_owned(),

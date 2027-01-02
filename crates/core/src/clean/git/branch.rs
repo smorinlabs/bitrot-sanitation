@@ -138,6 +138,13 @@ pub fn check(obj: &ObjectView<'_>, ports: &CheckPorts<'_>) -> Result<TypeCheck, 
     let mut proof = None;
     let mut forge_unknown = None;
     let mut rate_limited = false;
+    if let Some(message) = is_default_branch(&b.common_dir, &b.full_ref, git)? {
+        refusals.push(Refusal {
+            key: RefusalKey::DefaultBranch,
+            message,
+            evidence: vec![b.full_ref.clone()],
+        });
+    }
     if let Some(r) = completeness::check(&b.common_dir, &[&sha], ports)? {
         refusals.push(r);
     }
@@ -671,7 +678,10 @@ fn unmerged(
         || "merged into no base (no upstream remote HEAD and no primary HEAD branch)".to_owned(),
         |b| format!("not merged into {b}"),
     );
-    let base_message = format!("{} at {sha} is {into}", b.full_ref);
+    let base_message = format!(
+        "{} at {sha} is {into}. To park the work locally, preview object clean --preserve-local --dry-run",
+        b.full_ref
+    );
     let plain_refusal = || UnmergedResult::Refused {
         refusal: Refusal {
             key: RefusalKey::Unmerged,
@@ -786,8 +796,8 @@ fn unmerged(
                     refusal: Refusal {
                         key: RefusalKey::Unmerged,
                         message: format!(
-                            "{base_message}; merged PR #{} ({}) had head {pr_sha}, which does not \
-                             contain local tip {sha}",
+                            "{base_message}; merged PR #{} ({}) had head {pr_sha}, which brot could not verify \
+                             contains local tip {sha}",
                             pr.number, pr.url
                         ),
                         evidence: vec![
@@ -947,6 +957,11 @@ mod tests {
         }
     }
 
+    fn default_checks(g: &crate::fakes::FakeGitRun) {
+        g.on(&["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], exit(1));
+        g.on(&["config", "--get", "init.defaultBranch"], exit(1));
+    }
+
     /// Scripts every call of a passing check up to the base: a complete
     /// repository, `topic` at `a…a`, checked out nowhere, no upstream,
     /// primary HEAD on `main`. The merge test is left to the caller.
@@ -955,6 +970,7 @@ mod tests {
         w.fs.dir("/r/.git/objects");
         let g = &w.git_run;
         g.on(&["symbolic-ref", "-q", REF], exit(1));
+        default_checks(g);
         g.on(
             &["rev-parse", "--verify", "--quiet"],
             GitOutput::ok(format!("{}\n", sha('a'))),
@@ -1158,6 +1174,7 @@ mod tests {
         let w = ContractWorld::default();
         w.fs.dir("/r/.git/objects");
         let g = &w.git_run;
+        default_checks(g);
         for (p, o) in [
             (vec!["symbolic-ref", "-q", REF], exit(1)),
             (
@@ -1283,6 +1300,7 @@ mod tests {
         w.fs.dir("/r/.git/objects");
         let g = &w.git_run;
         g.on(&["symbolic-ref", "-q", REF], exit(1));
+        default_checks(g);
         g.on(
             &["rev-parse", "--verify", "--quiet"],
             GitOutput::ok(sha('a')),
@@ -1315,6 +1333,7 @@ mod tests {
         w.fs.dir("/r/.git/objects");
         let g = &w.git_run;
         g.on(&["symbolic-ref", "-q", REF], exit(1));
+        default_checks(g);
         g.on(
             &["rev-parse", "--verify", "--quiet"],
             GitOutput::ok(sha('a')),
@@ -1506,6 +1525,7 @@ mod tests {
         w.fs.dir("/r/.git/objects");
         let g = &w.git_run;
         g.on(&["symbolic-ref", "-q", REF], exit(1));
+        default_checks(g);
         g.on(
             &["rev-parse", "--verify", "--quiet"],
             GitOutput::ok(sha('a')),
@@ -1545,7 +1565,9 @@ mod tests {
         let w2 = ContractWorld::default();
         w2.fs.dir("/r/.git/objects").dir("/elsewhere");
         let g = &w2.git_run;
+        g.on(&["config", "--get", "branch.topic.remote"], exit(1));
         g.on(&["symbolic-ref", "-q", REF], exit(1));
+        default_checks(g);
         g.on(
             &["rev-parse", "--verify", "--quiet"],
             GitOutput::ok(sha('a')),
@@ -1719,6 +1741,7 @@ mod tests {
         w.fs.dir("/r/.git/objects");
         let g = &w.git_run;
         g.on(&["symbolic-ref", "-q", REF], exit(1));
+        default_checks(g);
         g.on(
             &[
                 "rev-parse",

@@ -321,6 +321,13 @@ pub struct ExecCx<'a> {
 /// effect needs between two of its steps, so `execute` itself never holds a
 /// store.
 pub trait ExecHost {
+    /// Final check before an atomic local ref update, which has no phase marker.
+    /// # Errors
+    /// A deferred authorization is no longer valid.
+    fn before_ref_update(&self) -> Result<(), BrotError> {
+        Ok(())
+    }
+
     /// Commit a phase marker in its own transaction.
     ///
     /// # Errors

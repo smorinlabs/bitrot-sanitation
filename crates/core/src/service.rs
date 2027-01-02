@@ -45,6 +45,7 @@ pub mod reconcile;
 mod recover;
 mod scope;
 pub mod status_sweep;
+pub mod watch;
 
 pub use clean::{CleanReport, CleanRequest, Restored};
 pub use clean_fresh::{Fresh, FreshDeps};
@@ -416,6 +417,9 @@ impl From<ActionRow> for ActionView {
 /// `object view`: one object with everything recorded about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ObjectDetail {
+    /// Local watches for this object, in creation order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub watches: Vec<watch::Summary>,
     /// The summary fields.
     #[serde(flatten)]
     pub summary: ObjectSummary,
@@ -533,9 +537,40 @@ pub struct SessionLinkView {
     pub rule: String,
 }
 
+/// A hook can identify the hosting process, but cannot prove exclusive use.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Serialize)]
+pub struct SessionProcessEvidence {
+    pub pid: i64,
+    pub started: String,
+    pub shared: bool,
+}
+
+fn session_process(
+    r: &dyn StoreRead,
+    row: &SessionRow,
+) -> Result<Option<SessionProcessEvidence>, BrotError> {
+    let (Some(pid), Some(started)) = (row.harness_pid, row.harness_pid_started.as_ref()) else {
+        return Ok(None);
+    };
+    let shared = r.sessions()?.iter().any(|s| {
+        s.id != row.id
+            && s.liveness != Liveness::Ended
+            && s.harness_pid == Some(pid)
+            && s.harness_pid_started.as_ref() == Some(started)
+    });
+    Ok(Some(SessionProcessEvidence {
+        pid,
+        started: started.clone(),
+        shared,
+    }))
+}
+
 /// `session view`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionDetail {
+    /// Recorded hook evidence. A single observed session cannot prove exclusivity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness_process: Option<SessionProcessEvidence>,
     /// The summary fields.
     #[serde(flatten)]
     pub summary: SessionSummary,
@@ -2203,6 +2238,7 @@ impl Services<'_> {
             let o = require_object(r, id)?;
             let links = r.object_links(id)?;
             Ok(ObjectDetail {
+                watches: watch::by_object(r)?.remove(&id).unwrap_or_default(),
                 summary: summary(r, &o)?,
                 locator_fields: serde_json::from_str(&o.locator_json).unwrap_or(Value::Null),
                 registration_list: r
@@ -2983,6 +3019,7 @@ impl Services<'_> {
             .ok_or_else(|| not_found("such session"))?;
             let id = row.id;
             Ok(SessionDetail {
+                harness_process: session_process(r, &row)?,
                 links: r
                     .session_links(id)?
                     .into_iter()

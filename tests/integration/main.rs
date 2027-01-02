@@ -1,5 +1,10 @@
 //! Consolidated integration test binary for the facade crate.
 
+#[cfg(unix)]
+#[path = "../support/p05.rs"]
+mod p05_support;
+#[cfg(unix)]
+mod preserve_local;
 #[path = "../support/mod.rs"]
 mod support;
 
@@ -57,4 +62,6 @@ mod sqlite_bundled;
 mod sqlite_interrupt;
 mod sqlite_store;
 mod traceability;
+#[cfg(unix)]
+mod watch;
 mod workspace_edges;

@@ -25,6 +25,7 @@ pub mod session_env;
 pub mod skill_install;
 pub mod sqlite;
 pub mod trash;
+mod watch;
 
 pub use bitrot_sanitation_cli::{BuildInfo, CAPABILITIES};
 

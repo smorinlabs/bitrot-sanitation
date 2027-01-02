@@ -63,7 +63,7 @@ unknown env `$VAR` expansions, cloud provisioning hints, and opaque wrapper scri
 ## Corpus Layout & Safety
 
 - **`evals/corpus/regression/`** — 21 scrubbed Schema v2 scenarios covering
-  captures, physical cleanup/restore proofs (including real `agy` `BROT506`
+  captures, physical cleanup/restore proofs (including real `agy`
   escaping `.venv` symlink + `BROT504` unmerged overrides + `object-cleaned`
   chains), guard `off`/`warn`/`block` modes, `guard.enabled = false` master kill
   switch, per-rule `[guard.rules]`/`[recognize.rules]`/`[recognize.parse]`,

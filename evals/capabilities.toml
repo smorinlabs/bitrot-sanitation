@@ -894,7 +894,7 @@ antigravity = "verified"
 [[capability]]
 id = "CAP-CLEAN-REAL-AGY-OVERRIDES"
 category = "cleanup"
-description = "Real `agy` cleanup proofs: `BROT506` escaping symlink `.venv`, `BROT504` unpushed-commits + backup-ref restore, `--blocked-by-object` chain + `mark-cleaned`"
+description = "Real `agy` cleanup proofs: escaping symlink `.venv` with the retired `BROT506:escaping-symlink` override, `BROT504` unpushed-commits + backup-ref restore, `--blocked-by-object` chain + `mark-cleaned`"
 source = "crates/core/src/clean/git/branch.rs"
 claude_code = "verified"
 codex = "verified"

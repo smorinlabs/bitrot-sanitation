@@ -107,6 +107,9 @@ pub(crate) fn held_table(list: &QuarantineList, out: &mut dyn Write) -> io::Resu
     if !list.backup_refs.is_empty() {
         row!(out, "backup refs:")?;
         for b in &list.backup_refs {
+            if let Some(bundle) = &b.protected_bundle {
+                row!(out, "  protected local work. Independent bundle: {bundle}")?;
+            }
             row!(
                 out,
                 "  {}  {}  {} -> {}  (age {}, restore: {})",
