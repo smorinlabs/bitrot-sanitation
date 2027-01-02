@@ -135,7 +135,7 @@ One project, two pull requests:
 
 ## 9. Measured after building
 
-On the same real database, with 28 repositories, 65 worktrees and 131 branches, of which 109 items were unregistered and had a creation time or reflog entry to read.
+On the same real database, with 28 repositories, 65 worktrees and 131 branches, of which 108 items were unregistered and had a usable creation time.
 
 **Time**, median of 9 runs with `--offline`, on a busy computer, for a session with 11 matches:
 
