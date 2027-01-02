@@ -3,10 +3,10 @@
 //! Unknown future harnesses round-trip through SQLite and calling context via
 //! [`crate::model::HarnessSlug`]; [`HARNESS_SPECS`] centralizes the compiled
 //! facts for the built-in harnesses so hook parsing, configuration inspection,
-//! attribution diagnostics, calling-context environment scanning, and
-//! `crates/setup` installation share one authoritative source of truth.
+//! attribution diagnostics, and `crates/setup` installation share one
+//! authoritative source of truth. [`crate::session_env`] finds the calling
+//! session and also knows agents that `brot` has no hooks for.
 
-use crate::context::HarnessEnvEntry;
 use crate::hook::{antigravity, borg1, claude_code, deepseek_harness, opencode, pi};
 use crate::model::Harness;
 use crate::skill::catalog::{
@@ -295,23 +295,6 @@ pub fn doctor_display_name(harness: Harness) -> &'static str {
     find_spec(harness).map_or("the harness", |s| s.display_name)
 }
 
-/// Gather non-empty harness session environment variables in canonical
-/// [`HARNESS_SPECS`] priority order for [`crate::context::ContextInputs`].
-#[must_use]
-pub fn collect_session_env(var: impl Fn(&str) -> Option<String>) -> Vec<HarnessEnvEntry> {
-    let mut out = Vec::new();
-    for spec in HARNESS_SPECS {
-        if let Some(value) = var(spec.session_env_var).filter(|v| !v.is_empty()) {
-            out.push(HarnessEnvEntry {
-                env_var: spec.session_env_var,
-                harness: spec.harness.slug(),
-                session_id: value,
-            });
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -361,21 +344,5 @@ mod tests {
             );
         }
         assert!(muse.hook_events.contains(&"session-fork"));
-    }
-
-    #[test]
-    fn collect_session_env_preserves_canonical_priority_order() {
-        let entries = collect_session_env(|k| match k {
-            "CODEX_THREAD_ID" => Some("codex-1".to_owned()),
-            "DSH_SESSION_ID" => Some("dsh-1".to_owned()),
-            "MUSE_SESSION_ID" => Some(String::new()),
-            _ => None,
-        });
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].env_var, "CODEX_THREAD_ID");
-        assert_eq!(entries[0].harness, Harness::Codex);
-        assert_eq!(entries[0].session_id, "codex-1");
-        assert_eq!(entries[1].env_var, "DSH_SESSION_ID");
-        assert_eq!(entries[1].harness, Harness::DeepSeekHarness);
     }
 }

@@ -96,8 +96,9 @@ Use `brot handoff list -o json` to find your objects and assignments. Inspect
 an inherited object by exact ID with `brot handoff list <obj> -o json`.
 The `owners` field lists direct owners. An object's visibility in another
 session is insufficient authority. Keep the calling session's own identity.
-In a nested harness, check `ambient_harnesses` in `brot session current -o json`
-and select the worker's own verified identity before proceeding.
+In a nested harness, check `ambient_sessions` in `brot session current -o json`.
+If it lists several sessions, put the worker's own, as
+`BROT_SESSION=<harness>:<id>`, in front of each `brot` command.
 
 - A worker can finish without cleanup. Run
   `brot handoff complete <obj> --reason "Assigned work finished" --evidence "PR 42 merged"`

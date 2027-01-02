@@ -211,14 +211,29 @@ fn stdout(out: &Output) -> String {
 
 #[test]
 fn detached_refresh_uses_the_event_session_even_in_a_nested_shell() {
-    for (label, key, parent) in [
-        ("refresh-parent", "CODEX_THREAD_ID", "outer"),
-        ("refresh-selector", "BROT_SESSION", "claude-code:outer"),
+    for (label, parent) in [
+        ("refresh-parent", &[("CODEX_THREAD_ID", "outer")][..]),
+        (
+            "refresh-selector",
+            &[("BROT_SESSION", "claude-code:outer")][..],
+        ),
+        ("refresh-no-hooks", &[("CURSOR_CONVERSATION_ID", "outer")]),
+        (
+            "refresh-goose",
+            &[("GOOSE_TERMINAL", "1"), ("AGENT_SESSION_ID", "outer")],
+        ),
+        (
+            "refresh-declared",
+            &[
+                ("PROGRAM_LINEAGE_APP", "codex"),
+                ("PROGRAM_LINEAGE_ID", "outer"),
+            ],
+        ),
     ] {
         let env = Env::new(label).with_pr_blocker();
         // A regular CLI call still cannot override the parent's identity.
         env.cmd()
-            .env(key, parent)
+            .envs(parent.iter().copied())
             .args(["blocker", "evaluate", "--session", "ses_1"])
             .assert()
             .code(4);
@@ -227,13 +242,13 @@ fn detached_refresh_uses_the_event_session_even_in_a_nested_shell() {
             "session_id": "S1", "source": "resume", "cwd": env.dir.display().to_string()
         });
         env.cmd()
-            .env(key, parent)
+            .envs(parent.iter().copied())
             .args(["hook", "claude-code", "session-start"])
             .write_stdin(payload.to_string())
             .assert()
             .success();
         env.wait_for_refresh();
-        assert_eq!(env.gh_calls(), 1, "missed event session with {key}");
+        assert_eq!(env.gh_calls(), 1, "missed event session in {label}");
         assert_eq!(env.blocker_state(), "satisfied");
     }
 }

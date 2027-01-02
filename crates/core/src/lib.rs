@@ -20,6 +20,7 @@ pub mod ports;
 pub mod recognize;
 pub mod rules;
 pub mod service;
+pub mod session_env;
 pub mod skill;
 pub mod status;
 pub mod store;

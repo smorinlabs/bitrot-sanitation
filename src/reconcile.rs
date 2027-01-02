@@ -26,6 +26,8 @@ use std::time::Duration;
 
 use bitrot_sanitation_core::{BrotError, ErrorCode};
 
+use crate::session_env::remove_session_env;
+
 /// How long the detached reconcile child may run before its watchdog stops it.
 pub const RECONCILE_DEADLINE: Duration = Duration::from_secs(120);
 /// How long the watchdog then waits for an orderly commit before exiting.
@@ -33,20 +35,6 @@ pub const RECONCILE_GRACE: Duration = Duration::from_secs(5);
 
 /// Recursion-guard environment variable set on the detached reconcile child.
 pub const CHILD_MARKER: &str = "BROT_RECONCILE_CHILD";
-
-/// Session environment variables stripped from the background child so it
-/// never creates or revives an agent session row while reconciling.
-const SESSION_VARS: &[&str] = &[
-    "BROT_SESSION",
-    "CLAUDE_CODE_SESSION_ID",
-    "CODEX_THREAD_ID",
-    "MUSE_SESSION_ID",
-    "OPENCODE_SESSION_ID",
-    "ANTIGRAVITY_CONVERSATION_ID",
-    "BORG1_SESSION_ID",
-    "PI_SESSION_ID",
-    "DSH_SESSION_ID",
-];
 
 /// Whether this process is a detached background reconcile child.
 #[must_use]
@@ -188,9 +176,9 @@ pub fn spawn(db_path: &Path, explicit_config: Option<&Path>) -> Result<bool, Bro
         .stdin(Stdio::from(lock))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for var in SESSION_VARS {
-        cmd.env_remove(var);
-    }
+    // Without a session, the child never creates or revives an agent session
+    // row while reconciling.
+    remove_session_env(&mut cmd, std::env::vars_os());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     cmd.spawn()

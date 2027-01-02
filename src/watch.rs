@@ -35,15 +35,12 @@ pub(crate) fn detach(id: &str, db: &Path) -> Result<(), BrotError> {
         child
             .args(["watch", "run", id])
             .env("BROT_DB", db)
-            .env_remove("BROT_SESSION")
             .env_remove("BROT_CONFIG")
             .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        for spec in bitrot_sanitation_core::harness_spec::HARNESS_SPECS {
-            child.env_remove(spec.session_env_var);
-        }
+        crate::session_env::remove_session_env(&mut child, std::env::vars_os());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

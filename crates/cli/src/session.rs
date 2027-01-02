@@ -157,6 +157,9 @@ pub struct SessionCurrentPayload {
     /// Names only, when more than one harness supplies a session.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ambient_harnesses: Vec<&'static str>,
+    /// The same sessions as `<harness>:<id>`, the form `BROT_SESSION` takes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ambient_sessions: Vec<String>,
     /// Resolved caller identity and attribution status.
     pub caller: CallerInfo,
     /// Resolved session row or session ref, when a calling session is present.
@@ -321,8 +324,16 @@ pub(crate) fn run_current(
         .filter(|entry| !entry.session_id.is_empty())
         .map(|entry| entry.env_var)
         .collect();
+    let mut ambient_sessions: Vec<String> = rt
+        .env
+        .harness_env
+        .iter()
+        .filter(|entry| !entry.session_id.is_empty())
+        .map(|entry| format!("{}:{}", entry.harness, entry.session_id))
+        .collect();
     if ambient_harnesses.len() < 2 {
         ambient_harnesses.clear();
+        ambient_sessions.clear();
     }
     Ok(Rendered::SessionCurrent(Box::new(SessionCurrentPayload {
         v: JSON_SCHEMA_V1,
@@ -330,6 +341,7 @@ pub(crate) fn run_current(
         schema_version: rt.info.schema_version,
         capabilities: rt.info.capabilities.to_vec(),
         ambient_harnesses,
+        ambient_sessions,
         caller: CallerInfo::from_context(resolved),
         session,
         database,
@@ -408,12 +420,14 @@ fn detect_active_harness(
     if resolved.caller.source == Source::Human {
         return None;
     }
-    rt.env.harness_env.iter().find_map(|entry| {
-        entry
-            .harness
-            .known_harness()
-            .filter(|h| *h != Harness::Other)
-    })
+    // Several sessions do not say which harness is calling.
+    let [entry] = rt.env.harness_env.as_slice() else {
+        return None;
+    };
+    entry
+        .harness
+        .known_harness()
+        .filter(|h| *h != Harness::Other)
 }
 
 /// Execute `brot session report` (single-call read-only end-of-session report
@@ -497,10 +511,16 @@ pub(crate) fn current_table(p: &SessionCurrentPayload, out: &mut dyn Write) -> i
         if p.caller.attributed { "yes" } else { "no" }
     )?;
     if !p.ambient_harnesses.is_empty() {
+        let choices: Vec<String> = p
+            .ambient_sessions
+            .iter()
+            .map(|s| bitrot_sanitation_core::context::session_assignment(s))
+            .collect();
         row!(
             out,
-            "multiple harness sessions ({}). Confirm the worker's --session or BROT_SESSION before acting.",
-            p.ambient_harnesses.join(", ")
+            "multiple harness sessions ({}). Name the worker's own session before acting: {}",
+            p.ambient_harnesses.join(", "),
+            choices.join(" or ")
         )?;
     }
     if let Some(s) = &p.session {

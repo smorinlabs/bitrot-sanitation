@@ -2297,3 +2297,44 @@ Delete or move only the links and never follow them. Amends FR-DEL-2.
 - [x] P51-TS02/T02. List outside links in plan notes and passing `K303` evidence. Keep every other refusal.
 - [x] P51-TS03/T03. Keep accepting `--override BROT506:escaping-symlink` in `object clean` and `watch create`, where it clears nothing.
 - [x] P51-T04. Update the requirements, design, watch guide, README, check text, embedded cleanup topic and eval scenario.
+
+---
+
+## [x] Project P52: Credit the agent that is calling (version not assigned)
+**Goal/Requirement**: When an agent runs inside another agent, credit what it does to its own session, or stop and ask. Never credit the agent that started it.
+- **18 agents instead of 8:** `brot` reads the session variable of ten more agents: Goose, Cursor, GitHub Copilot, Grok Build, Kimi Code, Qwen Code, Hermes Agent, Kiro, Amp, and Factory Droid. Before, a Goose session inside Claude Code was credited to Claude Code.
+- **No guess between several sessions:** reads about the caller's own session (`status`, `session report`, `object list`, `blocker list`, `reconcile --dry-run`) now stop with `BROT402`, as changes already did. Before, they answered for the agent that came first in a fixed list.
+- **Declared sessions:** `brot` reads `PROGRAM_LINEAGE_APP` and `PROGRAM_LINEAGE_ID` from the [Program Lineage Protocol](https://github.com/smorinlabs/osc-7601-program-lineage), revision 0.2. When the outer agent declares its session, `brot` can tell which agent is calling and does not have to ask.
+- **Background children** start without the session of the shell that started them, for all 18 agents.
+- Requirements: FR-HOOK-5. Design: §10.2.
+
+**Out of Scope**
+- An inherited `BROT_SESSION`: it still wins, so an agent started from a shell that exports it is credited to that session. The README warns about it.
+- Hooks: the payload already names the session.
+- Hooks for the ten added agents.
+
+### Tests & Tasks
+- [x] [P52-TS01] `session_env` unit tests: the protocol's 11 published cases, declared programs with and without a terminal, and the harness of a declared session
+- [x] [P52-TS02] `context` unit tests: several sessions give no session, and never `human` at a terminal
+- [x] [P52-TS03] `cli_calling_session` binary tests: every agent is credited, a nested agent never counts as its parent, and which commands stop or run, and an agent without hooks can track and clean what it made
+- [x] [P52-TS04] The refresh, reconcile, and auto-purge children act for no inherited session
+- [x] [P52-T01] Add `crates/core/src/session_env.rs` and use it for the calling context
+- [x] [P52-T02] Stop commands that need the calling session when there are several, and list the exact `BROT_SESSION` values, the one remedy that works for all of them
+- [x] [P52-T03] Share one environment cleanup between the background children, including the watch runner
+- [x] [P52-T04] Extend the test isolation lists, and update the design, requirements, README, setup guide, and skill topics
+- [x] Regression Test Status
+      2027-01-01, macOS arm64, with `main` at `e01a975` merged: `make check`, every `just all` recipe (1881 tests), `just msrv`, and `just test-slow-p05` (146 tests) pass. `just test` also passes in a shell that sets the variables of Goose, Cursor, and a declared Codex session. (The two `clean_pipeline::slow` terminal tests needed the real `python3` first on `PATH`. They fail the same way without this change where `python3` is a `mise` shim that refuses its configuration under a different `HOME`.)
+
+### Deliverable
+```sh
+$ CLAUDE_CODE_SESSION_ID=c1 CODEX_THREAD_ID=x1 brot object list
+error[BROT402]: multiple harness sessions are present
+$ CLAUDE_CODE_SESSION_ID=c1 BROT_SESSION=codex:x1 brot object list
+```
+
+### Automated Verification
+- `make check` and `just all` pass
+- `just test` passes inside a shell that sets `PROGRAM_LINEAGE_APP`, `PROGRAM_LINEAGE_ID`, `GOOSE_TERMINAL=1`, `AGENT_SESSION_ID`, and `CURSOR_CONVERSATION_ID`
+
+### Manual Verification
+- Start one agent from another and run `brot session current` in the inner one: it names the inner session, or lists both variables

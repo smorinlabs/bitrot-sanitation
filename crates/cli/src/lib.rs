@@ -123,8 +123,8 @@ pub enum LogLevel {
 pub struct CallEnv {
     /// `BROT_SESSION`.
     pub brot_session: Option<String>,
-    /// Ambient harness session environment variables collected via
-    /// [`bitrot_sanitation_core::harness_spec::collect_session_env`].
+    /// The sessions that may be calling, from
+    /// [`bitrot_sanitation_core::session_env::calling_sessions`].
     pub harness_env: Vec<bitrot_sanitation_core::context::HarnessEnvEntry>,
     /// Whether stdin is a terminal.
     pub stdin_tty: bool,
@@ -512,6 +512,11 @@ where
     };
     let resolved_ctx = context::resolve_detailed(&inputs).map_err(fail)?;
     let caller = resolved_ctx.caller.clone();
+    if resolved_ctx.via == context::DetectionSource::SeveralSessions
+        && needs_calling_session(&command)
+    {
+        return Err(fail(context::several_sessions(&inputs.harness_env)));
+    }
     check_session_selector(&command, &inputs, &caller, rt).map_err(fail)?;
     if let Command::Watch(cmd) = &command {
         let rows = watch::run(
@@ -804,6 +809,56 @@ pub(crate) fn db_behind(found: i64, latest: i64) -> BrotError {
     .with_hint("run 'brot doctor --fix' to migrate the database, then retry")
 }
 
+/// Whether `command` changes something for the calling session, or answers
+/// for it. With several agent sessions in the environment, such a command
+/// would act for an agent that may not be the caller. Reads with an explicit
+/// scope do not depend on the caller.
+///
+/// `doctor` always runs, because it shows what is wrong and migrates the
+/// database. Without a calling session it reports no objects as the caller's.
+fn needs_calling_session(command: &Command) -> bool {
+    use commands::{BlockerCmd, DbCmd, ObjectCmd, SessionCmd};
+    match command {
+        Command::Status(a) => a.repo.is_none() && !a.all && a.explain.is_none(),
+        Command::Session(SessionCmd::Report(a)) => a.repo.is_none() && !a.all,
+        Command::Object(ObjectCmd::List(a)) => !a.all,
+        Command::Blocker(BlockerCmd::List { all, .. }) => !all,
+        Command::Reconcile(a) => !(a.dry_run && a.all),
+        Command::Maintain(a) => !a.dry_run,
+        Command::Sweep(_)
+        | Command::Handoff(_)
+        | Command::Session(SessionCmd::Adopt { .. } | SessionCmd::Link(_))
+        | Command::Watch(
+            watch::WatchCmd::Create(_)
+            | watch::WatchCmd::Cancel { .. }
+            | watch::WatchCmd::Approve { .. },
+        ) => true,
+        Command::Object(_)
+        | Command::Blocker(_)
+        | Command::Quarantine(_)
+        | Command::Db(DbCmd::Import { .. } | DbCmd::Prune { .. }) => !is_read_only_command(command),
+        Command::Session(SessionCmd::Current | SessionCmd::List | SessionCmd::View { .. })
+        | Command::Db(DbCmd::Init | DbCmd::Export { .. })
+        | Command::Doctor(_)
+        | Command::Config(_)
+        | Command::Rule(_)
+        | Command::Check(_)
+        | Command::Skill(_)
+        | Command::Hook(_)
+        // These read, or deliver what the watch's owner already authorized.
+        | Command::Watch(
+            watch::WatchCmd::Inspect { .. }
+            | watch::WatchCmd::Explain { .. }
+            | watch::WatchCmd::Wait { .. }
+            | watch::WatchCmd::List { .. }
+            | watch::WatchCmd::View { .. }
+            | watch::WatchCmd::History { .. }
+            | watch::WatchCmd::Review { .. }
+            | watch::WatchCmd::Run { .. },
+        ) => false,
+    }
+}
+
 /// A selector is useful for inspection. On an authority-changing command it
 /// must name the caller when the harness supplies an identity. The two
 /// spellings of the same session (ses_N and harness:id) are equivalent.
@@ -816,12 +871,6 @@ fn check_session_selector(
     use commands::{DbCmd, SessionCmd};
     use context::SessionRef;
     let protected = match command {
-        // Listing reports ownership and delegation rights. In a nested
-        // harness, avoid attributing them to a parent by default. Explicit
-        // read-only inspection of a different session remains available.
-        Command::Handoff(handoff::HandoffCmd::List { .. }) => {
-            inputs.flag.is_none() && inputs.brot_session.as_deref().is_none_or(str::is_empty)
-        }
         Command::Watch(
             watch::WatchCmd::Create(_)
             | watch::WatchCmd::Cancel { .. }
@@ -900,15 +949,6 @@ fn check_session_selector(
     // Permission to preserve may only be used by a detected session.
     if !preserve && ambient.peek().is_none() {
         return Ok(());
-    }
-    if inputs.flag.is_none() && from_env.is_none() && ambient.clone().nth(1).is_some() {
-        return Err(BrotError::new(
-            ErrorCode::TrustRefused,
-            "multiple harness sessions are present",
-        )
-        .with_hint(
-            "identify the current worker with its own --session <harness>:<id> or BROT_SESSION",
-        ));
     }
     for identity in ambient {
         if matches(&identity)? {

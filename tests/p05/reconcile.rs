@@ -400,6 +400,18 @@ fn background_reconcile_modes_locks_notify_hooks_and_child_guards() {
     });
     wait_for_reconcile_idle(&lab);
     assert!(reconciled, "on-write reconcile should mark stale.txt gone");
+    let credited: Option<i64> = Connection::open(&lab.sb.db)
+        .unwrap()
+        .query_row(
+            "SELECT session_id FROM action_log WHERE object_id = ?1 ORDER BY id DESC LIMIT 1",
+            [p05::num(&id)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        credited, None,
+        "the background child must not act for the session that started it"
+    );
 
     // 8. Child with missing DB creates nothing and logs path-free line to reconcile.log.
     let missing_db = lab.sb.dir.join("never-created/missing.db");

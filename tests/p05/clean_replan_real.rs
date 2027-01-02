@@ -66,7 +66,11 @@ mod slow {
                 .unwrap()
                 .join("locks")
                 .join(format!("{id}.lock"));
-        let child = Command::new(env!("CARGO_BIN_EXE_brot"))
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_brot"));
+        for key in super::support::SESSION_ENV {
+            cmd.env_remove(key);
+        }
+        let child = cmd
             .args(["object", "clean", &id, "-o", "json"])
             .env("HOME", &s.dir)
             .env("XDG_CONFIG_HOME", s.dir.join("config"))
@@ -77,14 +81,6 @@ mod slow {
             .env("BROT_DB", &s.db)
             .env_remove("BROT_CONFIG")
             .env_remove("BROT_OUTPUT")
-            .env_remove("BROT_SESSION")
-            .env_remove("CLAUDE_CODE_SESSION_ID")
-            .env_remove("MUSE_SESSION_ID")
-            .env_remove("OPENCODE_SESSION_ID")
-            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
-            .env_remove("BORG1_SESSION_ID")
-            .env_remove("PI_SESSION_ID")
-            .env_remove("DSH_SESSION_ID")
             .env("CODEX_THREAD_ID", "lane-d-replan")
             .env("BROT_TEST_CHECKPOINT", "after-lock:wait")
             .env("BROT_TEST_CHECKPOINT_RESUME", &resume)

@@ -240,10 +240,11 @@ fn runtime_parts(
 ) -> Parts {
     let mut types = TypeRegistry::new();
     register_builtin_types(&mut types);
+    let stdin_tty = io::stdin().is_terminal();
     let env = CallEnv {
         brot_session: var("BROT_SESSION"),
-        harness_env: bitrot_sanitation_core::harness_spec::collect_session_env(var),
-        stdin_tty: io::stdin().is_terminal(),
+        harness_env: bitrot_sanitation_core::session_env::calling_sessions(var, stdin_tty),
+        stdin_tty,
         stderr_tty: io::stderr().is_terminal(),
         cwd: std::env::current_dir().ok(),
         // `var_os`: a path need not be UTF-8; empty still means unset.

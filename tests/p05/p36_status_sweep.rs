@@ -117,16 +117,10 @@ fn run_brot(
         .env("XDG_DATA_HOME", db.parent().unwrap())
         .env("XDG_STATE_HOME", db.parent().unwrap())
         .env_remove("BROT_CONFIG")
-        .env_remove("BROT_SESSION")
-        .env_remove("BROT_OUTPUT")
-        .env_remove("CLAUDE_CODE_SESSION_ID")
-        .env_remove("CODEX_THREAD_ID")
-        .env_remove("MUSE_SESSION_ID")
-        .env_remove("OPENCODE_SESSION_ID")
-        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
-        .env_remove("BORG1_SESSION_ID")
-        .env_remove("PI_SESSION_ID")
-        .env_remove("DSH_SESSION_ID");
+        .env_remove("BROT_OUTPUT");
+    for key in support::SESSION_ENV {
+        cmd.env_remove(key);
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }

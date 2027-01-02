@@ -101,6 +101,18 @@ fn held_backup_ref_objects(lab: &Lab) -> Vec<i64> {
         .unwrap()
 }
 
+/// The sessions that purges of `id` are credited to.
+fn purge_sessions(lab: &Lab, id: &str) -> Vec<Option<i64>> {
+    let conn = Connection::open(&lab.sb.db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT session_id FROM action_log WHERE action = 'purge' AND object_id = ?1")
+        .unwrap();
+    stmt.query_map([p05::num(id)], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -398,6 +410,11 @@ fn p29_ts04_background_auto_purge_clears_over_cap_and_expired_without_blocking()
         "expected on-write auto-purge to leave only {id_new}, held={:?}",
         held_objects(&lab)
     );
+    assert_eq!(
+        purge_sessions(&lab, &id_old),
+        [None],
+        "the background child must not act for the session that started it"
+    );
 }
 
 /// P29-TS04: `<db-dir>/locks/auto-purge.lock` prevents concurrent pile-up,
@@ -648,7 +665,11 @@ fn p29_ts04_watchdog_deadline_stops_cleanly_between_items() {
     drop(conn);
 
     let resume = lab.sb.dir.join("resume-watchdog");
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_brot"))
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_brot"));
+    for key in support::SESSION_ENV {
+        cmd.env_remove(key);
+    }
+    let child = cmd
         .args(["quarantine", "purge", "--yes"])
         .env("HOME", &lab.sb.dir)
         .env("XDG_CONFIG_HOME", lab.sb.dir.join("config"))

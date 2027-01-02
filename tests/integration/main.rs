@@ -9,6 +9,7 @@ mod preserve_local;
 mod support;
 
 mod cli;
+mod cli_calling_session;
 #[cfg(unix)]
 mod cli_cloud;
 #[cfg(unix)]

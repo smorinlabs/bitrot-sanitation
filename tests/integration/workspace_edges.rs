@@ -29,6 +29,7 @@ const SETUP_ALLOW: &[&str] = &[
 /// plane and may never be imported or referenced by `engine` modules.
 const INTEGRATION_ROOT_MODULES: &[&str] = &[
     "harness_spec",
+    "session_env",
     "hook",
     "recognize",
     "rules",
@@ -199,7 +200,7 @@ fn allow_list_check_rejects_a_framework() {
 enum CoreLayer {
     /// Composition roots (`lib.rs`, `service.rs`) exempt from engine -> integrations guard.
     CompositionRoot,
-    /// Harness integrations plane (`harness_spec`, `hook`, `recognize`, `rules`, `harness_config`, `skill`, `service/{hook,guard,close,doctor_hooks}`).
+    /// Harness integrations plane (`harness_spec`, `session_env`, `hook`, `recognize`, `rules`, `harness_config`, `skill`, `service/{hook,guard,close,doctor_hooks}`).
     Integrations,
     /// Pure engine plane (`libbrot` candidate): zero imports/references to `Integrations`.
     Engine,
