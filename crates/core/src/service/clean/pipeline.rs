@@ -9,8 +9,8 @@ use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
-use super::CleanResult;
 use super::host::PipelineHost;
+use super::{CleanDisplay, CleanResult};
 use crate::clean::contained::{self, Contained};
 use crate::clean::deny::DenyList;
 use crate::clean::eligibility::{self, AutoValidatedProof, EligibilityDecision, EligibilityInput};
@@ -317,11 +317,34 @@ pub(super) struct Planned {
 }
 
 impl Planned {
-    pub(super) fn prompt(&self, id: ObjectId) -> String {
+    pub(super) fn prompt(
+        &self,
+        id: ObjectId,
+        details: bool,
+        home: &Path,
+        display: CleanDisplay<'_>,
+    ) -> String {
         let mut text = String::new();
-        for line in plan_view::preview(id, &self.view, &self.sanity) {
+        let mut lines = if details {
+            let mut lines = vec![format!("Plan for {id}")];
+            lines.extend(plan_view::lines(&self.view));
+            lines
+        } else {
+            plan_view::preview(id, &self.view, &self.sanity, home, display.fits)
+        };
+        if (self.already_gone || self.view.effects.iter().any(|e| e["effect"] == "MarkOnly"))
+            && let Some(name) = super::target_label(&self.row)
+        {
+            lines.insert(1, format!("  Target: {name}"));
+        }
+        for line in lines {
             text.push_str(&line.replace(['\n', '\r'], "?"));
             text.push('\n');
+        }
+        if !details && display.ask.is_none() {
+            text.push_str(&format!(
+                "  Full plan for {id}: add --dry-run to inspect without cleaning\n"
+            ));
         }
         text
     }
@@ -553,6 +576,7 @@ impl Run<'_, '_> {
         &self,
         id: ObjectId,
         batch: bool,
+        display: CleanDisplay<'_>,
     ) -> Result<(CleanResult, policy::CanonicalTarget), CleanOneErr> {
         let p = self.plan(id).map_err(CleanOneErr::from_error)?;
         let risk = p.view.risk_class;
@@ -590,7 +614,7 @@ impl Run<'_, '_> {
         // Stage 9: enforce policy (`plan_bound: false` on sequential path) and
         // seal `ApprovedPlan` ONLY after confirmation succeeds.
         let (decision, interactive_confirmed) = self
-            .confirm(id, &p, batch, false, Some(&plan_fp))
+            .confirm(id, &p, batch, false, Some(&plan_fp), display)
             .map_err(|error| CleanOneErr { risk, error })?;
         let approved = policy::approve_claimed(
             p.stage5.clone(),
@@ -668,9 +692,11 @@ impl Run<'_, '_> {
         p: Planned,
         batch: bool,
         plan_fp: &str,
+        display: CleanDisplay<'_>,
     ) -> Result<CleanResult, BrotError> {
         let t = self.svc.types.get(&p.row.type_key)?;
-        let (decision, interactive_confirmed) = self.confirm(id, &p, batch, true, Some(plan_fp))?;
+        let (decision, interactive_confirmed) =
+            self.confirm(id, &p, batch, true, Some(plan_fp), display)?;
         let approved = policy::approve_claimed(
             p.stage5.clone(),
             &p.collected_view,
@@ -2057,6 +2083,7 @@ impl Run<'_, '_> {
         batch: bool,
         plan_bound: bool,
         plan_fp: Option<&str>,
+        display: CleanDisplay<'_>,
     ) -> Result<(PolicyDecision, bool), BrotError> {
         // When called from `brot sweep`, sweep-level `Q3.B` consent already ran
         // at the sweep boundary; evaluate consent as `Direct` here while keeping
@@ -2084,9 +2111,16 @@ impl Run<'_, '_> {
             PolicyDecision::Proceed => Ok((decision, false)),
             PolicyDecision::Refuse(e) => Err(e.clone()),
             PolicyDecision::PromptObject | PolicyDecision::PromptBatch => {
-                let mut text = planned.prompt(id);
-                text.push_str("proceed?");
-                if (self.req.confirm)(&text)? {
+                let approved = display.confirm(self.req, |details| {
+                    let mut text = planned.prompt(id, details, &self.ports.env.home, display);
+                    if batch {
+                        text.push_str(&format!("Approve {id}?"));
+                    } else {
+                        text.push_str("proceed?");
+                    }
+                    text
+                })?;
+                if approved {
                     Ok((decision, true))
                 } else {
                     Err(BrotError::new(

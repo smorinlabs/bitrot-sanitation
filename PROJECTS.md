@@ -2018,7 +2018,11 @@ brot check view K201                # full 4-state contract & RefusalKey mapping
 ### Explicit cleanup output
 
 - [x] Show `BROT506:stateful-file` as blocked or overridden. Name affected paths before confirmation and report irreversible exclusions after cleanup. See `tests/p05/clean_output.rs` for the worktree and local branch examples.
-- The README and design describe the human output. CLI help already directs users to `--dry-run` for the plan. The embedded cleanup topic and companion hooks use the same commands, refusal keys and machine formats. Their instructions and routing remain valid.
+- [x] Add `object clean --details` to inspect the plan before confirmation and after execution. Keep dry runs complete and show proposed and verified preservation bundles separately.
+- [x] Group paths by root and label Git force separately from brot overrides. Test terminal controls, color fallbacks, machine output and restoration with disposable repositories.
+- [x] Let a human enter `d` at an `object clean` prompt to inspect the staged plan before deciding. Cover both confirmation policies, repeated inspection, incomplete answers and signals.
+- [x] Report per-object outcomes, recovery, partial failures and skipped IDs within one invocation. Check 40-, 80- and 200-column terminals and verify structured output stays unchanged.
+- The README, design and CLI help describe full inspection and compact results. The embedded cleanup topic names the `Permanent loss` section. Commands, refusal keys and machine formats used by hooks stay the same.
 
 ### Deliverable
 ```sh

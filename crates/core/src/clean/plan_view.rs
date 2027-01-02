@@ -37,6 +37,14 @@ pub struct RefusalView {
     pub cleared: bool,
 }
 
+impl RefusalView {
+    /// A named key can match even though a stale worktree makes it a hard stop.
+    #[must_use]
+    pub fn overridden(&self) -> bool {
+        self.cleared && self.risk_class != RiskClass::HardStop
+    }
+}
+
 /// A planned capture as printed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CaptureView {
@@ -465,16 +473,14 @@ fn effect_phrase(name: &str) -> Option<&'static str> {
         "Quarantine" => "move to quarantine",
         "Unlink" => "delete permanently after a verified capture",
         "Trash" => "move to the macOS Trash",
-        "GitBackupRefs" => "pin backup refs under refs/brot/backup/",
-        "GitWorktreeArchive" => {
-            "archive the worktree (HEAD backup ref, patches, untracked files except ignored ones)"
-        }
+        "GitBackupRefs" => "save the Git references listed below",
+        "GitWorktreeArchive" => "archive HEAD, patches and non-ignored untracked files",
         "GitWorktreeRemove" => "remove the worktree",
         "GitBranchDeleteLocal" => "delete the local branch",
         "GitBranchDeleteRemote" => "delete the remote branch",
         "GitTrackingRefPrune" => "prune the stale local tracking ref",
         "GhPrClose" => "close the pull request (its head branch is kept)",
-        "MarkOnly" => "record as cleaned; nothing on disk changes",
+        "MarkOnly" => "record as cleaned without changing files",
         _ => return None,
     })
 }
@@ -507,34 +513,141 @@ fn effects(p: &PlanView, out: &mut Vec<String>) {
             }
             continue;
         }
-        let phrase = effect_phrase(name);
-        let rest: Vec<String> = e
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(k, _)| {
-                let k = k.as_str();
-                k != "effect"
-                    && (phrase.is_none() || (k != "root" && k != "path"))
-                    // The `pin backup refs` line lists them (P26 U4).
-                    && !(name == "GitWorktreeArchive" && k == "backup_refs")
-            })
-            .map(|(k, v)| match v {
-                Value::String(s) => format!("{k}={s}"),
-                other => format!("{k}={other}"),
-            })
-            .collect();
-        out.push(match phrase {
-            Some(ph) if rest.is_empty() => format!("  effect: {ph}"),
-            Some(ph) => format!("  effect: {ph} ({})", rest.join(", ")),
-            None => format!("  effect: {name} {}", rest.join(" "))
-                .trim_end()
-                .to_owned(),
-        });
+        let phrase = if name == "GitWorktreeRemove" && e["stale_entry"] == true {
+            "remove the stale worktree entry"
+        } else {
+            effect_phrase(name).unwrap_or(name)
+        };
+        out.push(format!("  - {phrase}"));
+        if effect_phrase(name).is_none() {
+            // Preserve fields on unfamiliar effects without guessing their meaning.
+            for (key, value) in e
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(k, _)| *k != "effect")
+            {
+                out.push(format!("    {key}: {value}"));
+            }
+            continue;
+        }
+        for (key, label) in [
+            (
+                "common_dir",
+                if name == "GitBackupRefs" {
+                    "Git directory"
+                } else {
+                    "Repository"
+                },
+            ),
+            ("path", "Worktree"),
+            ("root", "Target"),
+            ("remote", "Remote"),
+            ("ref", "Branch"),
+            ("branch", "Branch"),
+            ("head", "HEAD"),
+            ("sha", "Tip"),
+            ("tracking_ref", "Tracking ref"),
+            ("url", "Pull request"),
+        ] {
+            if let Some(value) = e[key].as_str() {
+                if matches!(key, "root" | "path" | "common_dir") && p.roots.as_slice() == [value] {
+                    continue;
+                }
+                let line = format!("    {label}: {value}");
+                if !out.contains(&line) {
+                    out.push(line);
+                }
+            }
+        }
+        match name {
+            "GitWorktreeRemove" => {
+                let force = if e["force"] == true { "yes" } else { "no" };
+                out.push(format!("    Git worktree remove uses --force: {force}"));
+            }
+            "GitWorktreeArchive" if e["branch"].is_null() => out.push("    Detached HEAD".into()),
+            "GitBranchDeleteRemote" => {
+                out.push("    Delete only if the remote tip still matches.".into())
+            }
+            "GitBranchDeleteLocal" => out.push("    Branch settings are not backed up.".into()),
+            _ => {}
+        }
     }
 }
 
-/// Full inspection for `--dry-run` and print-only commands.
+fn group(out: &mut Vec<String>, label: &str, items: &[String]) {
+    if !items.is_empty() {
+        out.push(format!("  {label} ({})", items.len()));
+        out.extend(items.iter().map(|i| format!("    {i}")));
+    }
+}
+
+/// Only abbreviate an exact, single root. Keep unrelated paths absolute,
+/// including targets with a common string prefix but a different component.
+fn relative<'a>(roots: &[String], path: &'a str) -> &'a str {
+    if let [root] = roots
+        && root.starts_with('/')
+        && !root.contains(char::is_control)
+    {
+        if path == root {
+            return ".";
+        }
+        if let Some(rest) = path.strip_prefix(root).and_then(|s| s.strip_prefix('/'))
+            && !rest.split('/').any(|c| matches!(c, "" | ".." | "."))
+        {
+            return rest;
+        }
+    }
+    path
+}
+
+fn inventory(p: &PlanView, out: &mut Vec<String>) {
+    group(
+        out,
+        "Permanent loss: ignored paths and contents",
+        &p.ignored,
+    );
+    if let Some(loss) = &p.ignored_loss {
+        out.extend(ignored_lines(loss));
+    }
+    group(out, "Modified or untracked", &p.dirty);
+    group(out, "Staged", &p.staged);
+    group(out, "Unpushed submodule commits lost", &p.submodule_commits);
+    for r in &p.nested_repositories {
+        out.push(format!("  nested repository: {}", r.summary()));
+    }
+}
+
+/// Ignored-file inspection is available even when planning stopped early.
+#[must_use]
+pub fn ignored_lines(loss: &IgnoredLossReport) -> Vec<String> {
+    let mut out = Vec::new();
+    if loss.status != "clean" || loss.allowlisted_verified > 0 {
+        out.push(format!("  Sweep check for ignored files: {}", loss.status));
+    }
+    group(&mut out, "Ignored stateful files", &loss.stateful_files);
+    group(
+        &mut out,
+        "Outside the sweep allowlist",
+        &loss.not_allowlisted,
+    );
+    group(
+        &mut out,
+        "Ignored nested Git repositories",
+        &loss.nested_git_repos,
+    );
+    group(
+        &mut out,
+        "Allowed by sweep, still excluded from backup",
+        &loss.allowlisted_entries,
+    );
+    if let Some(reason) = &loss.unknown_reason {
+        out.push(format!("  Could not verify ignored files: {reason}"));
+    }
+    out
+}
+
+/// Full inspection for dry runs, detailed confirmations and print-only commands.
 #[must_use]
 pub fn lines(p: &PlanView) -> Vec<String> {
     let mut out = vec![
@@ -542,64 +655,106 @@ pub fn lines(p: &PlanView) -> Vec<String> {
         format!("  policy: {}", p.effective_policy),
         format!("  risk: {}", p.risk_class),
     ];
+    if p.effects.iter().any(|e| e["effect"] != "PrintCommand") {
+        out.push("  Actions".into());
+    }
     effects(p, &mut out);
-    list(&mut out, "path", &p.paths);
+    if let [root] = p.roots.as_slice() {
+        out.push(format!("  Root for relative paths: {root}"));
+    } else {
+        list(&mut out, "Root", &p.roots);
+    }
     for c in &p.captures {
-        out.push(format!(
-            "  capture: {} -> {} ({})",
-            c.root,
-            c.item_path,
-            match c.area {
-                super::model::AreaKind::Central => "central area",
-                super::model::AreaKind::BesideItem => "beside-item area",
-            }
-        ));
+        let area = match c.area {
+            super::model::AreaKind::Central => "central area",
+            super::model::AreaKind::BesideItem => "beside-item area",
+        };
+        let label = if p.mode == "hard" {
+            "Temporary capture"
+        } else {
+            "Planned destination"
+        };
+        if p.roots.as_slice() != [c.root.as_str()] {
+            out.push(format!("  Capture from: {}", c.root));
+        }
+        out.push(format!("  {label} ({area})"));
+        out.push(format!("    {}", c.item_path));
     }
-    list(&mut out, "backup ref", &p.backup_refs);
-    list(&mut out, "ignored, deleted", &p.ignored);
-    if let Some(loss) = &p.ignored_loss {
-        if !loss.stateful_files.is_empty() {
-            list(
-                &mut out,
-                "ignored stateful (.env/db/pem)",
-                &loss.stateful_files,
-            );
-        }
-        if !loss.not_allowlisted.is_empty() {
-            list(&mut out, "ignored not allowlisted", &loss.not_allowlisted);
-        }
-        if !loss.nested_git_repos.is_empty() {
-            list(&mut out, "ignored nested git repo", &loss.nested_git_repos);
-        }
-        if let Some(reason) = &loss.unknown_reason {
-            out.push(format!("  ignored verification unknown: {reason}"));
+    for backup in &p.backup_refs {
+        if let Some((name, target)) = backup.split_once(" -> ") {
+            out.push(format!("  backup ref: {name}"));
+            out.push(format!("    Commit: {target}"));
+        } else {
+            out.push(format!("  backup ref: {backup}"));
         }
     }
-    list(&mut out, "modified or untracked, deleted", &p.dirty);
-    list(&mut out, "staged", &p.staged);
-    list(&mut out, "submodule commit, deleted", &p.submodule_commits);
-    for r in &p.nested_repositories {
-        out.push(format!("  nested repository: {}", r.summary()));
+    match p.mode.as_str() {
+        _ if p.effects.iter().any(|e| e["effect"] == "MarkOnly") => {}
+        "hard" => out.push("  Hard deletion: no backup or restore.".into()),
+        "trash" => out.push("  Recover from the Trash. Brot cannot restore this item.".into()),
+        "backup-ref" if p.backup_refs.is_empty() => {
+            out.push("  No Git refs to back up. No files saved.".into());
+        }
+        "backup-ref" if p.effects.iter().any(|e| e["effect"] == "GitWorktreeRemove") => {
+            out.push("  Git refs only. Staged and uncommitted changes will be lost.".into());
+        }
+        _ => {}
     }
-    if let Some(r) = &p.restore_command {
-        out.push(format!("  undo: {r}"));
+    if let Some(r) = &p.restore_command
+        && p.mode != "hard"
+        && (p.mode != "backup-ref" || !p.backup_refs.is_empty())
+    {
+        out.push(format!("  Restore before purge: {r}"));
     }
     if let Some(b) = &p.preserved_branch {
         out.push(format!("  preserved branch: {b}"));
     }
     for r in &p.refusals {
-        let state = if r.cleared { "overridden" } else { "blocked" };
-        out.push(format!(
-            "  refusal: {} ({state}) [{}]: {}",
-            r.key, r.risk_class, r.message
-        ));
-        for e in &r.evidence {
-            out.push(format!("    {e}"));
+        let state = if r.overridden() {
+            "overridden"
+        } else {
+            "blocked"
+        };
+        out.push(format!("  refusal: {} ({state}) [{}]", r.key, r.risk_class));
+        if r.key == RefusalKey::StatefulFile {
+            out.push("    These ignored files will be lost. Save a copy before cleaning.".into());
+            out.push("    Check covers .env*, *.pem, *.db and *.sqlite* files.".into());
+        } else {
+            out.push(format!("    {}", r.message));
         }
+        if !r.overridden() {
+            match r.key {
+                RefusalKey::UnevaluatedBlocker => {
+                    out.push("    Recheck with brot blocker evaluate --all".into())
+                }
+                RefusalKey::DirtyTree => {
+                    out.push("    Save local changes outside this worktree before retrying.".into())
+                }
+                RefusalKey::UnpushedCommits | RefusalKey::SubmoduleUnpushedCommits => {
+                    out.push("    Keep a separate copy of these commits before retrying.".into());
+                }
+                _ => {}
+            }
+        }
+        for e in &r.evidence {
+            out.push(format!("    {}", relative(&p.roots, e)));
+        }
+    }
+    if p.refusals.iter().any(RefusalView::overridden) {
+        out.push("  A brot override bypasses a check. The risk remains.".into());
     }
     context(p, &mut out, "  ");
     for n in &p.notes {
         out.push(format!("  note: {n}"));
+    }
+    inventory(p, &mut out);
+    if !p.paths.is_empty() {
+        out.push(format!("  Paths ({})", p.paths.len()));
+        out.extend(
+            p.paths
+                .iter()
+                .map(|s| format!("    {}", relative(&p.roots, s))),
+        );
     }
     out
 }
@@ -1073,6 +1228,85 @@ mod tests {
     }
 
     #[test]
+    fn path_groups_and_compact_ids_are_unambiguous() {
+        let mut p = view_of(vec![
+            json!({"effect":"GitWorktreeRemove", "path":"/home/user1/w"}),
+        ]);
+        p.roots = vec!["/home/user1/w".into()];
+        p.paths = vec![
+            "/home/user1/w/a".into(),
+            "/home/user1/w2/b".into(),
+            "/home/user1/w/../other".into(),
+        ];
+        let ids = ["a".repeat(40), format!("{}b", "a".repeat(39))];
+        p.backup_refs = vec![
+            format!("first -> {}", ids[0]),
+            format!("second -> {}", ids[1]),
+        ];
+        p.restore_command = Some(format!("git -C /home/user1/w show {}", ids[0]));
+        let compact = preview(
+            ObjectId(1),
+            &p,
+            &Default::default(),
+            Path::new("/home/user"),
+            None,
+        )
+        .join("\n");
+        assert!(compact.contains("Root: /home/user1/w"));
+        assert!(ids.iter().all(|id| compact.contains(id)));
+        assert!(compact.contains(p.restore_command.as_ref().unwrap()));
+        let detailed = lines(&p);
+        for row in [
+            "    a",
+            "    /home/user1/w2/b",
+            "    /home/user1/w/../other",
+        ] {
+            assert!(detailed.iter().any(|l| l == row));
+        }
+        p.roots.push("/home/user1/w2".into());
+        assert!(lines(&p).contains(&"    /home/user1/w/a".into()));
+    }
+
+    #[test]
+    fn stale_submodules_stay_blocked_when_the_override_key_matches() {
+        let mut p = view_of(vec![
+            json!({"effect":"GitWorktreeRemove", "stale_entry":true}),
+        ]);
+        p.refusals.push(RefusalView {
+            key: RefusalKey::Submodules,
+            risk_class: RiskClass::HardStop,
+            message: "submodule repositories remain".into(),
+            evidence: vec!["modules/lib".into()],
+            cleared: true,
+        });
+        let text = lines(&p).join("\n");
+        assert!(
+            text.contains("BROT504:submodules (blocked) [hard-stop]"),
+            "{text}"
+        );
+        assert!(text.contains("modules/lib") && !text.contains("overridden"));
+    }
+
+    #[test]
+    fn marking_an_absent_remote_branch_never_claims_deletion() {
+        let mut p = view_of(vec![
+            json!({"effect":"MarkOnly"}),
+            json!({"effect":"GitTrackingRefPrune", "tracking_ref":"refs/remotes/origin/topic"}),
+        ]);
+        for mode in ["hard", "backup-ref"] {
+            p.mode = mode.into();
+            let text = lines(&p).join("\n");
+            assert!(
+                text.contains("record as cleaned") && text.contains("refs/remotes/origin/topic")
+            );
+            assert!(
+                !text.contains("Hard deletion") && !text.contains("No Git refs"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn partial_and_stale_worktree_results_do_not_claim_file_deletion() {
         let mut p = view_of(vec![json!({
             "effect": "GitWorktreeRemove", "path": "/w", "stale_entry": false
@@ -1129,7 +1363,7 @@ mod tests {
             notes: p.notes.clone(),
             ..Default::default()
         };
-        let lines = preview(ObjectId(1), &p, &sanity);
+        let lines = preview(ObjectId(1), &p, &sanity, Path::new(""), None);
         assert!(lines.contains(&"    c -> /z".to_owned()));
         assert!(lines.contains(&"    (+ 2 more)".to_owned()));
     }
@@ -1153,7 +1387,7 @@ mod tests {
             stateful_files: files,
             ..Default::default()
         };
-        let prompt = preview(ObjectId(1), &p, &sanity).join("\n");
+        let prompt = preview(ObjectId(1), &p, &sanity, Path::new(""), None).join("\n");
         assert_eq!(prompt.matches(".pem").count(), 20);
         assert!(prompt.contains("22 stateful paths"));
         assert!(prompt.contains("(+ 2 more)"));
@@ -1165,7 +1399,7 @@ mod tests {
         let v = view_of(vec![
             serde_json::json!({"effect": "Quarantine", "root": "/p"}),
         ]);
-        assert!(lines(&v).contains(&"  effect: move to quarantine".to_owned()));
+        assert!(lines(&v).contains(&"  - move to quarantine".to_owned()));
     }
 
     #[test]
@@ -1192,14 +1426,11 @@ mod tests {
     fn archive_effect_says_ignored_files_are_not_kept() {
         assert_eq!(
             effect_phrase("GitWorktreeArchive"),
-            Some(
-                "archive the worktree (HEAD backup ref, patches, untracked files except ignored ones)"
-            )
+            Some("archive HEAD, patches and non-ignored untracked files")
         );
     }
 
-    /// P26 U4: the archive effect line does not repeat the backup refs the
-    /// `pin backup refs` line lists; the JSON effect keeps them.
+    /// P26 U4: keep backup references in their own section and in JSON.
     #[test]
     fn archive_effect_line_does_not_repeat_backup_refs() {
         let archive = serde_json::json!({
@@ -1211,33 +1442,35 @@ mod tests {
             "backup_refs": ["refs/brot/backup/1/1 -> aaa"],
         });
         let v = view_of(vec![archive.clone()]);
-        assert!(
-            lines(&v).contains(
-                &"  effect: archive the worktree (HEAD backup ref, patches, untracked files \
-                  except ignored ones) (branch=refs/heads/topic, common_dir=/c, head=aaa)"
-                    .to_owned()
-            ),
-            "{:?}",
-            lines(&v)
-        );
+        let text = lines(&v).join("\n");
+        for item in [
+            "Worktree: /w",
+            "Branch: refs/heads/topic",
+            "HEAD: aaa",
+            "Repository: /c",
+        ] {
+            assert!(text.contains(item), "{text}");
+        }
+        assert!(!text.contains("refs/brot/backup/"));
         assert_eq!(v.effects[0]["backup_refs"], archive["backup_refs"]);
     }
 
     #[test]
     fn unknown_effect_keeps_generic_line() {
         let v = view_of(vec![serde_json::json!({"effect": "Mystery", "k": "v"})]);
-        assert!(lines(&v).contains(&"  effect: Mystery k=v".to_owned()));
+        assert!(lines(&v).join("\n").contains("  - Mystery\n    k: \"v\""));
     }
 
     #[test]
-    fn effect_phrase_lists_extra_keys_but_not_root_or_path() {
+    fn worktree_effect_distinguishes_git_force_from_a_brot_override() {
         let v = view_of(vec![serde_json::json!(
             {"effect": "GitWorktreeRemove", "common_dir": "/c", "path": "/w", "force": true}
         )]);
-        assert!(
-            lines(&v)
-                .contains(&"  effect: remove the worktree (common_dir=/c, force=true)".to_owned())
-        );
+        let text = lines(&v).join("\n");
+        assert!(text.contains("Git worktree remove uses --force: yes"));
+        assert!(text.contains("Repository: /c"));
+        assert!(text.contains("Worktree: /w"));
+        assert!(!text.contains("common_dir="));
     }
 
     /// Dogfood fix: gitignored worktree directories collapse to one summary

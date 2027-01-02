@@ -130,6 +130,12 @@ pub struct CallEnv {
     pub stdin_tty: bool,
     /// Whether stderr is a terminal (used by `delete.auto-purge = "notify"`, P29).
     pub stderr_tty: bool,
+    /// Whether stdout supports color for human clean results.
+    pub clean_color: bool,
+    /// Terminal columns available to clean results, absent for a pipe.
+    pub clean_columns: Option<usize>,
+    /// Terminal columns available to the clean prompt on stderr.
+    pub prompt_columns: Option<usize>,
     /// The working directory; `None` when it cannot be read (for
     /// example, it was deleted). Only resolving a relative path then fails,
     /// with `BROT101`.
@@ -270,6 +276,8 @@ pub struct Runtime<'a> {
     /// (stage 9, `quarantine purge`); `Ok(false)` for a declined or empty
     /// answer.
     pub prompt: &'a dyn Fn(&str) -> Result<bool, BrotError>,
+    /// Optional details-aware reader for human object clean only.
+    pub clean_prompt: Option<&'a bitrot_sanitation_core::service::CleanReader<'a>>,
     /// Opens the store strictly read-only for all read commands (including
     /// report-only `doctor`, lists, views, `status`, and `--dry-run` previews):
     /// no create, no conversion, no migration, zero writes (ADR-0001 §3.2 / Q5.A).
@@ -684,11 +692,21 @@ where
             )));
         }
         let (report, store) =
-            clean::run(a, rt, &caller, &config, g.no_input).map_err(|mut e| {
+            clean::run(a, rt, &caller, &config, g.no_input, format).map_err(|mut e| {
                 // A single blocked clean exits before there is a report to render.
-                if format == OutputFormat::Table && !a.dry_run && e.code == ErrorCode::SanityRefused
+                if format == OutputFormat::Table
+                    && !a.dry_run
+                    && matches!(
+                        e.code,
+                        ErrorCode::SanityRefused | ErrorCode::TypeCheckRefused
+                    )
                 {
-                    let inspect = "inspect the affected paths first by adding --dry-run";
+                    if let [id] = a.ids.as_slice()
+                        && let Some(reason) = e.message.strip_prefix("refused: ")
+                    {
+                        e.message = format!("{id} blocked by {reason}");
+                    }
+                    let inspect = "add --dry-run to inspect the risks before retrying";
                     e.hint = Some(match e.hint {
                         Some(hint) => format!("{inspect}. {hint}"),
                         None => inspect.to_owned(),
@@ -701,6 +719,19 @@ where
         } else {
             MaintenancePolicy::WRITE_FULL
         };
+        if format == OutputFormat::Table {
+            clean::table_with_options(
+                &report,
+                out,
+                a.details,
+                rt.env.clean_color && !a.plain,
+                rt.env.clean_columns,
+            )
+            .map_err(CliError::Stdout)?;
+            check_exit(&render::Rendered::Clean(Box::new(report)), format)?;
+            after_success(store.as_ref(), rt, &config, explicit, g.quiet, policy);
+            return Ok(());
+        }
         return finish_with_maintenance(
             render::Rendered::Clean(Box::new(report)),
             Some(store.as_ref()),
@@ -1214,32 +1245,43 @@ fn finish_with_maintenance(
     }
     finish(&rendered, format, out)?;
     if let Some(store) = store {
-        maybe_auto_purge(
-            store,
-            rt,
-            config,
-            explicit,
-            bitrot_sanitation_core::service::AutoPurgeEvalOptions {
-                allow_background: policy.allow_purge_background,
-                allow_notify: policy.allow_purge_notify,
-                quiet,
-                stderr_tty: rt.env.stderr_tty,
-            },
-        );
-        maybe_auto_reconcile(
-            store,
-            rt,
-            config,
-            explicit,
-            bitrot_sanitation_core::service::AutoReconcileEvalOptions {
-                allow_background: policy.allow_reconcile_background,
-                allow_notify: policy.allow_reconcile_notify,
-                quiet,
-                stderr_tty: rt.env.stderr_tty,
-            },
-        );
+        after_success(store, rt, config, explicit, quiet, policy);
     }
     Ok(())
+}
+
+fn after_success(
+    store: &dyn Store,
+    rt: &Runtime<'_>,
+    config: &Config,
+    explicit: Option<&std::path::Path>,
+    quiet: bool,
+    policy: MaintenancePolicy,
+) {
+    maybe_auto_purge(
+        store,
+        rt,
+        config,
+        explicit,
+        bitrot_sanitation_core::service::AutoPurgeEvalOptions {
+            allow_background: policy.allow_purge_background,
+            allow_notify: policy.allow_purge_notify,
+            quiet,
+            stderr_tty: rt.env.stderr_tty,
+        },
+    );
+    maybe_auto_reconcile(
+        store,
+        rt,
+        config,
+        explicit,
+        bitrot_sanitation_core::service::AutoReconcileEvalOptions {
+            allow_background: policy.allow_reconcile_background,
+            allow_notify: policy.allow_reconcile_notify,
+            quiet,
+            stderr_tty: rt.env.stderr_tty,
+        },
+    );
 }
 
 fn maybe_auto_reconcile(
@@ -1300,6 +1342,10 @@ fn finish(
     out: &mut dyn Write,
 ) -> Result<(), CliError> {
     render::render(result, format, out).map_err(CliError::Stdout)?;
+    check_exit(result, format)
+}
+
+fn check_exit(result: &render::Rendered, format: OutputFormat) -> Result<(), CliError> {
     match result.exit_error() {
         Some(render::ReportedExit { error, status }) => Err(CliError::Reported {
             error,

@@ -189,7 +189,7 @@ fn open_pr_dirty_detached_in_use_and_hard_modes_refuse() {
 fn terminal(lab: &Lab, args: &[&str]) -> Value {
     // A real terminal on stdin, stdout kept separate for JSON.
     let template = lab.std_cmd(args);
-    let mut cmd = std::process::Command::new("/usr/bin/python3");
+    let mut cmd = std::process::Command::new("python3");
     cmd.arg("-c").arg("import os,pty,sys; m,s=pty.openpty(); os.set_inheritable(m,True); os.dup2(s,0); os.execv(sys.argv[1],sys.argv[1:])")
         .arg(template.get_program()).args(template.get_args()).current_dir(template.get_current_dir().unwrap());
     for (key, value) in template.get_envs() {
@@ -206,6 +206,9 @@ fn terminal(lab: &Lab, args: &[&str]) -> Value {
 
 #[test]
 fn terminal_delegation_is_revocable_scoped_and_spent_on_claim() {
+    if !crate::p05_support::has_python() {
+        return;
+    }
     let lab = Lab::new("worker");
     let repo = Repo::init("delegation");
     repo.git(&["branch", "topic"]);
@@ -391,6 +394,15 @@ fn protected_bundle_metadata_survives_import_without_transferring_grants() {
     repo.git(&["branch", "topic"]);
     let id = branch(&lab, &repo);
     let p = preview(&lab, &id);
+    let planned = lab.ok(&["object", "clean", &id, "--preserve-local", "--dry-run"]);
+    let bundle = p["objects"][0]["preservation"]["bundle"].as_str().unwrap();
+    assert!(
+        planned
+            .stdout
+            .contains(&format!("Planned bundle destination: {bundle}"))
+    );
+    assert!(!planned.stdout.contains("local recovery bundle"));
+    assert!(!Path::new(bundle).exists());
     let result = lab.ok(&[
         "object",
         "clean",
@@ -400,7 +412,7 @@ fn protected_bundle_metadata_survives_import_without_transferring_grants() {
         "--expect-plan",
         p["plan_fingerprint"].as_str().unwrap(),
     ]);
-    let bundle = p["objects"][0]["preservation"]["bundle"].as_str().unwrap();
+    assert!(Path::new(bundle).is_file());
     assert!(
         result.stdout.contains("protected retention"),
         "{}",
@@ -409,7 +421,7 @@ fn protected_bundle_metadata_survives_import_without_transferring_grants() {
     assert!(
         result
             .stdout
-            .contains(&format!("local recovery bundle: {bundle}"))
+            .contains(&format!("Verified local recovery bundle: {bundle}"))
     );
     assert!(
         result

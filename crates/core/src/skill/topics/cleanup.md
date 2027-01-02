@@ -68,6 +68,14 @@ is refused `BROT205` under non-TTY confirmation policies). `--on-behalf-of user`
 is an audit hint only and never weakens policy. Never pass `--expect-plan <fp>
 --yes` or `--on-behalf-of user` without explicit user approval in this session.
 
+An interactive human using `object clean` with table output can enter `d`
+to see the same plan again in full. The next prompt still defaults to No.
+With `confirm-each` the decision covers the current object. With
+`confirm-batch` it covers only the eligible objects shown together.
+Report the actual outcome and available restore command for each ID.
+A batch can partially succeed. Skipped IDs have no new cleanup result.
+For scripts use the structured output and the existing approval rules above.
+
 ### Non-blocking auto-close capture (`[close]`) and `brot reconcile`
 
 - **`[close]` (`auto-close-capture` capability):** Enabled by default
@@ -246,7 +254,7 @@ other cleanup, restore or purge rights. Unattended sweeps remain separate.
 | Type | Soft modes (`low` risk when checks pass) | Hard mode (`soft-risk`) | Notes / restore |
 |---|---|---|---|
 | `file`, `directory` | `quarantine` (default), `trash` (macOS) | `hard` | `quarantine`: `brot object restore <obj>`; `trash`: restore manually from macOS Trash (no `brot object restore`); `hard`: irreversible |
-| `worktree` | `archive` (default for live worktrees; HEAD backup ref + patches + non-ignored untracked files), `backup-ref` (HEAD ref only; fallback for stale entries) | `hard` | Git-ignored files (e.g. `.env`) are deleted and not archived; report every `ignored, deleted` line from `--dry-run`. Ignored nested repos are handled safely under `ignored-nested-repositories`. Restore with `brot object restore <obj>` |
+| `worktree` | `archive` (default for live worktrees; HEAD backup ref + patches + non-ignored untracked files), `backup-ref` (HEAD ref only; fallback for stale entries) | `hard` | Git-ignored files (e.g. `.env`) are deleted and excluded from the archive. Report every path in the `Permanent loss` section of the human `--dry-run` plan. Ignored nested repos are handled safely under `ignored-nested-repositories`. Restore with `brot object restore <obj>` |
 | local `branch` | `backup-ref` (default; pins `refs/brot/backup/<id>/<n>`) | `hard` | Auto-checks GitHub PR merges when `[clean] check-pr-merge = "auto"`. Restore with `brot object restore <obj>` |
 | remote `branch` | `backup-ref` (default for GitHub remotes: verifies default-branch guard and merged PR at exact remote SHA, fetches backup ref, deletes with `--force-with-lease`; already-absent remotes mark cleaned without creating a backup), `print` (default for non-GitHub remotes: local-only, prints leased push without checking default branch or running it) | `hard` (verifies default-branch guard, leased push without local backup ref) | Executing modes (`backup-ref`/`hard`) hard-stop on default branch (`BROT504:default-branch`); in `print` mode verify the branch is not default before acting. Restore `backup-ref` with `brot object restore <obj>` |
 | `pr` | `close` (sole valid mode; runs `gh pr close` without deleting head branch) | — | Open PRs refuse `BROT504:pr-open` until overridden; records `preserved_branch` |

@@ -50,7 +50,7 @@ The companion Agent Skill ([`smorinlabs/bitrot-sanitation-skill`](https://github
 
 1. **Fills hook blind spots:** Explicitly registers cloud resources (with print-only delete commands), scratch directories, custom objects, scripted/dynamic creations, and anything a harness's hook payload omits (such as Antigravity command stdout for PRs or Muse file writes).
 2. **Validates & attaches blockers:** Reviews hook-captured `needs_validation` objects and records machine-checked (`pr-merged-or-closed`, `branch-merged`, `path-absent`, `object-cleaned`, `cloud-gone`) or agent-checked (`--text`) blockers before cleanup.
-3. **Enforces safe cleanup & policy discipline:** Follows the iron law (*never raw-delete tracked items—even when `[guard]` is off*), checks `[clean] policy` and `brot object clean --dry-run` first, respects hard stops / deny lists / `ignored, deleted` warnings / approval gates, reports honest `brot object restore` commands, adopts orphans only with user agreement, and writes the structured end-of-session report.
+3. **Enforces safe cleanup & policy discipline:** Follows the iron law (*never raw-delete tracked items—even when `[guard]` is off*), checks `[clean] policy` and `brot object clean --dry-run` first, respects hard stops / deny lists / `Permanent loss` warnings / approval gates, reports honest `brot object restore` commands, adopts orphans only with user agreement, and writes the structured end-of-session report.
 4. **Works even without hooks:** Detects when hooks are disabled or not firing (`brot doctor`) and continues registering and cleaning everything explicitly through the CLI.
 
 ---
@@ -79,33 +79,83 @@ Cleared since this session last saw them (1):
 
 `brot object clean` rechecks existence, blockers, Git state, and risk before cleanup. Live linked worktrees default to `archive` mode—saving a Git backup ref plus staged/unstaged patches and non-ignored untracked files—so `brot object restore` works uniformly until the archive is purged. Pass `--mode backup-ref` if you prefer lightweight ref-only removal with no archive bundle.
 
-The confirmation prompt summarizes the target, operation, risk and recovery limits.
-For the full path list, add `--dry-run` to the same command. This also shows the
-effective policy, each refusal and the plan fingerprint. A listed directory
-counts once. Its nested entries are additional files, directories or links.
+**Use `--dry-run` to inspect without cleaning.** It always shows the full
+plan, including paths, backup destinations, the active policy, refusal keys
+and the plan fingerprint. A dot in the inventory means the root itself.
+Each ignored directory counts once. Its entry count covers the files,
+directories and links inside it.
+
+| Command | What you see |
+| --- | --- |
+| `brot object clean obj_1 --dry-run` | The complete plan. Adding `--details` gives the same preview. |
+| `brot object clean obj_1` | A short preview if confirmation is required, then the result and recovery information. |
+| `brot object clean obj_1 --details` | The full plan at confirmation and after the result. This can clean the object. |
+
+Compact previews can use `~` for your home directory and show the first
+12 digits of an unambiguous Git commit ID. Detailed plans keep full IDs.
+Copy the restore command from the result. It names the actual recovery
+method. A planned destination, including a proposed `--preserve-local`
+bundle, does not prove a backup exists.
 
 Here is an excerpt for a validated worktree with an ignored private key.
 
 ```text
 $ brot object clean obj_1 --dry-run
-obj_1 planned BROT506: refused: BROT506:stateful-file: …
+obj_1 blocked BROT506
   mode: archive
   policy: auto
   risk: soft-risk
   …
-  ignored, deleted: local/
-  ignored stateful (.env/db/pem): local/client.pem
+  Root for relative paths: /work/app-fix
   …
-  refusal: BROT506:stateful-file (blocked) [soft-risk]: …
+  refusal: BROT506:stateful-file (blocked) [soft-risk]
+    These ignored files will be lost. Save a copy before cleaning.
+    Check covers .env*, *.pem, *.db and *.sqlite* files.
     local/client.pem
-plan_fingerprint: …
+  Permanent loss: ignored paths and contents (1)
+    local/
+  …
+plan_fingerprint:
+  sha256:…
 ```
 
 **Save anything you need outside the worktree first.** Git-ignored files
 are permanently excluded from the archive. Removing a link leaves its
-external target intact. A blocked refusal prevents cleanup. An overridden
-refusal means that specific guard was cleared. `--force` still requires the
-usual consent. Enter `y` or `yes` to proceed. Pressing Enter alone declines.
+external target intact. An overridden check still indicates risk.
+Brot's `--force` permits named overrides and still requires the usual
+consent. The separate Git `--force` line tells you whether Git will be
+asked to force worktree removal.
+
+**Inspect before you decide.** At an interactive table prompt, type `d` and
+press Enter to see the full plan for that decision. You can repeat this.
+Brot asks again with No as the default. Type `y` or `yes` and press Enter to
+approve. Pressing Enter alone declines.
+
+**Cleaning several objects.** For example, `brot object clean obj_1 obj_2`
+handles two IDs in one invocation. Under `confirm-each`, you decide separately
+and the first object may be cleaned before the second prompt. Under
+`confirm-batch`, one decision covers the eligible objects shown together.
+Blocked objects and commands that brot only prints are outside that decision.
+
+For example, if you decline the second object under `confirm-each`, the
+result includes the first object's recovery command and a count of each outcome.
+
+```text
+  Restore: brot object restore obj_1
+obj_2 refused BROT205  low        Target: /work/b
+  …
+Partial failure: 2 total, 1 quarantined, 1 without consent
+```
+
+One approval does not guarantee every action will succeed. Check each result
+before restoring anything. An interruption or `--fail-fast` can leave objects
+marked `skipped`. Repeated IDs count once. Separate commands have separate
+results. Narrow terminals stack labels and keep long values intact, so a
+terminal may wrap a path or command on screen.
+
+Use `--verbose` for diagnostics on stderr. Prompts also go to stderr.
+`--plain` or `NO_COLOR` disables status colors. Pipes keep the requested
+format. JSON, JSON Lines and name output stay unstyled with either flag.
 
 The ignored-file check `K301` recognizes one file that `pr-merge-flow` can regenerate.
 When the worktree contains a regular `PROJECTS.md` file, the default allow-list
@@ -513,7 +563,7 @@ After QA signs off, run `brot blocker resolve` with the QA blocker ID from `brot
 brot object clean "$worktree_id" --dry-run
 ```
 
-Check the path and copy any needed files listed as `ignored, deleted` outside the worktree. When the plan looks right, run the cleanup. The default policy can proceed without prompting outside a terminal.
+Check the root and copy any needed files under `Permanent loss` outside the worktree. When the plan looks right, run the cleanup. The default policy can proceed without prompting outside a terminal.
 
 ```sh
 brot object clean "$worktree_id"

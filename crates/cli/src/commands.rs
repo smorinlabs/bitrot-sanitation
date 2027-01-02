@@ -936,6 +936,9 @@ pub enum ObjectCmd {
         id: ObjectId,
     },
     /// Clean objects safely: check, plan, confirm, then delete or quarantine
+    #[command(
+        after_help = "Examples:\n  brot object clean obj_12 --dry-run\n  brot object clean obj_12 --details\n  brot object clean obj_12 --dry-run -o json\n  brot object clean obj_12 obj_13 --dry-run\n\nAt a human table prompt, enter d to inspect the same plan. Enter y or yes to approve. The default is No."
+    )]
     Clean(CleanArgs),
     /// Move a quarantined object back to where it was
     Restore {
@@ -1008,16 +1011,22 @@ pub struct CleanArgs {
     /// Print the plan and every refusal; change nothing
     #[arg(long)]
     pub dry_run: bool,
-    /// Clear the named refusals as a person at a terminal
+    /// Show the full plan at confirmation and with results. Does not imply --dry-run
+    #[arg(long)]
+    pub details: bool,
+    /// Disable terminal colors in clean results
+    #[arg(long)]
+    pub plain: bool,
+    /// Override named brot checks at a terminal. Does not grant consent
     #[arg(short = 'f', long, conflicts_with = "force_agent")]
     pub force: bool,
-    /// Clear the named refusals as an agent (needs --reason)
+    /// Override named brot checks as an agent (needs --reason)
     #[arg(long)]
     pub force_agent: bool,
-    /// A refusal key to clear, for example BROT504:dirty-tree (repeatable)
+    /// A refusal key to override, for example BROT504:dirty-tree (repeatable)
     #[arg(long = "override", value_name = "KEY", value_parser = refusal_key)]
     pub overrides: Vec<RefusalKey>,
-    /// Why the refusals are cleared (required with --force-agent)
+    /// Why the checks are overridden (required with --force-agent)
     #[arg(long, value_name = "TEXT")]
     pub reason: Option<String>,
     /// Consent without a prompt
