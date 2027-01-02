@@ -510,7 +510,7 @@ impl Pair {
             req.dry_run = false;
             let mut exec = run(svc, runner, caller, &req);
             exec.watch = Some(&guard);
-            let result = exec.execute_plan_bound(id, p, false, expected)?;
+            let result = exec.execute_plan_bound(id, p, false, expected, false)?;
             let expected_outcome = if i == 0 { "quarantined" } else { "cleaned" };
             // A signal after finish_tx can accompany a committed effect.
             if result.outcome == expected_outcome {

@@ -571,13 +571,31 @@ For a worktree, `<sha>` is the HEAD checked in stage 4 and re-checked in step 10
    - Git no longer lists it: the removal is past its point of no return, and step 10d marks the object `cleaned`. Git deletes the directory first and its administrative entry last, and it drops the entry even when it could not delete every file; it then exits non-zero. In that case the `clean` action records the directory that is left, the command exits with `BROT103` after step 10d, and the leftover is a plain directory that a person removes.
 
 **Worktree plan and human summaries.** The full plan below is available in
-`--dry-run` and in the `json` and `jsonl` results. The confirmation prompt
+`--dry-run`, with or without `--details`, and in the `json` and `jsonl`
+results. For a live clean, `--details` expands the confirmation prompt and
+prints the plan after the result. The result identifies the actual backup
+location even if a planned capture had to move beside the item.
+A protected local bundle is reported as saved only when `verified` is true.
+
+The default confirmation prompt
 counts listed paths and the additional entries under ignored directories.
 It names risks and affected paths, shows any existing evidence limits and
 points to `--dry-run`. A successful table result identifies the actual
 backup, restore command and irreversible exclusions. A temporary capture in
 hard mode gives no restore guarantee. These views share the full plan used
 for validation. They never change the fingerprint or approval decision.
+
+For a single root the inventory uses `.` for that root and lists its children
+relative to it. Other absolute paths remain absolute. Compact previews shorten
+a home directory only on a component boundary. They abbreviate full Git IDs
+to 12 hexadecimal digits when unique in the object's plan. Detailed plans,
+ref names, fingerprints and commands retain the original values. Unsafe
+terminal characters go through the standard table and prompt sanitizers.
+
+For human results only, a supported UTF-8 terminal can color the status line.
+`NO_COLOR`, `--plain`, an unknown terminal or locale, and redirected stdout
+all give plain text. `--verbose` controls diagnostics separately. These
+display choices implement CLI Design Standard v1.4.15 R7.1–3, R8.1–2 and R8.6.
 
 - **The files git ignores,** from `git status --porcelain=v2 --ignored=matching --untracked-files=all` (the lines that start with `!`). A directory that an ignore pattern matches is one line ending in `/` and stands for everything under it; the full path set of step 6a is printed as for every type. Ordinary ignored files raise no refusal: they are deleted with the worktree (owner decision D-B). Gitignored stateful files are the exception (P41, D-I): when a gitignored entry, or a path under a gitignored directory, has a component that matches `K301`'s hard-forbidden names (`.env*`, `*.pem`, `*.db`, `*.sqlite*`), step 6 raises overridable `BROT506:stateful-file` (§9.2) for every explicit `brot object clean`, validated or not. When an ignored directory contains nested checkouts or bare repositories (and any initialized nested submodules under them), step 6d inventories them and raises `BROT506:ignored-repository` (owner decision D-F, P25), listing each repository's relative path, kind (`checkout` or `bare`), enclosing ignored directory, and nested submodules in the plan, `--dry-run`, JSON (`nested_repositories`), confirmation prompt, and `override` action log.
 - **Multi-worktree batch order (P25):** when `brot object clean` receives multiple `worktree` IDs in one invocation and one worktree borrows objects (`objects/info/alternates`) from a nested repository inside another worktree in the same batch, brot topologically orders borrowers before providers and notes the reordered sequence in `--dry-run`, confirmation, and JSON (`reordered`). Live Stage 6 and Step 10b still run for every object after predecessors finish, so if a borrower fails to clean or is outside the batch, the provider still refuses with hard `BROT505`.
@@ -913,7 +931,7 @@ As built (P05-T04, P05-T15, P05-T18):
 ## 9. Safe deletion pipeline (FR-DEL)
 
 ```
-brot object clean <id>… [--mode quarantine|trash|hard] [--dry-run]
+brot object clean <id>… [--mode <mode>] [--dry-run] [--details] [--plain]
                         [--force | --force-agent] [--override <key>]… [--reason <text>]
                         [--yes] [--fail-fast]
 ```
@@ -1009,7 +1027,7 @@ As built (P05): the decisions above are built as written, with D-C deferred (§9
 | 6 | **Sanity pass** (FR-DEL-1–3a), steps 6a–6e below. | nothing | Deny list, mount point, unreadable mount table, nested linked worktree, brot-owned path, nested-repository hazard or surviving `alternates` borrower: `BROT505`, exit 5 (never overridable). Eligible gitignored nested repo in a live worktree, or eligible strictly-nested repo in a reversible `directory` plan: `BROT506` (overridable), collected for stage 7 like a stage-4 refusal. Registered object inside the set: `BROT503`, exit 5; one in `cleaning`: `BROT508`, exit 5 |
 | 7 | **Override gate (FR-DEL-9),** §9.2. Clears each collected refusal whose key an `--override` names; stops on the rest. | nothing (the override is persisted in step 10a) | An uncleared collected refusal: its code (`BROT503`, `BROT504` or `BROT506`), exit 5, listing every uncleared key. `--force` without a TTY or from a non-human caller: `BROT402`, exit 4. A bad flag combination, including `--force-agent` without `--reason`: `BROT201`, exit 2 |
 | 8 | **Dry run** stops here (FR-DEL-5, R8.6) and prints the plan, `effective_policy`, `risk_class` (`low`, `soft-risk`, `hard-stop`), the full path set, every collected refusal with its key and risk class, and which given `--override` keys clear which refusal. Under `--dry-run`, stage 7 does not stop on an uncleared refusal; stage 8 reports it. It never prompts. Read-only rules for the whole run are in §9.3. | nothing | Schema behind the binary: `BROT501`, exit 5. An uncleared collected refusal: its code, exit 5. A plan that would proceed exits 0 |
-| 9 | **Confirm & cleanup policy (R8.1, P22).** Enforces `[clean] policy` (`confirm-each`, `confirm-batch`, `auto-low-risk`, `auto`, `direct`; default `auto`) against caller trust and plan `risk_class`. Under `auto` (the default, D-3), when stdin is a TTY a stderr prompt summarizes the plan (`--yes` skips it), and with no TTY there is no prompt (FR-DEL-8). Under `confirm-each` and `confirm-batch`, plain `agent` callers are refused (`BROT205`, even with `--yes`), `hook`/`unattributed` callers are refused (`BROT402`), `agent-requested` (`--on-behalf-of user`) requires `--yes` (single object only for `confirm-each`, batch allowed for `confirm-batch`), and interactive `human` callers prompt per object (`confirm-each`) or once for the whole batch (`confirm-batch`). Under `auto-low-risk`, `low`-risk plans follow `auto` and `soft-risk` plans require confirmation. Under `direct`, confirmation prompts are skipped even on a TTY or `--no-input`. `hard-stop` refusals are never bypassed under any policy. If a harness gives an agent shell a TTY (V9), the T4 skill passes `--yes` (plus `--on-behalf-of user` when policy requires user confirmation). | nothing | Policy or missing consent (`--no-input` without `--yes`, declined/empty prompt, unapproved agent under confirmation policy, or `agent-requested` batch under `confirm-each`): `BROT205`, exit 2. Disallowed trust (`hook`/`unattributed` under confirmation policy): `BROT402`, exit 4 |
+| 9 | **Confirm & cleanup policy (R8.1, P22).** Enforces `[clean] policy` (`confirm-each`, `confirm-batch`, `auto-low-risk`, `auto`, `direct`; default `auto`) against caller trust and plan `risk_class`. Under `auto` (the default, D-3), when stdin is a TTY a stderr prompt summarizes the plan or shows it in full with `--details` (`--yes` skips it), and with no TTY there is no prompt (FR-DEL-8). Under `confirm-each` and `confirm-batch`, plain `agent` callers are refused (`BROT205`, even with `--yes`), `hook`/`unattributed` callers are refused (`BROT402`), `agent-requested` (`--on-behalf-of user`) requires `--yes` (single object only for `confirm-each`, batch allowed for `confirm-batch`), and interactive `human` callers prompt per object (`confirm-each`) or once for the whole batch (`confirm-batch`). Under `auto-low-risk`, `low`-risk plans follow `auto` and `soft-risk` plans require confirmation. Under `direct`, confirmation prompts are skipped even on a TTY or `--no-input`. `hard-stop` refusals are never bypassed under any policy. If a harness gives an agent shell a TTY (V9), the T4 skill passes `--yes` (plus `--on-behalf-of user` when policy requires user confirmation). | nothing | Policy or missing consent (`--no-input` without `--yes`, declined/empty prompt, unapproved agent under confirmation policy, or `agent-requested` batch under `confirm-each`): `BROT205`, exit 2. Disallowed trust (`hook`/`unattributed` under confirmation policy): `BROT402`, exit 4 |
 | 10 | **Lock, claim, verify, execute, finish,** steps 10a–10e below. | the claim (10a); the phase markers of step 10c; the result (10d), or a release | Lock held or claim refused: `BROT508`, exit 5. Anything changed since stage 6: `BROT509`, exit 5. Effect: its own code (step 10c) |
 
 `depends_on` links (FR-OBJ-6) are informational and no stage consults them. To make one object wait for another, add an `object-cleaned` blocker.

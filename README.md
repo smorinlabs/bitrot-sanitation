@@ -79,33 +79,57 @@ Cleared since this session last saw them (1):
 
 `brot object clean` rechecks existence, blockers, Git state, and risk before cleanup. Live linked worktrees default to `archive` mode—saving a Git backup ref plus staged/unstaged patches and non-ignored untracked files—so `brot object restore` works uniformly until the archive is purged. Pass `--mode backup-ref` if you prefer lightweight ref-only removal with no archive bundle.
 
-The confirmation prompt summarizes the target, operation, risk and recovery limits.
-For the full path list, add `--dry-run` to the same command. This also shows the
-effective policy, each refusal and the plan fingerprint. A listed directory
-counts once. Its nested entries are additional files, directories or links.
+**Use `--dry-run` to inspect without cleaning.** It always shows the full
+plan, including paths, backup destinations, the active policy, refusal keys
+and the plan fingerprint. A dot in the inventory means the root itself.
+Each ignored directory counts once. Its entry count covers the files,
+directories and links inside it.
+
+| Command | What you see |
+| --- | --- |
+| `brot object clean obj_1 --dry-run` | The complete plan. Adding `--details` gives the same preview. |
+| `brot object clean obj_1` | A short preview if confirmation is required, then the result and recovery information. |
+| `brot object clean obj_1 --details` | The full plan at confirmation and after the result. This can clean the object. |
+
+Compact previews can use `~` for your home directory and show the first
+12 digits of an unambiguous Git commit ID. Detailed plans keep full IDs.
+Copy the restore command from the result. It names the actual recovery
+method. A planned destination, including a proposed `--preserve-local`
+bundle, does not prove a backup exists.
 
 Here is an excerpt for a validated worktree with an ignored private key.
 
 ```text
 $ brot object clean obj_1 --dry-run
-obj_1 planned BROT506: refused: BROT506:stateful-file: …
+obj_1 blocked BROT506
   mode: archive
   policy: auto
   risk: soft-risk
   …
-  ignored, deleted: local/
-  ignored stateful (.env/db/pem): local/client.pem
+  Root for relative paths: /work/app-fix
   …
-  refusal: BROT506:stateful-file (blocked) [soft-risk]: …
+  refusal: BROT506:stateful-file (blocked) [soft-risk]
+    These ignored files will be lost. Save a copy before cleaning.
+    Check covers .env*, *.pem, *.db and *.sqlite* files.
     local/client.pem
-plan_fingerprint: …
+  Permanent loss: ignored paths and contents (1)
+    local/
+  …
+plan_fingerprint:
+  sha256:…
 ```
 
 **Save anything you need outside the worktree first.** Git-ignored files
 are permanently excluded from the archive. Removing a link leaves its
-external target intact. A blocked refusal prevents cleanup. An overridden
-refusal means that specific guard was cleared. `--force` still requires the
-usual consent. Enter `y` or `yes` to proceed. Pressing Enter alone declines.
+external target intact. An overridden check still indicates risk.
+Brot's `--force` permits named overrides and still requires the usual
+consent. The separate Git `--force` line tells you whether Git will be
+asked to force worktree removal. Enter `y` or `yes` to proceed at a prompt.
+Pressing Enter alone declines.
+
+Use `--verbose` for diagnostics on stderr. Prompts also go to stderr.
+`--plain` or `NO_COLOR` disables status colors. Pipes keep the requested
+format. JSON, JSON Lines and name output stay unstyled with either flag.
 
 The ignored-file check `K301` recognizes one file that `pr-merge-flow` can regenerate.
 When the worktree contains a regular `PROJECTS.md` file, the default allow-list

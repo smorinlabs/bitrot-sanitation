@@ -2,6 +2,51 @@
 //! including the same refusals, notes and selected effect variants.
 use super::{ObjectId, PlanView, RefusalKey, Value, context, lines, list};
 use crate::clean::sanity::SanityReport;
+use std::path::Path;
+
+// Shorten only typed display values, never commands, refs or arbitrary text.
+fn display_path(path: &str, home: &Path) -> String {
+    if home.is_absolute()
+        && home.parent().is_some()
+        && let Some(prefix) = home.to_str()
+        && !prefix.contains(char::is_control)
+        && let Some(rest) = path.strip_prefix(prefix)
+        && (rest.is_empty() || rest.starts_with('/'))
+        && !path
+            .split('/')
+            .skip(1)
+            .any(|part| matches!(part, "." | ".." | ""))
+    {
+        return format!("~{rest}");
+    }
+    path.to_owned()
+}
+
+fn short_commit<'a>(p: &PlanView, sha: &'a str) -> &'a str {
+    if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return sha;
+    }
+    let prefix = &sha[..12];
+    let ambiguous = p
+        .backup_refs
+        .iter()
+        .filter_map(|r| r.split_once(" -> ").map(|(_, target)| target))
+        .chain(
+            p.effects
+                .iter()
+                .flat_map(|e| [e["head"].as_str(), e["sha"].as_str()])
+                .flatten(),
+        )
+        .any(|other| other != sha && other.starts_with(prefix));
+    if ambiguous { sha } else { prefix }
+}
+
+fn backup_label(p: &PlanView, backup: &str) -> String {
+    backup.split_once(" -> ").map_or_else(
+        || backup.to_owned(),
+        |(name, sha)| format!("{name} -> {}", short_commit(p, sha)),
+    )
+}
 
 fn effect<'a>(p: &'a PlanView, name: &str) -> Option<&'a Value> {
     p.effects.iter().find(|e| e["effect"] == name)
@@ -45,7 +90,13 @@ fn scope(p: &PlanView, sanity: &SanityReport, out: &mut Vec<String>) {
     }
 }
 
-fn worktree(id: ObjectId, p: &PlanView, remove: &Value, sanity: &SanityReport) -> Vec<String> {
+fn worktree(
+    id: ObjectId,
+    p: &PlanView,
+    remove: &Value,
+    sanity: &SanityReport,
+    home: &Path,
+) -> Vec<String> {
     let archive = effect(p, "GitWorktreeArchive");
     let stale = remove["stale_entry"] == true;
     let action = if archive.is_some() {
@@ -56,8 +107,14 @@ fn worktree(id: ObjectId, p: &PlanView, remove: &Value, sanity: &SanityReport) -
         "Remove worktree"
     };
     let mut out = vec![
-        format!("{action} {id} (risk: {})", p.risk_class),
-        format!("  {}", remove["path"].as_str().unwrap_or_default()),
+        format!(
+            "{action} {id} (risk: {}, policy: {})",
+            p.risk_class, p.effective_policy
+        ),
+        format!(
+            "  Root: {}",
+            display_path(remove["path"].as_str().unwrap_or_default(), home)
+        ),
     ];
     if let Some(a) = archive {
         if let Some(branch) = a["branch"].as_str() {
@@ -78,7 +135,9 @@ fn worktree(id: ObjectId, p: &PlanView, remove: &Value, sanity: &SanityReport) -
     if remove["force"] == true {
         out.push("  Planned Git command: git worktree remove --force".into());
     }
-    list(&mut out, "Backup ref", &p.backup_refs);
+    for backup in &p.backup_refs {
+        out.push(format!("  Backup ref: {}", backup_label(p, backup)));
+    }
     if let Some(cmd) = &p.restore_command
         && !p.backup_refs.is_empty()
     {
@@ -90,14 +149,17 @@ fn worktree(id: ObjectId, p: &PlanView, remove: &Value, sanity: &SanityReport) -
     out
 }
 
-fn branch(id: ObjectId, p: &PlanView, e: &Value) -> Vec<String> {
+fn branch(id: ObjectId, p: &PlanView, e: &Value, home: &Path) -> Vec<String> {
     let name = e["ref"].as_str().unwrap_or_default();
-    let repo = e["common_dir"].as_str().unwrap_or_default();
+    let repo = display_path(e["common_dir"].as_str().unwrap_or_default(), home);
     let mut out = vec![
-        format!("Delete local branch {name} ({id}, risk: {})", p.risk_class),
+        format!(
+            "Delete local branch {name} ({id}, risk: {}, policy: {})",
+            p.risk_class, p.effective_policy
+        ),
         format!("  Repository: {repo}"),
     ];
-    let tip = e["sha"].as_str().unwrap_or_default();
+    let tip = short_commit(p, e["sha"].as_str().unwrap_or_default());
     if let Some(backup) = e["backup_ref"].as_str() {
         out.push(format!("  Save tip {tip} until purge"));
         out.push(format!("  Backup ref: {backup} (branch settings excluded)"));
@@ -110,7 +172,11 @@ fn branch(id: ObjectId, p: &PlanView, e: &Value) -> Vec<String> {
 
 fn exceptions(p: &PlanView, sanity: &SanityReport, out: &mut Vec<String>) {
     for r in &p.refusals {
-        let state = if r.cleared { "Overridden" } else { "Blocked" };
+        let state = if r.cleared {
+            "Overridden by brot (risk remains)"
+        } else {
+            "Blocked"
+        };
         out.push(format!("  {state}: {}", r.key));
         match r.key {
             RefusalKey::StatefulFile => {
@@ -129,12 +195,7 @@ fn exceptions(p: &PlanView, sanity: &SanityReport, out: &mut Vec<String>) {
             _ => out.push(format!("    {}", r.message)),
         }
         for entry in &r.evidence {
-            let relative = p
-                .roots
-                .first()
-                .and_then(|root| entry.strip_prefix(root)?.strip_prefix('/'))
-                .unwrap_or(entry);
-            out.push(format!("    {relative}"));
+            out.push(format!("    {}", super::relative(&p.roots, entry)));
         }
     }
     // Stage 4 evidence and stage 5 lists come from separate reads. Show
@@ -188,24 +249,41 @@ fn exceptions(p: &PlanView, sanity: &SanityReport, out: &mut Vec<String>) {
 
 /// Present the stage-9 decision. All other effects retain their specific
 /// disclosures (including command provenance, blockers and preserved refs).
-pub(crate) fn preview(id: ObjectId, p: &PlanView, sanity: &SanityReport) -> Vec<String> {
+pub(crate) fn preview(
+    id: ObjectId,
+    p: &PlanView,
+    sanity: &SanityReport,
+    home: &Path,
+) -> Vec<String> {
     let mut out = if let Some(remove) = effect(p, "GitWorktreeRemove") {
-        worktree(id, p, remove, sanity)
+        worktree(id, p, remove, sanity, home)
     } else if let Some(local) = effect(p, "GitBranchDeleteLocal") {
-        branch(id, p, local)
+        branch(id, p, local, home)
     } else if p.effects.iter().any(|e| e["root"].is_string()) {
         let mut out = vec![format!(
-            "clean {id} (mode: {}, risk: {})",
-            p.mode, p.risk_class
+            "Clean {id} (mode: {}, risk: {}, policy: {})",
+            p.mode, p.risk_class, p.effective_policy
         )];
-        super::effects(p, &mut out);
-        list(&mut out, "Root", &p.roots);
+        for e in &p.effects {
+            let name = e["effect"].as_str().unwrap_or_default();
+            let action = super::effect_phrase(name).unwrap_or(name);
+            out.push(format!("  Action: {action}"));
+            if let Some(path) = e["root"].as_str() {
+                out.push(format!("  Root: {}", display_path(path, home)));
+            }
+        }
+        if p.mode == "trash" {
+            out.push("  Recover from the Trash. Brot cannot restore this item.".into());
+        }
         scope(p, sanity, &mut out);
         if p.mode == "hard" {
             out.push("  Hard deletion: no backup or restore.".into());
         } else {
             for c in &p.captures {
-                out.push(format!("  Capture: {}", c.item_path));
+                out.push(format!(
+                    "  Planned destination: {}",
+                    display_path(&c.item_path, home)
+                ));
             }
             if let Some(cmd) = &p.restore_command {
                 out.push(format!("  Restore before purge: {cmd}"));
@@ -256,7 +334,7 @@ pub(crate) fn preview(id: ObjectId, p: &PlanView, sanity: &SanityReport) -> Vec<
 }
 
 fn details(id: ObjectId) -> String {
-    format!("  Full plan for {id}: rerun this command with --dry-run")
+    format!("  Full plan for {id}: add --dry-run to inspect without cleaning")
 }
 
 /// Completed effects only. A late error can coexist with a recorded status
@@ -332,6 +410,9 @@ pub(crate) fn receipt(
         out.push(format!("Restore: {cmd}"));
     } else if p.mode == "hard" && !quarantined && effect(p, "MarkOnly").is_none() {
         out.push("Hard deletion: no backup or restore.".into());
+    }
+    if p.mode == "trash" {
+        out.push("Recover from the Trash. Brot cannot restore this item.".into());
     }
     if !p.ignored.is_empty() {
         let ignored = count(p.ignored.len(), "ignored path", "ignored paths");
